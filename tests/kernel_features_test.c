@@ -41,6 +41,9 @@ static struct Outer g_outer = {
     .arr = { [1 ... 3] = 99 }
 };
 
+// Parenthesized compound literal holding a braced string (GCC extension)
+static struct { char s[4]; int n; } g_paren_str = { ((char[4]){ "abc" }), 7 };
+
 // 5. __builtin_constant_p + dead branch elimination + _Generic + __auto_type + overflow builtins
 int test_kernel_builtins(int runtime_x) {
     int fails = 0;
@@ -108,6 +111,7 @@ int main(void) {
     if (alias_target(23) != 100) fails++;
     if (sum_var(4, 10, 20, 30, 40) != 100) fails++;
     if (g_outer.p.a != 10 || g_outer.p.b != 20 || g_outer.arr[0] != 0 || g_outer.arr[1] != 99 || g_outer.arr[3] != 99) fails++;
+    if (strcmp(g_paren_str.s, "abc") != 0 || g_paren_str.n != 7) fails++;
     // -funsigned-char check
     char ch = (char)200;
     if ((int)ch != 200) fails++;
