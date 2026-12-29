@@ -1,0 +1,122 @@
+<#
+.SYNOPSIS
+  Builds gpucc natively on Windows with nvcc + MSVC (the Windows counterpart of `make`).
+
+.DESCRIPTION
+  Requires the CUDA Toolkit (nvcc) and Visual Studio 2022 or its Build Tools with the
+  "Desktop development with C++" workload. The script finds both itself, so it runs from
+  a plain PowerShell prompt. Output: build\gpucc.exe
+
+  The compiled gpucc.exe still produces x86-64 Linux ELF64 objects (SysV ABI). To link or
+  run them on Windows you need an ELF toolchain, see docs/windows.md.
+
+.PARAMETER Arch
+  GPU architecture, e.g. sm_86. Default: detected via nvidia-smi (fallback sm_75).
+
+.PARAMETER Clean
+  Rebuild everything.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
+#>
+param(
+    [string]$Arch = "",
+    [switch]$Clean
+)
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$src = Join-Path $root "src"
+$build = Join-Path $root "build"
+
+# ---- MSVC environment (vcvars64) ----
+if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found: install Visual Studio 2022 (or Build Tools) with the C++ workload" }
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (-not $vs) { throw "No Visual Studio installation with the MSVC x64 tools found" }
+    $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+    $envDump = cmd /c "`"$vcvars`" >nul 2>&1 && set"
+    if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed: $vcvars" }
+    foreach ($line in $envDump) {
+        $i = $line.IndexOf("=")
+        if ($i -gt 0) { [Environment]::SetEnvironmentVariable($line.Substring(0, $i), $line.Substring($i + 1), "Process") }
+    }
+}
+
+# ---- nvcc ----
+$nvcc = (Get-Command nvcc.exe -ErrorAction SilentlyContinue).Source
+if (-not $nvcc -and $env:CUDA_PATH) {
+    $cand = Join-Path $env:CUDA_PATH "bin\nvcc.exe"
+    if (Test-Path $cand) { $nvcc = $cand }
+}
+if (-not $nvcc) {
+    # Default toolkit location; pick the newest installed version.
+    $tk = Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit\CUDA"
+    if (Test-Path $tk) {
+        $nvcc = Get-ChildItem $tk -Directory | Where-Object { Test-Path (Join-Path $_.FullName "bin\nvcc.exe") } |
+                Sort-Object { [version]($_.Name.TrimStart('v')) } -Descending |
+                Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "bin\nvcc.exe" }
+    }
+}
+if (-not $nvcc) { throw "nvcc.exe not found: install the CUDA Toolkit or add its bin folder to PATH" }
+
+# ---- GPU architecture ----
+if (-not $Arch) {
+    $Arch = "sm_75"
+    $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+    if ($smi) {
+        $cap = (& $smi.Source --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1)
+        if ($cap -match '^\s*(\d+)\.(\d+)\s*$') { $Arch = "sm_$($Matches[1])$($Matches[2])" }
+    }
+}
+
+New-Item -ItemType Directory -Force $build | Out-Null
+Write-Host "gpucc Windows build: $Arch, $nvcc"
+
+# Flags mirror the Makefile; -Xcompiler GCC flags become their MSVC equivalents.
+$common = @("-arch=$Arch", "-std=c++17",
+            "-D_CRT_DECLARE_NONSTDC_NAMES=0", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX",
+            "-Xcompiler", "/EHsc,/bigobj,/Zc:__cplusplus,/wd4267,/wd4244,/wd4146,/wd4996",
+            "-diag-suppress=177,550")
+$units = @(
+    @{ name = "frontend"; flags = @("-O3", "--ptxas-options=-O3") },
+    @{ name = "arch_abc"; flags = @("-O2", "--ptxas-options=-O1") },
+    @{ name = "arch_d";   flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O2") },
+    @{ name = "main";     flags = @("-O3", "-Xcompiler", "/O2,/arch:AVX2", "--ptxas-options=-O1") }
+)
+
+# Any header change rebuilds every unit (same granularity as the Makefile).
+$hdrTime = (Get-ChildItem $src -File | Where-Object { $_.Extension -in ".cuh", ".hpp" } |
+            Measure-Object -Property LastWriteTime -Maximum).Maximum
+
+$procs = @()
+foreach ($u in $units) {
+    $cu = Join-Path $src "$($u.name).cu"
+    $obj = Join-Path $build "$($u.name).obj"
+    $log = Join-Path $build "$($u.name).log"
+    if (-not $Clean -and (Test-Path $obj)) {
+        $ot = (Get-Item $obj).LastWriteTime
+        if ($ot -gt (Get-Item $cu).LastWriteTime -and $ot -gt $hdrTime) { Write-Host "  up to date: $($u.name)"; continue }
+    }
+    $nvArgs = @($common + $u.flags + @("-c", "`"$cu`"", "-o", "`"$obj`""))
+    Write-Host "  compiling:  $($u.name)"
+    $p = Start-Process -FilePath $nvcc -ArgumentList $nvArgs -NoNewWindow -PassThru `
+                       -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    $null = $p.Handle  # Windows PowerShell 5.1 only reports ExitCode if the handle was opened early
+    $procs += @{ name = $u.name; log = $log; p = $p }
+}
+
+$failed = @()
+foreach ($e in $procs) {
+    $e.p.WaitForExit()
+    $out = @(Get-Content $e.log -ErrorAction SilentlyContinue) + @(Get-Content "$($e.log).err" -ErrorAction SilentlyContinue)
+    $out | Where-Object { $_ -match "error|warning" } | Select-Object -First 40 | ForEach-Object { Write-Host "    [$($e.name)] $_" }
+    if ($e.p.ExitCode -ne 0) { $failed += $e.name }
+}
+if ($failed.Count -gt 0) { throw "Compilation failed: $($failed -join ', ') (full logs in build\*.log)" }
+
+$objs = $units | ForEach-Object { "`"$(Join-Path $build "$($_.name).obj")`"" }
+$exe = Join-Path $build "gpucc.exe"
+& $nvcc "-arch=$Arch" @($objs | ForEach-Object { $_.Trim('"') }) -o $exe
+if ($LASTEXITCODE -ne 0) { throw "Link failed" }
+Write-Host "Built $exe"

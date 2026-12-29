@@ -3,9 +3,7 @@
 #include <vector>
 #include <string>
 #include <functional>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/uio.h>
+#include "platform.hpp"
 
 // Modular compilation unit API so each GPU architecture builds independently in ~15s!
 

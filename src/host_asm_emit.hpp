@@ -10,14 +10,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
-#include <fcntl.h>
+#include "platform.hpp"
+#if !defined(_WIN32)
 #include <spawn.h>
 #include <sys/wait.h>
+#endif
 #include <thread>
 #include <atomic>
 
+#if !defined(_WIN32)
 extern char** environ;
+#endif
 
 // ============================================================
 // Hybrid Host GAS `.s` Serializer + Fast posix_spawn `/usr/bin/as` Driver
@@ -749,6 +752,63 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
     return out;
 }
 
+#if defined(_WIN32)
+// Windows: no posix_spawn or /dev/shm. Write the `.s` to a temp file and run a GNU-compatible
+// assembler: `as --64` from PATH, or GPUCC_AS (command + leading args), which receives
+// `-o <out.o> <in.s>`, e.g. GPUCC_AS="zig cc -target x86_64-linux-gnu -c -x assembler".
+static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
+    static std::atomic<uint32_t> seq_gen{0};
+    uint32_t seq = seq_gen.fetch_add(1);
+    bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
+
+    char base[96];
+    snprintf(base, sizeof(base), "/gpucc_as_%d_%u_%u", (int)getpid(), uid, seq);
+    const std::string tmp = plat_temp_dir();
+    const std::string spath = tmp + base + ".s";
+    const std::string opath = tmp + base + ".o";
+
+    FILE* fp = fopen(spath.c_str(), "wb");
+    if (!fp) return false;
+    bool wrote = fwrite(asm_src.data(), 1, asm_src.size(), fp) == asm_src.size();
+    if (fclose(fp) != 0) wrote = false;
+    if (!wrote) { unlink(spath.c_str()); return false; }
+
+    std::vector<std::string> args = plat_split_cmdline(getenv("GPUCC_AS"));
+    if (args.empty()) { args.push_back("as"); args.push_back("--64"); }
+    args.push_back("-o");
+    args.push_back(opath);
+    args.push_back(spath);
+    int rc = plat_spawn_wait(args);
+    if (!keep_s) unlink(spath.c_str());
+    if (rc != 0) {
+        if (rc == -1) {
+            fprintf(stderr, "gpucc: cannot run assembler '%s' (set GPUCC_AS to a GNU-compatible x86-64 ELF assembler)\n",
+                    args[0].c_str());
+        } else {
+            fprintf(stderr, "gpucc: assembler '%s' failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect %s)\n",
+                    args[0].c_str(), rc, uid, spath.c_str());
+        }
+        unlink(opath.c_str());
+        return false;
+    }
+
+    int fd = open(opath.c_str(), O_RDONLY);
+    if (fd < 0) { unlink(opath.c_str()); return false; }
+    off_t sz = lseek(fd, 0, SEEK_END);
+    lseek(fd, 0, SEEK_SET);
+    out_obj.resize((size_t)(sz > 0 ? sz : 0));
+    size_t got = 0;
+    while (sz > 0 && got < (size_t)sz) {
+        ssize_t nr = read(fd, out_obj.data() + got, (size_t)sz - got);
+        if (nr <= 0) break;
+        got += (size_t)nr;
+    }
+    out_obj.resize(got);
+    close(fd);
+    unlink(opath.c_str());
+    return true;
+}
+#else
 // Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates CUDA UVA fork() & /tmp .s I/O!)
 static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
     static std::atomic<uint32_t> seq_gen{0};
@@ -821,6 +881,7 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     unlink(opath);
     return true;
 }
+#endif // _WIN32
 
 // ============================================================
 // Mode 1B: Ultra-Fast In-Process x86-64 Mini-GAS Assembler + Per-Function Hybrid Split!
