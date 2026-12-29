@@ -3651,9 +3651,10 @@ struct FuncCompilerT {
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_decay(*env, v.type_id);
             if (ty_is_float(env->types[dt])) {
-                a.pxor_xx(XMM1, XMM1);
-                if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
-                else { a.subsd(XMM1, XMM0); a.movsd_rr(XMM0, XMM1); }
+                // Negation flips the sign bit: 0 - x turns -0.0 into +0.0 (#4).
+                if (env->types[dt].kind == TY_F32) { a.mov_ri32(RAX, 0x80000000u); a.movd_xr(XMM1, RAX); }
+                else { a.mov_ri64(RAX, 0x8000000000000000ULL); a.movq_xr(XMM1, RAX); }
+                a.pxor_xx(XMM0, XMM1);
             } else {
                 uint32_t pt = ty_int_promote(*env, dt);
                 emit_cast(dt, pt);
