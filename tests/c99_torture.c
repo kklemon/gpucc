@@ -135,6 +135,17 @@ static int sum_vla(int n) {
 #define CAT(a, b) CAT1(a, b)
 #define MY_VAL 42
 
+// 9. Braced string initializers for char arrays (C99 6.7.8p14)
+static const unsigned char g_bs_rows[3][9] = { { "" }, { "a" }, { "abc" } };
+static const char g_bs_3d[2][2][5] = { { { "x" }, "yy" }, { { "zzz" }, { "w", } } };
+static const char g_bs_concat[9] = { "ab" "cd" };
+static const char g_bs_len[] = { "hello" };
+static struct { int n; char s[6]; } g_bs_st[2] = { { 1, { "one" } }, { 2, "two" } };
+// Over 64 tokens, initializers take separate fast paths
+#define BS_8 "a" "b" "c" "d" "e" "f" "g" "h"
+#define BS_72 BS_8 BS_8 BS_8 BS_8 BS_8 BS_8 BS_8 BS_8 BS_8
+static const char g_bs_long[] = { BS_72 };
+
 int main(void) {
     // Arithmetic, shifts, signed/unsigned, 64-bit
     int a = -15, b = 4;
@@ -225,6 +236,30 @@ skip_mid:
 
     // Bit builtins
     CHECK(__builtin_bswap32(0x12345678U) == 0x78563412U, "bswap32");
+
+    // Braced string initializers
+    CHECK(!strcmp((const char *)g_bs_rows[1], "a") && !strcmp((const char *)g_bs_rows[2], "abc"), "braced strings in 2D array");
+    CHECK(!strcmp(g_bs_3d[0][0], "x") && !strcmp(g_bs_3d[0][1], "yy") &&
+          !strcmp(g_bs_3d[1][0], "zzz") && !strcmp(g_bs_3d[1][1], "w"), "braced strings in 3D array + trailing comma");
+    CHECK(!strcmp(g_bs_concat, "abcd"), "braced concatenated string");
+    CHECK(sizeof(g_bs_len) == 6 && !strcmp(g_bs_len, "hello"), "braced string inferred size");
+    CHECK(!strcmp(g_bs_st[0].s, "one") && !strcmp(g_bs_st[1].s, "two") && g_bs_st[1].n == 2, "braced string struct member");
+    CHECK(sizeof(g_bs_long) == 73 && !strcmp(g_bs_long, BS_72), "long braced string inferred size");
+    static const char bs_static[2][4] = { { "q" }, { "rs" } };
+    static const char bs_static_len[] = { "five5" };
+    CHECK(!strcmp(bs_static[0], "q") && !strcmp(bs_static[1], "rs"), "braced strings in static local");
+    CHECK(sizeof(bs_static_len) == 6 && !strcmp(bs_static_len, "five5"), "braced string static local inferred size");
+    static const char bs_static_long[] = { BS_72 };
+    CHECK(sizeof(bs_static_long) == 73 && !strcmp(bs_static_long, BS_72), "long braced string static local inferred size");
+    const char bs_auto[2][4] = { { "t" }, { "uv" } };
+    char bs_auto_len[] = { "four", };
+    CHECK(!strcmp(bs_auto[0], "t") && !strcmp(bs_auto[1], "uv"), "braced strings in automatic local");
+    CHECK(sizeof(bs_auto_len) == 5 && !strcmp(bs_auto_len, "four"), "braced string automatic local inferred size");
+    // Braces that do not enclose a char array's string
+    const char *bs_ptrs[] = { "one" };
+    char bs_chars[4] = { "abc"[1], 'd' };
+    CHECK(sizeof(bs_ptrs) == sizeof(char *) && !strcmp(bs_ptrs[0], "one"), "braced string in pointer array");
+    CHECK(!strcmp(bs_chars, "bd"), "braced string subscript in char array");
 
     printf("C99 TORTURE SUITE: %d PASSED, %d FAILED\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

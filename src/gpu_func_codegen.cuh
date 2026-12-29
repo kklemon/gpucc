@@ -2596,7 +2596,7 @@ struct FuncCompilerT {
                 cur.match(TK_RPAREN);
                 if (cur.kind() == TK_LBRACE) {
                     if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env);
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
                         tid = tu_make_array(*env, env->types[tid].base, cnt, true);
                     }
                     int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -2947,7 +2947,7 @@ struct FuncCompilerT {
         if (cur.kind() == TK_RPAREN && cur.kind(1) == TK_LBRACE) {
             cur.pos++; // consume ')'
             if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                uint32_t cnt = count_init_array_len(cur, *env);
+                uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
                 tid = tu_make_array(*env, env->types[tid].base, cnt, true);
             }
             int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -5370,6 +5370,7 @@ struct FuncCompilerT {
         }
 
         // String literal initializing char[]
+        bool braced_str = (t.kind == TY_ARRAY) && enter_braced_string(cur, *env, t.base);
         if (t.kind == TY_ARRAY && (env->types[t.base].kind == TY_I8 || env->types[t.base].kind == TY_U8) && cur.kind() == TK_STR) {
             if (!zero_done) emit_zero_stack(base_rbp_off, t.size);
             uint32_t slen = 0;
@@ -5381,6 +5382,8 @@ struct FuncCompilerT {
             a.mov_ri64(RCX, copy_n);
             a.rep_movsb();
             a.pop(RCX); a.pop(RSI); a.pop(RDI);
+            if (braced_str) leave_braced_string(cur);
+            while (clit_parens > 0 && cur.match(TK_RPAREN)) clit_parens--;
             return;
         }
 
@@ -5550,7 +5553,8 @@ struct FuncCompilerT {
     // O(N) fast counter & emitter for large static local integer array initializers (e.g. FFmpeg xpmdec.c TIMES256(0) 75K toks!)
     __device__ __noinline__ bool try_count_static_int_array_fast(uint32_t& out_cnt) const {
         const uint32_t* dm = cur.ts->d_match;
-        if (!dm || cur.kind() != TK_LBRACE) return false;
+        // A leading string may be a braced char array initializer, whose length is not its element count
+        if (!dm || cur.kind() != TK_LBRACE || cur.kind(1) == TK_STR) return false;
         uint32_t rb = __ldg(dm + cur.pos);
         if (rb == UINT32_MAX || rb >= cur.end || (rb - cur.pos) < 64u) return false;
         uint32_t p = cur.pos + 1u;
@@ -5983,7 +5987,7 @@ struct FuncCompilerT {
                         uint32_t cnt = 0;
                         const TypeRec& bt = env->types[env->types[decl_tid].base];
                         if ((!ty_is_int(bt) && !ty_is_float(bt)) || !try_count_static_int_array_fast(cnt)) {
-                            cnt = count_init_array_len(cur, *env);
+                            cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
                         }
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
@@ -6089,7 +6093,7 @@ struct FuncCompilerT {
                     // Normal stack local variable
                     bool has_init = cur.match(TK_ASSIGN);
                     if (has_init && env->types[decl_tid].kind == TY_ARRAY && !env->types[decl_tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env);
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
                     const TypeRec& vt = env->types[decl_tid];
