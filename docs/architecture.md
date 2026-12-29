@@ -60,6 +60,7 @@ src/
 ├── compiler_api.hpp        # Frontend/backend interface & ABI flags
 ├── frontend.cu             # Shared GPU frontend orchestration
 ├── host_vfs.hpp            # Multi-threaded deduplicated host VFS & Multi-PCH planner
+├── platform.hpp            # Host OS layer: POSIX on Linux, POSIX shims for the Windows/MSVC build
 ├── gpu_preprocess.cuh      # GPU C99 preprocessor + Multi-PCH
 ├── gpu_lexer.cuh           # 9-state DFA monoid prefix-scan lexer
 ├── gpu_struct_index.cuh    # Vectorized brace-depth scan & O(1) match table

@@ -45,6 +45,8 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 **Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
 
+On **Windows**, build natively with nvcc + MSVC via `scripts\build_windows.ps1`; see [docs/windows.md](docs/windows.md).
+
 ```bash
 # Build gpucc (auto-detects your GPU architecture via nvidia-smi)
 make -j$(nproc)
@@ -132,6 +134,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
 - [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
 - [docs/daemon.md](docs/daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
+- [docs/windows.md](docs/windows.md) — Native Windows build (nvcc + MSVC)
 
 ## License
 

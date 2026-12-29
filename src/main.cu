@@ -7,32 +7,51 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
-#include <fcntl.h>
-#include <unistd.h>
+#include <errno.h>
+#if !defined(_WIN32)
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
-#include <errno.h>
+#endif
+
+static std::string self_exe_path() {
+#if defined(_WIN32)
+    char* p = nullptr;
+    if (_get_pgmptr(&p) == 0 && p && p[0]) return p;
+    return std::string();
+#else
+    char exe[4096];
+    ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n <= 0) return std::string();
+    exe[n] = '\0';
+    return exe;
+#endif
+}
 
 static std::string resolve_builtin_inc() {
     if (const char* env_inc = getenv("GPUCC_INCLUDE_DIR")) {
-        if (env_inc[0] && std::filesystem::is_directory(env_inc)) return env_inc;
+        if (env_inc[0] && std::filesystem::is_directory(env_inc)) {
+            std::string s = env_inc;
+            plat_fwd_slashes(s);
+            return s;
+        }
     }
-    char exe[4096];
-    ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0) {
-        exe[n] = '\0';
+    std::string exe = self_exe_path();
+    if (!exe.empty()) {
         std::filesystem::path dir = std::filesystem::path(exe).parent_path();
         std::error_code ec;
+        std::string r;
         if (std::filesystem::is_directory(dir / ".." / "include", ec)) {
-            return std::filesystem::weakly_canonical(dir / ".." / "include", ec).string();
+            r = std::filesystem::weakly_canonical(dir / ".." / "include", ec).string();
+        } else if (std::filesystem::is_directory(dir / "include", ec)) {
+            r = (dir / "include").string();
         }
-        if (std::filesystem::is_directory(dir / "include", ec)) {
-            return (dir / "include").string();
+        if (!r.empty()) {
+            plat_fwd_slashes(r);
+            return r;
         }
     }
     return "include";
@@ -43,6 +62,7 @@ struct CliOpts {
     std::vector<std::string> link_inputs;
     std::vector<std::string> link_flags;
     std::vector<std::string> inc_dirs;
+    std::vector<std::string> after_inc_dirs; // -idirafter: searched after builtin + system dirs
     std::vector<std::string> defines;
     std::vector<std::string> force_includes;
     std::string out_file;
@@ -108,6 +128,7 @@ static void print_usage(FILE* fp) {
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
+        "  -idirafter <dir>       Add header search path after the builtin/system dirs\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
         "  -include <header>      Force-include header before compilation\n"
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
@@ -149,6 +170,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-I" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
         else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
         else if (a == "-isystem" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
+        else if (a == "-idirafter" && i + 1 < argc) { opt.after_inc_dirs.push_back(argv[++i]); }
         else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
@@ -178,6 +200,14 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.inputs.push_back(a);
         }
     }
+#if defined(_WIN32)
+    // The host VFS, object naming and the GPU include resolver are '/'-based.
+    for (auto* v : {&opt.inputs, &opt.link_inputs, &opt.inc_dirs, &opt.after_inc_dirs, &opt.force_includes})
+        for (auto& s : *v) plat_fwd_slashes(s);
+    plat_fwd_slashes(opt.out_file);
+    plat_fwd_slashes(opt.out_dir);
+    plat_fwd_slashes(opt.emit_archive);
+#endif
     return !opt.inputs.empty();
 }
 
@@ -421,6 +451,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.push_back('\0');
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
+        for (const auto& s : opt.after_inc_dirs) { env_key.append("A:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
 
@@ -461,7 +492,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr);
+            daemon ? &daemon->vfs_cache : nullptr,
+            opt.after_inc_dirs);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);
@@ -977,7 +1009,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 // ============================================================
 // Resident GPU Compiler Daemon & Ultra-Fast Unix-Socket Client
 // Turns 400-570ms CUDA startup into <0.5ms IPC!
+// (POSIX only for now: Unix sockets, fork/setsid, memfd.)
 // ============================================================
+#if !defined(_WIN32)
 static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
 static constexpr uint32_t DCMD_COMPILE = 1u;
 static constexpr uint32_t DCMD_STOP    = 2u;
@@ -1260,6 +1294,7 @@ static int run_daemon_server(const std::string& sock_path) {
     ::unlink(sock_path.c_str());
     _exit(0);
 }
+#endif // !_WIN32
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     bool auto_link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
@@ -1269,7 +1304,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     }
 
     static std::atomic<uint64_t> link_seq{0};
-    std::string tmp_dir = "/tmp/gpucc_link_" + std::to_string(::getpid()) + "_" +
+    std::string tmp_dir = plat_temp_dir() + "/gpucc_link_" + std::to_string(::getpid()) + "_" +
                           std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
     CliOpts comp_opt = opt;
     comp_opt.compile_only = true;
@@ -1294,13 +1329,27 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         }
 
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
-        std::vector<std::string> args = { "cc" };
+        // Linker driver: `cc` by default; GPUCC_CC overrides it with a command plus leading
+        // arguments, e.g. GPUCC_CC="zig cc -target x86_64-linux-musl" (needed on Windows,
+        // where there is no Linux `cc`). Double quotes group a path that contains spaces.
+        std::vector<std::string> args = plat_split_cmdline(getenv("GPUCC_CC"));
+        if (args.empty()) args.push_back("cc");
         for (const auto& o : objs) args.push_back(o);
         for (const auto& li : opt.link_inputs) args.push_back(li);
         args.push_back("-o");
         args.push_back(exe_out);
         for (const auto& lf : opt.link_flags) args.push_back(lf);
 
+#if defined(_WIN32)
+        int sr = plat_spawn_wait(args);
+        if (sr == -1) {
+            fprintf(stderr, "gpucc: failed to invoke linker (%s): %s\n", args[0].c_str(), strerror(errno));
+            fprintf(stderr, "gpucc: set GPUCC_CC to an ELF linker driver, e.g. GPUCC_CC=\"zig cc -target x86_64-linux-musl\", or use -c\n");
+            rc = 1;
+        } else {
+            rc = sr;
+        }
+#else
         std::vector<char*> argv_c;
         argv_c.reserve(args.size() + 1);
         for (auto& s : args) argv_c.push_back(&s[0]);
@@ -1308,8 +1357,8 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 
         pid_t pid = ::fork();
         if (pid == 0) {
-            ::execvp("cc", argv_c.data());
-            perror("gpucc: failed to invoke linker (cc)");
+            ::execvp(argv_c[0], argv_c.data());
+            fprintf(stderr, "gpucc: failed to invoke linker (%s): %s\n", argv_c[0], strerror(errno));
             _exit(127);
         } else if (pid > 0) {
             int status = 0;
@@ -1319,6 +1368,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             perror("gpucc: fork failed");
             rc = 1;
         }
+#endif
     }
 
     std::error_code ec;
@@ -1330,6 +1380,16 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 int main(int argc, char** argv) {
     // Check daemon / client / stop mode BEFORE any CUDA initialization (client takes <0.5ms!)
     bool is_daemon = false, is_client = false, is_stop = false;
+#if defined(_WIN32)
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--daemon" || a == "--client" || a == "--daemon-stop") {
+            fprintf(stderr, "gpucc: %s is not supported on Windows yet (daemon mode uses Unix sockets)\n", a.c_str());
+            return 1;
+        }
+    }
+    (void)is_daemon; (void)is_client; (void)is_stop;
+#else
     std::string sock_path = default_daemon_sock();
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -1346,6 +1406,7 @@ int main(int argc, char** argv) {
     if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
     if (is_client) return run_daemon_client(argc, argv, sock_path, false);
     if (is_daemon) return run_daemon_server(sock_path);
+#endif
 
     // Enable lazy CUDA module loading BEFORE first CUDA runtime call!
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);

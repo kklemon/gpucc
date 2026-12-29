@@ -21,7 +21,10 @@
 //   Stage 2B (k_elf_emit_funcs <<<(num_jobs+3)/4, 128>>>):
 //     Global 82-SM 1-warp-per-function coalesced machine code copy & .rela.text emission.
 
-struct __attribute__((packed)) Elf64_Ehdr_Dev {
+// Byte-packed (alignment 1): written at arbitrary offsets inside ELF buffers.
+// #pragma pack is understood by GCC, MSVC and nvcc alike (unlike __attribute__((packed))).
+#pragma pack(push, 1)
+struct Elf64_Ehdr_Dev {
     uint8_t  e_ident[16];
     uint16_t e_type;
     uint16_t e_machine;
@@ -38,7 +41,7 @@ struct __attribute__((packed)) Elf64_Ehdr_Dev {
     uint16_t e_shstrndx;
 };
 
-struct __attribute__((packed)) Elf64_Shdr_Dev {
+struct Elf64_Shdr_Dev {
     uint32_t sh_name;
     uint32_t sh_type;
     uint64_t sh_flags;
@@ -51,7 +54,7 @@ struct __attribute__((packed)) Elf64_Shdr_Dev {
     uint64_t sh_entsize;
 };
 
-struct __attribute__((packed)) Elf64_Sym_Dev {
+struct Elf64_Sym_Dev {
     uint32_t st_name;
     uint8_t  st_info;
     uint8_t  st_other;
@@ -60,11 +63,16 @@ struct __attribute__((packed)) Elf64_Sym_Dev {
     uint64_t st_size;
 };
 
-struct __attribute__((packed)) Elf64_Rela_Dev {
+struct Elf64_Rela_Dev {
     uint64_t r_offset;
     uint64_t r_info;
     int64_t  r_addend;
 };
+#pragma pack(pop)
+static_assert(sizeof(Elf64_Ehdr_Dev) == 64 && alignof(Elf64_Ehdr_Dev) == 1, "Elf64_Ehdr layout");
+static_assert(sizeof(Elf64_Shdr_Dev) == 64 && alignof(Elf64_Shdr_Dev) == 1, "Elf64_Shdr layout");
+static_assert(sizeof(Elf64_Sym_Dev)  == 24 && alignof(Elf64_Sym_Dev)  == 1, "Elf64_Sym layout");
+static_assert(sizeof(Elf64_Rela_Dev) == 24 && alignof(Elf64_Rela_Dev) == 1, "Elf64_Rela layout");
 
 // Base section indices (custom sections sit at 5 .. 5+nc-1)
 enum ElfSecIdx : uint16_t {

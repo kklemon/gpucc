@@ -13,10 +13,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <functional>
-#include <fcntl.h>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "platform.hpp"
 #include <algorithm>
 #include <thread>
 #include <atomic>
@@ -484,8 +481,8 @@ struct HostVfsBuilder {
     }
 
     std::string make_abs(const std::string& p) const {
-        if (!p.empty() && p[0] == '/') return p;
-        if (cached_cwd.empty()) return fs::absolute(p).string();
+        if (plat_is_abs_path(p)) return p;
+        if (cached_cwd.empty()) { std::string a = fs::absolute(p).string(); plat_fwd_slashes(a); return a; }
         std::string r;
         r.reserve(cached_cwd.size() + 1 + p.size());
         r.append(cached_cwd);
@@ -1691,7 +1688,8 @@ struct HostVfsBuilder {
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
-        DaemonVfsCache* dcache = nullptr)
+        DaemonVfsCache* dcache = nullptr,
+        const std::vector<std::string>& after_inc_dirs = {})
     {
         daemon_cache = dcache;
         close_inc_dir_fds();
@@ -1705,10 +1703,14 @@ struct HostVfsBuilder {
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
+#if !defined(_WIN32)
+        // Windows has no Linux system headers: pass a libc sysroot via -idirafter (or -I).
         if (!nostdinc) {
             inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
             inc_dirs.push_back("/usr/include");
         }
+#endif
+        for (auto& d : after_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
