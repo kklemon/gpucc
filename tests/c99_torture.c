@@ -226,6 +226,14 @@ skip_mid:
     // Bit builtins
     CHECK(__builtin_bswap32(0x12345678U) == 0x78563412U, "bswap32");
 
+    // Unary minus on floats flips the sign bit, so -0.0 stays -0.0 (#4)
+    double neg_zero = -0.0;
+    float neg_zero_f = -0.0f;
+    CHECK(1.0 / neg_zero == -INFINITY, "double -0.0 literal");
+    CHECK(1.0 / -neg_zero == INFINITY, "double negation of -0.0");
+    CHECK(1.0f / neg_zero_f == -INFINITY, "float -0.0 literal");
+    CHECK(-2.5 == -2.5 && -(2.5) == -2.5 && -(-2.5) == 2.5, "float negation values");
+
     printf("C99 TORTURE SUITE: %d PASSED, %d FAILED\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
