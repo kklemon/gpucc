@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -77,6 +78,12 @@ struct CompileStats {
 };
 Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats);
 
+struct MetalStats {
+    size_t allocations = 0, submissions = 0;
+    double wait_ms = 0;
+    bool pp_fused = false;
+};
+
 #ifdef __APPLE__
 struct PpPlan;
 struct LowerStats {
@@ -92,10 +99,11 @@ public:
     MetalBackend(const MetalBackend&) = delete;
     MetalBackend& operator=(const MetalBackend&) = delete;
     size_t prepare(bool index);
-    double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes, unsigned copies, size_t& allocations);
+    double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes, unsigned copies,
+                      bool allow_fusion, MetalStats& stats);
     void map_ir(std::vector<UnitIR>& units);
-    LowerStats lower(std::vector<UnitIR>& units, size_t& allocations);
-    double run();
+    LowerStats lower(std::vector<UnitIR>& units, MetalStats& stats);
+    double run(MetalStats& stats, const std::function<void()>& work);
 };
 #endif
 } // namespace gpucc

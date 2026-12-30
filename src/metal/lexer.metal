@@ -49,7 +49,7 @@ kernel void reduce_tiles(device const char* src [[buffer(0)]],
                          uint lane [[thread_index_in_simdgroup]]) {
     uint f = 0x543210;
     uint start = i*tile, limit = min(n,start+tile);
-    bool bol = !start || src[start-1] == '\n' || !src[start-1];
+    bool bol = !start || start >= n || src[start-1] == '\n' || !src[start-1];
     for (uint j = start; j < limit; ++j) {
         uchar c = src[j];
         uint g = trans(c, bol);
@@ -83,7 +83,7 @@ kernel void snap(device const char* src [[buffer(0)]],
     }
     uint st = f & 15;
     uint start = i*tile, limit = min(n,start+tile);
-    bool bol = !start || src[start-1] == '\n' || !src[start-1];
+    bool bol = !start || start >= n || src[start-1] == '\n' || !src[start-1];
     uint p = start;
     while (p < limit) {
         uchar c = src[p];

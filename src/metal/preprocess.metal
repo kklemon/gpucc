@@ -33,7 +33,12 @@ kernel void pp_emit(device const PpPiece* pieces, device const PpBase* bases,
                     device const uchar* bytes, device const uint* offsets,
                     device uchar* output, uint i [[thread_position_in_grid]]) {
     PpPiece p = pieces[i];
-    if (p.head == PP_HOLE) return; // .i files and TU terminators are filled by the host
+    if (p.head == PP_HOLE) {
+        // End each unit before the lexer runs. For a .i hole the host
+        // fills the preceding bytes in a separate pass.
+        output[offsets[i] + p.len - 1] = 0;
+        return;
+    }
     uint dst = offsets[i], src = bases[p.unit].bytes + p.off;
     if (p.head != PP_LITERAL) output[dst++] = ' ';
     for (uint j = 0; j < p.len; ++j) output[dst+j] = bytes[src+j];

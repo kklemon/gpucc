@@ -147,13 +147,32 @@ with tempfile.TemporaryDirectory() as tmp:
     for backend in {"--cpu", BACKEND}:
         stats = driver(backend, "--native-pp", "--check", *pp)
         assert "pp=native" in stats and "pp_headers=2" in stats
+        if backend == "--metal":
+            assert "pp_fused=1" in stats and "metal_submits=2 " in stats
         assert int(stats.split("pp_candidates=")[1].split()[0]) > 0
         assert (work / "native.o").read_bytes() == ref
-    driver(BACKEND, "--native-pp", "--check", "--bench", "2", "--copies", "3",
-           "empty.i", *pp, "lib.c", "-DN=13")
+    stats = driver(BACKEND, "--native-pp", "--check", "--bench", "2", "--copies", "3",
+                   "empty.i", *pp, "lib.c", "-DN=13")
+    if BACKEND == "--metal":
+        # One preprocessing submission, then warmup + two front/lower pairs.
+        assert "pp_fused=0" in stats and "metal_submits=7 " in stats
+    (work / "zero.c").touch()
+    (work / "data.c").write_text("int data = 42;\n")
+    stats = driver(BACKEND, "--native-pp", "--check", "zero.c", "data.c")
+    if BACKEND == "--metal":
+        assert "pp_fused=1" in stats and "metal_submits=1 " in stats
     # Drive the variable-length expansion scan through three levels.
     (work / "scan.c").write_text("#define X 12345\n#define Y\n" + "Y X + " * 40000 + "0\n")
-    driver(BACKEND, "--native-pp", "--lex-only", "--check", "scan.c")
+    stats = driver(BACKEND, "--native-pp", "--lex-only", "--check", "zero.c", "scan.c", "zero.c")
+    if BACKEND == "--metal":
+        assert "pp_fused=1" in stats and "metal_submits=1 " in stats
+    # Redefinition leaves a conservative bound far above the actual size.
+    # Use the exact expansion length before allocating the lexer buffers.
+    (work / "slack.c").write_text("#define X " + "1" * 15 + "\n#undef X\n#define X 1\n" +
+                                 "X + " * 80000 + "0\n")
+    stats = driver(BACKEND, "--native-pp", "--lex-only", "--check", "slack.c")
+    if BACKEND == "--metal":
+        assert "pp_fused=0" in stats and "metal_submits=2 " in stats
     for text in ("#include <missing.h>", "#if 1\n", "#else\n", "/*", "#error stop", "x\0y"):
         (work / "pp-error.c").write_text(text)
         driver(BACKEND, "--native-pp", "pp-error.c", fail=True)

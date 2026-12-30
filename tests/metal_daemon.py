@@ -126,6 +126,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         opts = ["--native-pp", "--check", "-j", "12"]
         first = request(*opts, *inputs)
         assert first["pp_headers"] == "1" and first["pp_hits"] == "0"
+        if metal:
+            assert first["pp_fused"] == "0" and first["metal_submits"] == "3"
         assert [p.read_bytes() for p in outputs] == expected
         warm = request(*opts, *inputs)
         assert warm["pp_hits"] == "1" and warm["metal_allocs"] == "0"
@@ -153,6 +155,28 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         header.write_text("#define BASE 10\n")
         request(*opts, *inputs)
         assert [p.read_bytes() for p in outputs] == serial
+
+        # Reuse the same buffers for shorter, fused requests. Cross-unit
+        # delimiter errors must not leak into the next submission.
+        (root / "open.c").write_text("int f(void) {\n")
+        (root / "close.c").write_text("}\n")
+        assert "delimiter" in request(*opts, "--index-only", "open.c", "close.c", fail=True)
+        for extra in (["--host-codegen"], []):
+            stats = request(*opts, *extra, *raw)
+            if metal:
+                assert stats["pp_fused"] == "1"
+                assert stats["metal_submits"] == ("1" if extra else "2")
+                assert float(stats["metal_wait_ms"]) >= 0
+            assert [p.read_bytes() for p in outputs] == serial
+        # A much shorter replacement leaves many tiles beyond the actual
+        # end in reused storage. Check both sides of the raw-only bench path.
+        (root / "shrink.c").write_text("#define X " + "1" * 15 + "\n#undef X\n#define X 1\n" +
+                                       "X + " * 4096 + "0\n")
+        for extra in ([], ["--bench", "1"], []):
+            stats = request(*opts, "--index-only", *extra, "shrink.c", raw[0])
+            if metal:
+                assert stats["pp_fused"] == ("0" if extra else "1")
+                assert stats["metal_submits"] == ("3" if extra else "1")
 
         edit = root / raw[0]
         stamp = edit.stat()

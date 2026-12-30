@@ -107,8 +107,8 @@ def requests():
                     obj.unlink()
             start = perf_counter()
             allocated = 0
-            setup = wall = pp = gpu_pp = 0.0
-            hits = headers = 0
+            setup = wall = pp = gpu_pp = wait = 0.0
+            hits = headers = submissions = fused = 0
             stages = {}
             for group in groups:
                 cmd = [binary, *options, *extra, *group]
@@ -117,6 +117,9 @@ def requests():
                     raise RuntimeError(result.stderr or result.stdout or f"compiler exited {result.returncode}")
                 stats = dict(x.split("=", 1) for x in result.stdout.split() if "=" in x)
                 allocated += int(stats["metal_allocs"])
+                submissions += int(stats.get("metal_submits", 0))
+                wait += float(stats.get("metal_wait_ms", 0))
+                fused += int(stats.get("pp_fused", 0))
                 setup += float(stats["setup_ms"])
                 wall += float(stats["wall_ms"])
                 for field in ("record_ms", "stage_ms", "lower_ms", "lower_wall_ms", "elf_ms", "write_ms"):
@@ -131,6 +134,8 @@ def requests():
             details = f", setup={setup:.3f} wall={wall:.3f} pp={pp:.3f}" if args.sources else ""
             if args.native_pp:
                 details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
+            if submissions:
+                details += f" metal_submits={submissions} pp_fused={fused} metal_wait_ms={wait:.3f}"
             if args.objects:
                 details += "".join(f" {field}={ms:.3f}" for field, ms in stages.items())
             return elapsed, allocated, details

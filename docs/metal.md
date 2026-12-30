@@ -78,9 +78,11 @@ Each worker evaluates includes and conditionals again with a private macro table
 
 This experimental path supports explicit `-I` and `-D`, quoted and angle includes, `#include_next`, direct `__has_include` probes, `#pragma once`, conditional directives, stringification, token pasting and variadic macros. It assumes x86-64 Linux and has no implicit system header search. It shares the research compiler's macro and expression limits. Builtins, pragmas and diagnostics have partial coverage. `#line` and numeric line markers in raw C are unsupported. Use the default Clang path for broader compatibility. The native path has been tested on the applications below. The Linux kernel tests still start with GCC-preprocessed files.
 
-`--check` also compares the native Metal expansion byte for byte with the CPU renderer before tokenization. This detects device errors. An independent check is to build the same C files with and without `--native-pp` and compare the resulting objects.
+For an all-source Metal request the preprocessor, lexer and delimiter index normally share one command buffer. The expansion scan supplies the exact byte count directly to the lexer. The grid covers a conservative upper bound, so extra tiles produce zero tokens. The device writes each unit's terminator. While Metal runs, the host schedules compiler workers and assigns IR storage. With `--check` it also renders the reference expansion and compares the bytes after completion, before generating any code.
 
-The driver reports the chosen `pp` backend, preprocessing time `pp_ms` within setup and Metal preprocessing command time `pp_gpu_ms` within that interval. `pp_candidates` counts potential macro matches, including false positives. `pp_headers` counts distinct headers read and `pp_hits` counts those with reusable syntax from earlier requests. Timing with `--bench` excludes preprocessing from the repeated passes. Use the client or the source benchmark for end-to-end results.
+Mixed source and `.i` batches require a pause to read the preprocessed files into their final locations. The driver also submits preprocessing separately for `--bench`, which expands once before repeated passes, and when macro redefinitions make the expansion estimate unusually large. It waits for the exact length if the upper bound exceeds both twice the minimum expansion length and that minimum plus 1 MiB.
+
+`pp` identifies the preprocessor. `pp_fused=1` means the expansion command time is included in `front_ms` and `gpu_ms`. In that case `pp_ms` covers planning and staging during setup and `pp_gpu_ms` is zero. With separate preprocessing, `pp_ms` also includes that command and its GPU time appears in `pp_gpu_ms`. Use client wall time to compare the two paths. `pp_candidates` counts potential macro matches, including false positives. `pp_headers` counts distinct headers read and `pp_hits` counts those with reusable syntax from earlier requests.
 
 ### Assembly and kernel code
 
@@ -153,11 +155,13 @@ The script groups real `.i` files into batches of approximately 128 MiB by defau
 
 The driver reports `front_ms` through literal conversion and the selected indexing stage, `total_ms` through the last requested stage, and `gpu_ms` for GPU commands including `lower_ms` for x86 lowering. These are separate medians. `setup_ms` covers preparation and input reads. `wall_ms` covers the whole request inside the compiler including any verification, repetitions and writes. `metal_allocs` counts explicit Metal buffer allocations in the request.
 
+`metal_submits` counts command buffers committed during the whole request, including any warmup and repeated passes. `metal_wait_ms` sums time spent inside `waitUntilCompleted` after independent host work. It can include GPU execution, queueing and the host wakeup. It overlaps with GPU and wall times. The benchmark script sums both counters over all batches in a traversal.
+
 Metal code generation reports the following additional counters. Stage times are independent medians, so their sums can differ from the median total.
 
 | Field | Measurement |
 |---|---|
-| `record_ms` | Host scheduling, declaration parsing, IR recording and any assembly work before submitting x86 lowering |
+| `record_ms` | Declaration parsing, IR recording and any assembly work before submitting x86 lowering |
 | `ir_ops`, `staged_ops` | Total operations and operations copied during final packing on the last pass. A direct rebuild has zero staged operations. |
 | `stage_ms` | Buffer preparation and packing after host recording |
 | `lower_wall_ms` | Elapsed lowering time including staging, submission, GPU work and waiting for completion |
@@ -251,7 +255,7 @@ Every one of the 178 native Metal application objects matched its Clang-preproce
 
 ### Reducing Metal code generation overhead
 
-I used the saved baseline executable from `aaa102e` and ran both versions on the same M3 Ultra. The application tests use the source lists above with `--sources --native-pp --requests 15 --steady --jobs 32`. Each request writes new objects. The kernel test uses `--objects --kernel --mib 704 --requests 9 --steady --jobs 32` on preprocessed files and overwrites the previous objects. Each compiler ran in its own session. Values are warm medians in milliseconds, including client startup, IPC, reads and writes.
+I compared the saved `aaa102e` executable with `0faf07d` on the same M3 Ultra. The application tests use the source lists above with `--sources --native-pp --requests 15 --steady --jobs 32`. Each request writes new objects. The kernel test uses `--objects --kernel --mib 704 --requests 9 --steady --jobs 32` on preprocessed files and overwrites the previous objects. Each compiler ran in its own session. Values are warm medians in milliseconds, including client startup, IPC, reads and writes.
 
 | Workload | Previous Metal | Current Metal | Current Metal with host codegen | Current CPU |
 |---|---:|---:|---:|---:|
@@ -266,3 +270,23 @@ I used the saved baseline executable from `aaa102e` and ran both versions on the
 The paired scan reduced the sum of application GPU lowering times from 0.917 to 0.662 ms. The corresponding lowering wall times on the new build summed to 3.476 ms, including 0.004 ms for staging. Command submission and waiting still cost more than the encoder itself. Fresh object writes and earlier scheduling of expensive inputs also contribute to the wall time change. The Metal front end with host code generation remained the fastest configuration across the five applications and on the kernel.
 
 Across three kernel batches, GPU lowering time fell from 2.568 to 1.427 ms. A separate warm verification recorded 4,728,525 IR operations with zero copied at final packing. All 978 objects matched the previously linked objects byte for byte. The 981 optimized inputs passed a separate differential check. The 178 application objects and C99 suite matched the previous compiler, and the Linux runtime checks passed.
+
+### Reducing Metal submissions and waits
+
+The five application builds each went from three command buffers to two with full Metal code generation, and from two to one with host code generation. All five used the fused path. I reran the saved `0faf07d` executable and the new driver on the same M3 Ultra using the steady daemon settings above. Times are median milliseconds per complete build with 32 workers, 15 trials for each application and nine for the kernel.
+
+| Workload | Metal at `0faf07d` | Fused driver, Metal | Fused driver, host codegen | CPU |
+|---|---:|---:|---:|---:|
+| zlib | 8.141 | 7.865 | 7.305 | 6.348 |
+| Lua | 13.449 | 12.485 | 11.335 | 10.940 |
+| zstd | 14.856 | 13.488 | 12.968 | 12.621 |
+| mbedTLS | 21.464 | 19.920 | 18.806 | 17.624 |
+| SQLite | 27.945 | 27.033 | 26.878 | 34.881 |
+| **Sum of five application medians** | **85.855** | **80.791** | **77.292** | **82.414** |
+| Linux 6.12.6 SMP, 978 preprocessed files | 479.271 | 476.316 | 470.398 | 521.172 |
+
+For full Metal the application sum fell by 5.9%. GPU lowering still took 3.926 ms of elapsed time for 0.602 ms of GPU execution across the five application medians. The preprocessed kernel still used two submissions per batch. Its small timing change does not measure the benefit of fusing preprocessing.
+
+In a separate test I instrumented the three waits in `0faf07d` with the same steady clock and interleaved 21 builds per version per application. The sum of median blocked times fell from 14.874 to 11.984 ms (19.4%). The corresponding sum of client times fell from 85.297 to 81.431 ms. The difference between the two runs illustrates the variation in client and filesystem timings.
+
+All 178 application objects and the C99 test object matched `0faf07d` byte for byte. The Linux runtime checks passed, including 39/39 C99 tests. All 978 kernel objects matched the previously linked build. The separate 981 optimized inputs passed differential checks.

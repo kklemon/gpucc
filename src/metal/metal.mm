@@ -21,6 +21,7 @@ struct MetalBackend::Impl {
     Buffer src, kind, off, len, flags, val, ranges, ol, kf, starts, dfa, links, spans, error;
     Pipeline ppResolve, ppEmit;
     Buffer ppPieces, ppBases, ppBytes, ppDefs;
+    std::vector<uint32_t> ends;
     Pipeline prefixPair, addPair;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
@@ -143,8 +144,59 @@ struct MetalBackend::Impl {
             dispatch(enc, pair ? addPair : add, sizes[i-1], {levels[i-1], levels[i]});
     }
 
+    // Run only independent host work here. Even on a host exception
+    // drain the queue before a daemon request can reuse these buffers.
+    static void submit(id<MTLCommandBuffer> cmd, MetalStats& stats,
+                       const std::function<void()>& work = {}) {
+        [cmd commit];
+        ++stats.submissions;
+        try {
+            if (work) work();
+        } catch (...) {
+            [cmd waitUntilCompleted];
+            throw;
+        }
+        auto start = std::chrono::steady_clock::now();
+        [cmd waitUntilCompleted];
+        stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+        if (!cmd || cmd.status != MTLCommandBufferStatusCompleted)
+            throw runtime_error(cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal dispatch failed");
+    }
+
+    void encode_pp(id<MTLComputeCommandEncoder> enc) {
+        uint32_t n = positions.sizes[0];
+        dispatch(enc, ppResolve, n, {ppPieces, ppBases, ppBytes, ppDefs, positions.input()});
+        scan(enc, positions);
+        dispatch(enc, ppEmit, n, {ppPieces, ppBases, ppBytes, positions.input(), src});
+    }
+
+    // The exclusive scan locates the terminator (or .i hole) after each
+    // unit. Read it once, after the command using the expansion completes.
+    uint32_t finish_pp(size_t bound, std::vector<size_t>* sizes) {
+        auto offsets = static_cast<const uint32_t*>(positions.input().contents);
+        auto pieces = static_cast<const PpPiece*>(ppPieces.contents);
+        uint32_t total = *static_cast<const uint32_t*>(positions.total().contents);
+        if (total > bound) throw runtime_error("invalid Metal preprocessing length");
+        uint32_t start = 0;
+        for (size_t i = 0; i < ends.size(); ++i) {
+            uint32_t end = offsets[ends[i]], hole = pieces[ends[i]].len;
+            if (end < start || end >= total || !hole || hole > total - end)
+                throw runtime_error("invalid Metal preprocessing offsets");
+            if (sizes) {
+                (*sizes)[i] = end - start + hole - 1;
+            } else {
+                auto& td = batch.units[i];
+                td.pp_off = start;
+                td.pp_len = end - start;
+            }
+            start = end + hole;
+        }
+        if (start != total) throw runtime_error("invalid Metal preprocessing total");
+        return total;
+    }
+
     double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
-                      unsigned copies, size_t& allocated) {
+                      unsigned copies, bool allow_fusion, MetalStats& stats) {
         @autoreleasepool {
             allocations = 0;
             size_t count = plans.size(), bytes = 0, defs = 0, bound = 0;
@@ -171,7 +223,8 @@ struct MetalBackend::Impl {
             auto text = static_cast<char*>(ppBytes.contents);
             auto macros = static_cast<PpDefinition*>(ppDefs.contents);
             uint32_t n = 0, b = 0, m = 0;
-            std::vector<uint32_t> ends;
+            size_t minimum = plans.size(); // one terminator per unit
+            ends.clear();
             for (uint32_t i = 0; i < plans.size(); ++i) {
                 auto& p = plans[i];
                 bases[i] = {b, m};
@@ -179,6 +232,8 @@ struct MetalBackend::Impl {
                     memcpy(text+b, p.bytes.data(), p.bytes.size());
                     memcpy(macros+m, p.defs.data(), p.defs.size()*sizeof(PpDefinition));
                     for (auto piece : p.pieces) {
+                        // A replaced identifier includes two spaces.
+                        minimum += piece.head == PP_LITERAL ? piece.len : std::min(piece.len, 2u);
                         piece.unit = i;
                         pieces[n++] = piece;
                     }
@@ -189,26 +244,23 @@ struct MetalBackend::Impl {
                 uint32_t hole = p.defs.empty() ? sizes[i]+1 : 1;
                 pieces[n++] = {0, hole, PP_HOLE, 0, i};
             }
+            stats.allocations += allocations;
+            // A large redefined macro can inflate its bucket's bound.
+            // Limit speculative lexer storage to 2x the minimum or at
+            // most 1 MiB of additional source, whichever allows more.
+            if (allow_fusion && bound <= std::max(minimum * 2, minimum + (1u << 20))) {
+                stats.pp_fused = true;
+                // Dispatch for a conservative capacity. The lexer reads
+                // the exact byte count from the final scan level.
+                for (size_t i = 0; i < plans.size(); ++i) sizes[i] = plans[i].bound;
+                return 0;
+            }
             auto cmd = [queue commandBuffer];
             auto enc = [cmd computeCommandEncoder];
-            dispatch(enc, ppResolve, n, {ppPieces, ppBases, ppBytes, ppDefs, positions.input()});
-            scan(enc, positions);
-            dispatch(enc, ppEmit, n, {ppPieces, ppBases, ppBytes, positions.input(), src});
+            encode_pp(enc);
             [enc endEncoding];
-            [cmd commit];
-            [cmd waitUntilCompleted];
-            if (!cmd || cmd.status != MTLCommandBufferStatusCompleted)
-                throw runtime_error(cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal preprocessing failed");
-            auto offsets = static_cast<const uint32_t*>(positions.input().contents);
-            uint32_t start = 0;
-            for (size_t i = 0; i < plans.size(); ++i) {
-                uint32_t end = offsets[ends[i]];
-                if (!plans[i].defs.empty()) sizes[i] = end-start;
-                start = end + pieces[ends[i]].len;
-            }
-            if (start > bound || start != *static_cast<const uint32_t*>(positions.total().contents))
-                throw runtime_error("invalid Metal preprocessing offsets");
-            allocated += allocations;
+            submit(cmd, stats);
+            finish_pp(bound, &sizes);
             return (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
         }
     }
@@ -229,7 +281,7 @@ struct MetalBackend::Impl {
         }
     }
 
-    LowerStats lower(std::vector<UnitIR>& units, size_t& allocated) {
+    LowerStats lower(std::vector<UnitIR>& units, MetalStats& stats) {
         @autoreleasepool {
             auto begin = std::chrono::steady_clock::now();
             size_t n = 0;
@@ -254,7 +306,7 @@ struct MetalBackend::Impl {
             uint32_t blocks = (n+32)/32;
             reserve(local, blocks*32*sizeof(LocalOffset));
             prepare_scan(groups, blocks, sizeof(GroupOffset));
-            allocated += allocations - before;
+            stats.allocations += allocations - before;
             auto* input = static_cast<IrOp*>(instructions.contents);
             auto* offsets = static_cast<const LocalOffset*>(local.contents);
             auto* totals = static_cast<const GroupOffset*>(groups.input().contents);
@@ -284,32 +336,32 @@ struct MetalBackend::Impl {
             dispatch(enc, lowerX86, n, {instructions, local, groups.input(), code,
                                        relocs, raw, rawRecords, nil, error});
             [enc endEncoding];
-            [cmd commit];
-            [cmd waitUntilCompleted];
-            if (!cmd || cmd.status != MTLCommandBufferStatusCompleted)
-                throw runtime_error(cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal lowering failed");
+            submit(cmd, stats);
             if (*static_cast<uint32_t*>(error.contents) != UINT32_MAX)
                 throw runtime_error("invalid IR or instruction overflow in Metal lowering");
             return {(cmd.GPUEndTime - cmd.GPUStartTime)*1000, stage, n, packed ? 0 : n};
         }
     }
 
-    double run() {
+    double run(MetalStats& stats, const std::function<void()>& work) {
         @autoreleasepool {
             auto& t = batch.ts;
             auto cmd = [queue commandBuffer];
             auto enc = [cmd computeCommandEncoder];
-            [enc setBytes:&t.src_size length:4 atIndex:2];
-            dispatch(enc, reduce, tokens.sizes[0], {src, dfa});
+            const bool fuse = stats.pp_fused;
+            if (fuse) encode_pp(enc);
+            Buffer length = fuse ? positions.total() : nil;
+            if (!fuse) [enc setBytes:&t.src_size length:4 atIndex:2];
+            dispatch(enc, reduce, tokens.sizes[0], {src, dfa, length});
             for (uint32_t stride = 32; stride <= tokens.sizes[0]; stride *= 32) {
                 [enc setBytes:&stride length:4 atIndex:1];
                 dispatch(enc, carry, tokens.sizes[0]/stride, {dfa});
             }
-            dispatch(enc, snap, tokens.sizes[0], {src, starts, nil, dfa});
-            [enc setBytes:&t.src_size length:4 atIndex:3];
-            dispatch(enc, count, tokens.sizes[0], {src, ranges, tokens.input(), nil, ol, kf, starts});
+            dispatch(enc, snap, tokens.sizes[0], {src, starts, length, dfa});
+            if (!fuse) [enc setBytes:&t.src_size length:4 atIndex:3];
+            dispatch(enc, count, tokens.sizes[0], {src, ranges, tokens.input(), length, ol, kf, starts});
             scan(enc, tokens);
-            dispatch(enc, compact, tokens.sizes[0]*32, {src, ranges, tokens.input(), nil, kind, off, len, flags,
+            dispatch(enc, compact, tokens.sizes[0]*32, {src, ranges, tokens.input(), length, kind, off, len, flags,
                                              ol, kf, val, tokens.total()});
             if (t.d_match) {
                 *static_cast<uint32_t*>(error.contents) = UINT32_MAX;
@@ -322,10 +374,11 @@ struct MetalBackend::Impl {
                 }
             }
             [enc endEncoding];
-            [cmd commit];
-            [cmd waitUntilCompleted];
-            if (!cmd || cmd.status != MTLCommandBufferStatusCompleted)
-                throw runtime_error(cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal dispatch failed");
+            submit(cmd, stats, work);
+            if (fuse) {
+                t.src_size = finish_pp(t.src_size, nullptr);
+                memset(t.d_src + t.src_size, 0, 16);
+            }
 
             t.total_tokens = *static_cast<uint32_t*>(tokens.total().contents);
             if (t.total_tokens > t.src_size) throw runtime_error("invalid token count");
@@ -355,12 +408,14 @@ MetalBackend::MetalBackend(Batch& b) { @autoreleasepool { impl = new Impl(b); } 
 MetalBackend::~MetalBackend() { delete impl; }
 size_t MetalBackend::prepare(bool index) { return impl->prepare(index); }
 double MetalBackend::preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
-                                unsigned copies, size_t& allocations) {
-    return impl->preprocess(plans, sizes, copies, allocations);
+                                unsigned copies, bool allow_fusion, MetalStats& stats) {
+    return impl->preprocess(plans, sizes, copies, allow_fusion, stats);
 }
 void MetalBackend::map_ir(std::vector<UnitIR>& units) { impl->map_ir(units); }
-LowerStats MetalBackend::lower(std::vector<UnitIR>& units, size_t& allocations) {
-    return impl->lower(units, allocations);
+LowerStats MetalBackend::lower(std::vector<UnitIR>& units, MetalStats& stats) {
+    return impl->lower(units, stats);
 }
-double MetalBackend::run() { return impl->run(); }
+double MetalBackend::run(MetalStats& stats, const std::function<void()>& work) {
+    return impl->run(stats, work);
+}
 } // namespace gpucc

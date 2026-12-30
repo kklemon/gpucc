@@ -285,7 +285,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
             try {
                 if (native) {
                     session.cache.plan(files[i], plans[i], messages[k]);
-                    if (!metal || check) sources[i] = plans[i].render();
+                    if (!metal) sources[i] = plans[i].render();
                 } else sources[i] = preprocess(files[i], cpp, messages[k]);
                 sizes[i] = sources[i].size();
             } catch (...) {
@@ -298,11 +298,15 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
             if (failures[k]) std::rethrow_exception(failures[k]);
         }
     }
-    size_t allocations = 0;
+    size_t candidates = 0;
+    for (auto& p : plans) candidates += p.candidates;
+    MetalStats gpu;
     double pp_gpu = 0;
 #ifdef __APPLE__
+    // Mixed input needs host writes between expansion and lexing. Bench
+    // mode deliberately expands once, then times repeated front ends.
     if (native && metal)
-        pp_gpu = session.gpu->preprocess(plans, sizes, copies, allocations);
+        pp_gpu = session.gpu->preprocess(plans, sizes, copies, !repeat && raw.size() == files.size(), gpu);
 #endif
     const auto pp_end = Clock::now();
     b.layout(sizes, copies);
@@ -312,7 +316,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     }
     bool lower = metal && codegen && !host_codegen;
 #ifdef __APPLE__
-    if (metal) allocations += session.gpu->prepare(!lex_only);
+    if (metal) gpu.allocations += session.gpu->prepare(!lex_only);
 #else
     if (metal) throw runtime_error("Metal requires macOS");
 #endif
@@ -320,31 +324,35 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     const size_t n = b.units.size();
     jobs = std::min<size_t>(jobs, n);
     workers.reserve(jobs);
-    // Raw native Metal units already occupy their final input slices.
-    workers.run(files.size(), [&](size_t i){
-        char* dest = b.ts.d_src + b.units[i].pp_off;
-        if (fs::path(files[i]).extension() == ".i") {
-            // Read the whole file directly into its slice. The macOS
-            // filebuf path spends most of a large batch copying input.
-            File in(fopen(files[i].c_str(), "rb"), close_file);
-            if (!in || fread(dest, 1, sizes[i], in.get()) != sizes[i] ||
-                fgetc(in.get()) != EOF || ferror(in.get()))
-                throw runtime_error("cannot read input or size changed: " + files[i]);
-        } else if (native && metal) {
-            if (check && (sizes[i] != sources[i].size() || memcmp(dest, sources[i].data(), sizes[i])))
-                throw runtime_error("Metal preprocessor mismatch: " + files[i]);
-        } else memcpy(dest, sources[i].data(), sizes[i]);
-        if (memchr(dest, 0, sizes[i])) throw runtime_error("embedded NUL in " + files[i]);
-        dest[sizes[i]] = 0;
-    });
-    size_t bytes = b.ts.src_size / copies;
-    for (size_t j = 1; j < copies; ++j)
-        memcpy(b.ts.d_src + bytes*j, b.ts.d_src, bytes);
-    memset(b.ts.d_src + b.ts.src_size, 0, 16);
+    if (!gpu.pp_fused) {
+        // Raw native Metal units already occupy their final input slices.
+        workers.run(files.size(), [&](size_t i){
+            char* dest = b.ts.d_src + b.units[i].pp_off;
+            if (fs::path(files[i]).extension() == ".i") {
+                // Read the whole file directly into its slice. The macOS
+                // filebuf path spends most of a large batch copying input.
+                File in(fopen(files[i].c_str(), "rb"), close_file);
+                if (!in || fread(dest, 1, sizes[i], in.get()) != sizes[i] ||
+                    fgetc(in.get()) != EOF || ferror(in.get()))
+                    throw runtime_error("cannot read input or size changed: " + files[i]);
+            } else if (native && metal) {
+                if (check) {
+                    auto ref = plans[i].render();
+                    if (sizes[i] != ref.size() || memcmp(dest, ref.data(), sizes[i]))
+                        throw runtime_error("Metal preprocessor mismatch: " + files[i]);
+                }
+            } else memcpy(dest, sources[i].data(), sizes[i]);
+            if (memchr(dest, 0, sizes[i])) throw runtime_error("embedded NUL in " + files[i]);
+            dest[sizes[i]] = 0;
+        });
+        size_t bytes = b.ts.src_size / copies;
+        for (size_t j = 1; j < copies; ++j)
+            memcpy(b.ts.d_src + bytes*j, b.ts.d_src, bytes);
+        memset(b.ts.d_src + b.ts.src_size, 0, 16);
+    }
     std::vector<Bytes> objects(n);
     std::vector<CompileStats> counts(n);
     auto& programs = session.programs;
-    if (lower) programs.resize(n);
     std::vector<size_t> selected(check && lower ? n : 0);
     std::vector<double> totals, lex, device, lowering, record, staging, lower_wall, assembly;
     size_t ir_ops = 0, staged_ops = 0;
@@ -353,42 +361,59 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     const bool schedule = codegen && n > jobs && jobs > 1;
     std::vector<size_t> order(schedule ? n : 0);
     std::vector<double> cost(order.size());
-    if (session.hints.size() + files.size() > 4096) session.hints.clear();
-    std::iota(order.begin(), order.end(), 0);
-    if (schedule || lower) {
-        for (size_t i = 0; i < n; ++i) {
-            auto it = session.hints.find(files[i % files.size()]);
-            Session::Estimate estimate;
-            if (it != session.hints.end()) estimate = it->second;
-            if (schedule) cost[i] = estimate.ms;
-            if (lower) {
-                programs[i].tokens = estimate.tokens;
-                programs[i].capacity = estimate.ops;
-            }
-        }
-    }
     const auto prepared = Clock::now();
     auto ms = [](auto a, auto z){ return std::chrono::duration<double,std::milli>(z-a).count(); };
     for (unsigned pass = 0; pass <= repeat; ++pass) {
         const auto t0 = Clock::now();
         double gpu_ms = 0, lower_ms = 0, stage_ms = 0;
+        auto prepare_codegen = [&] {
+            if (!pass && (schedule || lower)) {
+                if (lower) programs.resize(n);
+                if (session.hints.size() + files.size() > 4096) session.hints.clear();
+                std::iota(order.begin(), order.end(), 0);
+                for (size_t i = 0; i < n; ++i) {
+                    auto it = session.hints.find(files[i % files.size()]);
+                    Session::Estimate estimate;
+                    if (it != session.hints.end()) estimate = it->second;
+                    if (schedule) cost[i] = estimate.ms;
+                    if (lower) {
+                        programs[i].tokens = estimate.tokens;
+                        programs[i].capacity = estimate.ops;
+                    }
+                }
+            }
+            if (schedule) {
+                std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) {
+                    return cost[i] > cost[j];
+                });
+            }
 #ifdef __APPLE__
-        if (metal) gpu_ms = session.gpu->run();
+            if (lower) session.gpu->map_ir(programs);
+#endif
+        };
+#ifdef __APPLE__
+        // These tasks need no lexer outputs. The encoder reads its own
+        // staged copies of the preprocessing data throughout this work.
+        if (metal) gpu_ms = session.gpu->run(gpu, [&] {
+            prepare_codegen();
+            if (gpu.pp_fused && check)
+                workers.run(n, [&](size_t i){ sources[i] = plans[i].render(); });
+            plans.clear();
+        });
 #endif
         workers.run(n, [&](size_t i){
+            if (gpu.pp_fused && check) {
+                const auto& td = b.units[i];
+                if (td.pp_len != sources[i].size() ||
+                    memcmp(b.ts.d_src + td.pp_off, sources[i].data(), td.pp_len))
+                    throw runtime_error("Metal preprocessor mismatch: " + files[i]);
+            }
             if (metal) b.finish_metal(i);
             else b.lex_cpu(i);
         });
         if (!metal && !lex_only) workers.run(n, [&](size_t i){ b.index_tokens(i); });
         auto t1 = Clock::now();
-        if (schedule) {
-            std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) {
-                return cost[i] > cost[j];
-            });
-        }
-#ifdef __APPLE__
-        if (lower) session.gpu->map_ir(programs);
-#endif
+        if (!metal) prepare_codegen();
         if (codegen) workers.run(n, [&](size_t k){
             auto i = schedule ? order[k] : k;
             auto start_unit = schedule ? Clock::now() : t1;
@@ -403,7 +428,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         auto lowered = recorded;
 #ifdef __APPLE__
         if (lower) {
-            auto stats = session.gpu->lower(programs, allocations);
+            auto stats = session.gpu->lower(programs, gpu);
             lower_ms = stats.gpu_ms;
             stage_ms = stats.stage_ms;
             ir_ops = stats.ops;
@@ -498,16 +523,17 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
            "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu asm_functions=%zu asm_external_tus=%zu lower_ms=%.3f write_ms=%.3f%s\n",
            metal ? "metal" : "cpu", jobs, n, b.ts.src_size-n, tokens, totals.size(),
            median(device), median(lex), 1000*mb/median(lex), median(totals), 1000*mb/median(totals),
-           ms(start,prepared), ms(start,Clock::now()), allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, median(lowering), write_ms, check ? " verified" : "");
+           ms(start,prepared), ms(start,Clock::now()), gpu.allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, median(lowering), write_ms, check ? " verified" : "");
     result = line;
+    snprintf(line, sizeof(line), " metal_submits=%zu metal_wait_ms=%.3f pp_fused=%d",
+             gpu.submissions, gpu.wait_ms, int(gpu.pp_fused));
+    result.insert(result.size()-1, line);
     if (lower) {
         snprintf(line, sizeof(line), " ir_ops=%zu staged_ops=%zu record_ms=%.3f stage_ms=%.3f lower_wall_ms=%.3f elf_ms=%.3f",
                  ir_ops, staged_ops, median(record), median(staging), median(lower_wall), median(assembly));
         result.insert(result.size()-1, line);
     }
     if (!raw.empty()) {
-        size_t candidates = 0;
-        for (auto& p : plans) candidates += p.candidates;
         snprintf(line, sizeof(line), " pp=%s pp_ms=%.3f pp_gpu_ms=%.3f pp_candidates=%zu pp_headers=%zu pp_hits=%zu",
                  native ? "native" : "clang", ms(pp_start, pp_end), pp_gpu, candidates,
                  native ? session.cache.headers() : 0, native ? session.cache.hits() : 0);
