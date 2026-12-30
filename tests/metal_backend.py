@@ -19,6 +19,15 @@ def driver(*args, fail=False):
     return result.stdout
 
 
+def elf_sections(path):
+    data = path.read_bytes()
+    offset, = struct.unpack_from("<Q", data, 40)
+    stride, count, names = struct.unpack_from("<HHH", data, 58)
+    entries = [struct.unpack_from("<IIQQQQIIQQ", data, offset + stride*i) for i in range(count)]
+    base = entries[names][4]
+    return {data[base+h[0]:].split(b"\0", 1)[0].decode(): h for h in entries}
+
+
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
 
@@ -76,7 +85,72 @@ with tempfile.TemporaryDirectory() as tmp:
     driver(BACKEND, "--host-codegen", "many.i", "-o", "direct.o")
     assert (work / "many.o").read_bytes() == (work / "direct.o").read_bytes()
 
-    for text in ('int f(void) {', 'asm("nop");', 'int i __attribute__((section(".custom")));'):
+    # Exercise GPU width selection, raw asm, custom ELF sections and the
+    # in-process assembler independently of the file-scope clang fallback.
+    (work / "sections.i").write_text("""
+        #pragma GCC diagnostic push
+        static struct entry { long x, y; } empty[] = {};
+        int value __attribute__((section(".init.data"), aligned(64))) = 35;
+        int zero __attribute__((section(".bss.test")));
+        __attribute__((section(".init.text"))) int run(void) { return value + zero; }
+        extern int other(void) __attribute__((alias("run")));
+        extern int weak(void) __attribute__((weak, alias("other")));
+        int (*const start)(void) __attribute__((section(".initcall6.init"))) = weak;
+        int scalar(signed char *p, unsigned short *q, double *d, float *f) {
+            *p = -2; *q = 65535; *d = 4.5; *f = 1.5f;
+            if (*p >= 0 || *q != 65535) return 0;
+            return (*d - *f) == 3 && sizeof(empty) == 0;
+        }
+        #pragma GCC diagnostic pop
+    """)
+    (work / "inline.i").write_text("""
+        long step(long x) {
+            if (x) asm volatile("addq $7, %0" : "+r"(x) : : "cc");
+            return x;
+        }
+        extern long forward(long) __attribute__((alias("step")));
+        extern long second(long) __attribute__((weak, alias("forward")));
+        void pause_cpu(void) { asm volatile("pause"); }
+    """)
+    (work / "scope.i").write_text(r'''
+        asm(".text\n.globl via_asm\n.type via_asm,@function\nvia_asm:\n"
+            "  call run\n  ret\n");
+        extern int via_asm(void), run(void), other(void), weak(void);
+        extern int (*const start)(void);
+        extern int scalar(signed char *, unsigned short *, double *, float *);
+        extern long step(long), second(long);
+        extern void pause_cpu(void);
+        int main(void) {
+            signed char p; unsigned short q; double d; float f;
+            pause_cpu();
+            if (!scalar(&p, &q, &d, &f) || step(0) || second(1) != 8) return 1;
+            if (run != other || run != weak || step(start()) != 42) return 2;
+            return via_asm() != 35;
+        }
+    ''')
+    stats = driver(BACKEND, "--check", "sections.i", "inline.i")
+    assert "asm_external_tus=0" in stats.split() and "asm_functions=1" in stats.split()
+    sections = elf_sections(work / "sections.o")
+    assert sections[".init.text"][1:3] == (1, 6)
+    assert sections[".init.data"][1:3] == (1, 3) and sections[".init.data"][8] == 64
+    assert sections[".bss.test"][1:3] == (8, 3)
+    assert sections[".initcall6.init"][1:3] == (1, 2)
+    assert sections[".rela.initcall6.init"][5] == 24
+    assert "asm_external_tus=1" in driver(BACKEND, "--check", "scope.i").split()
+
+    (work / "guards.i").write_text("""
+        extern void unresolved(void);
+        static int disabled(void) { return 0; }
+        static void dead(void) { unresolved(); }
+        void live(void) { if (disabled()) dead(); }
+    """)
+    driver(BACKEND, "--check", "-mcmodel=kernel", "-mno-sse", "-funsigned-char", "guards.i")
+    assert b"dead\0" not in (work / "guards.o").read_bytes()
+    assert b"unresolved\0" not in (work / "guards.o").read_bytes()
+
+    for text in ('int f(void) {', 'asm("invalid_opcode_for_test");',
+                 'int a(void) __attribute__((alias("b"))); int b(void) __attribute__((alias("a")));',
+                 'int f(void) __attribute__((alias("missing")));'):
         (work / "bad.i").write_text(text)
         driver(BACKEND, "bad.i", fail=True)
         assert not (work / "bad.o").exists()
@@ -84,6 +158,9 @@ with tempfile.TemporaryDirectory() as tmp:
     driver(BACKEND, "empty.i", "-o", "empty.i", fail=True)
 
     if sys.platform == "linux" and platform.machine() == "x86_64":
+        subprocess.run(["cc", "-no-pie", "sections.o", "inline.o", "scope.o", "guards.o",
+                        "-o", "mixed"], cwd=work, check=True)
+        subprocess.run([work / "mixed"], cwd=work, check=True)
         subprocess.run(["cc", "-no-pie", "main.o", "lib.o", "-o", "test"], cwd=work, check=True)
         assert subprocess.check_output([work / "test"], cwd=work) == b"ok\n"
         driver("--cpu", "-I" + str(ROOT / "include"), str(ROOT / "tests/c99_torture.c"))

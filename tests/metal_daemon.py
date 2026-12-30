@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         request("--index-only", "left.i", "right.i", fail=True)
         (root / "bad.i").write_text("int f(){ return ([2)]; }")
         request("--index-only", "bad.i", fail=True)
-        (root / "bad.i").write_text('asm("nop");')
+        (root / "bad.i").write_text('asm("invalid_opcode_for_test");')
         request("bad.i", "edit.i", fail=True)
         (root / "bad.c").write_text("#error expected_diagnostic\n")
         assert "expected_diagnostic" in request("bad.c", fail=True)

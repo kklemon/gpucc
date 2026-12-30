@@ -2,6 +2,9 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include "host.hpp"
+#include "../gpu_lexer.cuh"
+#include "../gpu_func_codegen.cuh"
 #include "elf.hpp"
 
 namespace gpucc {
@@ -30,13 +33,18 @@ void Batch::layout(const std::vector<size_t>& sizes, unsigned copies) {
 }
 
 void Batch::host_storage() {
-    source.resize(ts.src_cap);
+    // Scalar token ranges have gaps between units. The inliner bounds
+    // token indices against this high-water mark rather than the sum.
+    ts.total_tokens = ts.cap_tokens;
+    // Keep the high-water size between batches. Re-growing the vectors
+    // needlessly zeroes the tail that the lexer will overwrite.
+    if (source.size() < ts.src_cap) source.resize(ts.src_cap);
     ts.d_src = source.data();
-    kind.resize(ts.cap_tokens);
-    off.resize(ts.cap_tokens);
-    len.resize(ts.cap_tokens);
-    value.resize(ts.cap_tokens);
-    flags.resize(ts.cap_tokens);
+    if (kind.size() < ts.cap_tokens) kind.resize(ts.cap_tokens);
+    if (off.size() < ts.cap_tokens) off.resize(ts.cap_tokens);
+    if (len.size() < ts.cap_tokens) len.resize(ts.cap_tokens);
+    if (value.size() < ts.cap_tokens) value.resize(ts.cap_tokens);
+    if (flags.size() < ts.cap_tokens) flags.resize(ts.cap_tokens);
     ts.d_kind = kind.data();
     ts.d_off = off.data();
     ts.d_len = len.data();
@@ -95,31 +103,6 @@ void Batch::index_tokens(size_t i) {
     if (top != UINT32_MAX) throw runtime_error("unclosed delimiter");
 }
 
-void Batch::validate_codegen(size_t i) const {
-    const auto& td = units[i];
-    const uint32_t end = td.tok_start + td.tok_count;
-    unsigned depth = 0;
-    for (uint32_t j = td.tok_start; j+1 < end; ++j) {
-        if (ts.d_kind[j] == TK_LBRACE) ++depth;
-        if (ts.d_kind[j] == TK_RBRACE) --depth;
-        if (ts.d_kind[j] == TK_ASM) {
-            // GNU symbol name overrides (in libc declarations) are valid.
-            bool rename = !depth && j > td.tok_start &&
-                (ts.d_kind[j-1] == TK_RPAREN || ts.d_kind[j-1] == TK_IDENT);
-            if (!rename) throw runtime_error("assembly requires the CUDA build");
-        }
-        if (ts.d_kind[j] != TK_ATTRIBUTE || ts.d_kind[j+1] != TK_LPAREN) continue;
-        uint32_t stop = ts.d_match[j+1];
-        for (uint32_t a = j+2; a < stop; ++a) {
-            if (ts.d_kind[a] != TK_IDENT) continue;
-            std::string_view name(ts.d_src + ts.d_off[a], ts.d_len[a]);
-            if (name == "section" || name == "__section__" || name == "alias" || name == "__alias__")
-                throw runtime_error("custom sections and aliases require the CUDA build");
-        }
-        j = stop;
-    }
-}
-
 void Batch::verify(size_t i) const {
     auto& td = units[i];
     Batch ref;
@@ -165,6 +148,8 @@ struct Workspace {
     FuncScratch sc;
     uint8_t code[4<<20];
     CustomSecRec custom[MAX_CUSTOM_SECS_TU];
+    CustomDataItem items[4096];
+    char asm_text[2<<20];
     uint32_t used, ro_used;
 };
 
@@ -172,10 +157,13 @@ struct Workspace {
 // next TU. A whole batch shares one GPU dispatch for x86 lowering.
 struct ObjectData {
     std::vector<SymRec> syms;
-    std::vector<TypeRec> types;
+    std::vector<Alias> aliases;
+    std::vector<uint32_t> sizes;
     std::vector<uint32_t> function_symbols;
     std::vector<RelocRec> relocations;
-    Bytes rodata, data;
+    Bytes rodata, data, assembly;
+    std::vector<CustomSecRec> custom;
+    std::vector<CustomDataItem> items;
     std::vector<char> names;
     uint32_t bss_size;
 };
@@ -184,32 +172,177 @@ Bytes UnitIR::assemble(const char* source) {
     auto& d = *data;
     TuEnv e{};
     e.syms = d.syms.data(); e.num_syms = d.syms.size();
-    e.types = d.types.data(); e.num_types = d.types.size();
+    e.num_types = d.sizes.size();
     e.data_relocs = d.relocations.data(); e.num_data_relocs = d.relocations.size();
     e.rodata = d.rodata.data(); e.rodata_size = d.rodata.size();
     e.data = d.data.data(); e.data_size = d.data.size();
     e.synth_names = d.names.data();
     e.bss_size = d.bss_size;
-    Bytes text;
-    std::vector<RelocRec> rel;
+    e.custom_secs = d.custom.data(); e.num_custom_secs = d.custom.size();
+    e.cdata_items = d.items.data(); e.num_cdata_items = d.items.size();
+    Sections output;
+    output.custom.resize(e.num_custom_secs);
+    if (!functions.empty()) {
+        auto first = functions.front().first;
+        auto limit = functions.back().first + functions.back().count;
+        output.text.bytes.reserve(offsets[limit] - offsets[first] + 15 * functions.size());
+        output.text.relocs.reserve(records[limit] - records[first]);
+    }
     for (size_t i = 0; i < functions.size(); ++i) {
         auto& f = functions[i];
         uint32_t begin = offsets[f.first], end = offsets[f.first + f.count];
-        text.resize((text.size()+15) & ~size_t(15), 0x90);
-        e.syms[d.function_symbols[i]].val = text.size();
-        for (uint32_t j = records[f.first]; j < records[f.first + f.count]; ++j) {
-            auto r = relocations[j];
-            r.offset = r.offset - begin + text.size();
-            rel.push_back(r);
-        }
-        text.insert(text.end(), code + begin, code + end);
+        uint32_t r = records[f.first], n = records[f.first + f.count] - r;
+        output.append(e, d.function_symbols[i], code + begin, end-begin, relocations+r, n, begin);
     }
-    return elf(e, source, text, rel);
+    return merge(elf(e, source, output, d.aliases, d.sizes.data()), d.assembly);
 }
+
+// Only emit header helpers that survive constant folding. Referencing a
+// function in a dead branch must not pull it (or its externs) into the ELF.
+struct KernelJobs {
+    TuEnv& e;
+    const TokenStreamSoA& ts;
+    FuncJob* jobs;
+    std::vector<int> index;
+    std::vector<uint32_t> queue;
+    std::vector<bool> live;
+
+    void mark(uint32_t sid) {
+        if (sid >= index.size() || index[sid] < 0) return;
+        auto i = index[sid];
+        if (!live[i]) { live[i] = true; queue.push_back(i); }
+    }
+    void named(const char* word, uint32_t n) {
+        auto id = tu_find_sym(e, ts.d_src, e.sym_hash, fnv1a_hash(word, n), word, n);
+        if (id >= 0) mark(id);
+    }
+    void assembly(const char* p, uint32_t len) {
+        for (uint32_t i = 0; i < len;) {
+            uint32_t start = i;
+            while (i < len && lex_is_id_c(p[i])) ++i;
+            if (i != start) named(p + start, i-start);
+            ++i;
+        }
+    }
+    void data(uint32_t first) {
+        for (uint32_t r = first; r < e.num_data_relocs; ++r)
+            if (e.data_relocs[r].target_kind == REL_SYM) mark(e.data_relocs[r].target_id);
+    }
+    bool constant(uint32_t start, uint32_t end, int64_t& value) {
+        if (start >= end || end-start > 4096) return false;
+        TokCursor c{&ts, start, end, nullptr};
+        ConstEval eval{c, e, 0, nullptr};
+        return eval.check_const_p_range(start, end, 0, &value);
+    }
+    void prepare(uint32_t count) {
+        index.assign(e.num_syms, -1);
+        live.resize(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto& j = jobs[i];
+            auto& sym = e.syms[j.sym_id];
+            index[j.sym_id] = i;
+            if (!(j.func_flags & 128) || sym.is_referenced) mark(j.sym_id);
+            // Specialize functions with a boolean parameter guarding an
+            // early return, but only for calls with a known argument.
+            auto& type = e.types[j.type_id];
+            if ((j.func_flags & 128) && !(j.func_flags & 1) && type.members_count <= 8 &&
+                !type.is_variadic && !ty_is_agg(e.types[type.base]) && j.tok_len <= 1024) {
+                uint32_t mask = 0;
+                for (uint32_t k = 0; k < type.members_count; ++k) {
+                    auto& param = e.params[type.members_start+k];
+                    if (e.types[param.type_id].kind != TY_BOOL || !param.name_hash) continue;
+                    for (uint32_t t = j.body_start; t+2 < j.body_end; ++t) {
+                        if (ts.d_kind[t] != TK_IF || ts.d_kind[t+1] != TK_LPAREN) continue;
+                        auto rp = ts.d_match[t+1];
+                        auto after = rp+1;
+                        if (ts.d_kind[after] == TK_LBRACE) ++after;
+                        if (ts.d_kind[after] != TK_RETURN) continue;
+                        for (uint32_t u = t+2; u < rp; ++u)
+                            if (ts.d_kind[u] == TK_IDENT && ts.d_val[u] == param.name_hash)
+                                mask |= 1u << k;
+                    }
+                }
+                if (mask && !memchr(ts.d_kind+j.body_start, TK_STATIC, j.tok_len)) {
+                    sym.is_inline_asm = 4;
+                    sym.body_start = j.body_start;
+                    sym.body_end = j.body_end;
+                    sym.val = mask;
+                }
+            }
+            if (!(j.func_flags & 1) || j.tok_len > 320 || !e.types[j.type_id].members_count ||
+                !memchr(ts.d_kind+j.body_start, TK_ASM, j.tok_len)) continue;
+            // Inline helpers with immediate constraints so their operands
+            // see the call site's constants (e.g. Linux static_cpu_has).
+            for (uint32_t t = j.body_start; t < j.body_end; ++t) {
+                if (ts.d_kind[t] != TK_STR) continue;
+                std::string_view part(ts.d_src+ts.d_off[t], ts.d_len[t]);
+                if (part == "\"i\"" || part.find("%c") != part.npos || part.find("%P") != part.npos) {
+                    sym.is_inline_asm = 1;
+                    sym.body_start = j.body_start;
+                    sym.body_end = j.body_end;
+                    break;
+                }
+            }
+        }
+        for (uint32_t k = 0; k < e.num_syms; ++k) {
+            auto& s = e.syms[k];
+            if (s.is_alias) named(tu_str_ptr(e, ts.d_src, s.alias_off), s.alias_len);
+        }
+        data(0);
+        for (uint32_t k = 0; k < e.num_top_asms; ++k)
+            assembly(e.asm_text + e.top_asm_offs[k], e.top_asm_lens[k]);
+        // Propagate the constants used as configuration guards, including
+        // static helpers that call another constant-returning helper.
+        for (int pass = 0; pass < 3; ++pass) {
+            bool changed = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& j = jobs[i];
+                auto& s = e.syms[j.sym_id];
+                if (!(j.func_flags & 128) || s.is_inline_asm || s.is_weak) continue;
+                uint32_t start = j.body_start+1, end = j.body_end;
+                int64_t value;
+                if (ts.d_kind[start] == TK_IF && ts.d_kind[start+1] == TK_LPAREN) {
+                    auto rp = ts.d_match[start+1];
+                    if (rp+3 >= end || ts.d_kind[rp+1] != TK_RETURN ||
+                        !constant(start+2, rp, value) || !value) continue;
+                    start = rp+1;
+                    end = start+1;
+                    while (end < j.body_end && ts.d_kind[end] != TK_SEMI) ++end;
+                    ++end;
+                }
+                if (ts.d_kind[start] != TK_RETURN || ts.d_kind[end-1] != TK_SEMI ||
+                    !constant(start+1, end-1, value)) continue;
+                s.is_inline_asm = 2;
+                s.body_start = uint32_t(value);
+                s.body_end = uint32_t(uint64_t(value) >> 32);
+                changed = true;
+            }
+            if (!changed) break;
+        }
+    }
+    void visit(const IrOp* ops, uint32_t n, uint32_t first_data) {
+        for (uint32_t i = 0; i < n; ++i) {
+            auto& op = ops[i];
+            if (op.op == IR_CALL_SYM || op.op == IR_MOV_RIP_GOT || op.op == IR_MOV_SYM_32S ||
+                (op.op == IR_LEA_RIP_RELOC && op.r2 == REL_SYM)) mark(uint32_t(op.imm));
+            if (op.op == IR_INLINE_ASM) assembly(e.asm_text+uint32_t(op.imm), uint32_t(op.imm >> 32));
+        }
+        data(first_data);
+    }
+    void finish() {
+        for (size_t i = 0; i < live.size(); ++i) {
+            if (live[i]) continue;
+            auto& s = e.syms[jobs[i].sym_id];
+            s.linkage = LINK_LOCAL;
+            s.is_defined = 0;
+        }
+    }
+};
 
 // Preserve Arch A expression selection. Arch D normally enables extra IR
 // peepholes, which would make byte-for-byte differential testing impossible.
 struct Recorder : X64IrRec {
+    bool defer_selection = false;
     // Relative indices survive concatenating all functions and TUs.
     void patch_branch(uint32_t from, uint32_t to) {
         if (from < cap) ops[from].imm = uint64_t(int64_t(to)-from);
@@ -218,7 +351,7 @@ struct Recorder : X64IrRec {
     bool try_pop_rax_load(uint32_t) { return false; }
 };
 
-Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, uint32_t& count) {
+Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats) {
     thread_local std::unique_ptr<Workspace> workspace;
     // A failed TU may leave dirty sections. Discard that worker's pools on
     // the next request instead of exposing a partial initializer.
@@ -238,6 +371,8 @@ Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, u
     e.data_relocs = w.data_relocs; e.max_data_relocs = std::size(w.data_relocs);
     e.synth_names = w.synth;       e.synth_cap = sizeof(w.synth);
     e.custom_secs = w.custom;      e.max_custom_secs = std::size(w.custom);
+    e.cdata_items = w.items;      e.max_cdata_items = std::size(w.items);
+    e.asm_text = w.asm_text;      e.asm_text_cap = sizeof(w.asm_text);
     e.sym_hash = w.sym_hash;
     e.tag_hash = w.tag_hash;
     e.wave_src = ts.d_src;
@@ -249,22 +384,31 @@ Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, u
     memset(w.data, 0, w.used);
     memset(w.rodata, 0, w.ro_used);
 
-    count = 0;
+    stats = {};
+    auto& count = stats.functions;
     run_tu_decl_pass_dev(ts, td, e, w.jobs, std::size(w.jobs), count, &w.sc.dscr);
     if (td.error_code || count >= std::size(w.jobs)) throw runtime_error("declaration pass failed");
     e.single_threaded = 1;
+    if (e.num_syms > e.max_syms || e.num_data_relocs > e.max_data_relocs ||
+        e.num_custom_secs > e.max_custom_secs) throw runtime_error("declaration capacity exceeded");
+    bool kernel = flags & CF_KERNEL_MODEL;
+    KernelJobs todo{e, ts, w.jobs};
+    if (kernel) todo.prepare(count);
     if (ir) {
         ir->ops.clear();
         ir->functions.clear();
         if (!ir->data) ir->data = std::make_shared<ObjectData>();
         ir->data->function_symbols.clear();
     }
-    Bytes text;
-    std::vector<RelocRec> relocations;
-    for (uint32_t i = 0; i < count; ++i) {
-        auto& j = w.jobs[i];
+    Sections output;
+    output.custom.resize(e.num_custom_secs);
+    Assembly assembly;
+    for (uint32_t i = 0; i < (kernel ? todo.queue.size() : count); ++i) {
+        auto& j = w.jobs[kernel ? todo.queue[i] : i];
+        uint32_t first_data = e.num_data_relocs;
         auto generate = [&](auto& fc) {
             fc.cur = {&ts, j.body_start, j.body_end + 1, &w.sc.dscr};
+            fc.wave_ts = &ts;
             fc.env = &e;
             fc.sc = &w.sc;
             w.sc.dscr.field_sp = w.sc.dscr.param_sp = w.sc.if_jmp_sp = 0;
@@ -275,50 +419,86 @@ Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, u
                 throw runtime_error("function codegen failed at byte " + std::to_string(ts.d_off[j.body_start]) +
                                     " (error " + std::to_string(fc.err_code) + ")");
         };
-        if (ir) {
+        if (ir || kernel || memchr(ts.d_kind+j.body_start, TK_ASM, j.tok_len)) {
             constexpr uint32_t max_ops = 1u << 20;
             thread_local std::unique_ptr<IrOp[]> scratch(new IrOp[max_ops]);
-            FuncCompilerT<Recorder> fc{};
+            auto before = e.asm_text_used;
+            FuncCompilerT<Recorder, true> fc{};
+            fc.a.defer_selection = ir != nullptr;
             fc.a.ops = scratch.get();
             fc.a.cap = max_ops;
             generate(fc);
-            ir->functions.push_back({uint32_t(ir->ops.size()), fc.a.pos});
-            ir->data->function_symbols.push_back(j.sym_id);
-            ir->ops.insert(ir->ops.end(), fc.a.ops, fc.a.ops + fc.a.pos);
+            if (e.asm_text_used > e.asm_text_cap) throw runtime_error("assembly pool full");
+            if (e.num_data_relocs > e.max_data_relocs) throw runtime_error("too many data relocations");
+            if (kernel) todo.visit(fc.a.ops, fc.a.pos, first_data);
+            if (e.asm_text_used != before) {
+                assembly.add(e, ts.d_src, j.sym_id, fc.a.ops, fc.a.pos);
+                ++stats.assembled;
+            } else if (ir) {
+                ir->functions.push_back({uint32_t(ir->ops.size()), fc.a.pos});
+                ir->data->function_symbols.push_back(j.sym_id);
+                ir->ops.insert(ir->ops.end(), fc.a.ops, fc.a.ops + fc.a.pos);
+            } else {
+                // Raw inline instructions can be encoded directly. Resolve
+                // branches after instruction sizes are known.
+                auto& a = fc.a;
+                X64Asm x{w.code, 0, sizeof(w.code), w.rel, 0, uint32_t(std::size(w.rel)), false};
+                thread_local std::vector<uint32_t> positions;
+                positions.resize(a.pos+1);
+                for (uint32_t p = 0; p < a.pos; ++p) {
+                    positions[p] = x.pos;
+                    auto op = a.ops[p];
+                    if (op.op == IR_PROLOGUE_SUB_RSP && !op.imm) {
+                        x.rex(true, 0, 0, RSP); x.emit8(0x81); x.modrm(3, 5, RSP); x.emit32(0);
+                    } else emit_one_ir_op(op, {}, x);
+                }
+                if (x.overflow) throw runtime_error("host instruction overflow");
+                positions[a.pos] = x.pos;
+                for (uint32_t p = 0; p < a.pos; ++p) {
+                    auto op = a.ops[p];
+                    if (op.op != IR_JMP && op.op != IR_JCC) continue;
+                    x.patch_branch(positions[p+1]-4, positions.at(p + uint32_t(op.imm)));
+                }
+                output.append(e, j.sym_id, w.code, x.pos, w.rel, x.num_relocs);
+            }
             continue;
         }
         FuncCompiler fc{};
         fc.a = {w.code, 0, sizeof(w.code), w.rel, 0, uint32_t(std::size(w.rel)), false};
         generate(fc);
-        text.resize((text.size() + 15) & ~size_t(15), 0x90);
-        auto& sym = e.syms[j.sym_id];
-        sym.val = text.size();
-        for (uint32_t k = 0; k < fc.a.num_relocs; ++k) {
-            auto r = w.rel[k];
-            r.offset += text.size();
-            relocations.push_back(r);
-        }
-        text.insert(text.end(), w.code, w.code + fc.a.pos);
+        output.append(e, j.sym_id, w.code, fc.a.pos, w.rel, fc.a.num_relocs);
     }
-    if (e.has_real_asm || e.num_top_asms || e.num_custom_secs)
-        throw runtime_error("assembly and custom sections require the CUDA build");
     if (e.num_types > e.max_types || e.num_fields > e.max_fields || e.num_params > e.max_params ||
         e.num_syms > e.max_syms || e.data_size > e.data_cap || e.rodata_size > e.rodata_cap ||
         e.num_data_relocs > e.max_data_relocs || e.synth_used > e.synth_cap)
         throw runtime_error("translation unit exceeds compiler capacity");
+    if (e.num_custom_secs > e.max_custom_secs || e.num_cdata_items >= e.max_cdata_items ||
+        e.asm_text_used > e.asm_text_cap)
+        throw runtime_error("section or assembly capacity exceeded, sections=" + std::to_string(e.num_custom_secs) +
+                            " data=" + std::to_string(e.num_cdata_items) + " asm=" + std::to_string(e.num_top_asms));
+    if (kernel) { todo.finish(); count = todo.queue.size(); }
+    auto aliases = resolve_aliases(e, ts.d_src);
+    auto extra = assembly.finish(e, ts.d_src, aliases, stats.external);
     w.used = e.data_size;
     w.ro_used = e.rodata_size;
     if (ir) {
         auto& d = *ir->data;
+        d.aliases = std::move(aliases);
         d.syms.assign(e.syms, e.syms + e.num_syms);
-        d.types.assign(e.types, e.types + e.num_types);
+        // ELF only needs the object sizes, not the complete type graph.
+        d.sizes.resize(e.num_types);
+        for (uint32_t i = 0; i < e.num_types; ++i) d.sizes[i] = e.types[i].size;
         d.relocations.assign(e.data_relocs, e.data_relocs + e.num_data_relocs);
         d.rodata.assign(e.rodata, e.rodata + e.rodata_size);
         d.data.assign(e.data, e.data + e.data_size);
         d.names.assign(e.synth_names, e.synth_names + e.synth_used);
         d.bss_size = e.bss_size;
+        d.custom.assign(e.custom_secs, e.custom_secs + e.num_custom_secs);
+        d.items.assign(e.cdata_items, e.cdata_items + e.num_cdata_items);
+        d.assembly = std::move(extra);
         return {};
     }
-    return elf(e, ts.d_src, text, relocations);
+    output.custom.resize(e.num_custom_secs);
+    return merge(elf(e, ts.d_src, output, aliases), extra);
 }
 } // namespace gpucc

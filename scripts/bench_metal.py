@@ -17,8 +17,17 @@ parser.add_argument("--mib", type=int, default=128, help="approximate input byte
 stage = parser.add_mutually_exclusive_group()
 stage.add_argument("--objects", action="store_true", help="include codegen and ELF")
 stage.add_argument("--index", action="store_true", help="include structural indexing")
-parser.add_argument("--requests", type=int, help="measure process vs daemon wall time over N traversals")
+parser.add_argument("--kernel", action="store_true", help="use kernel code model, no SSE and unsigned char")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--requests", type=int, help="measure process vs daemon wall time over N traversals")
+mode.add_argument("--emit", type=Path, help="write checked Metal objects to a new directory without timing")
+parser.add_argument("--steady", action="store_true", help="time consecutive daemon rebuilds for each backend")
 args = parser.parse_args()
+if args.kernel and not args.objects:
+    parser.error("--kernel needs --objects")
+if args.steady and not args.requests:
+    parser.error("--steady needs --requests")
+flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
 files = sorted(p for p in args.directory.rglob("*.i") if p.is_file())
 if not files or min(args.jobs, args.samples, args.mib) <= 0:
     parser.error("provide a directory containing .i files and positive counts")
@@ -39,7 +48,7 @@ def batches():
 
 
 def measure(backend, paths):
-    cmd = [args.compiler.resolve(), "--" + backend, "--bench", str(args.samples), "-j", str(args.jobs)]
+    cmd = [args.compiler.resolve(), "--" + backend, "--bench", str(args.samples), "-j", str(args.jobs), *flags]
     if not args.objects:
         cmd.append("--index-only" if args.index else "--lex-only")
     if backend == "metal":
@@ -61,7 +70,7 @@ def requests():
         env = dict(os.environ, GPUCC_DAEMON_SOCK=str(Path(tmp)/"bench.sock"),
                    GPUCC_DAEMON_BIN=str(compiler))
         groups = [[p.resolve() for p in group] for group in batches()]
-        options = ["-j", str(args.jobs)]
+        options = ["-j", str(args.jobs), *flags]
         if not args.objects:
             options.append("--index-only" if args.index else "--lex-only")
 
@@ -82,21 +91,38 @@ def requests():
         ]
         if args.objects:
             cases.append(("Metal daemon, host codegen", client, ["--metal", "--host-codegen"]))
+        if args.steady:
+            cases = [case for case in cases if case[1] == client]
         times = {name: [] for name, _, _ in cases}
         try:
             traverse(client, ["--metal", "--check"])
             traverse(client, ["--cpu"])
-            for trial in range(args.requests):
-                for name, binary, flags in (reversed(cases) if trial % 2 else cases):
-                    elapsed, allocated = traverse(binary, flags)
-                    times[name].append(elapsed)
-                    print(f"{name} {elapsed:.3f} ms, {allocated} Metal allocations", flush=True)
+            if args.steady:
+                order = [case for case in cases for _ in range(args.requests)]
+            else:
+                order = [case for trial in range(args.requests)
+                         for case in (reversed(cases) if trial % 2 else cases)]
+            for name, binary, extra in order:
+                if args.steady and not times[name]:
+                    traverse(binary, extra)
+                elapsed, allocated = traverse(binary, extra)
+                times[name].append(elapsed)
+                print(f"{name} {elapsed:.3f} ms, {allocated} Metal allocations", flush=True)
         finally:
             subprocess.run([client, "--daemon-stop"], cwd=tmp, env=env, check=True)
         print(f"{len(files)} files in {len(groups)} batches, median over {args.requests} traversals")
         for name, samples in times.items():
             print(f"{name} {median(samples):.3f} ms")
 
+
+if args.emit:
+    if not args.objects or len({p.stem for p in files}) != len(files):
+        parser.error("--emit needs --objects and unique input basenames")
+    args.emit.mkdir(parents=True)
+    for group in batches():
+        subprocess.run([args.compiler.resolve(), "--metal", "--check", "-j", str(args.jobs),
+                        *flags, *(p.resolve() for p in group)], cwd=args.emit, check=True)
+    raise SystemExit(0)
 
 if args.requests is not None:
     if args.requests < 1:

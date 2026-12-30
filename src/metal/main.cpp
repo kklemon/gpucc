@@ -31,7 +31,7 @@ constexpr auto close_file = [](FILE* f){ fclose(f); };
 using File = std::unique_ptr<FILE, decltype(close_file)>;
 
 string preprocess(const string& name, const std::vector<string>& cpp, string& diagnostics) {
-    // Only the preprocessor is external. Never pass filenames through a shell.
+    // Use clang -E here. Never pass filenames through a shell.
     // Match gpucc's user-space feature set. In particular, GCC/Clang feature
     // tests otherwise enable unsupported glibc binary128 declarations and
     // __atomic_* builtins in libraries such as SQLite.
@@ -199,6 +199,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         else if (arg.rfind("-I", 0) == 0 || arg.rfind("-D", 0) == 0) cpp.push_back(arg);
         else if (arg == "-h" || arg == "--help") {
             result = "gpucc [--metal|--cpu] [--host-codegen] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
+                         "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char]\n"
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N]]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Target Linux x86-64 ELF. --bench skips object writes.\n";
@@ -238,7 +239,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     auto& b = session.batch;
     b.layout(sizes, copies);
     if (!lex_only && !metal) {
-        b.match.resize(b.ts.cap_tokens);
+        if (b.match.size() < b.ts.cap_tokens) b.match.resize(b.ts.cap_tokens);
         b.ts.d_match = b.match.data();
     }
     size_t allocations = 0;
@@ -276,7 +277,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         memcpy(b.ts.d_src + bytes*j, b.ts.d_src, bytes);
     memset(b.ts.d_src + b.ts.src_size, 0, 16);
     std::vector<Bytes> objects(n);
-    std::vector<uint32_t> counts(n);
+    std::vector<CompileStats> counts(n);
     auto& programs = session.programs;
     if (lower) programs.resize(n);
     std::vector<double> totals, lex, device, lowering;
@@ -295,8 +296,11 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         if (!metal && !lex_only) workers.run(n, [&](size_t i){ b.index_tokens(i); });
         auto t1 = Clock::now();
         if (codegen) workers.run(n, [&](size_t i){
-            b.validate_codegen(i);
-            objects[i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr, counts[i]);
+            try {
+                objects[i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr, counts[i]);
+            } catch (const std::exception& e) {
+                throw runtime_error(files[i % files.size()] + ": " + e.what());
+            }
         });
 #ifdef __APPLE__
         if (lower) {
@@ -308,7 +312,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         if (!pass && check) workers.run(n, [&](size_t i){
             b.verify(i);
             if (lower) {
-                uint32_t reference;
+                CompileStats reference;
                 if (objects[i] != compile(b.ts, b.units[i], flags, nullptr, reference))
                     throw runtime_error("GPU codegen differs from host for " + files[i % files.size()]);
             }
@@ -329,17 +333,21 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
                 throw runtime_error("cannot write " + path.string());
         }
     }
-    size_t functions = 0;
-    for (auto c : counts) functions += c;
+    size_t functions = 0, assembled = 0, external = 0;
+    for (auto c : counts) {
+        functions += c.functions;
+        assembled += c.assembled;
+        external += c.external;
+    }
     size_t tokens = 0;
     for (auto& td : b.units) tokens += td.tok_count;
     double mb = (b.ts.src_size - n) / 1e6;
     char line[1024];
     snprintf(line, sizeof(line), "%s jobs=%u units=%zu bytes=%zu tokens=%zu samples=%zu gpu_ms=%.3f front_ms=%.3f "
-           "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu lower_ms=%.3f%s\n",
+           "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu asm_functions=%zu asm_external_tus=%zu lower_ms=%.3f%s\n",
            metal ? "metal" : "cpu", jobs, n, b.ts.src_size-n, tokens, totals.size(),
            median(device), median(lex), 1000*mb/median(lex), median(totals), 1000*mb/median(totals),
-           ms(start,prepared), ms(start,Clock::now()), allocations, lower ? functions : size_t(0), functions, median(lowering), check ? " verified" : "");
+           ms(start,prepared), ms(start,Clock::now()), allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, median(lowering), check ? " verified" : "");
     result = line;
 }
 } // namespace

@@ -3516,8 +3516,15 @@ static __device__ __noinline__ uint32_t parse_declarator(
     uint32_t cur_tid = base_tid;
     while (cur.match(TK_STAR)) {
         cur_tid = tu_make_ptr(env, cur_tid);
+#ifdef GPUCC_HOST_BACKEND
+        // Section writability depends on the pointer's own qualifiers.
+        rf &= ~SF_CONST;
+#endif
         while (true) {
             uint8_t pk = cur.kind();
+#ifdef GPUCC_HOST_BACKEND
+            if (pk == TK_CONST) rf |= SF_CONST;
+#endif
             if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT) cur.pos++;
             else if (pk == TK_ATTRIBUTE || pk == TK_EXTENSION || pk == TK_NORETURN || pk == TK_ALIGNAS) {
                 skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr);
@@ -4494,7 +4501,12 @@ __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
         idx++;
         if (idx > max_idx) max_idx = idx;
     }
+#ifdef GPUCC_HOST_BACKEND
+    // GNU empty array initializers occur in disabled kernel sysctl tables.
+    return max_idx;
+#else
     return max_idx ? max_idx : 1;
+#endif
 }
 
 // Compute extra trailing bytes needed for GNU C flexible array member initialization in a struct
@@ -4836,7 +4848,15 @@ __device__ inline void run_tu_decl_pass_dev(
                         }
                         cur.pos++;
                     }
+#ifdef GPUCC_HOST_BACKEND
+                    if (dec_len > 0 && env.num_top_asms >= sizeof(env.top_asm_offs)/sizeof(uint32_t)) {
+                        td.error_code = 1;
+                        return;
+                    }
+                    if (dec_len > 0) {
+#else
                     if (dec_len > 0 && env.num_top_asms < 64) {
+#endif
                         uint32_t aoff = tu_alloc_asm_text(env, dec_len + 2);
                         if (aoff != UINT32_MAX) {
                             cur.pos = a_s;
@@ -5084,6 +5104,9 @@ __device__ inline void run_tu_decl_pass_dev(
                         const TypeRec& vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                         uint32_t sz = vt.size ? vt.size : 8;
+#ifdef GPUCC_HOST_BACKEND
+                        if (vt.kind == TY_ARRAY && vt.is_complete) sz = vt.size;
+#endif
                         if (vt.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, env, decl_tid);
                         uint8_t vsec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)

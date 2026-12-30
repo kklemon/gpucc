@@ -1,6 +1,8 @@
 // Use the same typed operations and x86-64 instruction encoder as Arch D.
 // Both passes are parallel across individual IR instructions.
 #include "../gpu_ir.cuh"
+#include "../gpu_types.cuh"
+#include "selection.hpp"
 
 // Encode every instruction independently. Large functions (such as the
 // SQLite VM) can occupy the whole GPU during the expensive opcode switch.
@@ -15,7 +17,14 @@ kernel void encode_x86(device const IrOp* ops [[buffer(0)]],
     RelocRec rr;
     X64Asm a{insn, 0, 16, &rr, 0, 1, false};
     IrOp op = ops[i];
-    if (op.op == IR_PROLOGUE_SUB_RSP && !op.imm) {
+    if (op.op == IR_SCALAR_LOAD || op.op == IR_SCALAR_STORE) {
+        scalar_memory(op, a);
+    } else if (op.op == IR_BRANCH_ZERO) {
+        a.test_rr64(RAX, RAX);
+        a.jcc_rel32(op.r1 ? CC_E : CC_NE);
+    } else if (op.op == IR_INLINE_ASM) {
+        a.overflow = true;  // textual assembly must have gone to the host
+    } else if (op.op == IR_PROLOGUE_SUB_RSP && !op.imm) {
         // Direct Arch A reserves the frame field even for empty frames.
         a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); a.emit32(0);
     } else {
@@ -51,7 +60,7 @@ kernel void lower_x86(device const IrOp* ops [[buffer(0)]],
         rr.offset += begin;
         relocs[records[i]] = rr;
     }
-    if (ops[i].op == IR_JMP || ops[i].op == IR_JCC) {
+    if (ops[i].op == IR_JMP || ops[i].op == IR_JCC || ops[i].op == IR_BRANCH_ZERO) {
         // The host recorder stores a relative instruction index.
         uint target = i + uint(ops[i].imm);
         if (target > n || ops[i].imm == 0xfffffffful || end-begin < 4) {

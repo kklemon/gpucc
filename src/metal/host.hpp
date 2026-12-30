@@ -30,6 +30,3 @@ template<class T, class U, class V> inline T atomicCAS(T* p, U expected, V n) {
     if (old == expected) *p = n;
     return old;
 }
-#include "../gpu_lexer.cuh"
-#include "../gpu_func_codegen.cuh"
-#include "../gpu_elf.cuh"

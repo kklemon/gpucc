@@ -554,6 +554,17 @@ __device__ __forceinline__ uint32_t tokenize_range(
                     src[j] == 'p' && src[j+1] == 'r' && src[j+2] == 'a' &&
                     src[j+3] == 'g' && src[j+4] == 'm' && src[j+5] == 'a' &&
                     (j + 6 == n || !lex_is_id_c((unsigned char)src[j + 6])));
+#if defined(GPUCC_HOST_BACKEND) || defined(GPUCC_METAL_SHADER)
+                // The parser understands pack. Other pragmas, e.g. GCC
+                // diagnostic push/pop, must not become C declarations.
+                if (is_pragma) {
+                    j += 6;
+                    while (j < n && (src[j] == ' ' || src[j] == '\t')) ++j;
+                    is_pragma = j + 4 <= n && src[j] == 'p' && src[j+1] == 'a' &&
+                                src[j+2] == 'c' && src[j+3] == 'k' &&
+                                (j+4 == n || !lex_is_id_c((unsigned char)src[j+4]));
+                }
+#endif
                 if (!is_pragma) {
                     while (i < n && src[i] != '\n' && src[i] != '\0') i++;
                     continue;

@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <type_traits>
 #define GPUCC_HOST_BACKEND
 #ifndef __device__
 #define __device__
@@ -48,11 +49,14 @@ struct Batch {
     void lex_cpu(size_t index);
     void finish_metal(size_t index);
     void index_tokens(size_t index);
-    void validate_codegen(size_t index) const;
     void verify(size_t index) const;
 };
 
-Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, uint32_t& count);
+struct CompileStats {
+    uint32_t functions = 0, assembled = 0;
+    bool external = false;
+};
+Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats);
 
 #ifdef __APPLE__
 class MetalBackend {

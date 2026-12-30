@@ -30,6 +30,7 @@ enum TypeKind : uint8_t {
     TY_U128     // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
 };
 
+#ifndef GPUCC_METAL_SHADER
 // Builtin fixed type IDs (always present at indices 0..17 of every TU's type pool!)
 enum BuiltinTypeId : uint32_t {
     TID_VOID    = 0,
@@ -245,8 +246,13 @@ struct TuEnv {
     char*           asm_text;
     uint32_t        asm_text_used;
     uint32_t        asm_text_cap;
+#ifdef GPUCC_HOST_BACKEND
+    uint32_t        top_asm_offs[1024];
+    uint32_t        top_asm_lens[1024];
+#else
     uint32_t        top_asm_offs[64];
     uint32_t        top_asm_lens[64];
+#endif
     uint32_t        num_top_asms;
     uint32_t        has_real_asm;
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_arch_d_decl_pass!
@@ -810,3 +816,5 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
     if (a.kind == TY_FUNC) return ty_are_compatible(env, a.base, b.base, depth + 1) && a.members_count == b.members_count;
     return a.size == b.size && a.is_unsigned == b.is_unsigned;
 }
+
+#endif // GPUCC_METAL_SHADER
