@@ -319,6 +319,19 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         assert int(request(*kernel)["pp_reused"]) > 0
         assert all((root / f"share{i}.o").read_bytes() != single[i] for i in range(4))
 
+        # The same chunk is reached with two incoming counter values.
+        # Each variant should expand once and then be reused twice.
+        (tree / "variant.h").write_text("int number = __COUNTER__;\n")
+        rows = []
+        for i in range(6):
+            name = f"variant{i}.c"
+            before = "int first = __COUNTER__;\n" if i % 2 else ""
+            (tree / name).write_text(before + '#include "variant.h"\nint next = __COUNTER__;\n')
+            rows.append(name)
+        manifest.write_text("gpucc-kernel-v1\n" + "\n".join(rows) + "\n")
+        variants = request(*kernel, "--cpu")
+        assert variants["pp_expansions"] == "6" and variants["pp_reused"] == "4"
+
         # Give the declaration cache one complete 256 KiB prefix. Restore
         # private types, symbol tables, relocations and body token offsets
         # at different positions in the CPU and Metal input buffers.
@@ -344,15 +357,35 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         manifest.write_text("gpucc-kernel-v1\n" + "\n".join(reversed(rows)) + "\n")
         stats = request(*kernel, "--cpu", "--kernel-batch", "3", "-j", "3")
         assert int(stats["decl_hits"]) == len(rows)
+        assert 0 < int(stats["lex_hits"]) <= len(rows)
+        assert int(stats["lex_tokens"]) > 0
+        assert 0 < int(stats["lex_cache_bytes"]) <= 512 << 20
         assert [obj.read_bytes() for obj in objects] == original
+        stats = request(*kernel, "--kernel-batch", "6", "-j", "3")
+        assert int(stats["lex_hits"]) == len(rows)
+        assert [obj.read_bytes() for obj in objects] == original
+        # A suffix edit must take effect even on a prefix hit. Shift the
+        # following file's input and token bases within the same batch.
+        edited = tree / "decl5.c"
+        edited.write_text(edited.read_text().replace(" + 5;", " + (99 + 117);"))
+        assert int(request(*kernel, "--kernel-batch", "6")["lex_hits"]) == len(rows)
+        assert objects[5].read_bytes() != original[5]
+        assert [obj.read_bytes() for obj in objects[:5]] == original[:5]
         # Change bytes outside the samples without moving token boundaries.
         # A matching sample must never substitute for a full comparison.
         stamp = decl.stat()
         decl.write_text(decl.read_text().replace("SEED = 11", "SEED = 12"))
         os.utime(decl, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        assert request(*kernel)["decl_hits"] == "0"
+        stats = request(*kernel)
+        assert stats["decl_hits"] == stats["lex_hits"] == "0"
         assert all(obj.read_bytes() != old for obj, old in zip(objects, original))
         assert int(request(*kernel)["decl_hits"]) > 0
+        expected = [obj.read_bytes() for obj in objects]
+        for mib in ("0", "1"):
+            stats = request(*kernel, "--kernel-token-mib", mib)
+            assert stats["lex_hits"] == stats["lex_cache_bytes"] == "0"
+            assert [obj.read_bytes() for obj in objects] == expected
+        request(*kernel, "--kernel-token-mib", "-1", fail=True)
 
         # Separately submitted requests must respect each client's cwd.
         def build(i):

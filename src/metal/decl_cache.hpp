@@ -5,11 +5,46 @@
 // Included by compiler.cpp after the host parser and Workspace definitions.
 namespace gpucc {
 
+static_assert(sizeof(SavedToken) == 24);
+static size_t token_storage(uint32_t count, uint32_t length) {
+    // Page alignment allows a shared Metal view without a staging copy.
+    return (sizeof(SavedToken)*count + length + 16383) & ~size_t(16383);
+}
+
+void TokenPrefix::save(const TokenStreamSoA& ts, const TuDesc& td, uint32_t n) {
+    uint32_t first = td.tok_start;
+    capacity = token_storage(n, bytes.size());
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, 16384, capacity)) throw std::bad_alloc();
+    storage.reset(static_cast<SavedToken*>(ptr), free);
+    count = n;
+    for (uint32_t i = 0; i < n; ++i) {
+        auto j = first+i, m = ts.d_match[j];
+        if (m != UINT32_MAX && (m < first || m >= first+n))
+            throw std::runtime_error("delimiter crosses declaration checkpoint");
+        storage.get()[i] = {ts.d_val[j], ts.d_off[j]-td.pp_off, ts.d_len[j],
+                           m == UINT32_MAX ? m : m-first, ts.d_flags[j], ts.d_kind[j], 0};
+    }
+    memcpy(storage.get()+n, bytes.data(), bytes.size());
+}
+
+void TokenPrefix::restore(const TokenStreamSoA& ts, const TuDesc& td) const {
+    uint32_t first = td.tok_start;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& t = storage.get()[i];
+        ts.d_kind[first+i] = t.kind;
+        ts.d_flags[first+i] = t.flags;
+        ts.d_len[first+i] = t.len;
+        ts.d_val[first+i] = t.value;
+        ts.d_off[first+i] = t.off + td.pp_off;
+        ts.d_match[first+i] = t.match == UINT32_MAX ? t.match : t.match+first;
+    }
+}
+
 // A declaration checkpoint owns its input bytes and tables. Never retain a
 // pointer into a worker's arena or a Metal buffer across pipeline batches.
-struct DeclPrefix {
+struct DeclPrefix : TokenPrefix {
     uint32_t source, start, tokens, flags, bss;
-    std::string bytes;
     std::vector<TypeRec> types;
     std::vector<FieldRec> fields;
     std::vector<FuncParamRec> params;
@@ -31,13 +66,14 @@ struct DeclPrefix {
 
     DeclPrefix(const TuEnv& e, const FuncJob* jobs_, uint32_t n, const TuDesc& td, uint32_t next, uint32_t length)
         : source(td.pp_off), start(td.tok_start), tokens(next-start), flags(e.compile_flags), bss(e.bss_size),
-          bytes(e.wave_src+source, length), types(e.types, e.types+e.num_types),
+          types(e.types, e.types+e.num_types),
           fields(e.fields, e.fields+e.num_fields), params(e.params, e.params+e.num_params),
           symbols(e.syms, e.syms+e.num_syms), jobs(jobs_, jobs_+n),
           sections(e.custom_secs, e.custom_secs+e.num_custom_secs),
           items(e.cdata_items, e.cdata_items+e.num_cdata_items),
           relocs(e.data_relocs, e.data_relocs+e.num_data_relocs), synth(e.synth_names, e.synth_names+e.synth_used),
           data(e.data, e.data+e.data_size), rodata(e.rodata, e.rodata+e.rodata_size) {
+        bytes.assign(e.wave_src+source, length);
         memcpy(names, e.sym_hash, sizeof(names));
         memcpy(tags, e.tag_hash, sizeof(tags));
     }
@@ -103,7 +139,7 @@ struct DeclCache::Impl {
     };
     std::mutex mutex;
     std::unordered_map<uint64_t, Slot> slots;
-    size_t retained = 0;
+    size_t retained = 0, token_bytes = 0, token_budget = 0;
     static constexpr size_t budget = 256u << 20;
     static constexpr uint32_t step = 256u << 10, levels = 10;
 };
@@ -111,10 +147,15 @@ struct DeclCache::Impl {
 DeclCache::DeclCache() : impl(new Impl) {}
 DeclCache::~DeclCache() = default;
 size_t DeclCache::bytes() const { return impl->retained; }
+size_t DeclCache::token_bytes() const { return impl->token_bytes; }
 
-void DeclCache::begin() {
+void DeclCache::begin(size_t token_budget) {
     auto& c = *impl;
-    c.retained = 0;
+    if (token_budget != c.token_budget) {
+        c.slots.clear();
+        c.token_budget = token_budget;
+    }
+    c.retained = c.token_bytes = 0;
     for (auto it = c.slots.begin(); it != c.slots.end();) {
         auto& s = it->second;
         // Expire one-off candidates and stale prefixes. An edit outside
@@ -124,6 +165,7 @@ void DeclCache::begin() {
             continue;
         }
         c.retained += s.size;
+        c.token_bytes += s.prefix->capacity;
         s.uses = s.misses = 0;
         s.building = false;
         ++it;
@@ -165,6 +207,7 @@ void DeclCache::parse(const TokenStreamSoA& ts, TuDesc& td, Workspace& w, TuEnv&
     if (hit && prefix->matches(ts, td, limit, e.compile_flags)) {
         prefix->restore(e, w, td, stats.functions);
         stats.shared_tokens = prefix->tokens;
+        if (prefix->count) stats.prefix = prefix;
         td.tok_start += prefix->tokens;
         td.tok_count -= prefix->tokens;
     } else if (hit) {
@@ -192,14 +235,26 @@ void DeclCache::parse(const TokenStreamSoA& ts, TuDesc& td, Workspace& w, TuEnv&
         e.num_data_relocs > e.max_data_relocs || e.data_size > e.data_cap ||
         e.rodata_size > e.rodata_cap || e.synth_used > e.synth_cap) return;
     size_t size = DeclPrefix::size(e, count, length);
+    size_t token_size = token_storage(next-start, length);
+    bool store_tokens = false;
     {
         std::lock_guard lock(c.mutex);
         if (c.retained + size > Impl::budget) return;
         c.retained += size;
+        if (c.token_bytes + token_size <= c.token_budget) {
+            store_tokens = true;
+            c.token_bytes += token_size;
+        }
     }
     TuDesc base = td;
     base.tok_start = start;
-    auto saved = std::make_shared<DeclPrefix>(e, w.jobs, count, base, next, length);
+    // Keep the large inline hash tables out of the control block. A file
+    // hint can hold a weak reference long after this checkpoint expires.
+    std::shared_ptr<DeclPrefix> saved(new DeclPrefix(e, w.jobs, count, base, next, length));
+    if (store_tokens) {
+        saved->save(ts, base, next-start);
+        stats.prefix = saved;
+    }
     std::lock_guard lock(c.mutex);
     c.slots[keys[save-1]].size = size;
     c.slots[keys[save-1]].prefix = std::move(saved);

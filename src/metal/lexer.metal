@@ -8,6 +8,7 @@ using namespace metal;
 #define __forceinline__ inline
 #define __ldg(p) (*(p))
 #include "../gpu_lexer.cuh"
+#include "preprocess.hpp"
 
 // The input contract is normal -E output, after comment removal and line
 // splicing. Each 32-byte tile owns the first safe cut in it, if any, up to
@@ -96,6 +97,60 @@ kernel void snap(device const char* src [[buffer(0)]],
     starts[i] = p < limit ? p : n;
 }
 
+// A file name only suggests a candidate. Compare the expanded bytes
+// before changing any lexer ranges, including after a same-size edit.
+constant uint replay = 0x80000000u;
+kernel void check_prefix(device PpSkip* skips, device const uint* offsets,
+                         device const uchar* src, uint tid [[thread_position_in_grid]]) {
+    device PpSkip& s = skips[tid/REPLAY_WIDTH];
+    uint begin = offsets[s.piece];
+    device const uchar* expected = reinterpret_cast<device const uchar*>(s.data+s.tokens);
+    for (uint i = tid%REPLAY_WIDTH; i < s.length; i += REPLAY_WIDTH) {
+        if (src[begin+i] != expected[i]) {
+            atomic_store_explicit(&s.mismatch, 1, memory_order_relaxed);
+            break;
+        }
+    }
+}
+
+// Reserve space in the scan for a verified, balanced header. At most
+// one token starts per byte, so 64 entries per 32-byte tile also cover
+// the partial tiles at both ends of a prefix of at least 256 KiB.
+kernel void reserve_prefix(device PpSkip* skips, device const uint* offsets,
+                           device uint* starts, device uint* ol,
+                           uint tid [[thread_position_in_grid]]) {
+    device PpSkip& s = skips[tid/REPLAY_WIDTH];
+    if (atomic_load_explicit(&s.mismatch, memory_order_relaxed)) return;
+    uint lane = tid%REPLAY_WIDTH;
+    uint begin = offsets[s.piece], end = begin + s.length;
+    uint first = (begin+tile-1)/tile, last = end/tile;
+    // The preceding tile can cut at the start of this TU (after NUL).
+    // Resume at a top-level token boundary in the final partial tile.
+    for (uint j = first + lane; j < last; j += REPLAY_WIDTH) {
+        starts[j] = replay | begin;
+        ol[j*tile] = min(64u, s.tokens - min(s.tokens, (j-first)*64));
+    }
+    if (!lane) starts[last] = end;
+}
+
+kernel void restore_prefix(device PpSkip* skips, device const uint* offsets,
+                           device const uint* bases, device uchar* kind, device uint* off,
+                           device uint* len, device ushort* flags, device ulong* val,
+                           device uint* links, uint tid [[thread_position_in_grid]]) {
+    device PpSkip& s = skips[tid/REPLAY_WIDTH];
+    if (atomic_load_explicit(&s.mismatch, memory_order_relaxed)) return;
+    uint begin = offsets[s.piece], base = bases[(begin+tile-1)/tile];
+    for (uint i = tid%REPLAY_WIDTH; i < s.tokens; i += REPLAY_WIDTH) {
+        SavedToken t = s.data[i];
+        kind[base+i] = t.kind;
+        off[base+i] = t.off + begin;
+        len[base+i] = t.len;
+        flags[base+i] = t.flags;
+        val[base+i] = t.value;
+        links[base+i] = t.match == 0xffffffffu ? t.match : t.match+base;
+    }
+}
+
 kernel void count_tokens(device const char* src [[buffer(0)]],
                          device uint2* ranges [[buffer(1)]],
                          device uint* counts [[buffer(2)]],
@@ -105,11 +160,17 @@ kernel void count_tokens(device const char* src [[buffer(0)]],
                          device const uint* starts [[buffer(6)]],
                          uint i [[thread_position_in_grid]]) {
     uint a = starts[i];
+    if (a & replay) {
+        ranges[i] = uint2(a, a);
+        counts[i] = ol[i*tile];
+        return;
+    }
     uint b = n;
     if (a < n) {
         uint j = i+1;
         while (j*tile < n) {
-            if (starts[j] < n) { b = starts[j]; break; }
+            uint next = starts[j] & ~replay;
+            if (next < n) { b = next; break; }
             ++j;
         }
     }
@@ -191,6 +252,15 @@ kernel void compact(device const char* src [[buffer(0)]],
     uint2 r = ranges[i];
     uint base = bases[i];
     uint end = (i+1)*tile < n ? bases[i+1] : *total;
+    if (r.x & replay) {
+        // A balanced prefix has no links to the suffix. Neutral entries
+        // keep the indexer and the host's TU offset search independent.
+        for (uint j = base + lane; j < end; j += 32) {
+            kind[j] = TK_IDENT;
+            off[j] = r.x & ~replay;
+        }
+        return;
+    }
     if (r.y - r.x > 65535) {
         if (lane == 0) tokenize_range<true>(src, n, r.x, r.y, base, kind, off, len, nullptr, flags);
         simdgroup_barrier(mem_flags::mem_device);

@@ -176,6 +176,7 @@ struct Slot {
 };
 
 struct Session {
+    bool daemon = false;
     Slot slots[2];
     HeaderCache cache;
     DeclCache declarations;
@@ -183,9 +184,10 @@ struct Session {
         double ms = 0;
         uint32_t tokens = 0, ops = 0;
         uint32_t bytes = 0, pieces = 0;
+        std::weak_ptr<const TokenPrefix> prefix;
     };
-    // Hints may be stale (even the same relative name in another cwd).
-    // They affect worker order and initial capacities only.
+    // File names can refer to different source trees. A token candidate
+    // is always validated against this request's expanded bytes.
     std::unordered_map<string, Estimate> hints;
     Workers workers;
 };
@@ -201,6 +203,7 @@ struct Input {
     std::vector<PpPlan> plans;
     std::vector<size_t> sizes, raw;
     std::vector<uint32_t> prefixes;
+    std::vector<std::shared_ptr<const TokenPrefix>> replay;
     MetalStats gpu;
     size_t headers = 0, hits = 0, candidates = 0;
     double setup = 0, pp_ms = 0, pp_gpu = 0, front_gpu = 0, front_wall = 0;
@@ -215,6 +218,7 @@ struct BuildRequest {
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     unsigned copies = 1, repeat = 0, pipeline_mib = 0;
     unsigned kernel_batch = 0;
+    int token_mib = -1;
     string manifest, kernel_root, profile;
     std::vector<std::vector<string>> per_file;
     bool cache_started = false;
@@ -235,6 +239,7 @@ struct BuildRequest {
         size_t bytes = 0, tokens = 0, ir_ops = 0, staged_ops = 0, selected = 0;
         size_t allocations = 0, submissions = 0, fused = 0, headers = 0, hits = 0, candidates = 0;
         size_t expansions = 0, reused = 0, reused_bytes = 0;
+        size_t lex_hits = 0, lex_tokens = 0;
         bool has_raw = false;
     } times;
 
@@ -293,6 +298,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
 #endif
     const auto pp_start = Clock::now();
     plans.resize(use_native ? files.size() : 0);
+    if (!manifest.empty()) in.replay.resize(files.size());
     if (!raw.empty()) {
         // Limit concurrent Clang processes and open descriptors. The
         // in-process path shares immutable headers among all workers.
@@ -300,7 +306,10 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         if (use_native && !cache_started) {
             cache_started = true;
             cache.begin(cpp, kernel_root, profile, check);
-            if (!manifest.empty()) session.declarations.begin();
+            if (!manifest.empty()) {
+                size_t mib = token_mib < 0 ? 512 : token_mib;
+                session.declarations.begin(session.daemon ? mib << 20 : 0);
+            }
         }
         const size_t headers = cache.headers(), hits = cache.hits();
         workers.reserve(std::min<size_t>({raw.size(), jobs, use_native ? jobs : 8u}));
@@ -310,17 +319,26 @@ void BuildRequest::load(Input& in, string& diagnostics) {
             auto i = raw[k];
             try {
                 if (use_native) {
+                    auto& p = plans[i];
+                    std::shared_ptr<const TokenPrefix> prefix;
                     if (!manifest.empty()) {
                         const auto& hints = session.hints;
                         auto hint = hints.find(files[i]);
                         if (hint != hints.end()) {
-                            plans[i].bytes.reserve(hint->second.bytes);
-                            plans[i].pieces.reserve(hint->second.pieces);
+                            p.bytes.reserve(hint->second.bytes);
+                            p.pieces.reserve(hint->second.pieces);
+                            prefix = hint->second.prefix.lock();
                         }
                     }
-                    if (per_file.empty()) cache.plan(files[i], plans[i], messages[k]);
-                    else cache.plan(files[i], plans[i], messages[k], per_file[in.first+i]);
-                    if (!metal) sources[i] = plans[i].render();
+                    if (per_file.empty()) cache.plan(files[i], p, messages[k]);
+                    else cache.plan(files[i], p, messages[k], per_file[in.first+i]);
+                    if (!metal) sources[i] = p.render();
+                    // Metal checks directly against pp_emit's output.
+                    if (prefix && prefix->bytes.size() <= p.header_bytes &&
+                        (metal || sources[i].compare(0, prefix->bytes.size(), prefix->bytes) == 0)) {
+                        p.replay = prefix.get();
+                        in.replay[i] = std::move(prefix);
+                    }
                 } else sources[i] = preprocess(files[i], cpp, messages[k]);
                 sizes[i] = sources[i].size();
             } catch (...) {
@@ -360,6 +378,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
     }
 #endif
     in.pp_ms = ms(pp_start, Clock::now());
+    if (metal && !gpu.pp_fused) in.replay.clear();
     b.layout(sizes, copies);
     if (!lex_only && !metal) {
         if (b.match.size() < b.ts.cap_tokens) b.match.resize(b.ts.cap_tokens);
@@ -472,13 +491,19 @@ void BuildRequest::build(Input& in, bool prefetched) {
                     memcmp(b.ts.d_src + td.pp_off, in.sources[i].data(), td.pp_len))
                     throw runtime_error("Metal preprocessor mismatch: " + files[i]);
             }
-            if (metal) b.finish_metal(i);
-            else b.lex_cpu(i);
+            if (metal) b.finish_metal(i, gpu.replay.empty() ? 0 : gpu.replay[i]);
+            else if (!in.replay.empty() && in.replay[i]) {
+                const auto& prefix = *in.replay[i];
+                b.lex_cpu(i, prefix.bytes.size(), prefix.count);
+                prefix.restore(b.ts, b.units[i]);
+            } else b.lex_cpu(i);
         };
         // The pipeline can convert literals just before compiling each
         // independent unit. Keep a separate pass for front-end benchmarks.
         if (!prefetched) workers.run(n, finish);
-        if (!metal && !lex_only) workers.run(n, [&](size_t i){ b.index_tokens(i); });
+        if (!metal && !lex_only) workers.run(n, [&](size_t i){
+            b.index_tokens(i, !in.replay.empty() && in.replay[i] ? in.replay[i]->count : 0);
+        });
         auto t1 = Clock::now();
         if (!metal) prepare_codegen();
         if (codegen) workers.run(n, [&](size_t k){
@@ -547,9 +572,10 @@ void BuildRequest::build(Input& in, bool prefetched) {
         lower_wall.push_back(ms(recorded, lowered));
         assembly.push_back(ms(lowered, t2));
     }
-    if ((schedule || lower) && files.size() <= 4096) {
+    if ((schedule || lower || !manifest.empty()) && files.size() <= 4096) {
         for (size_t i = 0; i < files.size(); ++i) {
             auto& estimate = session.hints[files[i]];
+            if (!manifest.empty()) estimate.prefix = counts[in.first+i].prefix;
             if (schedule) estimate.ms = cost[i];
             if (lower) {
                 estimate.tokens = b.units[i].tok_count;
@@ -562,6 +588,11 @@ void BuildRequest::build(Input& in, bool prefetched) {
     times.ir_ops += ir_ops;
     times.staged_ops += staged_ops;
     for (auto count : selected) times.selected += count;
+    for (size_t i = 0; i < in.replay.size(); ++i) {
+        if (!in.replay[i] || (metal && (gpu.replay.empty() || !gpu.replay[i]))) continue;
+        ++times.lex_hits;
+        times.lex_tokens += in.replay[i]->count;
+    }
     times.allocations += gpu.allocations;
     times.submissions += gpu.submissions;
     times.fused += gpu.pp_fused;
@@ -597,11 +628,11 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             if (++i == argc) throw runtime_error("missing argument to " + arg);
             return argv[i];
         };
-        auto number = [&] {
+        auto number = [&](int minimum = 1) {
             string s = value();
             size_t end;
             int n = std::stoi(s, &end);
-            if (n < 1 || end != s.size()) throw runtime_error("invalid count for " + arg);
+            if (n < minimum || end != s.size()) throw runtime_error("invalid count for " + arg);
             return unsigned(n);
         };
         if (arg == "--daemon-sock") { value(); continue; }
@@ -614,6 +645,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "--kernel-manifest") manifest = value();
         else if (arg == "--kernel-root") kernel_root = value();
         else if (arg == "--kernel-batch") kernel_batch = number();
+        else if (arg == "--kernel-token-mib") token_mib = number(0);
         else if (arg == "--host-codegen") host_codegen = true;
         else if (arg == "-mcmodel=kernel") flags |= CF_KERNEL_MODEL;
         else if (arg == "-mno-sse") flags |= CF_NO_SSE;
@@ -630,7 +662,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             result = "gpucc [--metal|--cpu] [--host-codegen] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
                          "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char]\n"
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
-                         "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [-j N] [--check]\n"
+                         "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Target Linux x86-64 ELF. --bench skips object writes.\n";
             return;
@@ -641,8 +673,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         if (!files.empty() || !out.empty() || repeat || lex_only || index_only || kernel_batch > 512)
             throw runtime_error("--kernel-manifest requires object build, no other inputs or -o, batch <= 512");
         read_kernel(files);
-    } else if (!kernel_root.empty() || kernel_batch)
-        throw runtime_error("--kernel-root and --kernel-batch require --kernel-manifest");
+    } else if (!kernel_root.empty() || kernel_batch || token_mib >= 0)
+        throw runtime_error("--kernel-root, --kernel-batch and --kernel-token-mib require --kernel-manifest");
     if (files.empty()) throw runtime_error("no input files (see --help)");
     if (index_only && lex_only) throw runtime_error("choose one stopping stage");
     codegen = !lex_only && !index_only;
@@ -701,10 +733,11 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
 
     auto& workers = session.workers;
     const bool pipeline = metal && batches.size() > 1;
+    const bool preload = pipeline && !manifest.empty();
     const auto begin = Clock::now();
     for (size_t i = 0; i < batches.size(); ++i) {
         auto& current = batches[i];
-        load(current, diagnostics);
+        if (!preload || i != 1) load(current, diagnostics);
         if (!i) {
             // Validate the size and copy count before allocating per-unit results.
             objects.resize(n);
@@ -715,15 +748,18 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             // GPU front end runs. Queues and buffers are independent, but
             // both stages share one worker pool and respect the -j limit.
             auto start_front = Clock::now();
-            double previous = 0;
+            double overlap = 0;
             current.front_gpu = submit_front(current, [&] {
-                if (!i) return;
+                // No previous batch exists on the first submission. Use
+                // the idle workers to preprocess into the other slot.
+                if (!i && !preload) return;
                 auto start_build = Clock::now();
-                build(batches[i-1], true);
-                previous = ms(start_build, Clock::now());
+                if (!i) load(batches[1], diagnostics);
+                else build(batches[i-1], true);
+                overlap = ms(start_build, Clock::now());
             });
-            // Charge overlapping time only to the previous batch.
-            current.front_wall = ms(start_front, Clock::now()) - previous;
+            // The overlapped work is already included in setup or build.
+            current.front_wall = ms(start_front, Clock::now()) - overlap;
         } else {
             build(current, false);
         }
@@ -798,6 +834,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         snprintf(line, sizeof(line), " decl_hits=%zu decl_tokens=%zu decl_cache_bytes=%zu",
                  shared, shared_tokens, session.declarations.bytes());
         result.insert(result.size()-1, line);
+        snprintf(line, sizeof(line), " lex_hits=%zu lex_tokens=%zu lex_cache_bytes=%zu",
+                 times.lex_hits, times.lex_tokens, session.declarations.token_bytes());
+        result.insert(result.size()-1, line);
     }
     if (check && lower)
         result.insert(result.size() - 1, " gpu_integer_ops=" + std::to_string(times.selected));
@@ -818,6 +857,7 @@ int main(int argc, char** argv) {
     try {
         Request args(argv, argv+argc);
         if (argc >= 2 && args[1] == "--daemon") {
+            session.daemon = true;
             const char* env = getenv("GPUCC_DAEMON_SOCK");
             string path = env && *env ? env : "/tmp/gpucc_metal_" + std::to_string(getuid()) + ".sock";
             if (argc == 4 && args[2] == "--daemon-sock") path = args[3];

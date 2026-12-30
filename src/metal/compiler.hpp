@@ -68,15 +68,30 @@ struct Batch {
 
     void layout(const std::vector<size_t>& sizes, unsigned copies);
     void host_storage();
-    void lex_cpu(size_t index);
-    void finish_metal(size_t index);
-    void index_tokens(size_t index);
+    void lex_cpu(size_t index, uint32_t bytes = 0, uint32_t tokens = 0);
+    void finish_metal(size_t index, uint32_t tokens = 0);
+    void index_tokens(size_t index, uint32_t tokens = 0);
     void verify(size_t index) const;
 };
 
+// Token arrays use TU-local byte offsets and delimiter links.
+struct SavedToken;
+struct TokenPrefix {
+    std::string bytes;
+    std::shared_ptr<SavedToken> storage;
+    size_t capacity = 0;
+    uint32_t count = 0;
+#ifdef __APPLE__
+    // A no-copy view of the same pages, created on first Metal use.
+    mutable std::shared_ptr<struct ReplayBuffer> buffer;
+#endif
+    void save(const TokenStreamSoA&, const TuDesc&, uint32_t count);
+    void restore(const TokenStreamSoA&, const TuDesc&) const;
+};
 struct CompileStats {
     uint32_t functions = 0, assembled = 0;
     uint32_t shared_tokens = 0;
+    std::weak_ptr<const TokenPrefix> prefix;
     bool external = false;
 };
 class DeclCache {
@@ -85,8 +100,9 @@ class DeclCache {
 public:
     DeclCache();
     ~DeclCache();
-    void begin();
+    void begin(size_t token_budget);
     size_t bytes() const;
+    size_t token_bytes() const;
     void parse(const TokenStreamSoA&, TuDesc&, struct Workspace&, TuEnv&, uint32_t, CompileStats&);
 };
 Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats,
@@ -96,6 +112,7 @@ struct MetalStats {
     size_t allocations = 0, submissions = 0;
     double wait_ms = 0;
     bool pp_fused = false;
+    std::vector<uint32_t> replay;
 };
 
 #ifdef __APPLE__

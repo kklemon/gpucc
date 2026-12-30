@@ -13,14 +13,18 @@ using Buffer = id<MTLBuffer>;
 using Pipeline = id<MTLComputePipelineState>;
 using std::runtime_error;
 
+struct ReplayBuffer { Buffer buffer; };
+static_assert(sizeof(PpSkip) == 24);
 struct MetalBackend::Impl {
     Batch& batch;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     Pipeline reduce, carry, snap, count, prefix, add, compact, indexBlocks, mergeBlocks, encodeX86, lowerX86;
     Buffer src, kind, off, len, flags, val, ranges, ol, kf, starts, dfa, links, spans, error;
-    Pipeline ppResolve, ppEmit;
-    Buffer ppPieces, ppBases, ppBytes, ppDefs;
+    Pipeline ppResolve, ppEmit, checkPrefix, reservePrefix, restorePrefix;
+    Buffer ppPieces, ppBases, ppBytes, ppDefs, ppSkips;
+    std::vector<Buffer> views;
+    std::vector<uint32_t> replayUnits;
     std::vector<uint32_t> ends;
     Pipeline prefixPair, addPair;
     Buffer instructions, code, relocs, raw, rawRecords, local;
@@ -66,6 +70,9 @@ struct MetalBackend::Impl {
         };
         ppResolve = pipeline(@"pp_resolve");
         ppEmit = pipeline(@"pp_emit");
+        checkPrefix = pipeline(@"check_prefix");
+        reservePrefix = pipeline(@"reserve_prefix");
+        restorePrefix = pipeline(@"restore_prefix");
         snap = pipeline(@"snap");
         reduce = pipeline(@"reduce_tiles");
         carry = pipeline(@"carry_dfa");
@@ -262,6 +269,33 @@ struct MetalBackend::Impl {
             // most 1 MiB of additional source, whichever allows more.
             if (allow_fusion && bound <= std::max(minimum * 2, minimum + (1u << 20))) {
                 stats.pp_fused = true;
+                views.clear();
+                replayUnits.clear();
+                for (uint32_t i = 0; i < plans.size(); ++i) {
+                    auto* snapshot = plans[i].replay;
+                    if (!snapshot || ![device supportsFamily:MTLGPUFamilyMetal3]) continue;
+                    if (!snapshot->buffer) {
+                        auto view = std::make_shared<ReplayBuffer>();
+                        auto pages = snapshot->storage;
+                        view->buffer = [device newBufferWithBytesNoCopy:pages.get()
+                            length:snapshot->capacity options:MTLResourceStorageModeShared
+                            deallocator:^(void*, NSUInteger){ (void)pages; }];
+                        if (!view->buffer) continue;
+                        snapshot->buffer = std::move(view);
+                        ++allocations;
+                    }
+                    Buffer buffer = snapshot->buffer->buffer;
+                    if (views.empty()) {
+                        reserve(ppSkips, plans.size()*sizeof(PpSkip));
+                        stats.replay.resize(plans.size());
+                    }
+                    auto p = static_cast<PpSkip*>(ppSkips.contents);
+                    p[views.size()] = {buffer.gpuAddress, i ? ends[i-1]+1 : 0,
+                                       uint32_t(snapshot->bytes.size()), snapshot->count, 0};
+                    views.push_back(buffer);
+                    replayUnits.push_back(i);
+                }
+                stats.allocations = allocations;
                 // Dispatch for a conservative capacity. The lexer reads
                 // the exact byte count from the final scan level.
                 for (size_t i = 0; i < plans.size(); ++i) sizes[i] = plans[i].bound;
@@ -370,6 +404,11 @@ struct MetalBackend::Impl {
                 dispatch(enc, carry, tokens.sizes[0]/stride, {dfa});
             }
             dispatch(enc, snap, tokens.sizes[0], {src, starts, length, dfa});
+            if (fuse && !views.empty()) {
+                for (Buffer view : views) [enc useResource:view usage:MTLResourceUsageRead];
+                dispatch(enc, checkPrefix, views.size()*REPLAY_WIDTH, {ppSkips, positions.input(), src});
+                dispatch(enc, reservePrefix, views.size()*REPLAY_WIDTH, {ppSkips, positions.input(), starts, ol});
+            }
             if (!fuse) [enc setBytes:&t.src_size length:4 atIndex:3];
             dispatch(enc, count, tokens.sizes[0], {src, ranges, tokens.input(), length, ol, kf, starts});
             scan(enc, tokens);
@@ -385,8 +424,17 @@ struct MetalBackend::Impl {
                     dispatch(enc, mergeBlocks, (blocks+8*stride-1)/(8*stride), {kind, links, spans, total, error});
                 }
             }
+            if (fuse && !views.empty())
+                dispatch(enc, restorePrefix, views.size()*REPLAY_WIDTH, {ppSkips, positions.input(),
+                         tokens.input(), kind, off, len, flags, val, links});
             [enc endEncoding];
+            views.clear();
             submit(cmd, stats, work);
+            if (fuse && !stats.replay.empty()) {
+                auto p = static_cast<PpSkip*>(ppSkips.contents);
+                for (size_t i = 0; i < replayUnits.size(); ++i)
+                    if (!p[i].mismatch) stats.replay[replayUnits[i]] = p[i].tokens;
+            }
             if (fuse) {
                 t.src_size = finish_pp(t.src_size, nullptr);
                 memset(t.d_src + t.src_size, 0, 16);

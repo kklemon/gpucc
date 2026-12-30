@@ -34,7 +34,7 @@ The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can conn
 * Use `.i` files for preprocessed C with comments removed and lines spliced, as produced by normal `-E` or `-E -P`. Preserve the file extension. Avoid `-C` and `-CC`.
 * For `.c`, the driver defaults to Clang for preprocessing, targeting Linux x86-64. It suppresses feature probes for unsupported compiler builtins and SIMD intrinsics. Up to eight preprocessors run concurrently, bounded by `-j`. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, supply a Linux header tree or preprocess on Linux.
 * Use `--native-pp` to preprocess raw C in process and reuse parsed headers in the daemon. Supply all include paths explicitly. See [Native preprocessing](#native-preprocessing) for coverage.
-* Use `--kernel-manifest FILE` for a [configured Linux tree](#native-kernel-build). It selects native preprocessing, kernel code generation and directory-qualified object names.
+* Use `--kernel-manifest FILE` for a [configured Linux tree](#native-kernel-build). It selects native preprocessing, kernel code generation and directory-qualified object names. Set `--kernel-token-mib N` to adjust the daemon’s [header token cache](#reusing-header-tokens).
 * With multiple explicit inputs, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
 * `--pipeline-mib N` splits a large object build into batches within one request. See [Pipelined batches](#pipelined-batches) for memory and timing details.
 * `--lex-only` stops before matching delimiters. `--index-only` includes matching parentheses, brackets and braces. The default produces ELF objects.
@@ -72,7 +72,7 @@ python3 scripts/bench_metal.py build/kernel-inputs --kernel --objects --pipeline
 
 The driver keeps files in input order. It starts a new batch before adding a file that would exceed the byte target or the 512-file cap. A single large file stays intact. The target is based on source file sizes plus one separator per file. Expanded C can grow well beyond that estimate. Each batch must still fit below 1 GiB after preprocessing. Choose a target between 1 and 1023 MiB. The option requires object output and is incompatible with `--bench`. The entire argument list must fit the operating system's command line limit, and output basenames must be unique across the request.
 
-With at least two batches, Metal alternates between two sets of buffers and command queues. While the GPU lexes and indexes the next batch, the host finishes the previous one, including any GPU code generation on its own queue. One CPU worker pool handles both stages. Each worker converts the numeric literals of a unit before compiling it. The driver drains submitted work on errors and waits for all batches to pass compilation and optional checks before opening outputs. Filesystem failures during writing can still leave partial output. The CPU backend processes the same groups serially.
+With at least two batches, Metal alternates between two sets of buffers and command queues. In a kernel manifest build, the CPU preprocesses the second batch while the GPU runs the first front end. For subsequent submissions, while the GPU lexes and indexes the next batch, the host finishes the previous one, including any GPU code generation on its own queue. One CPU worker pool handles both stages. Each worker converts the numeric literals of a unit before compiling it. The driver drains submitted work on errors and waits for all batches to pass compilation and optional checks before opening outputs. Filesystem failures during writing can still leave partial output. The CPU backend processes the same groups serially.
 
 This mode is opt-in because both sets of Metal buffers can retain their peak capacity, and the driver keeps all completed objects until the final write. With `--pipeline-mib 512`, 512 MiB is the input target for each batch. Peak memory can be much higher. Without this option the driver keeps the original single-batch path. The benchmark script normally submits separate requests for each group. Use `--pipeline` with `--mib` to group inside the compiler instead.
 
@@ -93,7 +93,7 @@ Host workers splice physical lines, remove comments, record identifier positions
 
 Each worker evaluates includes and conditionals again with a private macro table. Function-like and recursive expansions use the shared gpucc preprocessor on the host. For chunks containing only simple object-like replacements, a Bloom filter selects potential matches. The host sends only the definition chains reachable from those candidates. Metal compares names along hash chains using the bucket head and macro epoch at each use. This preserves redefinitions and `#undef`. A prefix scan computes replacement offsets. A second kernel emits the expanded text directly into the lexer's shared source buffer. Mixed `.i` inputs bypass expansion. The CPU backend renders the same plan in host memory. Neither path caches expanded translation units or object files.
 
-Within a single `--kernel-manifest` request, workers can reuse host expansions of ordinary header chunks across batches. Each chunk has one slot. The first worker to publish records which macros it read, including names that were undefined. Subsequent workers validate the current definitions against the same immutable macro records. They also check the file path for dynamic builtins and the starting value for `__COUNTER__`, then advance the counter on a hit. Conditional branches still run independently. Per-file command-line definitions, chunks joined across directives, ambiguous matches and dependency logs above 256 names cause the affected expansion to run locally. The request has a 64 MiB budget for expansion records, text and dependencies, plus the slot arrays. All expansions are discarded when the request ends.
+Within a single `--kernel-manifest` request, workers can reuse host expansions of ordinary header chunks across batches. Each chunk can retain up to eight variants, so one header can serve files with different macro definitions or different incoming counter values. Each variant records which macros the worker read, including names that were undefined. Subsequent workers validate the current definitions against the same immutable macro records. They also check the file path for dynamic builtins and the starting value for `__COUNTER__`, then advance the counter on a hit. Conditional branches still run independently. Per-file command-line definitions, chunks joined across directives, ambiguous matches and dependency logs above 256 names cause the affected expansion to run locally. The request has a 64 MiB budget for expansion records, text and dependencies, plus the slot arrays. All expansions are discarded when the request ends.
 
 `pp_expansions` counts eligible host expansion attempts, `pp_reused` counts hits and `pp_reused_bytes` counts bytes from hits. Hit counts can vary with worker order. In `--check` mode every hit is expanded again and checked for identical bytes and counter advancement. For multi-file plans with at least 1 MiB of text, workers also fill disjoint parts of the Metal input buffers in parallel.
 
@@ -179,9 +179,17 @@ The manifest selects `-mcmodel=kernel -mno-sse -funsigned-char` and GCC macro lo
 
 For `--kernel-manifest`, the host parser can reuse a common prefix of expanded headers before the first active line of C in the main file. It samples the input at 4 KiB intervals to find candidates in 256 KiB steps up to 2.5 MiB. On the third use of a candidate, a worker can save the parser state at the next complete top-level declaration boundary. It skips checkpoints with active packing state or file-scope assembly.
 
-Before reuse, the compiler compares **every expanded byte** in the saved prefix and checks the compile flags and the next token's byte offset. The worker copies the saved tables and initializers into its own workspace and adjusts source offsets and function body token positions. Later declarations can modify those private copies. Every file still goes through preprocessing, lexing and delimiter indexing. With `--check`, a hit also triggers a fresh host compilation without the declaration cache for byte-for-byte object comparison.
+Before reuse, the compiler compares **every expanded byte** in the saved prefix and checks the compile flags and the next token's byte offset. The worker copies the saved tables and initializers into its own workspace and adjusts source offsets and function body token positions. Later declarations can modify those private copies. Every file still goes through preprocessing. Token reuse can also skip lexing part of the prefix. With `--check`, a hit also triggers a fresh host compilation without the declaration cache for byte-for-byte object comparison.
 
 The daemon can keep frequently used checkpoints across requests with a separate 256 MiB budget for estimated snapshot storage. `decl_hits` counts files that restored a checkpoint, `decl_tokens` counts tokens skipped in the declaration pass, and `decl_cache_bytes` estimates retained snapshot bytes. Worker order can affect which prefixes fit. Previous preprocessing sizes are hints for reserving space only.
+
+#### Reusing header tokens
+
+The daemon can save a balanced prefix’s tokens, literal values and delimiter links with a declaration checkpoint. A file name suggests the previous checkpoint even if the source has moved or the batch order has changed. Both backends compare every expanded byte in the prefix before reuse. A changed header takes the normal lexer path. Editing a function after the prefix can still reuse the header tokens. The compiler always generates new code and writes new objects.
+
+In a fused Metal build, the GPU checks the expanded text against the saved bytes in shared memory. A mismatch leaves the ordinary lexer cuts untouched. On a hit the token scan reserves the exact number of slots. The delimiter index sees neutral placeholders there because a complete prefix has no links to the remaining tokens. A final kernel fills those slots and adjusts byte offsets and token links. The CPU backend checks the bytes on the host and tokenizes only the suffix on a hit. `--check` independently tokenizes and indexes the full file, including restored prefixes.
+
+The token cache defaults to 512 MiB per daemon in addition to the declaration and syntax caches. `--kernel-token-mib 0` disables it. Changing the budget resets declaration checkpoints. Standalone processes skip token storage. `lex_hits` counts files that restored tokens, `lex_tokens` counts restored tokens and `lex_cache_bytes` reports the page-rounded storage used by token records and their validation bytes. The declaration and token counters can cover the same text.
 
 ### GCC-preprocessed reference
 
@@ -279,6 +287,32 @@ At a fixed batch size the Metal build took **5.4% less time at 128** and **4.6% 
 At 245 files per batch, the median request reused declarations in 646 files and skipped 170,838,930 tokens (35.9%). Preprocessing setup still took 330.353 ms. The two Metal paths were within 4 ms of each other. These measurements cover building the 978 C objects from configured sources. Linking and boot checks ran separately.
 
 I switched between both batch sizes and all three backends in one daemon with `--check`. Each of five traversals matched all 978 reference objects. The independent Linux host build also matched. Relinking the Mac objects reproduced the reference boot image byte for byte and passed the two-CPU QEMU checks. The five application builds and C99 suite reproduced their previous objects and passed the Linux runtime checks.
+
+#### Token reuse and first-batch overlap
+
+I reran the saved `5370fc6` binary and the updated compiler on the same M3 Ultra with the same configured Linux 6.12.6 SMP sources. Each cell is a median in milliseconds over nine warm client requests with 32 workers. Every request rebuilt and wrote all 978 C objects to a fresh directory. Configuration, export, verification, linking and boot were outside the timer.
+
+| Files per batch | Compiler | Metal | Metal with host code generation | CPU |
+| ---: | --- | ---: | ---: | ---: |
+| 128 | Previous | 719.327 | 709.214 | 929.481 |
+| 128 | Updated, default | 617.928 | 610.142 | 821.009 |
+| 245 | Previous | 694.167 | 684.595 | 869.234 |
+| 245 | Updated | 573.058 | 563.803 | 757.741 |
+| 326 | Previous | 669.918 | 662.185 | 830.658 |
+| 326 | Updated, token cache disabled | 543.088 | 537.773 | 767.860 |
+| 326 | Updated | 538.970 | 534.200 | 719.049 |
+
+The full Metal path took **17.4% less time at 245 files per batch** and **19.5% less at 326**. At 326, preprocessing setup fell from 315.770 to 252.738 ms and time waiting for Metal fell from 80.087 to 20.807 ms. The CPU now prepares the second batch during the first GPU submission. Workers also reuse multiple header expansion variants, classify special builtins once and copy literal text in longer runs. The median request reused 7,703,837 of 7,845,687 eligible expansions (98.2%).
+
+At 326 files per batch, Metal restored 110,906,506 tokens across 430 files (23.3% of all tokens). With token reuse disabled and all other changes enabled, the Metal median was 543.088 ms. The 4.118 ms difference is small and the individual run times overlap. The CPU median fell by 48.811 ms with reuse. The old and new Metal builds spent 60.995 and 60.376 ms respectively writing objects.
+
+To reproduce the three-batch run on a machine with sufficient memory, use the following command. Add `--kernel-token-mib 0` for the control. The 128-file default leaves more room for larger expanded headers in other configurations.
+
+```sh
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --jobs 32 --kernel-batch 326 --requests 9 --steady
+```
+
+With `--check`, five consecutive traversals in a single daemon switched between CPU, Metal and Metal with host code generation at different batch sizes. All 978 objects matched the reference every time. A separate warm three-batch Metal run reproduced the reference boot image after linking with the existing assembly objects and boot wrapper. It passed the two-CPU QEMU checks. Same-size header edits with preserved timestamps rejected stale tokens. Suffix edits still reused the header tokens and changed the affected object. The C99 suite and five application workloads reproduced their previous objects and passed the Linux runtime checks.
 
 ### M3 Ultra measurements with preprocessed inputs
 

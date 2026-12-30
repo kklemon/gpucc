@@ -24,6 +24,7 @@ parser.add_argument("--kernel-manifest", action="store_true",
                     help="build kernel.tsv in the input directory with native preprocessing")
 parser.add_argument("--kernel-root", type=Path, help="separate configured source tree for kernel.tsv")
 parser.add_argument("--kernel-batch", type=int, help="maximum translation units per native kernel batch")
+parser.add_argument("--kernel-token-mib", type=int, help="daemon token cache budget in MiB, 0 disables replay")
 parser.add_argument("--sources", action="store_true", help="compile .c files, including preprocessing")
 parser.add_argument("--native-pp", action="store_true", help="use gpucc preprocessing for --sources")
 parser.add_argument("--recursive", action="store_true", help="include source subdirectories")
@@ -39,8 +40,8 @@ if args.kernel_manifest:
     if args.pipeline or args.recursive or args.exclude or args.includes or args.defines:
         parser.error("use the manifest's file list and flags, and --kernel-batch for batching")
     args.sources = args.native_pp = True
-elif args.kernel_root or args.kernel_batch is not None:
-    parser.error("--kernel-root and --kernel-batch require --kernel-manifest")
+elif args.kernel_root or args.kernel_batch is not None or args.kernel_token_mib is not None:
+    parser.error("--kernel-root, --kernel-batch and --kernel-token-mib require --kernel-manifest")
 if args.sources:
     if not (args.requests or args.emit) or args.index:
         parser.error("--sources needs --requests or --emit for a complete object build")
@@ -65,6 +66,8 @@ if args.kernel_manifest:
         flags += ["--kernel-root", str(args.kernel_root.resolve())]
     if args.kernel_batch is not None:
         flags += ["--kernel-batch", str(args.kernel_batch)]
+    if args.kernel_token_mib is not None:
+        flags += ["--kernel-token-mib", str(args.kernel_token_mib)]
     files = [Path(row.split("\t", 1)[0]) for row in manifest.read_text().splitlines()[1:]]
 elif args.sources:
     flags += ["-I" + str(p.resolve()) for p in args.includes] + ["-D" + d for d in args.defines]
@@ -178,6 +181,9 @@ def requests():
             if args.kernel_manifest and "decl_hits" in stats:
                 details += (f" decl_hits={stats['decl_hits']} decl_tokens={stats['decl_tokens']}"
                             f" decl_cache_bytes={stats['decl_cache_bytes']}")
+            if args.kernel_manifest and "lex_hits" in stats:
+                details += (f" lex_hits={stats['lex_hits']} lex_tokens={stats['lex_tokens']}"
+                            f" lex_cache_bytes={stats['lex_cache_bytes']}")
             if submissions:
                 details += f" metal_submits={submissions} pp_fused={fused} metal_wait_ms={wait:.3f}"
             if args.objects:

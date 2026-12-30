@@ -52,13 +52,13 @@ void Batch::host_storage() {
     ts.d_flags = flags.data();
 }
 
-void Batch::lex_cpu(size_t i) {
+void Batch::lex_cpu(size_t i, uint32_t bytes, uint32_t tokens) {
     auto& td = units[i];
     uint32_t start = td.tok_start = td.pp_off;
     uint32_t end = start + td.pp_len + 1;
-    td.tok_count = tokenize_range<true>(ts.d_src, end, start, end, start,
+    td.tok_count = tokens + tokenize_range<true>(ts.d_src, end, start+bytes, end, start+tokens,
         ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags);
-    for (uint32_t j = start; j < start + td.tok_count; ++j) {
+    for (uint32_t j = start+tokens; j < start + td.tok_count; ++j) {
         ts.d_val[j] = 0;
         lex_classify_and_store_one(ts.d_src, j, ts.d_kind[j], ts.d_flags[j], ts.d_off[j],
             ts.d_len[j], ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags);
@@ -67,9 +67,9 @@ void Batch::lex_cpu(size_t i) {
 
 // Metal lacks FP64. Keep character escapes and all numeric literal semantics
 // in the shared parser, including hexadecimal floats and suffix handling.
-void Batch::finish_metal(size_t index) {
+void Batch::finish_metal(size_t index, uint32_t tokens) {
     auto& td = units[index];
-    for (uint32_t j = td.tok_start; j < td.tok_start + td.tok_count; ++j) {
+    for (uint32_t j = td.tok_start+tokens; j < td.tok_start + td.tok_count; ++j) {
         uint8_t k = ts.d_kind[j];
         if (k == TK_INT || k == TK_CHAR)
             lex_classify_and_store_one(ts.d_src, j, k, ts.d_flags[j], ts.d_off[j],
@@ -77,14 +77,14 @@ void Batch::finish_metal(size_t index) {
     }
 }
 
-void Batch::index_tokens(size_t i) {
+void Batch::index_tokens(size_t i, uint32_t tokens) {
     const auto& td = units[i];
     const uint32_t end = td.tok_start + td.tok_count;
     if (!td.tok_count || ts.d_kind[end-1] != TK_EOF || ts.d_off[end-1] != td.pp_off + td.pp_len)
         throw runtime_error("missing TU terminator");
     // Chain open delimiters through d_match itself, then replace both endpoints.
     uint32_t top = UINT32_MAX;
-    for (uint32_t j = td.tok_start; j < end; ++j) {
+    for (uint32_t j = td.tok_start+tokens; j < end; ++j) {
         uint8_t k = ts.d_kind[j];
         ts.d_match[j] = UINT32_MAX;
         if (k < TK_LPAREN || k > TK_RBRACE) continue;
@@ -154,6 +154,7 @@ struct Workspace {
 };
 
 } // namespace gpucc
+#include "preprocess.hpp"
 #include "decl_cache.hpp"
 namespace gpucc {
 

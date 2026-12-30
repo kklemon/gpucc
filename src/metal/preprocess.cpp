@@ -43,6 +43,7 @@ struct Identifier {
 };
 struct Chunk {
     uint32_t line;
+    bool special = false;
     string directive, text;
     vector<Identifier> ids{};
     vector<uint32_t> breaks{};
@@ -70,6 +71,7 @@ int scan(Chunk& c, size_t i) {
             uint32_t start = i-1;
             while (i < s.size() && is_ident_cont_ch(s[i])) ++i;
             uint32_t n = i-start;
+            c.special |= pp_is_special_builtin(s.data()+start, n);
             c.ids.push_back({start, n, fnv1a_hash(s.data()+start, n)});
         } else if (ch == '(') ++balance;
         else if (ch == ')') --balance;
@@ -105,7 +107,7 @@ struct Macro {
             std::all_of(body.begin(), body.end(), is_ident_cont_ch)) {
             def.extra_flags |= VMDX_SINGLE_IDENT;
         } else if (body.size() <= 256) {
-            Chunk tokens{0, {}, string(body)};
+            Chunk tokens{0, false, {}, string(body)};
             scan(tokens, 0);
             if (tokens.ids.empty()) def.flags |= VMD_SIMPLE_LIT;
         }
@@ -119,10 +121,15 @@ struct Expansion {
     vector<Read> reads;
     string text, path;
     uint32_t counter = 0, increments = 0;
+    Expansion* next = nullptr;
 };
 struct ExpansionSlot {
     std::atomic<Expansion*> value{nullptr};
-    ~ExpansionSlot() { delete value.load(std::memory_order_relaxed); }
+    std::atomic<uint64_t> complex_id{0};
+    ~ExpansionSlot() {
+        auto* p = value.load(std::memory_order_relaxed);
+        while (p) { auto* next = p->next; delete p; p = next; }
+    }
 };
 
 struct Parsed {
@@ -178,11 +185,11 @@ struct Parsed {
                 if (!t.empty() && t.front() == '#') {
                     auto arg = trim(t.substr(1));
                     auto dir = word(arg);
-                    if (!dir.empty()) chunks.push_back({start, string(dir), string(arg), {}});
+                    if (!dir.empty()) chunks.push_back({start, false, string(dir), string(arg), {}});
                     parens = 0;
                     join = false;
                 } else if (!t.empty() || join) {
-                    if (!join) chunks.push_back({start, {}, {}, {}});
+                    if (!join) chunks.push_back({start, false, {}, {}, {}});
                     auto& c = chunks.back();
                     size_t pos = c.text.size();
                     if (pos) c.breaks.push_back(pos);
@@ -271,13 +278,13 @@ Source read(const string& path, const Source& cached = {}) {
 // and compares the actual file bytes once, including on coarse-mtime volumes.
 struct HeaderCache::Impl {
     struct Entry {
+        std::mutex mutex;
         uint64_t generation = 0;
         Source source;
     };
     struct Shard {
         std::mutex mutex;
         std::unordered_map<string, Entry> entries;
-        size_t bytes = 0;
     };
     std::array<Shard, 64> shards;
     // Angle includes with the same search path are independent of the
@@ -309,8 +316,12 @@ struct HeaderCache::Impl {
 
     Source load(const string& path, bool header = true) {
         auto& shard = shards[std::hash<string>{}(path) % shards.size()];
-        std::lock_guard<std::mutex> lock(shard.mutex);
+        std::unique_lock lock(shard.mutex);
         auto& e = shard.entries[path];
+        // Rehash preserves references. Only finish() erases entries,
+        // after all workers have joined. Avoid serializing unrelated I/O.
+        lock.unlock();
+        std::lock_guard entry_lock(e.mutex);
         if (e.generation != generation) {
             auto fresh = read(path, e.source);
             if (fresh && header) {
@@ -318,9 +329,8 @@ struct HeaderCache::Impl {
                 if (fresh == e.source) ++hits;
                 if (profile) fresh->slots.reset(new ExpansionSlot[fresh->chunks.size()]);
             }
-            if (e.source) shard.bytes -= e.source->bytes;
-            if (fresh) shard.bytes += fresh->bytes;
-            e = {generation, std::move(fresh)};
+            e.source = std::move(fresh);
+            e.generation = generation;
         }
         return e.source;
     }
@@ -375,13 +385,17 @@ void HeaderCache::finish() {
     impl->profile.reset();
     size_t retained = 0;
     for (auto& shard : impl->shards) {
-        for (auto& row : shard.entries)
-            if (row.second.source) row.second.source->slots.reset();
-        if (retained + shard.bytes > (256u<<20) || shard.entries.size() > 512) {
-            shard.entries.clear();
-            shard.bytes = 0;
+        size_t bytes = 0;
+        for (auto& row : shard.entries) {
+            if (!row.second.source) continue;
+            row.second.source->slots.reset();
+            bytes += row.second.source->bytes;
         }
-        retained += shard.bytes;
+        if (retained + bytes > (256u<<20) || shard.entries.size() > 512) {
+            shard.entries.clear();
+        } else {
+            retained += bytes;
+        }
     }
 }
 
@@ -464,9 +478,9 @@ struct Unit {
         return true;
     }
 
-    void publish(ExpansionSlot& slot, string_view text, string_view path, uint32_t counter) {
+    void publish(ExpansionSlot& slot, Expansion* head, string_view text, string_view path, uint32_t counter) {
         const auto& log = w.reads;
-        if (log.overflow || slot.value.load(std::memory_order_relaxed)) return;
+        if (log.overflow || slot.value.load(std::memory_order_relaxed) != head) return;
         for (uint32_t i = 0; i < log.cnt; ++i)
             if (log.def_id[i] != UINT32_MAX && !w.origins[log.def_id[i]]) return;
         size_t bytes = sizeof(Expansion) + text.size() + path.size() + sizeof(Expansion::Read)*log.cnt;
@@ -484,8 +498,8 @@ struct Unit {
             auto id = log.def_id[i];
             entry->reads.push_back({log.hash[i], id == UINT32_MAX ? nullptr : w.origins[id]});
         }
-        Expansion* empty = nullptr;
-        if (slot.value.compare_exchange_strong(empty, entry.get(), std::memory_order_release))
+        entry->next = head;
+        if (slot.value.compare_exchange_strong(head, entry.get(), std::memory_order_release))
             entry.release();
         else cache.expanded_bytes.fetch_sub(bytes, std::memory_order_relaxed);
     }
@@ -493,9 +507,14 @@ struct Unit {
     string_view expand(const string& input, uint32_t line, const GpuVfs& vfs,
                        const Chunk* chunk = nullptr, ExpansionSlot* slot = nullptr) {
         const uint32_t counter = st.counter;
+        Expansion* head = nullptr;
         if (slot) {
             ++plan.expansions;
-            if (auto* hit = slot->value.load(std::memory_order_acquire)) {
+            // Kernel headers see different option sets and counter values.
+            // Bound the number of variants and the lookup cost per chunk.
+            head = slot->value.load(std::memory_order_acquire);
+            unsigned variants = 0;
+            for (auto* hit = head; hit; hit = hit->next) {
                 // The slot fixes the physical source lines. Dynamic names
                 // also need the same path and a compatible counter state.
                 if ((!hit->increments || counter == hit->counter) &&
@@ -508,7 +527,7 @@ struct Unit {
                     plan.reused_bytes += hit->text.size();
                     return hit->text;
                 }
-                slot = nullptr;
+                if (++variants == 8) slot = nullptr;
             }
         }
         PpExpCtx ctx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr,
@@ -529,28 +548,43 @@ struct Unit {
         pp_expand_buffer(ctx, line, input.data(), input.size(), out, nullptr, 0, 0);
         if (out.overflow) throw runtime_error("macro expansion exceeds 8 MiB");
         std::replace(w.expanded, w.expanded+out.len, '\v', ' ');
-        if (slot) publish(*slot, {w.expanded, out.len}, ctx.used_dynamic_builtin ? vfs.d_paths : "", counter);
+        if (slot) publish(*slot, head, {w.expanded, out.len}, ctx.used_dynamic_builtin ? vfs.d_paths : "", counter);
         return {w.expanded, out.len};
     }
 
     void literal(string_view text) {
         if ((plan.bound += text.size()) >= limit) throw runtime_error("preprocessed input too large");
-        while (!text.empty()) {
-            if (plan.pieces.empty() || plan.pieces.back().head != PP_LITERAL || plan.pieces.back().len >= 128)
-                plan.pieces.push_back({uint32_t(plan.bytes.size()), 0, PP_LITERAL, 0, 0});
+        if (text.empty()) return;
+        uint32_t off = plan.bytes.size(), left = text.size();
+        plan.bytes.append(text.data(), text.size());
+        constexpr uint32_t width = 256;
+        if (!plan.pieces.empty() && plan.pieces.back().head == PP_LITERAL) {
             auto& p = plan.pieces.back();
-            uint32_t n = std::min<size_t>(128-p.len, text.size());
-            plan.bytes.append(text.data(), n);
+            uint32_t n = std::min(width-p.len, left);
             p.len += n;
-            text.remove_prefix(n);
+            off += n;
+            left -= n;
+        }
+        while (left) {
+            uint32_t n = std::min(width, left);
+            plan.pieces.push_back({off, n, PP_LITERAL, 0, 0});
+            off += n;
+            left -= n;
         }
     }
 
     void emit(const Chunk& c, uint32_t line, const GpuVfs& vfs, ExpansionSlot* slot = nullptr) {
+        // One complex identifier suffices for host expansion. Test the
+        // previous witness against this TU's filter before scanning all ids.
+        auto witness = slot ? slot->complex_id.load(std::memory_order_relaxed) : 0;
+        if (c.special || (witness && bloom_test(w.complex, PP_BLOOM_MASK, witness))) {
+            literal(expand(c.text, line, vfs, &c, slot));
+            return;
+        }
         pending.clear();
         for (auto id : c.ids) {
-            if (pp_is_special_builtin(c.text.data()+id.start, id.len) ||
-                bloom_test(w.complex, PP_BLOOM_MASK, id.hash)) {
+            if (bloom_test(w.complex, PP_BLOOM_MASK, id.hash)) {
+                if (slot) slot->complex_id.store(id.hash, std::memory_order_relaxed);
                 literal(expand(c.text, line, vfs, &c, slot));
                 return;
             }
@@ -694,6 +728,7 @@ struct Unit {
                             id.start += pos;
                             joined.ids.push_back(id);
                         }
+                        joined.special |= c.special;
                         joined.text += c.text;
                         joined.balance += c.balance;
                         if (joined.balance <= 0) {

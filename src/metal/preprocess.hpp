@@ -18,15 +18,37 @@ struct PpDefinition {
 struct PpBase {
     uint32_t bytes, defs;
 };
+enum : uint32_t { REPLAY_WIDTH = 16384 };
+struct SavedToken {
+    uint64_t value;
+    uint32_t off, len, match;
+    uint16_t flags;
+    uint8_t kind, pad;
+};
+struct PpSkip {
+#ifdef GPUCC_METAL_SHADER
+    device const SavedToken* data;
+#else
+    uint64_t data;
+#endif
+    uint32_t piece, length, tokens;
+#ifdef GPUCC_METAL_SHADER
+    atomic_uint mismatch;
+#else
+    uint32_t mismatch;
+#endif
+};
 enum : uint32_t { PP_LITERAL = 0xffffffffu, PP_HOLE = 0xfffffffeu };
 
 #ifndef GPUCC_METAL_SHADER
+struct TokenPrefix;
 struct PpPlan {
     std::string bytes;
     std::vector<PpPiece> pieces;
     std::vector<PpDefinition> defs;
     size_t bound = 0;
     uint32_t header_bytes = 0;
+    const TokenPrefix* replay = nullptr;
     size_t candidates = 0;
     size_t expansions = 0, reused = 0, reused_bytes = 0;
     std::string render() const;
