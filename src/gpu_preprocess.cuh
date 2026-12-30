@@ -248,8 +248,12 @@ struct PpDepLog {
     __device__ __forceinline__ void reset() {
         cnt = 0;
         overflow = false;
+#ifdef GPUCC_HOST_BACKEND
+        memset(htab, 0xff, sizeof(htab));
+#else
         uint32_t* p32 = (uint32_t*)htab;
         for (uint32_t i = 0; i < 256; i++) p32[i] = 0xFFFFFFFFu;
+#endif
     }
 
     __device__ __forceinline__ void record(uint64_t h, uint32_t did) {
@@ -1663,7 +1667,11 @@ __device__ __noinline__ void pp_follow_obj_alias(
                                ? pp_find_macro_epoch(st, sh, ob, ol, nh, epoch) : -1;
                 if (deps) {
                     if (nmid >= 0) deps->record(nh, st.macros[nmid].def_id);
+#ifdef GPUCC_HOST_BACKEND
+                    else deps->record(nh, UINT32_MAX);
+#else
                     else if (gbloom && bloom_test_ldg(gbloom, PP_GBLOOM_MASK, nh)) deps->record(nh, UINT32_MAX);
+#endif
                 }
                 if (nmid >= 0 && nmid != mid && !hideset_contains(hop_hs, eff_hs_len, nmid)) {
                     if (sh.defs[st.macros[nmid].def_id].num_params >= 0) {
@@ -1711,6 +1719,11 @@ __device__ __noinline__ void pp_expand_trailing_chain(
         int32_t tmid = (bloom_test(bloom, PP_BLOOM_MASK, th) &&
                         st.hash_head[(uint32_t)(th & (st.hash_cap - 1))] != PP_HASH_EMPTY)
                        ? pp_find_macro_epoch(st, sh, out.buf + ts, tlen, th, epoch) : -1;
+#ifdef GPUCC_HOST_BACKEND
+        // A name left at the end of a replacement may become callable
+        // when the caller supplies the following parenthesis.
+        if (deps) deps->record(th, tmid < 0 ? UINT32_MAX : st.macros[tmid].def_id);
+#endif
         if (tmid < 0 || hideset_contains(eff_hs, eff_hs_len, tmid)) break;
         const VfsMacroDef& tm = sh.defs[st.macros[tmid].def_id];
         if (tm.num_params < 0) break;
@@ -1912,7 +1925,12 @@ __device__ __noinline__ void pp_expand_buffer(
             }
             if (ctx.deps) {
                 if (mid >= 0) ctx.deps->record(ih, st.macros[mid].def_id);
+#ifdef GPUCC_HOST_BACKEND
+                // The host has no global set of possible macro names.
+                else ctx.deps->record(ih, UINT32_MAX);
+#else
                 else if (ctx.gbloom && bloom_test(ctx.gbloom, PP_GBLOOM_MASK, ih)) ctx.deps->record(ih, UINT32_MAX);
+#endif
             }
             if (mid >= 0) {
                 int hidx = hideset_index(hideset, hs_len, mid);
@@ -2066,6 +2084,9 @@ __device__ __noinline__ void pp_expand_buffer(
                                     int32_t nmid = (bloom_test(bloom, PP_BLOOM_MASK, ch) &&
                                                     st.hash_head[(uint32_t)(ch & (st.hash_cap - 1))] != PP_HASH_EMPTY)
                                                    ? pp_find_macro_epoch(st, sh, cn, cl, ch, epoch) : -1;
+#ifdef GPUCC_HOST_BACKEND
+                                    if (ctx.deps) ctx.deps->record(ch, nmid < 0 ? UINT32_MAX : st.macros[nmid].def_id);
+#endif
                                     if (nmid < 0 || nmid == cmid || hideset_contains(eff_hs, eff_hs_len, nmid)) break;
                                     const VfsMacroDef& nm = sh.defs[st.macros[nmid].def_id];
                                     if (nm.num_params < 0) break;

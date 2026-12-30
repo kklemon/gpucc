@@ -93,6 +93,10 @@ Host workers splice physical lines, remove comments, record identifier positions
 
 Each worker evaluates includes and conditionals again with a private macro table. Function-like and recursive expansions use the shared gpucc preprocessor on the host. For chunks containing only simple object-like replacements, a Bloom filter selects potential matches. The host sends only the definition chains reachable from those candidates. Metal compares names along hash chains using the bucket head and macro epoch at each use. This preserves redefinitions and `#undef`. A prefix scan computes replacement offsets. A second kernel emits the expanded text directly into the lexer's shared source buffer. Mixed `.i` inputs bypass expansion. The CPU backend renders the same plan in host memory. Neither path caches expanded translation units or object files.
 
+Within a single `--kernel-manifest` request, workers can reuse host expansions of ordinary header chunks across batches. Each chunk has one slot. The first worker to publish records which macros it read, including names that were undefined. Subsequent workers validate the current definitions against the same immutable macro records. They also check the file path for dynamic builtins and the starting value for `__COUNTER__`, then advance the counter on a hit. Conditional branches still run independently. Per-file command-line definitions, chunks joined across directives, ambiguous matches and dependency logs above 256 names cause the affected expansion to run locally. The request has a 64 MiB budget for expansion records, text and dependencies, plus the slot arrays. All expansions are discarded when the request ends.
+
+`pp_expansions` counts eligible host expansion attempts, `pp_reused` counts hits and `pp_reused_bytes` counts bytes from hits. Hit counts can vary with worker order. In `--check` mode every hit is expanded again and checked for identical bytes and counter advancement. For multi-file plans with at least 1 MiB of text, workers also fill disjoint parts of the Metal input buffers in parallel.
+
 This experimental path supports explicit `-I` and `-D`, quoted and angle includes, `#include_next`, direct `__has_include` probes, `#pragma once`, conditional directives, stringification, token pasting and variadic macros. It assumes x86-64 Linux and has no implicit system header search. It shares the research compiler's macro and expression limits. Builtins, pragmas and diagnostics have partial coverage. `#line` and numeric line markers in raw C are unsupported. Use the default Clang path for broader compatibility. The native path has been tested on the applications below and on one Linux 6.12.6 SMP configuration.
 
 For an all-source Metal request the preprocessor, lexer and delimiter index normally share one command buffer. The expansion scan supplies the exact byte count directly to the lexer. The grid covers a conservative upper bound, so extra tiles produce zero tokens. The device writes each unit's terminator. While Metal runs, the host schedules compiler workers and assigns IR storage. With `--check` it also renders the reference expansion and compares the bytes after completion, before generating any code.
@@ -226,7 +230,7 @@ Metal code generation reports the following additional counters. Stage times are
 
 ### M3 Ultra kernel measurements from source
 
-The Linux 6.12.6 SMP export took 1.02 seconds on the Linux workstation. The portable tree occupied about 50 MiB on the Mac with 3,210 source and header files and zero `.i` files. The following medians cover nine warm client requests per backend on one 32 CPU core, 80 GPU core M3 Ultra with 512 GB of memory. Each request used 32 workers, eight batches, a fresh object directory and all 978 C inputs. Times include reading files, preprocessing, compiling and writing objects. They exclude configuration, export, transfer, verification, linking and boot.
+The Linux 6.12.6 SMP export took 1.02 seconds on the Linux workstation. The portable tree occupied about 50 MiB on the Mac with 3,210 source and header files and zero `.i` files. The original results at `23af39c` below cover nine warm client requests per backend on one 32 CPU core, 80 GPU core M3 Ultra with 512 GB of memory. Each request used 32 workers, eight batches, a fresh object directory and all 978 C inputs. Times include reading files, preprocessing, compiling and writing objects. They exclude configuration, export, transfer, verification, linking and boot.
 
 | Backend | Source to objects (ms) | Preprocessing setup (ms) |
 | --- | ---: | ---: |
@@ -237,6 +241,20 @@ The Linux 6.12.6 SMP export took 1.02 seconds on the Linux workstation. The port
 Preprocessing setup includes host planning and staging. On Metal the expansion kernels shared the front-end submission in all eight batches. The host handled includes, conditionals and complex macros. Metal resolved 1,258,331 candidate identifiers and emitted the expanded text. Each warm request reused parsed syntax for 1,926 of 2,276 header paths. The two Metal timings were close. The default Metal path took about 13% less wall time than CPU alone.
 
 All 475,970,646 lexer tokens matched the GCC 14 `-E -P -O0` reference by spelling and order, including file terminators. All 978 Metal objects matched the existing gpucc build from those `.i` files byte for byte. The 16 translation units using Clang's integrated assembler still required it. Relinking the C objects with the reference assembly and boot wrapper reproduced the same boot image. It passed the two-CPU QEMU checks below. This measures a configured kernel's C objects. The published RTX 3090 build covers 1,648 C files in a different configuration.
+
+#### Sharing header expansions across the kernel
+
+I reran the saved `23af39c` binary and the new build on the same M3 Ultra, using the source benchmark command above. Both used 32 workers and eight batches of up to 128 files. Each number is a median in milliseconds across nine warm requests per backend, including writes to a fresh object directory. Preprocessing setup is part of client time.
+
+| Backend | Previous client | New client | Previous preprocessing setup | New preprocessing setup |
+| --- | ---: | ---: | ---: | ---: |
+| Metal | 1,094.503 | 758.184 | 693.785 | 351.539 |
+| Metal with host code generation | 1,089.626 | 749.041 | 695.859 | 354.060 |
+| CPU | 1,253.914 | 976.490 | 636.438 | 352.271 |
+
+The default Metal build took **30.7% less wall time**. Preprocessing setup fell by 49.3% with shared expansions and parallel staging together. The median request reused 7,149,886 of 7,845,687 eligible header expansions (91.1%), representing 1.32 GB of text. These bytes still pass through the lexer and the rest of the compiler for each translation unit.
+
+The checked Metal build reproduced all 978 reference objects. The Linux host build independently matched them and the GCC-preprocessed token spellings. Relinking the Mac outputs reproduced the same boot image and passed the two-CPU QEMU checks. The five application workloads and C99 suite also reproduced their earlier objects.
 
 ### M3 Ultra measurements with preprocessed inputs
 

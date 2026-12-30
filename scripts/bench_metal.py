@@ -172,6 +172,9 @@ def requests():
                 details += f" batches={stats['batches']}"
             if args.native_pp:
                 details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
+            if args.kernel_manifest and "pp_expansions" in stats:
+                details += (f" reused={stats['pp_reused']}/{stats['pp_expansions']}"
+                            f" reused_bytes={stats['pp_reused_bytes']}")
             if submissions:
                 details += f" metal_submits={submissions} pp_fused={fused} metal_wait_ms={wait:.3f}"
             if args.objects:

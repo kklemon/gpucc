@@ -112,10 +112,24 @@ struct Macro {
     }
 };
 
+// Only immutable, ordinary header chunks can be shared. The identity of
+// their parsed definitions is stable until the last batch finishes.
+struct Expansion {
+    struct Read { uint64_t hash; const Macro* definition; };
+    vector<Read> reads;
+    string text, path;
+    uint32_t counter = 0, increments = 0;
+};
+struct ExpansionSlot {
+    std::atomic<Expansion*> value{nullptr};
+    ~ExpansionSlot() { delete value.load(std::memory_order_relaxed); }
+};
+
 struct Parsed {
     string input;
     vector<Chunk> chunks;
     vector<Macro> macros;
+    mutable std::unique_ptr<ExpansionSlot[]> slots;
     size_t bytes = 0;
 
     explicit Parsed(string raw) : input(std::move(raw)) {
@@ -253,7 +267,7 @@ Source read(const string& path, const Source& cached = {}) {
 
 } // namespace
 
-// Entries contain syntax only. Every request rechecks even negative paths
+// Only syntax survives a request. Every request rechecks even negative paths
 // and compares the actual file bytes once, including on coarse-mtime volumes.
 struct HeaderCache::Impl {
     struct Entry {
@@ -281,6 +295,8 @@ struct HeaderCache::Impl {
         return searches[std::this_thread::get_id()];
     }
     std::atomic<size_t> headers{0}, hits{0};
+    std::atomic<size_t> expanded_bytes{0};
+    bool check = false;
     uint64_t generation = 0;
     vector<string> dirs;
     vector<Macro> defines;
@@ -300,6 +316,7 @@ struct HeaderCache::Impl {
             if (fresh && header) {
                 ++headers;
                 if (fresh == e.source) ++hits;
+                if (profile) fresh->slots.reset(new ExpansionSlot[fresh->chunks.size()]);
             }
             if (e.source) shard.bytes -= e.source->bytes;
             if (fresh) shard.bytes += fresh->bytes;
@@ -314,10 +331,12 @@ HeaderCache::~HeaderCache() = default;
 size_t HeaderCache::headers() const { return impl->headers; }
 size_t HeaderCache::hits() const { return impl->hits; }
 
-void HeaderCache::begin(const vector<string>& options, const string& root, const string& profile) {
+void HeaderCache::begin(const vector<string>& options, const string& root, const string& profile, bool check) {
     auto& cache = *impl;
     ++cache.generation;
     cache.headers = cache.hits = 0;
+    cache.expanded_bytes = 0;
+    cache.check = check;
     cache.root = (root.empty() ? fs::current_path() : fs::canonical(root)).string() + "/";
     cache.profile.reset();
     if (!profile.empty()) {
@@ -356,6 +375,8 @@ void HeaderCache::finish() {
     impl->profile.reset();
     size_t retained = 0;
     for (auto& shard : impl->shards) {
+        for (auto& row : shard.entries)
+            if (row.second.source) row.second.source->slots.reset();
         if (retained + shard.bytes > (256u<<20) || shard.entries.size() > 512) {
             shard.entries.clear();
             shard.bytes = 0;
@@ -373,6 +394,8 @@ struct Scratch {
     VfsMacroDef defs[maxDefs];
     VfsMacroParam params[maxDefs];
     PpMacroVer versions[maxDefs];
+    const Macro* origins[maxDefs];
+    PpDepLog reads;
     char text[arena], scratch[arena], expanded[arena];
 };
 
@@ -391,10 +414,11 @@ struct Unit {
     vector<string> dirs;
     HeaderCache::Impl::Search& search = cache.search();
 
-    void define(const Macro& m) {
+    void define(const Macro& m, bool shared = true) {
         if (m.text.empty() || nd == maxDefs || used+m.text.size() > arena || np+m.params.size() > maxDefs)
             throw runtime_error("invalid #define or macro capacity exceeded");
         uint32_t id = nd++;
+        w.origins[id] = shared ? &m : nullptr;
         auto& d = w.defs[id];
         d = m.def;
         d.name_off += used;
@@ -414,10 +438,83 @@ struct Unit {
         if (st.err_code) throw runtime_error("macro table exhausted");
     }
 
+    // A hash only selects a chain. A hit requires the same immutable
+    // definition (or absence), even after a redefinition or #undef.
+    // Reject ambiguous hashes instead of assuming names never collide.
+    bool matches(const Expansion& entry) const {
+        for (const auto& read : entry.reads) {
+            uint64_t h = read.hash;
+            bool found = false;
+            if (bloom_test(w.bloom, PP_BLOOM_MASK, h)) {
+                auto i = w.heads[h & (buckets-1)];
+                while (i != PP_HASH_EMPTY) {
+                    const auto& v = w.versions[i];
+                    if (v.tag16 == uint16_t(h >> 32) && v.undef_epoch == UINT32_MAX &&
+                        w.defs[v.def_id].name_hash == h) {
+                        if (!read.definition || found || w.origins[v.def_id] != read.definition) return false;
+                        found = true;
+                    }
+                    i = v.next;
+                }
+            }
+            if (read.definition && !found) return false;
+        }
+        return true;
+    }
+
+    void publish(ExpansionSlot& slot, string_view text, string_view path, uint32_t counter) {
+        const auto& log = w.reads;
+        if (log.overflow || slot.value.load(std::memory_order_relaxed)) return;
+        for (uint32_t i = 0; i < log.cnt; ++i)
+            if (log.def_id[i] != UINT32_MAX && !w.origins[log.def_id[i]]) return;
+        size_t bytes = sizeof(Expansion) + text.size() + path.size() + sizeof(Expansion::Read)*log.cnt;
+        size_t used = cache.expanded_bytes.load(std::memory_order_relaxed);
+        do {
+            if (used + bytes > (64u << 20)) return;
+        } while (!cache.expanded_bytes.compare_exchange_weak(used, used+bytes, std::memory_order_relaxed));
+        auto entry = std::make_unique<Expansion>();
+        entry->text = text;
+        entry->path = path;
+        entry->counter = counter;
+        entry->increments = st.counter - counter;
+        entry->reads.reserve(log.cnt);
+        for (uint32_t i = 0; i < log.cnt; ++i) {
+            auto id = log.def_id[i];
+            entry->reads.push_back({log.hash[i], id == UINT32_MAX ? nullptr : w.origins[id]});
+        }
+        Expansion* empty = nullptr;
+        if (slot.value.compare_exchange_strong(empty, entry.get(), std::memory_order_release))
+            entry.release();
+        else cache.expanded_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
     string_view expand(const string& input, uint32_t line, const GpuVfs& vfs,
-                       const Chunk* chunk = nullptr) {
+                       const Chunk* chunk = nullptr, ExpansionSlot* slot = nullptr) {
+        const uint32_t counter = st.counter;
+        if (slot) {
+            ++plan.expansions;
+            if (auto* hit = slot->value.load(std::memory_order_acquire)) {
+                // The slot fixes the physical source lines. Dynamic names
+                // also need the same path and a compatible counter state.
+                if ((!hit->increments || counter == hit->counter) &&
+                    (hit->path.empty() || hit->path == vfs.d_paths) && matches(*hit)) {
+                    if (cache.check && (expand(input, line, vfs, chunk) != hit->text ||
+                                        st.counter != counter + hit->increments))
+                        throw runtime_error("shared header expansion mismatch");
+                    st.counter = counter + hit->increments;
+                    ++plan.reused;
+                    plan.reused_bytes += hit->text.size();
+                    return hit->text;
+                }
+                slot = nullptr;
+            }
+        }
         PpExpCtx ctx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr,
                      0, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
+        if (slot) {
+            w.reads.reset();
+            ctx.deps = &w.reads;
+        }
         ctx.gcc_locations = bool(cache.profile);
         if (chunk && !chunk->breaks.empty()) {
             ctx.origin = input.data();
@@ -430,6 +527,7 @@ struct Unit {
         pp_expand_buffer(ctx, line, input.data(), input.size(), out, nullptr, 0, 0);
         if (out.overflow) throw runtime_error("macro expansion exceeds 8 MiB");
         std::replace(w.expanded, w.expanded+out.len, '\v', ' ');
+        if (slot) publish(*slot, {w.expanded, out.len}, ctx.used_dynamic_builtin ? vfs.d_paths : "", counter);
         return {w.expanded, out.len};
     }
 
@@ -446,12 +544,12 @@ struct Unit {
         }
     }
 
-    void emit(const Chunk& c, uint32_t line, const GpuVfs& vfs) {
+    void emit(const Chunk& c, uint32_t line, const GpuVfs& vfs, ExpansionSlot* slot = nullptr) {
         pending.clear();
         for (auto id : c.ids) {
             if (pp_is_special_builtin(c.text.data()+id.start, id.len) ||
                 bloom_test(w.complex, PP_BLOOM_MASK, id.hash)) {
-                literal(expand(c.text, line, vfs, &c));
+                literal(expand(c.text, line, vfs, &c, slot));
                 return;
             }
             if (bloom_test(w.bloom, PP_BLOOM_MASK, id.hash) &&
@@ -575,7 +673,7 @@ struct Unit {
                     // A directive can split the argument list of a macro.
                     // Join only active lines, retaining physical locations.
                     if (!joined.balance && c.balance <= 0) {
-                        emit(c, line, vfs);
+                        emit(c, line, vfs, depth && src.slots ? &src.slots[i-1] : nullptr);
                     } else if (!joined.balance) {
                         joined = c;
                     } else {
@@ -640,7 +738,7 @@ struct Unit {
                 auto eq = d.find('=');
                 if (eq == string::npos) d += " 1";
                 else d[eq] = ' ';
-                define(Macro(d));
+                define(Macro(d), false);
             } else if (opt.rfind("-U", 0) == 0) {
                 auto name = string_view(opt).substr(2);
                 pp_undef_macro(st, sh, name.data(), name.size(), fnv1a_hash(name.data(), name.size()));

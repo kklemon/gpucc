@@ -280,6 +280,45 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             manifest.write_text(invalid + "\n")
             request(*kernel, fail=True)
 
+        # Compare shared expansions to single-unit requests with no prior
+        # state. Exercise negative lookups inside aliases, pasted names,
+        # function arguments and a trailing call, plus changes to a
+        # command-line definition and the incoming __COUNTER__ value.
+        shared = tree / "shared.h"
+        shared.write_text(
+            "#define ID(x) x\n#define PASTE(x,y) x##y\n#define INDIRECT MAYBE\n"
+            "#define NAME() FN\n#define FIXED(n) ((n) + TARGET)\n"
+            "int stable = FIXED(20);\n"
+            "int id = ID(MAYBE);\nint alias = INDIRECT;\nint pasted = PASTE(MAY,BE);\n"
+            "int f(void) { return NAME()(3); }\n"
+            "int local = ID(LOCAL);\nconst char *file = __FILE__;\nint line = __LINE__;\n"
+            "int seq = ID(__COUNTER__);\n")
+        shared_rows, single = [], []
+        for i, prefix in enumerate(("", "#define MAYBE 8\n#define FN(x) ((x)+2)\n",
+                                    "int first = __COUNTER__;\n#define MAYBE 9\n",
+                                    "#define MAYBE 7\n#undef MAYBE\n")):
+            unit = tree / f"share{i}.c"
+            unit.write_text("enum { MAYBE = 4 };\nextern int FN(int);\n" + prefix +
+                            '#include "shared.h"\nint after = __COUNTER__;\n')
+            row = unit.name + f"\t-DLOCAL={i+1}"
+            shared_rows.append(row)
+            manifest.write_text("gpucc-kernel-v1\n" + row + "\n")
+            assert request(*kernel, "--cpu")["pp_reused"] == "0"
+            single.append((root / f"share{i}.o").read_bytes())
+        for jobs, batch, check in ((1, 1, True), (4, 4, False), (1, 2, False)):
+            rows = shared_rows if check else list(reversed(shared_rows))
+            manifest.write_text("gpucc-kernel-v1\n" + "\n".join(rows) + "\n")
+            stats = request(*(kernel if check else kernel[:-1]), "-j", str(jobs), "--kernel-batch", str(batch))
+            if jobs == 1:
+                assert 0 < int(stats["pp_reused"]) < int(stats["pp_expansions"])
+                assert int(stats["pp_reused_bytes"]) > 0
+            assert [(root / f"share{i}.o").read_bytes() for i in range(4)] == single
+        stamp = shared.stat()
+        shared.write_text(shared.read_text().replace("FIXED(20)", "FIXED(30)"))
+        os.utime(shared, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert int(request(*kernel)["pp_reused"]) > 0
+        assert all((root / f"share{i}.o").read_bytes() != single[i] for i in range(4))
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)

@@ -196,7 +196,7 @@ struct MetalBackend::Impl {
     }
 
     double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
-                      unsigned copies, bool allow_fusion, MetalStats& stats) {
+                      unsigned copies, bool allow_fusion, MetalStats& stats, const StagePlans& stage) {
         @autoreleasepool {
             allocations = 0;
             size_t count = plans.size(), bytes = 0, defs = 0, bound = 0;
@@ -223,28 +223,39 @@ struct MetalBackend::Impl {
             auto bases = static_cast<PpBase*>(ppBases.contents);
             auto text = static_cast<char*>(ppBytes.contents);
             auto macros = static_cast<PpDefinition*>(ppDefs.contents);
+            // Assign disjoint output ranges before copying the plans.
+            // A large kernel batch can contain hundreds of MiB of text.
             uint32_t n = 0, b = 0, m = 0;
-            size_t minimum = plans.size(); // one terminator per unit
-            ends.clear();
+            ends.resize(plans.size());
             for (uint32_t i = 0; i < plans.size(); ++i) {
                 auto& p = plans[i];
                 bases[i] = {b, m};
-                if (!p.pieces.empty()) {
-                    memcpy(text+b, p.bytes.data(), p.bytes.size());
-                    if (!p.defs.empty()) memcpy(macros+m, p.defs.data(), p.defs.size()*sizeof(PpDefinition));
-                    for (auto piece : p.pieces) {
-                        // A replaced identifier includes two spaces.
-                        minimum += piece.head == PP_LITERAL ? piece.len : std::min(piece.len, 2u);
-                        piece.unit = i;
-                        pieces[n++] = piece;
-                    }
-                    b += p.bytes.size();
-                    m += p.defs.size();
-                }
-                ends.push_back(n);
+                b += p.bytes.size();
+                m += p.defs.size();
+                n += p.pieces.size();
+                ends[i] = n;
                 uint32_t hole = p.pieces.empty() ? sizes[i]+1 : 1;
                 pieces[n++] = {0, hole, PP_HOLE, 0, i};
             }
+            std::vector<size_t> lengths(plans.size());
+            auto copy_plan = [&](size_t i) {
+                const auto& p = plans[i];
+                if (p.pieces.empty()) return;
+                memcpy(text+bases[i].bytes, p.bytes.data(), p.bytes.size());
+                if (!p.defs.empty()) memcpy(macros+bases[i].defs, p.defs.data(), p.defs.size()*sizeof(PpDefinition));
+                size_t offset = ends[i] - p.pieces.size(), min_bytes = 0;
+                for (auto piece : p.pieces) {
+                    // A replaced identifier includes two spaces.
+                    min_bytes += piece.head == PP_LITERAL ? piece.len : std::min(piece.len, 2u);
+                    piece.unit = i;
+                    pieces[offset++] = piece;
+                }
+                lengths[i] = min_bytes;
+            };
+            if (plans.size() > 1 && bytes >= (1u<<20)) stage(copy_plan);
+            else for (size_t i = 0; i < plans.size(); ++i) copy_plan(i);
+            size_t minimum = plans.size(); // one terminator per unit
+            for (auto length : lengths) minimum += length;
             stats.allocations += allocations;
             // A large redefined macro can inflate its bucket's bound.
             // Limit speculative lexer storage to 2x the minimum or at
@@ -409,8 +420,8 @@ MetalBackend::MetalBackend(Batch& b) { @autoreleasepool { impl = new Impl(b); } 
 MetalBackend::~MetalBackend() { delete impl; }
 size_t MetalBackend::prepare(bool index) { return impl->prepare(index); }
 double MetalBackend::preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
-                                unsigned copies, bool allow_fusion, MetalStats& stats) {
-    return impl->preprocess(plans, sizes, copies, allow_fusion, stats);
+                                unsigned copies, bool allow_fusion, MetalStats& stats, const StagePlans& stage) {
+    return impl->preprocess(plans, sizes, copies, allow_fusion, stats, stage);
 }
 void MetalBackend::map_ir(std::vector<UnitIR>& units) { impl->map_ir(units); }
 LowerStats MetalBackend::lower(std::vector<UnitIR>& units, MetalStats& stats, const std::function<void()>& work) {

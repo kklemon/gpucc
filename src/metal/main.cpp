@@ -231,6 +231,7 @@ struct BuildRequest {
         double staging = 0, lower_wall = 0, elf_prep = 0, assembly = 0, wait = 0, pp = 0, pp_gpu = 0;
         size_t bytes = 0, tokens = 0, ir_ops = 0, staged_ops = 0, selected = 0;
         size_t allocations = 0, submissions = 0, fused = 0, headers = 0, hits = 0, candidates = 0;
+        size_t expansions = 0, reused = 0, reused_bytes = 0;
         bool has_raw = false;
     } times;
 
@@ -295,7 +296,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         // Share one header snapshot across batches. Revalidate on every request.
         if (use_native && !cache_started) {
             cache_started = true;
-            cache.begin(cpp, kernel_root, profile);
+            cache.begin(cpp, kernel_root, profile, check);
         }
         const size_t headers = cache.headers(), hits = cache.hits();
         workers.reserve(std::min<size_t>({raw.size(), jobs, use_native ? jobs : 8u}));
@@ -323,12 +324,19 @@ void BuildRequest::load(Input& in, string& diagnostics) {
             if (failures[k]) std::rethrow_exception(failures[k]);
         }
     }
-    for (auto& p : plans) in.candidates += p.candidates;
+    for (auto& p : plans) {
+        in.candidates += p.candidates;
+        times.expansions += p.expansions;
+        times.reused += p.reused;
+        times.reused_bytes += p.reused_bytes;
+    }
 #ifdef __APPLE__
     // Mixed input needs host writes between expansion and lexing. Bench
     // mode deliberately expands once, then times repeated front ends.
-    if (use_native && metal)
-        in.pp_gpu = in.slot.gpu->preprocess(plans, sizes, copies, !repeat && raw.size() == files.size(), gpu);
+    if (use_native && metal) {
+        auto stage = [&](std::function<void(size_t)> fn) { workers.run(plans.size(), std::move(fn)); };
+        in.pp_gpu = in.slot.gpu->preprocess(plans, sizes, copies, !repeat && raw.size() == files.size(), gpu, stage);
+    }
 #endif
     in.pp_ms = ms(pp_start, Clock::now());
     b.layout(sizes, copies);
@@ -753,9 +761,10 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         result.insert(result.size()-1, line);
     }
     if (times.has_raw) {
-        snprintf(line, sizeof(line), " pp=%s pp_ms=%.3f pp_gpu_ms=%.3f pp_candidates=%zu pp_headers=%zu pp_hits=%zu",
+        snprintf(line, sizeof(line), " pp=%s pp_ms=%.3f pp_gpu_ms=%.3f pp_candidates=%zu pp_headers=%zu pp_hits=%zu"
+                 " pp_expansions=%zu pp_reused=%zu pp_reused_bytes=%zu",
                  native ? "native" : "clang", times.pp, times.pp_gpu, times.candidates,
-                 times.headers, times.hits);
+                 times.headers, times.hits, times.expansions, times.reused, times.reused_bytes);
         result.insert(result.size()-1, line);
     }
     if (check && lower)

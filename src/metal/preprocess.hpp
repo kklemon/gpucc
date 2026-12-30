@@ -27,6 +27,7 @@ struct PpPlan {
     std::vector<PpDefinition> defs;
     size_t bound = 0;
     size_t candidates = 0;
+    size_t expansions = 0, reused = 0, reused_bytes = 0;
     std::string render() const;
 };
 
@@ -36,7 +37,7 @@ public:
     HeaderCache();
     ~HeaderCache();
     void begin(const std::vector<std::string>& options, const std::string& root = {},
-               const std::string& profile = {});
+               const std::string& profile = {}, bool check = false);
     void plan(const std::string& path, PpPlan& out, std::string& diagnostics,
               const std::vector<std::string>& options = {});
     void finish();
