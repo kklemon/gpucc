@@ -41,10 +41,27 @@ struct Identifier {
     uint32_t start, len;
     uint64_t hash;
 };
+// Parse directives once. The hot path runs these records for every TU
+// that reaches the header, including repeated guarded includes.
+enum class Op : uint8_t {
+    Text, Define, Undef, If, Ifdef, Ifndef, Elif, Else, Endif,
+    Include, IncludeNext, Pragma, Warning, Error, Unknown
+};
+constexpr string_view directives[] = {
+    "", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif",
+    "include", "include_next", "pragma", "warning", "error"
+};
+Op directive(string_view name) {
+    for (size_t i = 1; i < std::size(directives); ++i)
+        if (directives[i] == name) return Op(i);
+    return Op::Unknown;
+}
+
 struct Chunk {
     uint32_t line;
     bool special = false;
-    string directive, text;
+    Op op = Op::Text;
+    string text;
     vector<Identifier> ids{};
     vector<uint32_t> breaks{};
     int balance = 0;
@@ -82,6 +99,10 @@ int scan(Chunk& c, size_t i) {
 // Immutable #define records, including parameter hashes. Offsets are
 // relative to one definition until it is installed in a TU's private arena.
 struct Macro {
+    // A re-read definition must have a new identity even if the allocator
+    // reuses its former address. Zero denotes an absent definition.
+    inline static std::atomic<uint64_t> sequence{1};
+    uint64_t identity = sequence.fetch_add(1, std::memory_order_relaxed);
     VfsMacroDef def{};
     vector<VfsMacroParam> params;
     string text;
@@ -114,13 +135,14 @@ struct Macro {
     }
 };
 
-// Only immutable, ordinary header chunks can be shared. The identity of
-// their parsed definitions is stable until the last batch finishes.
+// Only immutable, ordinary header chunks can be shared. Keep identifiers
+// for dependencies, never pointers to definitions in other headers.
 struct Expansion {
-    struct Read { uint64_t hash; const Macro* definition; };
+    struct Read { uint64_t hash, definition; };
     vector<Read> reads;
     string text, path;
     uint32_t counter = 0, increments = 0;
+    uint64_t generation = 0;
     Expansion* next = nullptr;
 };
 struct ExpansionSlot {
@@ -185,7 +207,10 @@ struct Parsed {
                 if (!t.empty() && t.front() == '#') {
                     auto arg = trim(t.substr(1));
                     auto dir = word(arg);
-                    if (!dir.empty()) chunks.push_back({start, false, string(dir), string(arg), {}});
+                    if (!dir.empty()) {
+                        auto op = directive(dir);
+                        chunks.push_back({start, false, op, string(op == Op::Unknown ? dir : arg)});
+                    }
                     parens = 0;
                     join = false;
                 } else if (!t.empty() || join) {
@@ -228,24 +253,25 @@ struct Parsed {
         // Link each arm to the next #elif, #else or #endif once. This
         // also makes repeated guarded includes constant-time after lookup.
         vector<uint32_t> arms;
+        chunks.shrink_to_fit();
         bytes = input.capacity() + chunks.capacity()*sizeof(Chunk);
         for (uint32_t i = 0; i < chunks.size(); ++i) {
             auto& c = chunks[i];
-            bytes += c.text.capacity() + c.directive.capacity() + c.ids.capacity()*sizeof(Identifier) +
+            bytes += c.text.capacity() + c.ids.capacity()*sizeof(Identifier) +
                      c.breaks.capacity()*sizeof(uint32_t);
-            const auto& d = c.directive;
-            if (d.empty()) continue;
-            if (d == "define") {
+            auto d = c.op;
+            if (d == Op::Text) continue;
+            if (d == Op::Define) {
                 c.link = macros.size();
                 macros.emplace_back(c.text);
                 auto& m = macros.back();
                 bytes += m.text.capacity() + m.params.capacity()*sizeof(VfsMacroParam);
-            } else if (d == "if" || d == "ifdef" || d == "ifndef") arms.push_back(i);
-            else if (d == "elif" || d == "else" || d == "endif") {
-                if (arms.empty() || (chunks[arms.back()].directive == "else" && d != "endif"))
-                    throw runtime_error("unexpected #" + d);
+            } else if (d == Op::If || d == Op::Ifdef || d == Op::Ifndef) arms.push_back(i);
+            else if (d == Op::Elif || d == Op::Else || d == Op::Endif) {
+                if (arms.empty() || (chunks[arms.back()].op == Op::Else && d != Op::Endif))
+                    throw runtime_error("unexpected #" + string(directives[size_t(d)]));
                 chunks[arms.back()].link = i;
-                if (d == "endif") arms.pop_back();
+                if (d == Op::Endif) arms.pop_back();
                 else arms.back() = i;
             }
         }
@@ -274,8 +300,8 @@ Source read(const string& path, const Source& cached = {}) {
 
 } // namespace
 
-// Only syntax survives a request. Every request rechecks even negative paths
-// and compares the actual file bytes once, including on coarse-mtime volumes.
+// Recheck negative lookups each request and compare the full file bytes
+// once per path, even on volumes with coarse modification timestamps.
 struct HeaderCache::Impl {
     struct Entry {
         std::mutex mutex;
@@ -327,7 +353,7 @@ struct HeaderCache::Impl {
             if (fresh && header) {
                 ++headers;
                 if (fresh == e.source) ++hits;
-                if (profile) fresh->slots.reset(new ExpansionSlot[fresh->chunks.size()]);
+                if (profile && !fresh->slots) fresh->slots.reset(new ExpansionSlot[fresh->chunks.size()]);
             }
             e.source = std::move(fresh);
             e.generation = generation;
@@ -345,7 +371,6 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
     auto& cache = *impl;
     ++cache.generation;
     cache.headers = cache.hits = 0;
-    cache.expanded_bytes = 0;
     cache.check = check;
     cache.root = (root.empty() ? fs::current_path() : fs::canonical(root)).string() + "/";
     cache.profile.reset();
@@ -383,13 +408,18 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
 void HeaderCache::finish() {
     impl->searches.clear();
     impl->profile.reset();
+    // The counter conservatively includes bytes from evicted headers.
+    // Clear all variants between requests when close to the 64 MiB cap.
+    bool sweep = impl->expanded_bytes.load(std::memory_order_relaxed) >= (60u<<20);
+    if (sweep) impl->expanded_bytes = 0;
     size_t retained = 0;
     for (auto& shard : impl->shards) {
         size_t bytes = 0;
         for (auto& row : shard.entries) {
             if (!row.second.source) continue;
-            row.second.source->slots.reset();
+            if (sweep) row.second.source->slots.reset();
             bytes += row.second.source->bytes;
+            if (row.second.source->slots) bytes += row.second.source->chunks.size()*sizeof(ExpansionSlot);
         }
         if (retained + bytes > (256u<<20) || shard.entries.size() > 512) {
             shard.entries.clear();
@@ -408,7 +438,7 @@ struct Scratch {
     VfsMacroDef defs[maxDefs];
     VfsMacroParam params[maxDefs];
     PpMacroVer versions[maxDefs];
-    const Macro* origins[maxDefs];
+    uint64_t origins[maxDefs];
     PpDepLog reads;
     char text[arena], scratch[arena], expanded[arena];
 };
@@ -434,7 +464,7 @@ struct Unit {
         if (m.text.empty() || nd == maxDefs || used+m.text.size() > arena || np+m.params.size() > maxDefs)
             throw runtime_error("invalid #define or macro capacity exceeded");
         uint32_t id = nd++;
-        w.origins[id] = shared ? &m : nullptr;
+        w.origins[id] = shared ? m.identity : 0;
         auto& d = w.defs[id];
         d = m.def;
         d.name_off += used;
@@ -492,11 +522,12 @@ struct Unit {
         entry->text = text;
         entry->path = path;
         entry->counter = counter;
+        entry->generation = cache.generation;
         entry->increments = st.counter - counter;
         entry->reads.reserve(log.cnt);
         for (uint32_t i = 0; i < log.cnt; ++i) {
             auto id = log.def_id[i];
-            entry->reads.push_back({log.hash[i], id == UINT32_MAX ? nullptr : w.origins[id]});
+            entry->reads.push_back({log.hash[i], id == UINT32_MAX ? 0 : w.origins[id]});
         }
         entry->next = head;
         if (slot.value.compare_exchange_strong(head, entry.get(), std::memory_order_release))
@@ -524,6 +555,7 @@ struct Unit {
                         throw runtime_error("shared header expansion mismatch");
                     st.counter = counter + hit->increments;
                     ++plan.reused;
+                    plan.retained += hit->generation != cache.generation;
                     plan.reused_bytes += hit->text.size();
                     return hit->text;
                 }
@@ -664,7 +696,6 @@ struct Unit {
 
     void process(const Parsed& src, const string& path, int dir, unsigned depth) {
         if (depth > 128) throw runtime_error("include nesting exceeds 128");
-        vector<bool> taken;
         Chunk joined{};
         VfsFileEntry file{};
         GpuVfs vfs{};
@@ -679,34 +710,42 @@ struct Unit {
             for (size_t i = 0; i < src.chunks.size();) {
                 const auto& c = src.chunks[i++];
                 line = c.line;
-                const auto& d = c.directive;
+                auto d = c.op;
                 string_view arg = c.text;
-                auto test = [&] {
-                    if (d == "ifdef" || d == "ifndef") {
-                        auto id = word(arg);
+                auto test = [&](const Chunk& arm) {
+                    auto op = arm.op;
+                    string_view expression = arm.text;
+                    if (op == Op::Ifdef || op == Op::Ifndef) {
+                        auto id = word(expression);
                         if (id.empty() || !is_ident_start_ch(id[0])) throw runtime_error("missing macro name");
                         auto h = fnv1a_hash(id.data(), id.size());
                         bool found = pp_find_macro_epoch(st, sh, id.data(), id.size(), h, st.epoch) >= 0 ||
                                      pp_is_special_builtin(id.data(), id.size());
-                        return found != (d == "ifndef");
+                        return found != (op == Op::Ifndef);
                     }
-                    if (arg.empty()) throw runtime_error("empty #" + d);
+                    if (expression.empty()) throw runtime_error("empty #" + string(directives[size_t(op)]));
                     string resolved;
-                    if (arg.find("__has_include") != string_view::npos) {
-                        resolved = probes(c.text, path, dir, line, vfs);
-                        arg = resolved;
+                    if (expression.find("__has_include") != string_view::npos) {
+                        resolved = probes(arm.text, path, dir, line, vfs);
+                        expression = resolved;
                     }
                     scr.pos = 0;
-                    return pp_eval_if_expr(st, sh, vfs, 0, line, arg.data(), arg.size(), scr) != 0;
+                    return pp_eval_if_expr(st, sh, vfs, 0, line, expression.data(), expression.size(), scr) != 0;
                 };
-                if (d == "if" || d == "ifdef" || d == "ifndef") {
-                    taken.push_back(test());
-                    if (!taken.back()) i = c.link;
-                } else if (d == "elif" || d == "else") {
-                    if (taken.back() || (d == "elif" && !test())) i = c.link;
-                    else taken.back() = true;
-                } else if (d == "endif") taken.pop_back();
-                else if (d.empty()) {
+                // Links skip nested conditions. Walk the arms until one
+                // succeeds. Any later arm reached by fallthrough is dead.
+                if (d == Op::If || d == Op::Ifdef || d == Op::Ifndef) {
+                    auto* arm = &c;
+                    while (!test(*arm)) {
+                        i = arm->link + 1;
+                        arm = &src.chunks[i-1];
+                        line = arm->line;
+                        if (arm->op != Op::Elif) break;
+                    }
+                } else if (d == Op::Elif || d == Op::Else) {
+                    i = c.link;
+                } else if (d == Op::Endif) continue;
+                else if (d == Op::Text) {
                     // Restrict declaration sharing to text preceding the
                     // first active line of C in the main file. Candidates
                     // may shrink on Metal, so count only literal bytes.
@@ -717,7 +756,7 @@ struct Unit {
                     // A directive can split the argument list of a macro.
                     // Join only active lines, retaining physical locations.
                     if (!joined.balance && c.balance <= 0) {
-                        emit(c, line, vfs, depth && src.slots ? &src.slots[i-1] : nullptr);
+                        emit(c, line, vfs, depth && cache.profile && src.slots ? &src.slots[i-1] : nullptr);
                     } else if (!joined.balance) {
                         joined = c;
                     } else {
@@ -737,23 +776,23 @@ struct Unit {
                         }
                     }
                 }
-                else if (d == "define") define(src.macros[c.link]);
-                else if (d == "undef") {
+                else if (d == Op::Define) define(src.macros[c.link]);
+                else if (d == Op::Undef) {
                     auto name = word(arg);
                     if (name.empty() || !is_ident_start_ch(name[0])) throw runtime_error("missing macro name");
                     pp_undef_macro(st, sh, name.data(), name.size(), fnv1a_hash(name.data(), name.size()));
-                } else if (d == "include" || d == "include_next") {
+                } else if (d == Op::Include || d == Op::IncludeNext) {
                     if (!arg.empty() && arg.front() != '"' && arg.front() != '<')
                         arg = trim(expand(c.text, line, vfs));
-                    include(arg, path, dir, d == "include_next", depth);
-                } else if (d == "pragma") {
+                    include(arg, path, dir, d == Op::IncludeNext, depth);
+                } else if (d == Op::Pragma) {
                     if (arg == "once") {
                         once.insert(&src);
                         if (!oncePaths.insert(fs::canonical(cache.resolve(path)).string()).second) return;
                     } else if (arg.substr(0, 4) == "pack") literal("#pragma " + c.text + "\n");
-                } else if (d == "warning") diagnostics += path + ":" + std::to_string(line) + ": " + c.text + "\n";
-                else if (d == "error") throw runtime_error("#error " + c.text);
-                else throw runtime_error("unsupported #" + d + " (use the default Clang preprocessor)");
+                } else if (d == Op::Warning) diagnostics += path + ":" + std::to_string(line) + ": " + c.text + "\n";
+                else if (d == Op::Error) throw runtime_error("#error " + c.text);
+                else throw runtime_error("unsupported #" + c.text + " (use the default Clang preprocessor)");
             }
             if (joined.balance) emit(joined, joined.line, vfs);
         } catch (const runtime_error& e) {

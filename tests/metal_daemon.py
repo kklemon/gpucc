@@ -303,7 +303,9 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             row = unit.name + f"\t-DLOCAL={i+1}"
             shared_rows.append(row)
             manifest.write_text("gpucc-kernel-v1\n" + row + "\n")
-            assert request(*kernel, "--cpu")["pp_reused"] == "0"
+            # Use a fresh process for the reference. A single-file daemon
+            # request can now hit a previous request's expansion.
+            subprocess.run([exe, "--cpu", *kernel], cwd=root, check=True, capture_output=True)
             single.append((root / f"share{i}.o").read_bytes())
         for jobs, batch, check in ((1, 1, True), (4, 4, False), (1, 2, False)):
             rows = shared_rows if check else list(reversed(shared_rows))
@@ -331,6 +333,31 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         manifest.write_text("gpucc-kernel-v1\n" + "\n".join(rows) + "\n")
         variants = request(*kernel, "--cpu")
         assert variants["pp_expansions"] == "6" and variants["pp_reused"] == "4"
+        assert variants["pp_retained"] == "0"
+        assert request(*kernel)["pp_retained"] == "6"
+
+        # Only a dependency of the expanded header changes. Repeated
+        # same-length edits exercise reuse of the allocator's addresses.
+        settings = tree / "settings.h"
+        settings.write_text("#define VALUE 1\n")
+        stamp = settings.stat()
+        (tree / "use.h").write_text(
+            "#if 0\n#error wrong arm\n#elif 0\n#error wrong arm\n"
+            "#elif defined(VALUE)\n#ifndef ABSENT\n"
+            "#define WRAP(x) ((x) + TARGET)\nint answer = WRAP(VALUE);\n"
+            "#else\n#error nested else\n#endif\n#elif 1\n#error fallthrough\n"
+            "#else\n#error outer else\n#endif\n")
+        (tree / "consume.c").write_text('#include "settings.h"\n#include "use.h"\n')
+        manifest.write_text("gpucc-kernel-v1\nconsume.c\n")
+        for value in (1, 2, 3, 4):
+            settings.write_text(f"#define VALUE {value}\n")
+            os.utime(settings, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            assert request(*kernel[:-1])["pp_retained"] == "0"
+            obj = (root / "consume.o").read_bytes()
+            (root / "expected.i").write_text(f"int answer = (({value}) + 9);\n")
+            request("--cpu", "-mcmodel=kernel", "-mno-sse", "-funsigned-char", "expected.i")
+            assert obj == (root / "expected.o").read_bytes()
+            assert request(*kernel, "--cpu")["pp_retained"] == "1"
 
         # Give the declaration cache one complete 256 KiB prefix. Restore
         # private types, symbol tables, relocations and body token offsets

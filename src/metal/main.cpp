@@ -238,7 +238,7 @@ struct BuildRequest {
         double staging = 0, lower_wall = 0, elf_prep = 0, assembly = 0, wait = 0, pp = 0, pp_gpu = 0;
         size_t bytes = 0, tokens = 0, ir_ops = 0, staged_ops = 0, selected = 0;
         size_t allocations = 0, submissions = 0, fused = 0, headers = 0, hits = 0, candidates = 0;
-        size_t expansions = 0, reused = 0, reused_bytes = 0;
+        size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
         size_t lex_hits = 0, lex_tokens = 0;
         bool has_raw = false;
     } times;
@@ -368,6 +368,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         times.expansions += p.expansions;
         times.reused += p.reused;
         times.reused_bytes += p.reused_bytes;
+        times.retained += p.retained;
     }
 #ifdef __APPLE__
     // Mixed input needs host writes between expansion and lexing. Bench
@@ -831,6 +832,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         result.insert(result.size()-1, line);
     }
     if (!manifest.empty()) {
+        result.insert(result.size()-1, " pp_retained=" + std::to_string(times.retained));
         snprintf(line, sizeof(line), " decl_hits=%zu decl_tokens=%zu decl_cache_bytes=%zu",
                  shared, shared_tokens, session.declarations.bytes());
         result.insert(result.size()-1, line);

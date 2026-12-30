@@ -50,7 +50,7 @@ struct PpPlan {
     uint32_t header_bytes = 0;
     const TokenPrefix* replay = nullptr;
     size_t candidates = 0;
-    size_t expansions = 0, reused = 0, reused_bytes = 0;
+    size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
     std::string render() const;
 };
 
