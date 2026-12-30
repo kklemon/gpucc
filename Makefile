@@ -38,6 +38,14 @@ test: all
 	@echo "==> All test suites passed!"
 
 clean:
+	rm -rf build/metal
 	rm -f build/*.o build/gpucc build/gpucc-client build/test_*
 
 .PHONY: all test clean
+
+# Separate executable and build tree. No CUDA SDK needed for this target.
+.PHONY: metal test-metal
+metal:
+	$(MAKE) -f src/metal/Makefile
+test-metal: metal
+	python3 tests/metal_backend.py build/metal/gpucc

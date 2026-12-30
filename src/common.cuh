@@ -1,11 +1,15 @@
 #pragma once
+#ifndef GPUCC_METAL_SHADER
+#ifndef GPUCC_HOST_BACKEND
 #include <cuda_runtime.h>
+#endif // GPUCC_HOST_BACKEND
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef GPUCC_HOST_BACKEND
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
     if (_err != cudaSuccess) { \
@@ -46,6 +50,7 @@ inline void gpu_prefer_max_l1(KernelT kernel) {
     }
 }
 
+#endif // GPUCC_HOST_BACKEND
 // ============================================================
 // Architecture Selection
 // ============================================================
@@ -155,6 +160,8 @@ __host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32
             return (unsigned char)c;
     }
 }
+
+#endif // GPUCC_METAL_SHADER
 
 // ============================================================
 // Token Kinds (C99 + essential glibc/GNU compatibility tokens)
@@ -327,6 +334,7 @@ enum TokFlags : uint16_t {
     TF_HEX      = 1 << 6,
 };
 
+#ifndef GPUCC_METAL_SHADER
 // ============================================================
 // GPU-Resident Virtual File System (VFS)
 // ============================================================
@@ -509,3 +517,4 @@ struct DfaComposeOp {
 __device__ __forceinline__ uint8_t dfa_apply(uint64_t f, uint8_t st) {
     return (uint8_t)((f >> (st * 4)) & 0xFULL);
 }
+#endif // GPUCC_METAL_SHADER

@@ -13,6 +13,7 @@
 <p align="center">
   <a href="docs/architecture.md">Architecture</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
+  <a href="docs/metal.md">Apple Silicon</a> &middot;
   <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
   <a href="docs/daemon.md">Daemon Mode</a>
 </p>

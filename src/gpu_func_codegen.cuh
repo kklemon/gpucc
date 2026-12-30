@@ -8548,6 +8548,7 @@ struct FuncCompilerT {
 #ifndef GPUCC_ARCH_D_ONLY
 using FuncCompiler = FuncCompilerT<X64Asm>;
 
+#ifndef GPUCC_HOST_BACKEND
 // ============================================================
 // Arch C Persistent Work-Stealing Function Codegen Kernel
 // (Processes Length-Sorted Function Jobs across ALL SMs simultaneously!)
@@ -8607,4 +8608,5 @@ static __global__ void k_arch_c_func_codegen(
         fj.error_code  = fc.a.overflow ? -98 : fc.err_code;
     }
 }
+#endif // GPUCC_HOST_BACKEND
 #endif // !GPUCC_ARCH_D_ONLY

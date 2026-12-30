@@ -5147,6 +5147,7 @@ __device__ inline void run_tu_decl_pass_dev(
     out_num_jobs = n_jobs;
 }
 
+#ifndef GPUCC_HOST_BACKEND
 // ============================================================
 // 32-Thread Warp-Cooperative Decl Pass + Phase 3A/3B Parallel Function Decls
 // ============================================================
@@ -10865,3 +10866,4 @@ static __global__ void k_decl_pass(
     d_tu_func_counts[tu] = cnt;
     d_tus[tu].func_count = cnt;
 }
+#endif // GPUCC_HOST_BACKEND
