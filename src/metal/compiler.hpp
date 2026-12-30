@@ -81,6 +81,8 @@ struct TokenPrefix {
     std::shared_ptr<SavedToken> storage;
     size_t capacity = 0;
     uint32_t count = 0;
+    // Only the coordinator updates this between batches.
+    mutable bool replayed = false;
 #ifdef __APPLE__
     // A no-copy view of the same pages, created on first Metal use.
     mutable std::shared_ptr<struct ReplayBuffer> buffer;
@@ -92,21 +94,27 @@ struct CompileStats {
     uint32_t functions = 0, assembled = 0;
     uint32_t shared_tokens = 0;
     std::weak_ptr<const TokenPrefix> prefix;
-    bool external = false;
+    bool external = false, state_hit = false;
 };
+struct Workspace;
 class DeclCache {
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
     DeclCache();
     ~DeclCache();
-    void begin(size_t token_budget);
+    void begin(size_t token_budget, size_t state_budget);
     size_t bytes() const;
     size_t token_bytes() const;
-    void parse(const TokenStreamSoA&, TuDesc&, struct Workspace&, TuEnv&, uint32_t, CompileStats&);
+    size_t state_bytes() const;
+    bool restore(const std::string&, const TokenStreamSoA&, const TuDesc&, Workspace&,
+                 TuEnv&, uint32_t&, std::vector<uint32_t>&);
+    void save(const std::string&, const TuDesc&, const Workspace&, const TuEnv&,
+              uint32_t, const std::vector<uint32_t>&);
+    void parse(const TokenStreamSoA&, TuDesc&, Workspace&, TuEnv&, uint32_t, CompileStats&);
 };
 Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats,
-              DeclCache* cache = nullptr, uint32_t header_bytes = 0);
+              DeclCache* cache = nullptr, uint32_t header_bytes = 0, const std::string* state_key = nullptr);
 
 struct MetalStats {
     size_t allocations = 0, submissions = 0;

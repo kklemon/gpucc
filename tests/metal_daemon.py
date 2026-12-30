@@ -46,6 +46,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         (root / "left.i").write_text("(" + " x" * 2000)
         (root / "right.i").write_text(" x" * 2000 + ")")
         request("--index-only", "--check", "big.i", "edit.i")
+        # Cross tile boundaries with fast decimals, fallback numeric
+        # formats, escaped characters and a long fallback tile.
+        (root / "numbers.i").write_text(
+            ("0 7 10 123456789 1000000000 00010 09 0xdead 0b101 9U 123UL 4LL "
+             "77.3 1e-5 0x1.fp+5 'x' L'Z' '\\n' '\\123' '\\x4f' 'ab'\n") * 37 +
+            "7" * 300 + " 42 5.5F\n")
+        request("--index-only", "--check", "numbers.i")
         request("--index-only", "left.i", "right.i", fail=True)
         (root / "bad.i").write_text("int f(){ return ([2)]; }")
         request("--index-only", "bad.i", fail=True)
@@ -368,6 +375,51 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         planned(1)
         planned(1)
         same_time(profile, "TARGET 8", "TARGET 9")
+
+        # Complete declaration snapshots survive changes to source and
+        # token bases. Exercise assembly, custom sections, constant values,
+        # specialized helpers and newly reachable functions on a hit.
+        state = [*kernel, "--kernel-state-mib", "4", "-j", "3"]
+        units = ["short", "saved", "other"]
+        (tree / "short.c").write_text("int short_unit;\n")
+        (tree / "other.c").write_text("int other(void) { return 123456789; }\n")
+        (tree / "saved.c").write_text(
+            'asm(".text\\n.globl marker\\nmarker: nop\\n");\n'
+            'int value __attribute__((section(".init.data"))) = 71;\n'
+            'static int answer(void) { return 42; }\n'
+            'static int choose(_Bool enabled) { if (enabled) return value; return answer(); }\n'
+            'static int plus(int x) { return choose(1) + x; }\n'
+            'int run(int x) { return plus(x) + answer(); }\n'
+            'int (*entry)(int) = run;\n')
+
+        def rebuild(names, hits, *args):
+            manifest.write_text("gpucc-kernel-v1\n" + "".join(name + ".c\n" for name in names))
+            stats = request(*state, *args)
+            assert int(stats["state_hits"]) == hits, stats
+            assert 0 < int(stats["state_bytes"]) <= 4 << 20
+            return {name: (root / (name + ".o")).read_bytes() for name in names}
+
+        expected = rebuild(units, 0, "--cpu")
+        assert rebuild(units, 3, "--kernel-batch", "3") == expected
+        assert rebuild(units[1:] + units[:1], 3, "--kernel-batch", "2", "--host-codegen") == expected
+        assert rebuild(units, 3, "--cpu", "--kernel-plan-mib", "1") == expected
+        same_time(tree / "saved.c", "return 42", "return 43")
+        edited = rebuild(units, 2, "--kernel-batch", "3")
+        assert [name for name in units if expected[name] != edited[name]] == ["saved"]
+        assert rebuild(units, 3) == edited
+        assert request(*kernel, "--kernel-state-mib", "0")["state_bytes"] == "0"
+        request(*kernel, "--kernel-state-mib", "-1", fail=True)
+        assert rebuild(units, 0) == edited
+        # Every snapshot includes two 16K-entry symbol tables. A 1 MiB
+        # budget can only admit a subset, even for tiny translation units.
+        small = [f"tiny{i}" for i in range(12)]
+        for i, name in enumerate(small):
+            (tree / (name + ".c")).write_text(f"int {name}(void) {{ return {i}; }}\n")
+        full = rebuild(small, 0, "--kernel-batch", "12")
+        limited = request(*state, "--kernel-batch", "12", "--kernel-state-mib", "1")
+        assert 0 < int(limited["state_hits"]) < len(small)
+        assert 0 < int(limited["state_bytes"]) <= 1 << 20
+        assert all((root / (name + ".o")).read_bytes() == full[name] for name in small)
 
         # Compare shared expansions to single-unit requests with no prior
         # state. Exercise negative lookups inside aliases, pasted names,

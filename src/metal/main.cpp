@@ -220,7 +220,7 @@ struct BuildRequest {
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     unsigned copies = 1, repeat = 0, pipeline_mib = 0;
     unsigned kernel_batch = 0;
-    int token_mib = -1, plan_mib = -1;
+    int token_mib = -1, plan_mib = -1, state_mib = -1;
     string manifest, kernel_root, profile;
     std::vector<std::vector<string>> per_file;
     bool cache_started = false;
@@ -322,7 +322,8 @@ void BuildRequest::load(Input& in, string& diagnostics) {
             cache.begin(cpp, kernel_root, profile, check, budget);
             if (!manifest.empty()) {
                 size_t mib = token_mib < 0 ? 512 : token_mib;
-                session.declarations.begin(session.daemon ? mib << 20 : 0);
+                session.declarations.begin(session.daemon ? mib << 20 : 0,
+                    session.daemon && state_mib > 0 ? size_t(state_mib) << 20 : 0);
             }
         }
         if (!manifest.empty() && cache.warm()) {
@@ -556,7 +557,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 if (prefetched) finish(i);
                 objects[in.first + i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr,
                     counts[in.first + i], manifest.empty() ? nullptr : &session.declarations,
-                    manifest.empty() ? 0 : in.prefixes[i]);
+                    manifest.empty() ? 0 : in.prefixes[i], session.daemon && state_mib > 0 ? &files[i] : nullptr);
                 if (schedule) cost[i] = ms(start_unit, Clock::now());
             } catch (const std::exception& e) {
                 throw runtime_error(files[i % files.size()] + ": " + e.what());
@@ -598,7 +599,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                     });
                 }
             }
-            if (lower || counts[in.first+i].shared_tokens) {
+            if (lower || counts[in.first+i].shared_tokens || counts[in.first+i].state_hit) {
                 CompileStats reference;
                 if (objects[in.first + i] != compile(b.ts, b.units[i], flags, nullptr, reference))
                     throw runtime_error("object differs from independent host compilation for " + files[i % files.size()]);
@@ -635,6 +636,12 @@ void BuildRequest::build(Input& in, bool prefetched) {
         if (!in.replay[i] || (metal && (gpu.replay.empty() || !gpu.replay[i]))) continue;
         ++times.lex_hits;
         times.lex_tokens += in.replay[i]->count;
+        // Full state hits skip declaration-prefix lookup. Retain the
+        // validated token hint independently of the declaration pass.
+        if (counts[in.first+i].state_hit) {
+            in.replay[i]->replayed = true;
+            session.hints[in.files[i]].prefix = in.replay[i];
+        }
     }
     times.allocations += gpu.allocations;
     times.submissions += gpu.submissions;
@@ -688,6 +695,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "--kernel-manifest") manifest = value();
         else if (arg == "--kernel-root") kernel_root = value();
         else if (arg == "--kernel-batch") kernel_batch = number();
+        else if (arg == "--kernel-state-mib") state_mib = number(0);
         else if (arg == "--kernel-plan-mib") plan_mib = number(0);
         else if (arg == "--kernel-token-mib") token_mib = number(0);
         else if (arg == "--host-codegen") host_codegen = true;
@@ -706,7 +714,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             result = "gpucc [--metal|--cpu] [--host-codegen] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
                          "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char]\n"
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
-                         "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [-j N] [--check]\n"
+                         "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Target Linux x86-64 ELF. --bench skips object writes.\n";
             return;
@@ -717,8 +725,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         if (!files.empty() || !out.empty() || repeat || lex_only || index_only || kernel_batch > 512)
             throw runtime_error("--kernel-manifest requires object build, no other inputs or -o, batch <= 512");
         read_kernel(files);
-    } else if (!kernel_root.empty() || kernel_batch || token_mib >= 0 || plan_mib >= 0)
-        throw runtime_error("--kernel-root, --kernel-batch, --kernel-token-mib and --kernel-plan-mib require --kernel-manifest");
+    } else if (!kernel_root.empty() || kernel_batch || token_mib >= 0 || plan_mib >= 0 || state_mib >= 0)
+        throw runtime_error("--kernel-root, --kernel-batch, --kernel-token-mib, --kernel-plan-mib and --kernel-state-mib require --kernel-manifest");
     if (files.empty()) throw runtime_error("no input files (see --help)");
     if (index_only && lex_only) throw runtime_error("choose one stopping stage");
     codegen = !lex_only && !index_only;
@@ -852,13 +860,14 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         }
     }
     double write_ms = ms(compiled, Clock::now());
-    size_t functions = 0, assembled = 0, external = 0, shared = 0, shared_tokens = 0;
+    size_t functions = 0, assembled = 0, external = 0, shared = 0, shared_tokens = 0, state_hits = 0;
     for (auto c : counts) {
         functions += c.functions;
         assembled += c.assembled;
         external += c.external;
         shared += c.shared_tokens != 0;
         shared_tokens += c.shared_tokens;
+        state_hits += c.state_hit;
     }
     double mb = times.bytes / 1e6;
     char line[1024];
@@ -887,6 +896,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         result.insert(result.size()-1, " pp_retained=" + std::to_string(times.retained));
         snprintf(line, sizeof(line), " pp_plan_hits=%zu pp_plan_bytes=%zu",
                  session.cache.plan_hits(), session.cache.plan_bytes());
+        result.insert(result.size()-1, line);
+        snprintf(line, sizeof(line), " state_hits=%zu state_bytes=%zu", state_hits, session.declarations.state_bytes());
         result.insert(result.size()-1, line);
         snprintf(line, sizeof(line), " decl_hits=%zu decl_tokens=%zu decl_cache_bytes=%zu",
                  shared, shared_tokens, session.declarations.bytes());

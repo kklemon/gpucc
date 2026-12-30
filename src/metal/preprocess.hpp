@@ -21,6 +21,7 @@ struct PpBase {
 };
 enum : uint32_t { REPLAY_WIDTH = 16384 };
 enum : uint32_t { TILE_TOKENS = 16, COMPACT_LANES = 4 };
+enum : uint8_t { PENDING_LITERAL = 255 };
 struct SavedToken {
     uint64_t value;
     uint32_t off, len, match;

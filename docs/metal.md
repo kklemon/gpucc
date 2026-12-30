@@ -34,7 +34,7 @@ The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can conn
 * Use `.i` files for preprocessed C with comments removed and lines spliced, as produced by normal `-E` or `-E -P`. Preserve the file extension. Avoid `-C` and `-CC`.
 * For `.c`, the driver defaults to Clang for preprocessing, targeting Linux x86-64. It suppresses feature probes for unsupported compiler builtins and SIMD intrinsics. Up to eight preprocessors run concurrently, bounded by `-j`. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, supply a Linux header tree or preprocess on Linux.
 * Use `--native-pp` to preprocess raw C in process and reuse parsed headers in the daemon. Supply all include paths explicitly. See [Native preprocessing](#native-preprocessing) for coverage.
-* Use `--kernel-manifest FILE` for a [configured Linux tree](#native-kernel-build). It selects native preprocessing, kernel code generation and directory-qualified object names. Set `--kernel-token-mib N` to adjust the daemon’s [header token cache](#reusing-header-tokens).
+* Use `--kernel-manifest FILE` for a [configured Linux tree](#native-kernel-build). It selects native preprocessing, kernel code generation and directory-qualified object names. Set `--kernel-token-mib N` to adjust the daemon’s [header token cache](#reusing-header-tokens). For warm builds, the daemon can also retain [preprocessing plans](#reusing-preprocessing-plans) and [kernel compiler state](#reusing-kernel-compiler-state).
 * With multiple explicit inputs, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
 * `--pipeline-mib N` splits a large object build into batches within one request. See [Pipelined batches](#pipelined-batches) for memory and timing details.
 * `--lex-only` stops before matching delimiters. `--index-only` includes matching parentheses, brackets and braces. The default produces ELF objects.
@@ -55,7 +55,7 @@ The Metal kernels compute quote and line-marker state over 32-byte tiles. A hier
 
 For large inputs the Metal backend estimates one token per four source bytes and retains grown buffers. Inputs up to 1 MiB have room for one token per byte. The scan supplies the exact count before compaction. If it exceeds capacity, the output kernels guard their writes and the host grows the arrays. One additional submission repeats only compaction, delimiter indexing if selected and any token restoration. The original input, macro expansion, token counts and concurrent host work are reused.
 
-Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Host workers handle literal conversion (including double precision), declarations, parsing, and expression lowering.
+Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Metal converts short decimal integers. Host workers handle the remaining literals, including double precision, as well as declarations, parsing and expression lowering.
 
 The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. The encoder computes local byte and relocation offsets together in each 32-lane SIMD group. One paired scan of the group totals supplies the global offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. During Metal lowering, host workers group symbols by linkage, estimate string table sizes and prepare the relocation maps. They defer the choice of referenced externs, final symbol addresses and alias values until the GPU supplies the code and relocation offsets. Data-only batches do the same preparation without submitting empty GPU work. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
 
@@ -74,7 +74,7 @@ python3 scripts/bench_metal.py build/kernel-inputs --kernel --objects --pipeline
 
 The driver keeps files in input order. It starts a new batch before adding a file that would exceed the byte target or the 512-file cap. A single large file stays intact. The target is based on source file sizes plus one separator per file. Expanded C can grow well beyond that estimate. Each batch must still fit below 1 GiB after preprocessing. Choose a target between 1 and 1023 MiB. The option requires object output and is incompatible with `--bench`. The entire argument list must fit the operating system's command line limit, and output basenames must be unique across the request.
 
-With at least two batches, Metal alternates between two sets of buffers and command queues. In a kernel manifest build, the CPU preprocesses the second batch while the GPU runs the first front end. For subsequent submissions, while the GPU lexes and indexes the next batch, the host finishes the previous one, including any GPU code generation on its own queue. One CPU worker pool handles both stages. Each worker converts the numeric literals of a unit before compiling it. The driver drains submitted work on errors and waits for all batches to pass compilation and optional checks before opening outputs. Filesystem failures during writing can still leave partial output. The CPU backend processes the same groups serially.
+With at least two batches, Metal alternates between two sets of buffers and command queues. In a kernel manifest build, the CPU preprocesses the second batch while the GPU runs the first front end. For subsequent submissions, while the GPU lexes and indexes the next batch, the host finishes the previous one, including any GPU code generation on its own queue. One CPU worker pool handles both stages. During token compaction Metal converts unsuffixed decimal integers up to nine digits, excluding multi-digit numbers beginning with zero. It marks the remaining numbers and character literals for the shared host parser. Workers scan for that marker before compiling each unit. The driver drains submitted work on errors and waits for all batches to pass compilation and optional checks before opening outputs. Filesystem failures during writing can still leave partial output. The CPU backend processes the same groups serially.
 
 For a new kernel manifest request, the daemon checks each slot before preprocessing. If the previous source buffer is at least 32 MiB and the last front end finished at least 500 ms ago, it can initialize the index error flag early and tell Metal which buffers the next pass will use. This lets buffer preparation overlap header reads and macro expansion. Each such command counts toward `metal_submits`. A failed build drains the command even if it never reaches the lexer. The daemon submits no keepalive work while idle.
 
@@ -208,6 +208,14 @@ The daemon can save a balanced prefix’s tokens, literal values and delimiter l
 In a fused Metal build, the GPU checks the expanded text against the saved bytes in shared memory. A mismatch leaves the ordinary lexer cuts untouched. On a hit the token scan reserves the exact number of slots. The delimiter index sees neutral placeholders there because a complete prefix has no links to the remaining tokens. A final kernel fills those slots and adjusts byte offsets and token links. The CPU backend checks the bytes on the host and tokenizes only the suffix on a hit. `--check` independently tokenizes and indexes the full file, including restored prefixes.
 
 The token cache defaults to 512 MiB per daemon in addition to the declaration and syntax caches. `--kernel-token-mib 0` disables it. Changing the budget resets declaration checkpoints. Standalone processes skip token storage. `lex_hits` counts files that restored tokens, `lex_tokens` counts restored tokens and `lex_cache_bytes` reports the page-rounded storage used by token records and their validation bytes. The declaration and token counters can cover the same text.
+
+#### Reusing kernel compiler state
+
+Use `--kernel-state-mib N` on a kernel manifest request through `gpucc-client` to retain the state immediately before function code generation. The budget is per daemon, independent of the plan and token caches, and defaults to zero. The compiler still preprocesses and tokenizes the source, using any enabled plan and prefix caches. The file path selects a candidate. Reuse requires matching compile flags, token count and **every byte of the expanded translation unit**.
+
+A snapshot holds the declaration tables, initialized data, relocations, file-scope assembly, function jobs, constant helper results and the initial list of functions to emit. Each worker restores a private copy and adjusts source offsets and token indices to the current batch. It discovers additional live functions from the instructions it generates. A hit skips declaration parsing and helper analysis. The compiler generates fresh function IR, machine code and ELF objects on every request. In `--check` mode a hit also triggers an independent host compilation without cached declarations and a byte comparison of the objects.
+
+`state_hits` counts complete snapshots restored and `state_bytes` estimates their retained size, including the expanded source used for validation. Inputs with active packing state or snapshots exceeding the available budget use the regular compiler path. A changed input replaces the old entry. Unused entries expire after a skipped request. Set the budget to zero on a kernel request to release all snapshots.
 
 ### GCC-preprocessed reference
 
@@ -425,6 +433,31 @@ python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-ba
 ```
 
 The warm Metal build matched all 978 reference objects, as did checked builds across batch sizes and backends. Linking the warm objects with the reference assembly and boot wrapper reproduced the boot image byte for byte and passed the two-CPU QEMU checks. Tests on both platforms covered same-timestamp edits, changes to include priority, a missing required header during retry, cache limits and clock macros. The Linux AddressSanitizer runs, 39 C99 cases and five application workloads passed. CUDA was untested.
+
+#### Kernel compiler state and decimal literals
+
+I rebuilt the same 978 configured Linux 6.12.6 SMP C files on one M3 Ultra with 32 workers and a 1024 MiB preprocessing plan budget. Each continuous result is the median client time over nine warm requests including fresh object writes. The paused measurement used five requests with a two-second pause before each, excluded from the timer. The build regenerates all 74,376 emitted functions. The timer excludes configuration, export, verification, linking and boot.
+
+| Build | Files per batch | Metal (ms) | Metal with host code generation (ms) | CPU (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `08a925e`, plans only | 326 | 291.842 | 285.119 | 520.010 |
+| Updated, plans only | 326 | 277.176 | 271.821 | 510.397 |
+| Updated, plans and state | 326 | 241.549 | 236.157 | 473.349 |
+| Updated, plans and state | 128 | 290.986 | 283.457 | 537.368 |
+| Updated, plans and state, two-second pause | 326 | 345.517 | 338.123 | 518.612 |
+
+With 326 files per batch, **all nine continuous Metal builds finished in 238.777–247.157 ms**. The median fell 17.2% from the previous binary. With only plans enabled, moving short decimal conversion onto Metal cut the host recording stage from 163.374 to 144.269 ms. Restoring compiler state reduced it to 90.017 ms. This stage includes host literal conversion, declaration processing, helper analysis, function IR recording and assembly. Object writes took 59.805, 60.042 and 60.614 ms respectively. Median GPU execution was 133.008 ms with state reuse. Waiting for Metal took 28.953 ms during continuous builds and 98.482 ms after a pause.
+
+The daemon retained **4.08 GiB** of state for all 978 files. To measure startup cost, I alternated five fresh daemon launches per setting with filesystem caches warm. First-request medians were 1163.856 ms with plans alone and 1208.393 ms with state storage enabled. In a separate run I alternated the return value of an added function in `init/main.c` between 1234 and 5678 while preserving file size and modification time. Nine such rebuilds took 288.679 ms at the median. Each had 977 plan hits and 977 state hits. Only `init__main.o` changed and both versions matched standalone checked CPU builds.
+
+To reproduce the continuous comparison on a machine with sufficient memory, run
+
+```sh
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-batch 326 --jobs 32 --kernel-plan-mib 1024 --requests 9 --steady
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-batch 326 --jobs 32 --kernel-plan-mib 1024 --kernel-state-mib 5120 --requests 9 --steady
+```
+
+All 978 objects matched the reference across backends and batch sizes in one daemon. The warm Metal objects linked with the reference assembly and boot wrapper reproduced the boot image byte for byte and passed two-CPU QEMU tests. The test suite covers reordered files, changed token bases, partial budgets, file-scope assembly, custom sections, constant helpers and fallback literal formats. Linux AddressSanitizer, 39 C99 cases and five application workloads passed. CUDA was untested.
 
 ### M3 Ultra measurements with preprocessed inputs
 

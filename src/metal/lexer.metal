@@ -293,6 +293,20 @@ kernel void compact(device const char* src [[buffer(0)]],
             if (!h) h = 1;
             k = classify_keyword_hash_fast(s[0], h, length);
             val[j] = h;
+        } else if (k == TK_INT || k == TK_CHAR) {
+            // A short decimal needs no suffix, base or FP handling. Use
+            // one marker for the host's remaining sparse literal work.
+            bool decimal = k == TK_INT && length <= 9 && (length == 1 || src[pos] != '0');
+            uint v = 0;
+            if (decimal) {
+                for (uint l = 0; l < length; ++l) {
+                    uint digit = uint(src[pos+l]) - '0';
+                    if (digit > 9) { decimal = false; break; }
+                    v = v * 10 + digit;
+                }
+            }
+            val[j] = decimal ? v : uint(k);
+            if (!decimal) k = PENDING_LITERAL;
         } else {
             val[j] = 0;
         }

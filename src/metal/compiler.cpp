@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string_view>
 #include "host.hpp"
+#include "preprocess.hpp"
 #include "../gpu_lexer.cuh"
 #include "../gpu_func_codegen.cuh"
 #include "elf.hpp"
@@ -65,15 +66,18 @@ void Batch::lex_cpu(size_t i, uint32_t bytes, uint32_t tokens) {
     }
 }
 
-// Metal lacks FP64. Keep character escapes and all numeric literal semantics
-// in the shared parser, including hexadecimal floats and suffix handling.
+// The GPU handles short decimals. All other literals keep the shared
+// parser's FP64, suffix, base and character escape semantics.
 void Batch::finish_metal(size_t index, uint32_t tokens) {
+    static_assert(unsigned(TK_COUNT) <= unsigned(PENDING_LITERAL));
     auto& td = units[index];
-    for (uint32_t j = td.tok_start+tokens; j < td.tok_start + td.tok_count; ++j) {
-        uint8_t k = ts.d_kind[j];
-        if (k == TK_INT || k == TK_CHAR)
-            lex_classify_and_store_one(ts.d_src, j, k, ts.d_flags[j], ts.d_off[j],
-                ts.d_len[j], ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags);
+    const uint32_t end = td.tok_start + td.tok_count;
+    for (uint32_t j = td.tok_start+tokens; j < end; ++j) {
+        auto p = static_cast<const uint8_t*>(memchr(ts.d_kind+j, PENDING_LITERAL, end-j));
+        if (!p) break;
+        j = p-ts.d_kind;
+        lex_classify_and_store_one(ts.d_src, j, ts.d_val[j], ts.d_flags[j], ts.d_off[j],
+            ts.d_len[j], ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags);
     }
 }
 
@@ -154,7 +158,6 @@ struct Workspace {
 };
 
 } // namespace gpucc
-#include "preprocess.hpp"
 #include "decl_cache.hpp"
 namespace gpucc {
 
@@ -401,7 +404,7 @@ struct Recorder : X64IrRec {
 };
 
 Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats,
-              DeclCache* cache, uint32_t header_bytes) {
+              DeclCache* cache, uint32_t header_bytes, const std::string* state_key) {
     thread_local std::unique_ptr<Workspace> workspace;
     // A failed TU may leave dirty sections. Discard that worker's pools on
     // the next request instead of exposing a partial initializer.
@@ -428,24 +431,33 @@ Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, C
     e.wave_src = ts.d_src;
     e.compile_flags = flags;
     e.single_threaded = 1;
-    memset(w.sym_hash, -1, sizeof(w.sym_hash));
-    memset(w.tag_hash, -1, sizeof(w.tag_hash));
     // Clear alignment padding too, including on a different request.
     memset(w.data, 0, w.used);
     memset(w.rodata, 0, w.ro_used);
 
     stats = {};
     auto& count = stats.functions;
-    TuDesc rest = td;
-    if (cache) cache->parse(ts, rest, w, e, header_bytes, stats);
-    run_tu_decl_pass_dev(ts, rest, e, w.jobs, std::size(w.jobs), count, &w.sc.dscr, count);
-    if (rest.error_code || count >= std::size(w.jobs)) throw runtime_error("declaration pass failed");
-    e.single_threaded = 1;
-    if (e.num_syms > e.max_syms || e.num_data_relocs > e.max_data_relocs ||
-        e.num_custom_secs > e.max_custom_secs) throw runtime_error("declaration capacity exceeded");
     bool kernel = flags & CF_KERNEL_MODEL;
     KernelJobs todo{e, ts, w.jobs};
-    if (kernel) todo.prepare(count);
+    if (state_key && cache->restore(*state_key, ts, td, w, e, count, todo.queue)) {
+        stats.state_hit = true;
+        todo.index.assign(e.num_syms, -1);
+        todo.live.resize(count);
+        for (uint32_t i = 0; i < count; ++i) todo.index[w.jobs[i].sym_id] = i;
+        for (auto i : todo.queue) todo.live[i] = true;
+    } else {
+        memset(w.sym_hash, -1, sizeof(w.sym_hash));
+        memset(w.tag_hash, -1, sizeof(w.tag_hash));
+        TuDesc rest = td;
+        if (cache) cache->parse(ts, rest, w, e, header_bytes, stats);
+        run_tu_decl_pass_dev(ts, rest, e, w.jobs, std::size(w.jobs), count, &w.sc.dscr, count);
+        if (rest.error_code || count >= std::size(w.jobs)) throw runtime_error("declaration pass failed");
+        e.single_threaded = 1;
+        if (e.num_syms > e.max_syms || e.num_data_relocs > e.max_data_relocs ||
+            e.num_custom_secs > e.max_custom_secs) throw runtime_error("declaration capacity exceeded");
+        if (kernel) todo.prepare(count);
+        if (state_key) cache->save(*state_key, td, w, e, count, todo.queue);
+    }
     if (ir) {
         ir->reset(td.tok_count);
         ir->functions.clear();
