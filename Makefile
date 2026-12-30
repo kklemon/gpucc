@@ -29,6 +29,8 @@ build/gpucc: $(OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(OBJS) -o $@
 
 test: all
+	@echo "==> Running macro stringification tests..."
+	./build/gpucc tests/stringify_test.c -o build/test_stringify && ./build/test_stringify
 	@echo "==> Running C99 torture suite (Arch D)..."
 	./build/gpucc tests/c99_torture.c -lm -o build/test_c99_torture && ./build/test_c99_torture
 	@echo "==> Running kernel features test suite..."
