@@ -35,6 +35,8 @@ test: all
 	./build/gpucc -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features && ./build/test_kernel_features
 	@echo "==> Running inline asm torture suite..."
 	./build/gpucc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
+	@echo "==> Running C11 atomics test suite..."
+	./build/gpucc tests/atomics_test.c -lpthread -o build/test_atomics && ./build/test_atomics
 	@echo "==> All test suites passed!"
 
 clean:
