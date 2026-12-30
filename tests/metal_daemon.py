@@ -291,7 +291,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             "int stable = FIXED(20);\n"
             "int id = ID(MAYBE);\nint alias = INDIRECT;\nint pasted = PASTE(MAY,BE);\n"
             "int f(void) { return NAME()(3); }\n"
-            "int local = ID(LOCAL);\nconst char *file = __FILE__;\nint line = __LINE__;\n"
+            "#define PER_FILE(x) ID(x)\nint local = PER_FILE(LOCAL);\nconst char *file = __FILE__;\nint line = __LINE__;\n"
             "int seq = ID(__COUNTER__);\n")
         shared_rows, single = [], []
         for i, prefix in enumerate(("", "#define MAYBE 8\n#define FN(x) ((x)+2)\n",
@@ -335,6 +335,28 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         assert variants["pp_expansions"] == "6" and variants["pp_reused"] == "4"
         assert variants["pp_retained"] == "0"
         assert request(*kernel)["pp_retained"] == "6"
+
+        # A whole TU can come from one shared span, with no private text.
+        # Check line offsets through blank lines and splicing, and split
+        # the shared text across several Metal pieces.
+        payload = "x" * 535
+        (tree / "lines.h").write_text(
+            "#define AT() __LINE__\nint first = AT();\n\n"
+            "int second = \\\nAT();\n"
+            f'const char *message = "{payload}";\n'
+            "int third = AT();\n")
+        (tree / "lines.c").write_text('#include "lines.h"\n')
+        manifest.write_text("gpucc-kernel-v1\nlines.c\n")
+        (root / "expected.i").write_text(
+            f'int first = 2;\nint second = 5;\nconst char *message = "{payload}";\nint third = 7;\n')
+        request("--cpu", "-mcmodel=kernel", "-mno-sse", "-funsigned-char", "expected.i")
+        expected_lines = (root / "expected.o").read_bytes()
+        assert request(*kernel, "--cpu")["pp_retained"] == "0"
+        for extra in ([], ["--cpu"]):
+            stats = request(*kernel, *extra)
+            assert stats["pp_expansions"] == stats["pp_retained"] == "1"
+            assert int(stats["pp_reused_bytes"]) > len(payload)
+            assert (root / "lines.o").read_bytes() == expected_lines
 
         # Only a dependency of the expanded header changes. Repeated
         # same-length edits exercise reuse of the allocator's addresses.

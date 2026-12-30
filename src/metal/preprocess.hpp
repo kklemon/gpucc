@@ -38,11 +38,16 @@ struct PpSkip {
     uint32_t mismatch;
 #endif
 };
-enum : uint32_t { PP_LITERAL = 0xffffffffu, PP_HOLE = 0xfffffffeu };
+// The batch limit of fewer than 2^30 pieces leaves two bits for the lane.
+enum : uint32_t { PP_LANES = 4 };
+enum : uint32_t { PP_LITERAL = 0xffffffffu, PP_HOLE = 0xfffffffeu, PP_SHARED = 0xfffffffdu };
 
 #ifndef GPUCC_METAL_SHADER
+constexpr size_t PP_POOL_SIZE = 64u << 20;
 struct TokenPrefix;
 struct PpPlan {
+    // PP_SHARED spans address the request's immutable expansion text.
+    std::shared_ptr<char> pool;
     std::string bytes;
     std::vector<PpPiece> pieces;
     std::vector<PpDefinition> defs;

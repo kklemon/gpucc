@@ -1,6 +1,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <mutex>
@@ -66,6 +67,19 @@ struct Chunk {
     vector<uint32_t> breaks{};
     int balance = 0;
     uint32_t link = 0; // next conditional arm or index into the definition pool
+
+    void append(const Chunk& c) {
+        uint32_t pos = text.size();
+        breaks.resize(c.line - line, pos);
+        for (auto off : c.breaks) breaks.push_back(pos + off);
+        for (auto id : c.ids) {
+            id.start += pos;
+            ids.push_back(id);
+        }
+        special |= c.special;
+        text += c.text;
+        balance += c.balance;
+    }
 };
 
 // Scan only unquoted identifiers. pp-numbers include suffixes and exponent
@@ -140,7 +154,8 @@ struct Macro {
 struct Expansion {
     struct Read { uint64_t hash, definition; };
     vector<Read> reads;
-    string text, path;
+    string_view text;
+    string path;
     uint32_t counter = 0, increments = 0;
     uint64_t generation = 0;
     Expansion* next = nullptr;
@@ -161,7 +176,9 @@ struct Parsed {
     mutable std::unique_ptr<ExpansionSlot[]> slots;
     size_t bytes = 0;
 
-    explicit Parsed(string raw) : input(std::move(raw)) {
+    bool grouped;
+
+    explicit Parsed(string raw, bool group = false) : input(std::move(raw)), grouped(group) {
         if (input.find('\0') != string::npos) throw runtime_error("embedded NUL in source");
         // Splice before recognizing comments, including split delimiters.
         string s;
@@ -228,6 +245,15 @@ struct Parsed {
                     // A function-like macro can have a newline before '('.
                     join = parens > 0 || (!t.empty() && is_ident_cont_ch(t.back()));
                     if (!join) parens = 0;
+                    // Amortize header lookups over adjacent complete chunks.
+                    // Keep directives and split macro calls as boundaries.
+                    if (group && !join && !c.balance && chunks.size() > 1) {
+                        auto& prev = chunks[chunks.size()-2];
+                        if (prev.op == Op::Text && !prev.balance && prev.text.size() + c.text.size() <= 1024) {
+                            prev.append(c);
+                            chunks.pop_back();
+                        }
+                    }
                 }
                 breaks.clear();
                 line.clear();
@@ -281,7 +307,7 @@ struct Parsed {
 };
 
 using Source = std::shared_ptr<const Parsed>;
-Source read(const string& path, const Source& cached = {}) {
+Source read(const string& path, const Source& cached = {}, bool group = false) {
     auto close = [](FILE* f){ fclose(f); };
     std::unique_ptr<FILE, decltype(close)> fp(fopen(path.c_str(), "rb"), close);
     if (!fp) {
@@ -293,8 +319,8 @@ Source read(const string& path, const Source& cached = {}) {
     string raw(n, 0);
     if (fread(raw.data(), 1, n, fp.get()) != n || fgetc(fp.get()) != EOF || ferror(fp.get()))
         throw runtime_error("cannot read input or size changed: " + path);
-    if (cached && raw == cached->input) return cached;
-    try { return std::make_shared<Parsed>(std::move(raw)); }
+    if (cached && cached->grouped == group && raw == cached->input) return cached;
+    try { return std::make_shared<Parsed>(std::move(raw), group); }
     catch (const runtime_error& e) { throw runtime_error(path + ": " + e.what()); }
 }
 
@@ -328,7 +354,8 @@ struct HeaderCache::Impl {
         return searches[std::this_thread::get_id()];
     }
     std::atomic<size_t> headers{0}, hits{0};
-    std::atomic<size_t> expanded_bytes{0};
+    std::shared_ptr<char> pool;
+    std::atomic<size_t> expanded_bytes{0}, text_bytes{0};
     bool check = false;
     uint64_t generation = 0;
     vector<string> dirs;
@@ -349,7 +376,7 @@ struct HeaderCache::Impl {
         lock.unlock();
         std::lock_guard entry_lock(e.mutex);
         if (e.generation != generation) {
-            auto fresh = read(path, e.source);
+            auto fresh = read(path, e.source, header && profile);
             if (fresh && header) {
                 ++headers;
                 if (fresh == e.source) ++hits;
@@ -375,6 +402,11 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
     cache.root = (root.empty() ? fs::current_path() : fs::canonical(root)).string() + "/";
     cache.profile.reset();
     if (!profile.empty()) {
+        if (!cache.pool) {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 16384, PP_POOL_SIZE)) throw std::bad_alloc();
+            cache.pool.reset(static_cast<char*>(ptr), free);
+        }
         cache.profile = cache.load(fs::absolute(profile).string(), false);
         if (!cache.profile) throw runtime_error("cannot open target profile " + profile);
     }
@@ -411,7 +443,10 @@ void HeaderCache::finish() {
     // The counter conservatively includes bytes from evicted headers.
     // Clear all variants between requests when close to the 64 MiB cap.
     bool sweep = impl->expanded_bytes.load(std::memory_order_relaxed) >= (60u<<20);
-    if (sweep) impl->expanded_bytes = 0;
+    if (sweep) {
+        impl->expanded_bytes = 0;
+        impl->text_bytes = 0;
+    }
     size_t retained = 0;
     for (auto& shard : impl->shards) {
         size_t bytes = 0;
@@ -516,10 +551,14 @@ struct Unit {
         size_t bytes = sizeof(Expansion) + text.size() + path.size() + sizeof(Expansion::Read)*log.cnt;
         size_t used = cache.expanded_bytes.load(std::memory_order_relaxed);
         do {
-            if (used + bytes > (64u << 20)) return;
+            if (used + bytes > PP_POOL_SIZE) return;
         } while (!cache.expanded_bytes.compare_exchange_weak(used, used+bytes, std::memory_order_relaxed));
         auto entry = std::make_unique<Expansion>();
-        entry->text = text;
+        // Pack only the text into shared pages. The reservation above
+        // covers both text and metadata, so the pool cannot overflow.
+        char* dst = cache.pool.get() + cache.text_bytes.fetch_add(text.size(), std::memory_order_relaxed);
+        memcpy(dst, text.data(), text.size());
+        entry->text = {dst, text.size()};
         entry->path = path;
         entry->counter = counter;
         entry->generation = cache.generation;
@@ -530,13 +569,15 @@ struct Unit {
             entry->reads.push_back({log.hash[i], id == UINT32_MAX ? 0 : w.origins[id]});
         }
         entry->next = head;
+        // Keep losing reservations charged until the next sweep. Other
+        // workers can already have allocated past this one.
         if (slot.value.compare_exchange_strong(head, entry.get(), std::memory_order_release))
             entry.release();
-        else cache.expanded_bytes.fetch_sub(bytes, std::memory_order_relaxed);
     }
 
     string_view expand(const string& input, uint32_t line, const GpuVfs& vfs,
-                       const Chunk* chunk = nullptr, ExpansionSlot* slot = nullptr) {
+                       const Chunk* chunk = nullptr, ExpansionSlot* slot = nullptr,
+                       uint32_t* shared = nullptr) {
         const uint32_t counter = st.counter;
         Expansion* head = nullptr;
         if (slot) {
@@ -557,6 +598,7 @@ struct Unit {
                     ++plan.reused;
                     plan.retained += hit->generation != cache.generation;
                     plan.reused_bytes += hit->text.size();
+                    if (shared) *shared = hit->text.data() - cache.pool.get();
                     return hit->text;
                 }
                 if (++variants == 8) slot = nullptr;
@@ -584,13 +626,16 @@ struct Unit {
         return {w.expanded, out.len};
     }
 
-    void literal(string_view text) {
+    void literal(string_view text, uint32_t shared = UINT32_MAX) {
         if ((plan.bound += text.size()) >= limit) throw runtime_error("preprocessed input too large");
         if (text.empty()) return;
-        uint32_t off = plan.bytes.size(), left = text.size();
-        plan.bytes.append(text.data(), text.size());
+        uint32_t off = plan.bytes.size(), left = text.size(), kind = PP_LITERAL;
+        if (shared != UINT32_MAX) {
+            off = shared;
+            kind = PP_SHARED;
+        } else plan.bytes.append(text.data(), text.size());
         constexpr uint32_t width = 256;
-        if (!plan.pieces.empty() && plan.pieces.back().head == PP_LITERAL) {
+        if (kind == PP_LITERAL && !plan.pieces.empty() && plan.pieces.back().head == PP_LITERAL) {
             auto& p = plan.pieces.back();
             uint32_t n = std::min(width-p.len, left);
             p.len += n;
@@ -599,25 +644,30 @@ struct Unit {
         }
         while (left) {
             uint32_t n = std::min(width, left);
-            plan.pieces.push_back({off, n, PP_LITERAL, 0, 0});
+            plan.pieces.push_back({off, n, kind, 0, 0});
             off += n;
             left -= n;
         }
     }
 
     void emit(const Chunk& c, uint32_t line, const GpuVfs& vfs, ExpansionSlot* slot = nullptr) {
+        auto expanded = [&] {
+            uint32_t shared = UINT32_MAX;
+            auto text = expand(c.text, line, vfs, &c, slot, &shared);
+            literal(text, shared);
+        };
         // One complex identifier suffices for host expansion. Test the
         // previous witness against this TU's filter before scanning all ids.
         auto witness = slot ? slot->complex_id.load(std::memory_order_relaxed) : 0;
         if (c.special || (witness && bloom_test(w.complex, PP_BLOOM_MASK, witness))) {
-            literal(expand(c.text, line, vfs, &c, slot));
+            expanded();
             return;
         }
         pending.clear();
         for (auto id : c.ids) {
             if (bloom_test(w.complex, PP_BLOOM_MASK, id.hash)) {
                 if (slot) slot->complex_id.store(id.hash, std::memory_order_relaxed);
-                literal(expand(c.text, line, vfs, &c, slot));
+                expanded();
                 return;
             }
             if (bloom_test(w.bloom, PP_BLOOM_MASK, id.hash) &&
@@ -750,7 +800,7 @@ struct Unit {
                     // first active line of C in the main file. Candidates
                     // may shrink on Metal, so count only literal bytes.
                     if (!depth && in_headers) {
-                        plan.header_bytes = plan.bytes.size() - candidate_bytes;
+                        plan.header_bytes = plan.bytes.size() + plan.reused_bytes - candidate_bytes;
                         in_headers = false;
                     }
                     // A directive can split the argument list of a macro.
@@ -760,16 +810,7 @@ struct Unit {
                     } else if (!joined.balance) {
                         joined = c;
                     } else {
-                        uint32_t pos = joined.text.size();
-                        joined.breaks.resize(line - joined.line, pos);
-                        for (auto off : c.breaks) joined.breaks.push_back(pos + off);
-                        for (auto id : c.ids) {
-                            id.start += pos;
-                            joined.ids.push_back(id);
-                        }
-                        joined.special |= c.special;
-                        joined.text += c.text;
-                        joined.balance += c.balance;
+                        joined.append(c);
                         if (joined.balance <= 0) {
                             emit(joined, joined.line, vfs);
                             joined = {};
@@ -841,13 +882,13 @@ struct Unit {
         auto src = cache.load(cache.resolve(path), false);
         if (!src) throw runtime_error("cannot open " + path);
         process(*src, path, -1, 0);
-        if (in_headers) plan.header_bytes = plan.bytes.size() - candidate_bytes;
+        if (in_headers) plan.header_bytes = plan.bytes.size() + plan.reused_bytes - candidate_bytes;
         // Only ship chains referenced by a candidate. A kernel TU can
         // install tens of thousands of macros and use very few on Metal.
         // Older versions may be shared by multiple heads across #undef.
         std::fill_n(w.remap, st.num_macros, PP_HASH_EMPTY);
         for (auto& piece : plan.pieces) {
-            if (piece.head == PP_LITERAL) continue;
+            if (piece.head >= PP_SHARED) continue;
             uint32_t id = piece.head;
             while (id != PP_HASH_EMPTY && w.remap[id] == PP_HASH_EMPTY) {
                 w.remap[id] = plan.defs.size();
@@ -870,12 +911,17 @@ void HeaderCache::plan(const string& path, PpPlan& out, string& diagnostics, con
     // Avoid allocating/zeroing the maximum arena on every compilation.
     static thread_local std::unique_ptr<Scratch> workspace(new Scratch);
     Unit{*impl, out, diagnostics, *workspace}.run(path, options);
+    if (out.reused_bytes) out.pool = impl->pool;
 }
 
 string PpPlan::render() const {
     string out;
-    out.reserve(bytes.size());
+    out.reserve(bytes.size() + reused_bytes);
     for (auto& p : pieces) {
+        if (p.head == PP_SHARED) {
+            out.append(pool.get() + p.off, p.len);
+            continue;
+        }
         uint32_t id = p.head;
         while (id != PP_LITERAL) {
             auto& d = defs[id];

@@ -22,7 +22,7 @@ struct MetalBackend::Impl {
     Pipeline reduce, carry, snap, count, prefix, add, compact, indexBlocks, mergeBlocks, encodeX86, lowerX86;
     Buffer src, kind, off, len, flags, val, ranges, ol, kf, starts, dfa, links, spans, error;
     Pipeline ppResolve, ppEmit, checkPrefix, reservePrefix, restorePrefix;
-    Buffer ppPieces, ppBases, ppBytes, ppDefs, ppSkips;
+    Buffer ppPieces, ppBases, ppBytes, ppDefs, ppSkips, ppPool;
     std::vector<Buffer> views;
     std::vector<uint32_t> replayUnits;
     std::vector<uint32_t> ends;
@@ -174,7 +174,7 @@ struct MetalBackend::Impl {
         uint32_t n = positions.sizes[0];
         dispatch(enc, ppResolve, n, {ppPieces, ppBases, ppBytes, ppDefs, positions.input()});
         scan(enc, positions);
-        dispatch(enc, ppEmit, n, {ppPieces, ppBases, ppBytes, positions.input(), src});
+        dispatch(enc, ppEmit, n*PP_LANES, {ppPieces, ppBases, ppBytes, positions.input(), src, ppPool ?: ppBytes});
     }
 
     // The exclusive scan locates the terminator (or .i hole) after each
@@ -209,6 +209,14 @@ struct MetalBackend::Impl {
             size_t count = plans.size(), bytes = 0, defs = 0, bound = 0;
             for (size_t i = 0; i < plans.size(); ++i) {
                 auto& p = plans[i];
+                if (p.pool && ppPool.contents != p.pool.get()) {
+                    auto pages = p.pool;
+                    ppPool = [device newBufferWithBytesNoCopy:pages.get()
+                        length:PP_POOL_SIZE options:MTLResourceStorageModeShared
+                        deallocator:^(void*, NSUInteger){ (void)pages; }];
+                    if (!ppPool) throw runtime_error("cannot map shared header text");
+                    ++allocations;
+                }
                 count += p.pieces.size();
                 bytes += p.bytes.size();
                 defs += p.defs.size();
@@ -253,7 +261,7 @@ struct MetalBackend::Impl {
                 size_t offset = ends[i] - p.pieces.size(), min_bytes = 0;
                 for (auto piece : p.pieces) {
                     // A replaced identifier includes two spaces.
-                    min_bytes += piece.head == PP_LITERAL ? piece.len : std::min(piece.len, 2u);
+                    min_bytes += piece.head >= PP_SHARED ? piece.len : std::min(piece.len, 2u);
                     piece.unit = i;
                     pieces[offset++] = piece;
                 }
