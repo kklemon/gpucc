@@ -74,6 +74,8 @@ enum IrOpcode : uint8_t {
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
 #if defined(GPUCC_HOST_BACKEND) || defined(GPUCC_METAL_SHADER)
     IR_SCALAR_LOAD, IR_SCALAR_STORE, IR_BRANCH_ZERO,
+    IR_INT_CAST,             // r1 = destination type
+    IR_INT_BINARY, IR_INT_IMM, // r1 = C operator, r2 = promoted type, imm = optional RHS
 #endif
     IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
 };

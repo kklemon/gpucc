@@ -59,6 +59,28 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         request("--check", "edit.i", "data.i")
         assert (root / "host.o").read_bytes() == obj.read_bytes()
 
+        # Mix raw and preprocessed files, with more inputs than subprocess
+        # slots. Each preprocessor must see an independent macro environment.
+        raw = [f"unit{i}.c" for i in range(12)]
+        header = root / "value.h"
+        header.write_text("#define BASE 10\n")
+        for i, name in enumerate(raw):
+            (root / name).write_text(f'#include "value.h"\n#define N {i}\nint f{i}(void){{return BASE+N;}}\n')
+        inputs = [*raw[:6], "edit.i", *raw[6:]]
+        request("-j", "1", *inputs)
+        outputs = [(root / name).with_suffix(".o") for name in inputs]
+        serial = [p.read_bytes() for p in outputs]
+        request("--check", "-j", "12", *inputs)
+        assert [p.read_bytes() for p in outputs] == serial
+        header.write_text("#define BASE 22\n")
+        request("-j", "4", *inputs)
+        for name, p, before in zip(inputs, outputs, serial):
+            assert (p.read_bytes() == before) == (name == "edit.i")
+        (root / "first.c").write_text("#error first_diagnostic\n")
+        err = request("-j", "4", "first.c", "bad.c", *inputs, fail=True)
+        assert "first_diagnostic" in err and "expected_diagnostic" not in err
+        assert not (root / "first.o").exists()
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)

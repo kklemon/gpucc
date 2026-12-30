@@ -19,6 +19,8 @@ kernel void encode_x86(device const IrOp* ops [[buffer(0)]],
     IrOp op = ops[i];
     if (op.op == IR_SCALAR_LOAD || op.op == IR_SCALAR_STORE) {
         scalar_memory(op, a);
+    } else if (op.op == IR_INT_CAST || op.op == IR_INT_BINARY || op.op == IR_INT_IMM) {
+        select_integer(op, a);
     } else if (op.op == IR_BRANCH_ZERO) {
         a.test_rr64(RAX, RAX);
         a.jcc_rel32(op.r1 ? CC_E : CC_NE);

@@ -175,7 +175,10 @@ inline Bytes elf(TuEnv& env, const char* source, Sections& output,
             int64_t addend = r.addend;
             if (r.target_kind == REL_SYM) {
                 symbol = map.at(r.target_id);
-                if (!symbol || symbol == UINT32_MAX) throw std::runtime_error("unresolved relocation");
+                if (!symbol || symbol == UINT32_MAX) {
+                    auto name = symbol_name(env, source, env.syms[r.target_id]);
+                    throw std::runtime_error("unresolved relocation to " + std::string(name));
+                }
             } else {
                 symbol = r.target_kind + 1;
                 addend += r.target_id;

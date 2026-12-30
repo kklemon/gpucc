@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time identical preprocessed batches on Metal and on the host CPU."""
+"""Time identical source or preprocessed batches on Metal and the host CPU."""
 import argparse
 import os
 from statistics import median
@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("directory", type=Path, help="tree of .i files, e.g. Kbuild -save-temps=obj")
+parser.add_argument("directory", type=Path, help="tree of .i files or, with --sources, a .c file or directory")
 parser.add_argument("--compiler", type=Path, default=Path("build/metal/gpucc"))
 parser.add_argument("--jobs", type=int, default=24)
 parser.add_argument("--samples", type=int, default=11)
@@ -18,19 +18,41 @@ stage = parser.add_mutually_exclusive_group()
 stage.add_argument("--objects", action="store_true", help="include codegen and ELF")
 stage.add_argument("--index", action="store_true", help="include structural indexing")
 parser.add_argument("--kernel", action="store_true", help="use kernel code model, no SSE and unsigned char")
+parser.add_argument("--sources", action="store_true", help="compile .c files, including preprocessing")
+parser.add_argument("--recursive", action="store_true", help="include source subdirectories")
+parser.add_argument("--exclude", action="append", default=[], help="skip a source or directory name, e.g. luac.c")
+parser.add_argument("-I", dest="includes", type=Path, action="append", default=[])
+parser.add_argument("-D", dest="defines", action="append", default=[])
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--requests", type=int, help="measure process vs daemon wall time over N traversals")
 mode.add_argument("--emit", type=Path, help="write checked Metal objects to a new directory without timing")
 parser.add_argument("--steady", action="store_true", help="time consecutive daemon rebuilds for each backend")
 args = parser.parse_args()
+if args.sources:
+    if not (args.requests or args.emit) or args.index:
+        parser.error("--sources needs --requests or --emit for a complete object build")
+    args.objects = True
+elif args.includes or args.defines or args.exclude or args.recursive:
+    parser.error("-I, -D, --recursive and --exclude require --sources")
 if args.kernel and not args.objects:
     parser.error("--kernel needs --objects")
 if args.steady and not args.requests:
     parser.error("--steady needs --requests")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
-files = sorted(p for p in args.directory.rglob("*.i") if p.is_file())
+if args.sources:
+    flags += ["-I" + str(p.resolve()) for p in args.includes] + ["-D" + d for d in args.defines]
+    if args.directory.is_file():
+        files = [args.directory] if args.directory.suffix == ".c" else []
+    else:
+        paths = args.directory.glob("**/*.c" if args.recursive else "*.c")
+        files = sorted(p for p in paths if p.is_file() and
+                       not set(args.exclude).intersection(p.relative_to(args.directory).parts))
+    if len({p.stem for p in files}) != len(files):
+        parser.error("source files need unique basenames")
+else:
+    files = sorted(p for p in args.directory.rglob("*.i") if p.is_file())
 if not files or min(args.jobs, args.samples, args.mib) <= 0:
-    parser.error("provide a directory containing .i files and positive counts")
+    parser.error("provide matching inputs and positive counts")
 
 
 def batches():
@@ -75,13 +97,24 @@ def requests():
             options.append("--index-only" if args.index else "--lex-only")
 
         def traverse(binary, extra=()):
+            if args.sources:
+                # Like bench.py, create fresh objects every trial. Cleanup
+                # takes place outside the timer in this private directory.
+                for obj in Path(tmp).glob("*.o"):
+                    obj.unlink()
             start = perf_counter()
             allocated = 0
+            setup = wall = 0.0
             for group in groups:
                 cmd = [binary, *options, *extra, *group]
-                out = subprocess.check_output(cmd, cwd=tmp, env=env, text=True)
-                allocated += int(out.split("metal_allocs=")[1].split()[0])
-            return (perf_counter()-start)*1000, allocated
+                result = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True)
+                if result.returncode:
+                    raise RuntimeError(result.stderr or result.stdout or f"compiler exited {result.returncode}")
+                stats = dict(x.split("=", 1) for x in result.stdout.split() if "=" in x)
+                allocated += int(stats["metal_allocs"])
+                setup += float(stats["setup_ms"])
+                wall += float(stats["wall_ms"])
+            return (perf_counter()-start)*1000, allocated, setup, wall
 
         cases = [
             ("Metal standalone", compiler, ["--metal"]),
@@ -105,9 +138,10 @@ def requests():
             for name, binary, extra in order:
                 if args.steady and not times[name]:
                     traverse(binary, extra)
-                elapsed, allocated = traverse(binary, extra)
+                elapsed, allocated, setup, wall = traverse(binary, extra)
                 times[name].append(elapsed)
-                print(f"{name} {elapsed:.3f} ms, {allocated} Metal allocations", flush=True)
+                details = f", setup={setup:.3f} wall={wall:.3f}" if args.sources else ""
+                print(f"{name} {elapsed:.3f} ms, {allocated} Metal allocations{details}", flush=True)
         finally:
             subprocess.run([client, "--daemon-stop"], cwd=tmp, env=env, check=True)
         print(f"{len(files)} files in {len(groups)} batches, median over {args.requests} traversals")

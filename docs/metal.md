@@ -32,10 +32,10 @@ The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can conn
 
 * `--metal` is the macOS default. `--host-codegen` retains Metal lexing and indexing and uses the host emitter. `--cpu` uses the scalar lexer, host indexing and the host emitter. Use `-j N` to limit the number of CPU workers.
 * Use `.i` files for preprocessed C with comments removed and lines spliced, as produced by normal `-E` or `-E -P`. Preserve the file extension. Avoid `-C` and `-CC`.
-* For `.c`, the driver invokes Clang for preprocessing, targeting Linux x86-64. It suppresses GCC/Clang feature probes for unsupported extensions. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, preprocess on Linux.
+* For `.c`, the driver invokes Clang for preprocessing, targeting Linux x86-64. It suppresses feature probes for unsupported compiler builtins and SIMD intrinsics. Up to eight preprocessors run concurrently, bounded by `-j`. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, supply a Linux header tree or preprocess on Linux.
 * With multiple files, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
 * `--lex-only` stops before matching delimiters. `--index-only` includes matching parentheses, brackets and braces. The default produces ELF objects.
-* `--check` compares token counts, kinds, offsets, lengths, flags, meaningful values and any delimiter links against the scalar reference on the first pass. With Metal lowering it also checks every ELF byte against host code generation. Shared bugs can pass both checks.
+* `--check` compares token counts, kinds, offsets, lengths, flags, meaningful values and any delimiter links against the scalar reference on the first pass. With Metal lowering it also checks every ELF byte against host code generation. The first verified Metal pass reports `gpu_integer_ops` for the selected integer casts and binary expressions that survived folding. Shared bugs can pass both checks.
 * `--bench N` runs one warmup and N measured passes over resident input, without writing objects. `--copies N` replicates inputs for synthetic benchmarks only.
 
 For example, to run the C99 suite through the Mac, first generate this file in the repository root on Linux.
@@ -52,7 +52,7 @@ The Metal kernels compute quote and line-marker state over 32-byte tiles. A hier
 
 Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Host workers handle literal conversion (including double precision), declarations, parsing, and expression lowering.
 
-The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. Two exclusive prefix sums assign byte and relocation offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
+The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. Two exclusive prefix sums assign byte and relocation offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
 
 ### Assembly and kernel code
 
@@ -121,31 +121,71 @@ python3 scripts/bench_metal.py build/kernel-inputs --objects --kernel --jobs 32 
 python3 scripts/bench_metal.py path/to/sqlite-inputs --objects --jobs 24 --requests 11 --steady
 ```
 
-The script groups real `.i` files into batches of approximately 128 MiB by default. Without a stage option it measures lexing. With `--requests` it starts a private daemon, checks the Metal results before timing and stops the daemon on exit. `--steady` runs consecutive traversals of each backend after an additional warmup. Each traversal includes the client process for every batch, IPC, file reads and, for `--objects`, writes. These times exclude preprocessing, transfer between machines, verification, linking and boot.
+The script groups real `.i` files into batches of approximately 128 MiB by default. Without a stage option it measures lexing. With `--requests` it starts a private daemon, checks the Metal results before timing and stops the daemon on exit. `--steady` runs consecutive traversals of each backend after an additional warmup. Each traversal includes the client process for every batch, IPC, file reads and, for `--objects`, writes. For `.i` inputs these times exclude preprocessing, transfer between machines, verification, linking and boot.
 
 The driver reports `front_ms` through literal conversion and the selected indexing stage, `total_ms` through the last requested stage, and `gpu_ms` for GPU commands including `lower_ms` for x86 lowering. These are separate medians. `setup_ms` covers preparation and input reads. `wall_ms` covers the whole request inside the compiler including any verification, repetitions and writes. `metal_allocs` counts explicit Metal buffer allocations in the request.
 
-### M3 Ultra measurements
+### M3 Ultra measurements with preprocessed inputs
 
 One M3 Ultra with 80 GPU cores, 32 CPU cores and 512 GB of unified memory, running macOS 26.6.1. CPU means gpucc's host backend on that Mac. Times below are medians in milliseconds for complete warm traversals with `--objects --steady`. The kernel used nine repetitions, three batches and 32 workers. Applications used eleven repetitions, one batch and up to 24 workers. No timed traversal allocated additional Metal buffers.
 
 | Workload | C files | Metal | Metal with host codegen | CPU |
 |---|---:|---:|---:|---:|
-| Linux 6.12.6 SMP | 978 | 497.41 | 487.19 | 527.48 |
-| Lua 5.4.7 | 33 | 7.86 | 7.45 | 6.96 |
-| zlib 1.3.1 | 15 | 4.67 | 4.86 | 4.01 |
-| SQLite 3.47.2 | 2 | 15.40 | 15.00 | 23.18 |
+| Linux 6.12.6 SMP | 978 | 493.65 | 487.15 | 531.98 |
+| Lua 5.4.7 | 33 | 8.08 | 7.79 | 7.21 |
+| zlib 1.3.1 | 15 | 4.66 | 4.99 | 4.08 |
+| SQLite 3.47.2 | 2 | 15.29 | 15.05 | 23.17 |
 
-The kernel corpus contained 2,088,831,339 input bytes and 475,970,646 tokens including file terminators. Metal lowered 71,368 functions. Another 3,008 required textual assembly, with 16 translation units invoking Clang's assembler. All 978 objects matched the host path byte for byte. The fastest measured kernel configuration used the Metal front end with host code generation. GPU lowering adds IR staging and a second command submission. Smaller jobs can favor the CPU throughout.
+The kernel corpus contained 2,088,831,339 input bytes and 475,970,646 tokens including file terminators. Metal lowered 71,368 functions including 183,223 integer cast and binary operations. Another 3,008 required textual assembly, with 16 translation units invoking Clang's assembler. All 978 objects matched the host path byte for byte. The fastest measured kernel configuration used the Metal front end with host code generation. GPU lowering adds IR staging and a second command submission. Smaller jobs can favor the CPU throughout.
 
 The QEMU boot used `-smp 2,sockets=2,cores=1,threads=1` with TCG. Three consecutive boots passed an in-kernel union-find check and ran a gpucc-built userspace init linked with static libc. Init mounted procfs and sysfs, read the kernel version, verified both CPUs online, tested fork, pipe and wait, then rebooted.
 
 As a separate coverage test, all 981 original optimized Kbuild inputs (2,370,416,322 bytes, 505,690,342 tokens) passed token, delimiter and object comparison. Those inputs include C files outside the main link and predate the added boot check.
 
-The GPU lowered all 4,351 application functions. On Linux x86-64 the Mac-generated C99 suite passed 39/39. The inline assembly and kernel feature suites, Lua summation, zlib example, SQLite queries and integrity check passed. For the application inputs use the C99 preprocessing flags above with the following files and defines.
+The GPU lowered all 4,351 functions in the three preprocessed application workloads. On Linux x86-64 the Mac-generated C99 suite passed 39/39. The inline assembly and kernel feature suites, Lua summation, zlib example, SQLite queries and integrity check passed. For the application inputs use the C99 preprocessing flags above with the following files and defines.
 
 | Project | Sources | Additional flags |
 |---|---|---|
 | Lua | All `src/*.c` except `luac.c` | `-DLUA_USE_POSIX` |
 | zlib | All 15 top-level C files | `-DHAVE_UNISTD_H -D_LARGEFILE64_SOURCE=1` |
 | SQLite | `sqlite3.c` and `shell.c` | `-D_GNU_SOURCE -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION` |
+
+### Building from C source
+
+The measurements above begin with already preprocessed `.i` inputs. To include the cost of preprocessing on macOS, run the following commands from the project root with the benchmark sources and an x86-64 Linux header tree. For these tests I copied the headers from Ubuntu's `libc6-dev` and `linux-libc-dev` packages, preserving paths relative to `/usr/include`. The Mac used Apple Clang 21 via `/usr/bin/clang`.
+
+```sh
+h=/path/to/linux/usr/include
+bench_source() {
+  python3 scripts/bench_metal.py --sources --requests 11 --steady --jobs 32 \
+    -Iinclude -I"$h/x86_64-linux-gnu" -I"$h" "$@"
+}
+bench_source tests/c99_torture.c
+z=benchmarks/zlib-1.3.1
+bench_source "$z" -I"$z" -DHAVE_UNISTD_H -D_LARGEFILE64_SOURCE=1
+l=benchmarks/lua-5.4.7/src
+bench_source "$l" -I"$l" -DLUA_USE_POSIX --exclude luac.c
+s=benchmarks/sqlite-amalgamation-3470200
+bench_source "$s" -I"$s" -D_GNU_SOURCE -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION
+d=benchmarks/zstd-1.5.6/lib
+bench_source "$d" -I"$d" -I"$d/common" -DZSTD_DISABLE_ASM -DXXH_NAMESPACE=ZSTD_ --recursive --exclude legacy
+m=benchmarks/mbedtls-2.28.9
+bench_source "$m/library" -I"$m/include" -I"$m/library" -D_POSIX_C_SOURCE=200112L
+```
+
+Each timed traversal starts with an empty object directory. The preprocessor runs again on every request. To retain the checked outputs, replace `--requests 11 --steady` with `--emit` and a new output directory for each project.
+
+| Raw source to objects | C files | M3 Ultra Metal, ms | Of which setup, ms | [Published RTX 3090, ms](benchmarks.md#1-end-to-end-compilation-time) |
+|---|---:|---:|---:|---:|
+| C99 torture | 1 | 19.73 | 15.06 | 15.9 |
+| zlib 1.3.1 | 15 | 58.43 | 52.30 | 21.0 |
+| Lua 5.4.7 | 33 | 121.65 | 113.22 | 29.5 |
+| zstd 1.5.6 | 32 | 110.63 | 101.06 | 34.4 |
+| mbedTLS 2.28.9 | 96 | 293.62 | 278.57 | 48.7 |
+| SQLite 3.47.2 | 2 | 79.44 | 63.50 | 62.8 |
+
+The five libraries and applications total 178 files. The sum of their Metal medians was 663.76 ms, including 608.65 ms of setup (separate medians). With the previous serial preprocessor the same Mac took 513.49 ms for Lua, 225.24 ms for zlib and 109.78 ms for SQLite. The new driver uses up to eight simultaneous Clang processes. Starting them and expanding headers still dominate on the Mac.
+
+The RTX 3090 figures are the project's published daemon wall times. The projects, application source lists and feature defines match [the CUDA benchmark script](../scripts/bench.py). The CUDA run uses GPU preprocessing and Arch D. The Mac uses Clang preprocessing, host parsing and Metal lowering. System headers, hardware, code generation and timing statistics differ. The Mac reports medians of eleven consecutive runs. The upstream script selects the run with the lowest compiler wall time from two warm application trials. The separate 567 ms RTX 3090 Linux result includes preprocessing for 1,648 C files in an expanded configuration. The Metal Linux test covers 978 preprocessed files in a smaller configuration. Those kernel times cannot establish a relative speedup.
+
+All 178 Mac-built application objects passed the host comparison. Linux runtime checks covered zlib and zstd 4 MiB round trips, Lua Fibonacci, a 10,000-row SQLite query and integrity check, and the mbedTLS 16 MiB SHA-256 benchmark. The C99 suite passed 39/39.

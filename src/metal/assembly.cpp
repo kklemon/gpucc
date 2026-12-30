@@ -29,13 +29,20 @@ void Assembly::add(const TuEnv& e, const char* src, uint32_t sid, const IrOp* op
         f.sec_len = sec.name_len;
     }
     f.op_off = pack.ops.size();
-    // Textual assembly is only known after inlining. Expand the fused
-    // test/branch here, then map its original targets to the new indices.
+    // Textual assembly is only known after inlining. Expand typed IR
+    // here, then map original branch targets to the new indices.
     std::vector<uint32_t> positions(n+1);
     for (uint32_t i = 0; i < n; ++i) {
         positions[i] = pack.ops.size() - f.op_off;
         IrOp op = ops[i];
-        if (op.op == IR_SCALAR_LOAD || op.op == IR_SCALAR_STORE) {
+        if (op.op == IR_INT_CAST || op.op == IR_INT_BINARY || op.op == IR_INT_IMM) {
+            IrOp expanded[3];
+            X64IrRec rec{expanded, 0, 3};
+            select_integer(op, rec);
+            if (rec.overflow || !rec.pos) throw runtime_error("invalid integer operation");
+            pack.ops.insert(pack.ops.end(), expanded, expanded + rec.pos);
+            continue;
+        } else if (op.op == IR_SCALAR_LOAD || op.op == IR_SCALAR_STORE) {
             X64IrRec rec{&op, 0, 1};
             scalar_memory(op, rec);
             if (rec.overflow || rec.pos != 1) throw runtime_error("invalid scalar operation");

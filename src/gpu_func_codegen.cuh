@@ -1723,6 +1723,14 @@ struct FuncCompilerT {
         bool ff = ty_is_float(f);
         bool tf = ty_is_float(t);
 
+#ifdef GPUCC_HOST_BACKEND
+        if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+            if (a.defer_selection && !ff && t.kind >= TY_BOOL && t.kind <= TY_U32) {
+                a.emit_ir(IR_INT_CAST, t.kind == TY_I32 && t.is_unsigned ? uint8_t(TY_U32) : t.kind);
+                return;
+            }
+        }
+#endif
         if (t.kind == TY_BOOL) {
             if (ff) {
                 a.pxor_xx(XMM1, XMM1);
@@ -4275,6 +4283,15 @@ struct FuncCompilerT {
         if (is64 && (imm64 < -2147483648LL || imm64 > 2147483647LL)) return false;
         if (is64 && !lt.is_unsigned && lt.size < 8) a.movsxd_rr(RAX, RAX);
         int32_t imm32 = (int32_t)imm64;
+#ifdef GPUCC_HOST_BACKEND
+        if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+            if (a.defer_selection) {
+                a.emit_ir(IR_INT_IMM, op, env->types[ctid].kind, imm32);
+                out_tid = (op >= TK_LT && op <= TK_NE) ? TID_I32 : ctid;
+                return true;
+            }
+        }
+#endif
         if (op == TK_PLUS) {
             if (is64) a.add_ri64(RAX, imm32); else { a.add_ri32(RAX, imm32); if (!is_u) a.movsxd_rr(RAX, RAX); }
             out_tid = ctid; return true;
@@ -4326,6 +4343,14 @@ struct FuncCompilerT {
                 a.mov_rr64(RCX, RDX);
                 bool is64 = (env->types[pt].size == 8);
                 bool is_u = env->types[pt].is_unsigned != 0;
+#ifdef GPUCC_HOST_BACKEND
+                if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+                    if (a.defer_selection) {
+                        a.emit_ir(IR_INT_BINARY, op, env->types[pt].kind);
+                        return pt;
+                    }
+                }
+#endif
                 if (op == TK_SHL) { if (is64) a.shl_cl64(RAX); else a.shl_cl32(RAX); }
                 else {
                     if (is64) { if (is_u) a.shr_cl64(RAX); else a.sar_cl64(RAX); }
@@ -4343,6 +4368,14 @@ struct FuncCompilerT {
                     if (!lt.is_unsigned && lt.size < 8) a.movsxd_rr(RCX, RCX);
                     if (!rt.is_unsigned && rt.size < 8) a.movsxd_rr(RAX, RAX);
                 }
+#ifdef GPUCC_HOST_BACKEND
+                if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+                    if (a.defer_selection) {
+                        a.emit_ir(IR_INT_BINARY, op, env->types[ctid].kind);
+                        return (op >= TK_LT && op <= TK_NE) ? TID_I32 : ctid;
+                    }
+                }
+#endif
                 if (op == TK_PLUS) {
                     if (is64) a.add_rr64(RAX, RCX); else { a.add_rr32(RAX, RCX); if (!is_u) a.movsxd_rr(RAX, RAX); }
                     return ctid;

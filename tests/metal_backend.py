@@ -45,6 +45,14 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # Real multi-TU data, BSS, string, external, and function relocations.
     (work / "lib.c").write_text("""
+        #if defined(__SSE2__) || defined(__SSE__) || defined(__MMX__)
+        #error unsupported SIMD intrinsics exposed
+        #endif
+        #ifdef __has_builtin
+        #if __has_builtin(__builtin_rotateleft32)
+        #error unsupported Clang builtin exposed
+        #endif
+        #endif
         static int state;
         static int add(int x) { return x + N; }
         int (*fn)(int) = add;
@@ -85,6 +93,24 @@ with tempfile.TemporaryDirectory() as tmp:
     driver(BACKEND, "--host-codegen", "many.i", "-o", "direct.o")
     assert (work / "many.o").read_bytes() == (work / "direct.o").read_bytes()
 
+    # Both register and immediate right operands, including casts,
+    # signed/unsigned comparisons, variable shifts and negative constants.
+    with (work / "ints.i").open("w") as f:
+        for i, t in enumerate(("int", "unsigned", "long", "unsigned long")):
+            for j, op in enumerate(("+", "-", "*", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "<<", ">>")):
+                f.write(f"{t} pair{i}_{j}({t} a, {t} b) {{return a {op} b;}}\n")
+                f.write(f"{t} imm{i}_{j}({t} a) {{return a {op} 3;}}\n")
+        f.write("""
+            int arithmetic(long x, unsigned y, int n) {
+                return ((signed char)x == -1 && (unsigned short)x == 65535 &&
+                    (_Bool)x && y > 7 && (y >> n) == 1 && ((int)x >> n) == -1 &&
+                    (y ^ 1) == 9 && y * 3 - 2 == 22 && (x + 1) == 0);
+            }
+        """)
+    stats = driver(BACKEND, "--check", "ints.i")
+    if BACKEND == "--metal":
+        assert int(stats.split("gpu_integer_ops=")[1].split()[0]) > 50
+
     # Exercise GPU width selection, raw asm, custom ELF sections and the
     # in-process assembler independently of the file-scope clang fallback.
     (work / "sections.i").write_text("""
@@ -105,7 +131,10 @@ with tempfile.TemporaryDirectory() as tmp:
     """)
     (work / "inline.i").write_text("""
         long step(long x) {
-            if (x) asm volatile("addq $7, %0" : "+r"(x) : : "cc");
+            if (x > 0) {
+                asm volatile("addq $7, %0" : "+r"(x) : : "cc");
+                if (x > 100) return x - 1;
+            }
             return x;
         }
         extern long forward(long) __attribute__((alias("step")));
@@ -118,11 +147,13 @@ with tempfile.TemporaryDirectory() as tmp:
         extern int via_asm(void), run(void), other(void), weak(void);
         extern int (*const start)(void);
         extern int scalar(signed char *, unsigned short *, double *, float *);
+        extern int arithmetic(long, unsigned, int);
         extern long step(long), second(long);
         extern void pause_cpu(void);
         int main(void) {
             signed char p; unsigned short q; double d; float f;
             pause_cpu();
+            if (!arithmetic(-1, 8, 3) || step(101) != 107) return 3;
             if (!scalar(&p, &q, &d, &f) || step(0) || second(1) != 8) return 1;
             if (run != other || run != weak || step(start()) != 42) return 2;
             return via_asm() != 35;
@@ -158,7 +189,7 @@ with tempfile.TemporaryDirectory() as tmp:
     driver(BACKEND, "empty.i", "-o", "empty.i", fail=True)
 
     if sys.platform == "linux" and platform.machine() == "x86_64":
-        subprocess.run(["cc", "-no-pie", "sections.o", "inline.o", "scope.o", "guards.o",
+        subprocess.run(["cc", "-no-pie", "sections.o", "inline.o", "scope.o", "guards.o", "ints.o",
                         "-o", "mixed"], cwd=work, check=True)
         subprocess.run([work / "mixed"], cwd=work, check=True)
         subprocess.run(["cc", "-no-pie", "main.o", "lib.o", "-o", "test"], cwd=work, check=True)

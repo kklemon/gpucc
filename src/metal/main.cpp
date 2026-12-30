@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <cstdio>
 #include <functional>
+#include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -34,14 +35,22 @@ string preprocess(const string& name, const std::vector<string>& cpp, string& di
     // Use clang -E here. Never pass filenames through a shell.
     // Match gpucc's user-space feature set. In particular, GCC/Clang feature
     // tests otherwise enable unsupported glibc binary128 declarations and
-    // __atomic_* builtins in libraries such as SQLite.
+    // __atomic_* builtins in libraries such as SQLite. Clang also
+    // advertises SIMD intrinsics that gpucc's scalar front end lacks.
     std::vector<const char*> args{"clang", "-target", "x86_64-unknown-linux-gnu",
         "-E", "-P", "-std=gnu99", "-x", "c", "-Wno-builtin-macro-redefined",
-        "-U__GNUC__", "-U__clang__", "-U__clang_major__", "-U__has_extension"};
+        "-U__GNUC__", "-U__clang__", "-U__clang_major__", "-U__has_extension",
+        "-U__has_builtin", "-U__SSE2__", "-U__SSE__", "-U__MMX__"};
     for (auto& s : cpp) args.push_back(s.c_str());
     args.insert(args.end(), {"--", name.c_str(), nullptr});
     int fd[2];
+    // Do not let a concurrent clang inherit this pipe's write end and
+    // delay EOF until an unrelated translation unit finishes.
+#ifdef __APPLE__
     if (pipe(fd)) throw runtime_error("cannot open preprocessor pipe");
+#else
+    if (pipe2(fd, O_CLOEXEC)) throw runtime_error("cannot open preprocessor pipe");
+#endif
     // The daemon may have active Metal and worker threads. Spawn without
     // running user code in a forked copy of the compiler.
     File errors(tmpfile(), close_file);
@@ -57,7 +66,15 @@ string preprocess(const string& name, const std::vector<string>& cpp, string& di
         if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO);
         if (!rc) rc = posix_spawn_file_actions_addclose(&actions, fd[1]);
         if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, fileno(errors.get()), STDERR_FILENO);
-        if (!rc) rc = posix_spawnp(&pid, "clang", &actions, nullptr, const_cast<char* const*>(args.data()), environ);
+        posix_spawnattr_t attr;
+        if (!rc) rc = posix_spawnattr_init(&attr);
+        if (!rc) {
+#ifdef __APPLE__
+            rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
+            if (!rc) rc = posix_spawnp(&pid, "clang", &actions, &attr, const_cast<char* const*>(args.data()), environ);
+            posix_spawnattr_destroy(&attr);
+        }
         posix_spawn_file_actions_destroy(&actions);
     }
     close(fd[1]);
@@ -228,12 +245,30 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     if (flags & CF_UNSIGNED_CHAR) cpp.push_back("-funsigned-char");
     if (flags & CF_NO_SSE) cpp.push_back("-mno-sse");
     if (flags & CF_KERNEL_MODEL) cpp.push_back("-mcmodel=kernel");
-    std::vector<size_t> sizes;
+    auto& workers = session.workers;
+    std::vector<size_t> sizes(files.size()), raw;
     for (size_t i = 0; i < files.size(); ++i) {
-        if (fs::path(files[i]).extension() == ".i") sizes.push_back(fs::file_size(files[i]));
-        else {
-            sources[i] = preprocess(files[i], cpp, diagnostics);
-            sizes.push_back(sources[i].size());
+        if (fs::path(files[i]).extension() == ".i") sizes[i] = fs::file_size(files[i]);
+        else raw.push_back(i);
+    }
+    if (!raw.empty()) {
+        // Bound the number of processes and open descriptors even for a
+        // large -j. Keep diagnostics ordered by input, independent of exit order.
+        workers.reserve(std::min<size_t>({raw.size(), jobs, 8}));
+        std::vector<string> messages(raw.size());
+        std::vector<std::exception_ptr> failures(raw.size());
+        workers.run(raw.size(), [&](size_t k) {
+            auto i = raw[k];
+            try {
+                sources[i] = preprocess(files[i], cpp, messages[k]);
+                sizes[i] = sources[i].size();
+            } catch (...) {
+                failures[k] = std::current_exception();
+            }
+        });
+        for (size_t k = 0; k < raw.size(); ++k) {
+            diagnostics.append(messages[k], 0, (4 << 20) - diagnostics.size());
+            if (failures[k]) std::rethrow_exception(failures[k]);
         }
     }
     auto& b = session.batch;
@@ -255,7 +290,6 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     if (!metal) b.host_storage();
     const size_t n = b.units.size();
     jobs = std::min<size_t>(jobs, n);
-    auto& workers = session.workers;
     workers.reserve(jobs);
     // Read directly into the shared input buffer. The daemon caches capacity,
     // never file contents, token counts or compilation results.
@@ -280,6 +314,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     std::vector<CompileStats> counts(n);
     auto& programs = session.programs;
     if (lower) programs.resize(n);
+    std::vector<size_t> selected(check && lower ? n : 0);
     std::vector<double> totals, lex, device, lowering;
     const auto prepared = Clock::now();
     auto ms = [](auto a, auto z){ return std::chrono::duration<double,std::milli>(z-a).count(); };
@@ -305,13 +340,25 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
 #ifdef __APPLE__
         if (lower) {
             lower_ms = session.gpu->lower(programs, allocations);
-            workers.run(n, [&](size_t i){ objects[i] = programs[i].assemble(b.ts.d_src); });
+            workers.run(n, [&](size_t i){
+                try {
+                    objects[i] = programs[i].assemble(b.ts.d_src);
+                } catch (const std::exception& e) {
+                    throw runtime_error(files[i % files.size()] + ": " + e.what());
+                }
+            });
         }
 #endif
         auto t2 = Clock::now();
         if (!pass && check) workers.run(n, [&](size_t i){
             b.verify(i);
             if (lower) {
+                // Count only final, submitted operations. Recording a count
+                // before constant folding would include discarded expressions.
+                const auto& ops = programs[i].ops;
+                selected[i] = std::count_if(ops.begin(), ops.end(), [](const IrOp& op) {
+                    return op.op == IR_INT_CAST || op.op == IR_INT_BINARY || op.op == IR_INT_IMM;
+                });
                 CompileStats reference;
                 if (objects[i] != compile(b.ts, b.units[i], flags, nullptr, reference))
                     throw runtime_error("GPU codegen differs from host for " + files[i % files.size()]);
@@ -349,6 +396,11 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
            median(device), median(lex), 1000*mb/median(lex), median(totals), 1000*mb/median(totals),
            ms(start,prepared), ms(start,Clock::now()), allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, median(lowering), check ? " verified" : "");
     result = line;
+    if (!selected.empty()) {
+        size_t count = 0;
+        for (size_t k : selected) count += k;
+        result.insert(result.size() - 1, " gpu_integer_ops=" + std::to_string(count));
+    }
 }
 } // namespace
 
