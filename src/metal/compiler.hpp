@@ -22,13 +22,32 @@ struct FunctionRange {
 };
 static_assert(sizeof(IrOp) == 16 && sizeof(RelocRec) == 16);
 
+// Each SIMD group contributes at most 32*16 code bytes and 32
+// relocations. The exclusive scan of group totals uses full-width offsets.
+struct LocalOffset { uint16_t code, relocs; };
+struct GroupOffset { uint32_t code, relocs; };
+static_assert(sizeof(LocalOffset) == 4 && sizeof(GroupOffset) == 8);
+
 struct ObjectData;
 struct UnitIR {
-    std::vector<IrOp> ops;
+    // A worker can write the next batch into this unit's previous disjoint
+    // slice. On a first build or a size change use the host vector.
+    std::vector<IrOp> spill;
+    IrOp* mapped = nullptr;
+    uint32_t capacity = 0, count = 0, tokens = 0;
+    void reset(uint32_t token_count);
+    void append(const IrOp* ops, uint32_t n);
+    void detach();
     std::vector<FunctionRange> functions;
     std::shared_ptr<ObjectData> data;
-    const uint32_t* offsets = nullptr;
-    const uint32_t* records = nullptr;
+    uint32_t base = 0;
+    const LocalOffset* local = nullptr;
+    const GroupOffset* groups = nullptr;
+    GroupOffset offset(uint32_t index) const {
+        auto i = base + index;
+        auto g = groups[i/32];
+        return {g.code + local[i].code, g.relocs + local[i].relocs};
+    }
     const uint8_t* code = nullptr;
     const RelocRec* relocations = nullptr;
     Bytes assemble(const char* source);
@@ -60,6 +79,10 @@ Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, C
 
 #ifdef __APPLE__
 struct PpPlan;
+struct LowerStats {
+    double gpu_ms, stage_ms;
+    size_t ops, staged;
+};
 class MetalBackend {
     struct Impl;
     Impl* impl;
@@ -70,7 +93,8 @@ public:
     MetalBackend& operator=(const MetalBackend&) = delete;
     size_t prepare(bool index);
     double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes, unsigned copies, size_t& allocations);
-    double lower(std::vector<UnitIR>& units, size_t& allocations);
+    void map_ir(std::vector<UnitIR>& units);
+    LowerStats lower(std::vector<UnitIR>& units, size_t& allocations);
     double run();
 };
 #endif

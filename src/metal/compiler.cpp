@@ -168,6 +168,30 @@ struct ObjectData {
     uint32_t bss_size;
 };
 
+void UnitIR::reset(uint32_t token_count) {
+    spill.clear();
+    count = 0;
+    // Avoid speculative writes for unrelated batches (e.g. kernel builds).
+    if (token_count != tokens) mapped = nullptr;
+    tokens = token_count;
+}
+
+void UnitIR::detach() {
+    if (mapped && count) spill.assign(mapped, mapped+count);
+    mapped = nullptr;
+}
+
+void UnitIR::append(const IrOp* ops, uint32_t n) {
+    if (n >= (1u<<28) - count) throw runtime_error("too many IR instructions");
+    if (mapped && count+n <= capacity) {
+        memcpy(mapped+count, ops, n*sizeof(IrOp));
+    } else {
+        detach();
+        spill.insert(spill.end(), ops, ops+n);
+    }
+    count += n;
+}
+
 Bytes UnitIR::assemble(const char* source) {
     auto& d = *data;
     TuEnv e{};
@@ -183,16 +207,16 @@ Bytes UnitIR::assemble(const char* source) {
     Sections output;
     output.custom.resize(e.num_custom_secs);
     if (!functions.empty()) {
-        auto first = functions.front().first;
-        auto limit = functions.back().first + functions.back().count;
-        output.text.bytes.reserve(offsets[limit] - offsets[first] + 15 * functions.size());
-        output.text.relocs.reserve(records[limit] - records[first]);
+        auto first = offset(functions.front().first);
+        auto limit = offset(functions.back().first + functions.back().count);
+        output.text.bytes.reserve(limit.code - first.code + 15 * functions.size());
+        output.text.relocs.reserve(limit.relocs - first.relocs);
     }
     for (size_t i = 0; i < functions.size(); ++i) {
         auto& f = functions[i];
-        uint32_t begin = offsets[f.first], end = offsets[f.first + f.count];
-        uint32_t r = records[f.first], n = records[f.first + f.count] - r;
-        output.append(e, d.function_symbols[i], code + begin, end-begin, relocations+r, n, begin);
+        auto begin = offset(f.first), end = offset(f.first + f.count);
+        output.append(e, d.function_symbols[i], code + begin.code, end.code - begin.code,
+                      relocations + begin.relocs, end.relocs - begin.relocs, begin.code);
     }
     return merge(elf(e, source, output, d.aliases, d.sizes.data()), d.assembly);
 }
@@ -395,7 +419,7 @@ Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, C
     KernelJobs todo{e, ts, w.jobs};
     if (kernel) todo.prepare(count);
     if (ir) {
-        ir->ops.clear();
+        ir->reset(td.tok_count);
         ir->functions.clear();
         if (!ir->data) ir->data = std::make_shared<ObjectData>();
         ir->data->function_symbols.clear();
@@ -435,9 +459,9 @@ Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, C
                 assembly.add(e, ts.d_src, j.sym_id, fc.a.ops, fc.a.pos);
                 ++stats.assembled;
             } else if (ir) {
-                ir->functions.push_back({uint32_t(ir->ops.size()), fc.a.pos});
+                ir->functions.push_back({ir->count, fc.a.pos});
                 ir->data->function_symbols.push_back(j.sym_id);
-                ir->ops.insert(ir->ops.end(), fc.a.ops, fc.a.ops + fc.a.pos);
+                ir->append(fc.a.ops, fc.a.pos);
             } else {
                 // Raw inline instructions can be encoded directly. Resolve
                 // branches after instruction sizes are known.

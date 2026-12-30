@@ -11,6 +11,8 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <unordered_map>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -165,6 +167,13 @@ double median(std::vector<double> v) {
 struct Session {
     Batch batch;
     HeaderCache cache;
+    struct Estimate {
+        double ms = 0;
+        uint32_t tokens = 0, ops = 0;
+    };
+    // Hints may be stale (even the same relative name in another cwd).
+    // They affect worker order and initial capacities only.
+    std::unordered_map<string, Estimate> hints;
     Workers workers;
     std::vector<UnitIR> programs;
 #ifdef __APPLE__
@@ -235,13 +244,16 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     if (jobs > 256) throw runtime_error("too many workers");
     std::vector<string> sources(files.size());
     std::vector<fs::path> outputs;
+    bool fresh = true;
     if (codegen && !repeat) {
         std::set<fs::path> unique;
         for (const auto& file : files) {
             fs::path path = out.empty() ? fs::path(file).filename().replace_extension(".o") : fs::path(out);
             if (!unique.insert(path).second) throw runtime_error("duplicate output " + path.string());
-            if (fs::exists(path) && fs::equivalent(file, path))
-                throw runtime_error("output would overwrite input " + file);
+            if (fs::exists(path)) {
+                fresh = false;
+                if (fs::equivalent(file, path)) throw runtime_error("output would overwrite input " + file);
+            }
             outputs.push_back(path);
         }
     }
@@ -334,12 +346,32 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     auto& programs = session.programs;
     if (lower) programs.resize(n);
     std::vector<size_t> selected(check && lower ? n : 0);
-    std::vector<double> totals, lex, device, lowering;
+    std::vector<double> totals, lex, device, lowering, record, staging, lower_wall, assembly;
+    size_t ir_ops = 0, staged_ops = 0;
+    // Start expensive TUs early, especially those needing an external
+    // assembler. The history affects scheduling only, never input order.
+    const bool schedule = codegen && n > jobs && jobs > 1;
+    std::vector<size_t> order(schedule ? n : 0);
+    std::vector<double> cost(order.size());
+    if (session.hints.size() + files.size() > 4096) session.hints.clear();
+    std::iota(order.begin(), order.end(), 0);
+    if (schedule || lower) {
+        for (size_t i = 0; i < n; ++i) {
+            auto it = session.hints.find(files[i % files.size()]);
+            Session::Estimate estimate;
+            if (it != session.hints.end()) estimate = it->second;
+            if (schedule) cost[i] = estimate.ms;
+            if (lower) {
+                programs[i].tokens = estimate.tokens;
+                programs[i].capacity = estimate.ops;
+            }
+        }
+    }
     const auto prepared = Clock::now();
     auto ms = [](auto a, auto z){ return std::chrono::duration<double,std::milli>(z-a).count(); };
     for (unsigned pass = 0; pass <= repeat; ++pass) {
         const auto t0 = Clock::now();
-        double gpu_ms = 0, lower_ms = 0;
+        double gpu_ms = 0, lower_ms = 0, stage_ms = 0;
 #ifdef __APPLE__
         if (metal) gpu_ms = session.gpu->run();
 #endif
@@ -349,16 +381,34 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         });
         if (!metal && !lex_only) workers.run(n, [&](size_t i){ b.index_tokens(i); });
         auto t1 = Clock::now();
-        if (codegen) workers.run(n, [&](size_t i){
+        if (schedule) {
+            std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) {
+                return cost[i] > cost[j];
+            });
+        }
+#ifdef __APPLE__
+        if (lower) session.gpu->map_ir(programs);
+#endif
+        if (codegen) workers.run(n, [&](size_t k){
+            auto i = schedule ? order[k] : k;
+            auto start_unit = schedule ? Clock::now() : t1;
             try {
                 objects[i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr, counts[i]);
+                if (schedule) cost[i] = ms(start_unit, Clock::now());
             } catch (const std::exception& e) {
                 throw runtime_error(files[i % files.size()] + ": " + e.what());
             }
         });
+        auto recorded = Clock::now();
+        auto lowered = recorded;
 #ifdef __APPLE__
         if (lower) {
-            lower_ms = session.gpu->lower(programs, allocations);
+            auto stats = session.gpu->lower(programs, allocations);
+            lower_ms = stats.gpu_ms;
+            stage_ms = stats.stage_ms;
+            ir_ops = stats.ops;
+            staged_ops = stats.staged;
+            lowered = Clock::now();
             workers.run(n, [&](size_t i){
                 try {
                     objects[i] = programs[i].assemble(b.ts.d_src);
@@ -374,10 +424,12 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
             if (lower) {
                 // Count only final, submitted operations. Recording a count
                 // before constant folding would include discarded expressions.
-                const auto& ops = programs[i].ops;
-                selected[i] = std::count_if(ops.begin(), ops.end(), [](const IrOp& op) {
-                    return op.op == IR_INT_CAST || op.op == IR_INT_BINARY || op.op == IR_INT_IMM;
-                });
+                const auto& u = programs[i];
+                if (u.count) {
+                    selected[i] = std::count_if(u.mapped, u.mapped + u.count, [](const IrOp& op) {
+                        return op.op == IR_INT_CAST || op.op == IR_INT_BINARY || op.op == IR_INT_IMM;
+                    });
+                }
                 CompileStats reference;
                 if (objects[i] != compile(b.ts, b.units[i], flags, nullptr, reference))
                     throw runtime_error("GPU codegen differs from host for " + files[i % files.size()]);
@@ -388,17 +440,50 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         totals.push_back(ms(t0, t2));
         device.push_back(gpu_ms+lower_ms);
         lowering.push_back(lower_ms);
+        record.push_back(ms(t1, recorded));
+        staging.push_back(stage_ms);
+        lower_wall.push_back(ms(recorded, lowered));
+        assembly.push_back(ms(lowered, t2));
     }
-    if (codegen && !repeat) {
-        for (size_t i = 0; i < n; ++i) {
-            const auto& path = outputs[i];
-            auto* stream = fopen(path.c_str(), "wb");
-            if (!stream) throw runtime_error("cannot open " + path.string());
-            auto written = fwrite(objects[i].data(), 1, objects[i].size(), stream);
-            if (fclose(stream) || written != objects[i].size())
-                throw runtime_error("cannot write " + path.string());
+    if ((schedule || lower) && files.size() <= 4096) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            auto& estimate = session.hints[files[i]];
+            if (schedule) estimate.ms = cost[i];
+            if (lower) {
+                estimate.tokens = b.units[i].tok_count;
+                estimate.ops = programs[i].count;
+            }
         }
     }
+    const auto compiled = Clock::now();
+    if (codegen && !repeat) {
+        // Only publish after all codegen and verification have succeeded.
+        // Exclusive creation prevents aliases on case-insensitive volumes
+        // from racing one another. Keep overwrites in input order.
+        const bool parallel = fresh && n > 1 && jobs > 1;
+        auto write_object = [&](size_t i) {
+            const auto& path = outputs[i];
+            int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | (parallel ? O_EXCL : O_TRUNC), 0666);
+            if (fd < 0) throw runtime_error("cannot open " + path.string() + ": " + strerror(errno));
+            const auto& obj = objects[i];
+            size_t done = 0;
+            while (done < obj.size()) {
+                auto wrote = write(fd, obj.data() + done, obj.size() - done);
+                if (wrote < 0 && errno == EINTR) continue;
+                if (wrote <= 0) break;
+                done += wrote;
+            }
+            if (close(fd) || done != obj.size()) throw runtime_error("cannot write " + path.string());
+        };
+        if (parallel) {
+            // Above four writers directory contention dominated on APFS.
+            workers.reserve(std::min(jobs, 4u));
+            workers.run(n, write_object);
+        } else {
+            for (size_t i = 0; i < n; ++i) write_object(i);
+        }
+    }
+    double write_ms = ms(compiled, Clock::now());
     size_t functions = 0, assembled = 0, external = 0;
     for (auto c : counts) {
         functions += c.functions;
@@ -410,11 +495,16 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     double mb = (b.ts.src_size - n) / 1e6;
     char line[1024];
     snprintf(line, sizeof(line), "%s jobs=%u units=%zu bytes=%zu tokens=%zu samples=%zu gpu_ms=%.3f front_ms=%.3f "
-           "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu asm_functions=%zu asm_external_tus=%zu lower_ms=%.3f%s\n",
+           "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu asm_functions=%zu asm_external_tus=%zu lower_ms=%.3f write_ms=%.3f%s\n",
            metal ? "metal" : "cpu", jobs, n, b.ts.src_size-n, tokens, totals.size(),
            median(device), median(lex), 1000*mb/median(lex), median(totals), 1000*mb/median(totals),
-           ms(start,prepared), ms(start,Clock::now()), allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, median(lowering), check ? " verified" : "");
+           ms(start,prepared), ms(start,Clock::now()), allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, median(lowering), write_ms, check ? " verified" : "");
     result = line;
+    if (lower) {
+        snprintf(line, sizeof(line), " ir_ops=%zu staged_ops=%zu record_ms=%.3f stage_ms=%.3f lower_wall_ms=%.3f elf_ms=%.3f",
+                 ir_ops, staged_ops, median(record), median(staging), median(lower_wall), median(assembly));
+        result.insert(result.size()-1, line);
+    }
     if (!raw.empty()) {
         size_t candidates = 0;
         for (auto& p : plans) candidates += p.candidates;

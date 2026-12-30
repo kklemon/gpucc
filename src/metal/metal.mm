@@ -3,6 +3,7 @@
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include "compiler.hpp"
 #include "preprocess.hpp"
@@ -20,13 +21,14 @@ struct MetalBackend::Impl {
     Buffer src, kind, off, len, flags, val, ranges, ol, kf, starts, dfa, links, spans, error;
     Pipeline ppResolve, ppEmit;
     Buffer ppPieces, ppBases, ppBytes, ppDefs;
-    Buffer instructions, code, relocs, raw, rawRecords;
+    Pipeline prefixPair, addPair;
+    Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
         std::vector<Buffer> levels;
         std::vector<uint32_t> sizes;
         Buffer input() const { return levels[0]; }
         Buffer total() const { return levels[sizes.size()-1]; }
-    } tokens, positions, records;
+    } tokens, positions, groups;
 
     size_t allocations = 0;
     void reserve(Buffer __strong& b, size_t bytes) {
@@ -69,6 +71,8 @@ struct MetalBackend::Impl {
         count = pipeline(@"count_tokens");
         prefix = pipeline(@"prefix");
         add = pipeline(@"add_prefix");
+        prefixPair = pipeline(@"prefix_pair");
+        addPair = pipeline(@"add_prefix_pair");
         compact = pipeline(@"compact");
         indexBlocks = pipeline(@"index_blocks");
         mergeBlocks = pipeline(@"merge_blocks");
@@ -104,13 +108,13 @@ struct MetalBackend::Impl {
         return allocations;
     }
 
-    void prepare_scan(Scan& work, uint32_t chunks) {
+    void prepare_scan(Scan& work, uint32_t chunks, size_t stride = 4) {
         auto& sizes = work.sizes;
         auto& levels = work.levels;
         sizes.clear();
         for (;;) {
             if (levels.size() == sizes.size()) levels.push_back(nil);
-            reserve(levels[sizes.size()], chunks * 4);
+            reserve(levels[sizes.size()], chunks * stride);
             sizes.push_back(chunks);
             if (sizes.size() > 1 && chunks == 1) break;
             chunks = (chunks + 255) / 256;
@@ -128,15 +132,15 @@ struct MetalBackend::Impl {
         [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    void scan(id<MTLComputeCommandEncoder> enc, Scan& work) {
+    void scan(id<MTLComputeCommandEncoder> enc, Scan& work, bool pair = false) {
         auto& sizes = work.sizes;
         auto& levels = work.levels;
         for (size_t i = 0; i+1 < sizes.size(); ++i) {
             [enc setBytes:&sizes[i] length:4 atIndex:2];
-            dispatch(enc, prefix, sizes[i+1]*256, {levels[i], levels[i+1]});
+            dispatch(enc, pair ? prefixPair : prefix, sizes[i+1]*256, {levels[i], levels[i+1]});
         }
         for (size_t i = sizes.size()-2; i > 0; --i)
-            dispatch(enc, add, sizes[i-1], {levels[i-1], levels[i]});
+            dispatch(enc, pair ? addPair : add, sizes[i-1], {levels[i-1], levels[i]});
     }
 
     double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
@@ -209,43 +213,75 @@ struct MetalBackend::Impl {
         }
     }
 
-    double lower(std::vector<UnitIR>& units, size_t& allocated) {
+    // Assign disjoint slices in the retained Metal input buffer. A batch
+    // can reuse its layout even after a different batch used this storage.
+    void map_ir(std::vector<UnitIR>& units) {
+        auto* input = static_cast<IrOp*>(instructions.contents);
+        size_t available = instructions.length / sizeof(IrOp);
+        size_t base = 0;
+        for (auto& u : units) {
+            u.mapped = nullptr;
+            if (u.capacity && base + u.capacity <= available) {
+                u.mapped = input + base;
+                u.base = base;
+            }
+            base += u.capacity;
+        }
+    }
+
+    LowerStats lower(std::vector<UnitIR>& units, size_t& allocated) {
         @autoreleasepool {
+            auto begin = std::chrono::steady_clock::now();
             size_t n = 0;
-            for (auto& u : units) n += u.ops.size();
-            if (!n) return 0;
+            bool packed = true;
+            for (auto& u : units) {
+                if (u.count && (!u.mapped || u.base != n)) packed = false;
+                n += u.count;
+            }
+            if (!n) return {};
             if (n >= (1ull<<28)) throw runtime_error("too many IR instructions in batch");
             size_t before = allocations;
-            reserve(instructions, n*sizeof(IrOp));
+            // An edit may shift all subsequent units. Rescue any live
+            // slices before reallocating or writing overlapping regions.
+            if (!packed) {
+                for (auto& u : units) u.detach();
+                reserve(instructions, n*sizeof(IrOp));
+            }
             reserve(code, n*16);
             reserve(raw, n*16);
             reserve(rawRecords, n*sizeof(RelocRec));
             reserve(relocs, n*sizeof(RelocRec));
-            prepare_scan(positions, n+1);
-            prepare_scan(records, n+1);
+            uint32_t blocks = (n+32)/32;
+            reserve(local, blocks*32*sizeof(LocalOffset));
+            prepare_scan(groups, blocks, sizeof(GroupOffset));
             allocated += allocations - before;
             auto* input = static_cast<IrOp*>(instructions.contents);
-            auto* pos = static_cast<uint32_t*>(positions.input().contents);
-            auto* rec = static_cast<uint32_t*>(records.input().contents);
-            pos[n] = rec[n] = 0;
+            auto* offsets = static_cast<const LocalOffset*>(local.contents);
+            auto* totals = static_cast<const GroupOffset*>(groups.input().contents);
+            auto* output = static_cast<const uint8_t*>(code.contents);
+            auto* relocations = static_cast<const RelocRec*>(relocs.contents);
             size_t base = 0;
             for (auto& u : units) {
-                if (!u.ops.empty()) memcpy(input + base, u.ops.data(), u.ops.size()*sizeof(IrOp));
-                u.code = static_cast<const uint8_t*>(code.contents);
-                u.relocations = static_cast<const RelocRec*>(relocs.contents);
-                u.offsets = pos + base;
-                u.records = rec + base;
-                base += u.ops.size();
+                u.mapped = input + base;
+                u.capacity = u.count;
+                if (!packed && u.count) memcpy(u.mapped, u.spill.data(), u.count*sizeof(IrOp));
+                u.code = output;
+                u.relocations = relocations;
+                u.base = base;
+                u.local = offsets;
+                u.groups = totals;
+                base += u.count;
             }
+            double stage = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-begin).count();
             *static_cast<uint32_t*>(error.contents) = UINT32_MAX;
             auto cmd = [queue commandBuffer];
             auto enc = [cmd computeCommandEncoder];
-            dispatch(enc, encodeX86, n, {instructions, raw, rawRecords, positions.input(), records.input(), error});
-            scan(enc, positions);
-            scan(enc, records);
             uint32_t count = n;
+            [enc setBytes:&count length:4 atIndex:6];
+            dispatch(enc, encodeX86, blocks*32, {instructions, raw, rawRecords, local, groups.input(), error});
+            scan(enc, groups, true);
             [enc setBytes:&count length:4 atIndex:7];
-            dispatch(enc, lowerX86, n, {instructions, positions.input(), records.input(), code,
+            dispatch(enc, lowerX86, n, {instructions, local, groups.input(), code,
                                        relocs, raw, rawRecords, nil, error});
             [enc endEncoding];
             [cmd commit];
@@ -254,7 +290,7 @@ struct MetalBackend::Impl {
                 throw runtime_error(cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal lowering failed");
             if (*static_cast<uint32_t*>(error.contents) != UINT32_MAX)
                 throw runtime_error("invalid IR or instruction overflow in Metal lowering");
-            return (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
+            return {(cmd.GPUEndTime - cmd.GPUStartTime)*1000, stage, n, packed ? 0 : n};
         }
     }
 
@@ -322,7 +358,8 @@ double MetalBackend::preprocess(const std::vector<PpPlan>& plans, std::vector<si
                                 unsigned copies, size_t& allocations) {
     return impl->preprocess(plans, sizes, copies, allocations);
 }
-double MetalBackend::lower(std::vector<UnitIR>& units, size_t& allocations) {
+void MetalBackend::map_ir(std::vector<UnitIR>& units) { impl->map_ir(units); }
+LowerStats MetalBackend::lower(std::vector<UnitIR>& units, size_t& allocations) {
     return impl->lower(units, allocations);
 }
 double MetalBackend::run() { return impl->run(); }

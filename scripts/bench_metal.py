@@ -109,6 +109,7 @@ def requests():
             allocated = 0
             setup = wall = pp = gpu_pp = 0.0
             hits = headers = 0
+            stages = {}
             for group in groups:
                 cmd = [binary, *options, *extra, *group]
                 result = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True)
@@ -118,6 +119,9 @@ def requests():
                 allocated += int(stats["metal_allocs"])
                 setup += float(stats["setup_ms"])
                 wall += float(stats["wall_ms"])
+                for field in ("record_ms", "stage_ms", "lower_ms", "lower_wall_ms", "elf_ms", "write_ms"):
+                    if field in stats:
+                        stages[field] = stages.get(field, 0.0) + float(stats[field])
                 if args.sources:
                     pp += float(stats.get("pp_ms", 0))
                     gpu_pp += float(stats.get("pp_gpu_ms", 0))
@@ -127,6 +131,8 @@ def requests():
             details = f", setup={setup:.3f} wall={wall:.3f} pp={pp:.3f}" if args.sources else ""
             if args.native_pp:
                 details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
+            if args.objects:
+                details += "".join(f" {field}={ms:.3f}" for field, ms in stages.items())
             return elapsed, allocated, details
 
         cases = [

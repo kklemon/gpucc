@@ -53,7 +53,11 @@ The Metal kernels compute quote and line-marker state over 32-byte tiles. A hier
 
 Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Host workers handle literal conversion (including double precision), declarations, parsing, and expression lowering.
 
-The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. Two exclusive prefix sums assign byte and relocation offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
+The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. The encoder computes local byte and relocation offsets together in each 32-lane SIMD group. One paired scan of the group totals supplies the global offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
+
+The first build packs per-file IR into a shared Metal buffer. For subsequent builds the daemon remembers instruction counts, token counts and worker times for up to 4,096 file names. It uses those estimates to start expensive units early and assign disjoint slices of the existing buffer. Workers generate every function again. When a unit outgrows its slice or its token count changes, it uses host storage. Before submitting work, the driver checks the actual lengths and repacks the batch if any live slice moved or spilled. The same mechanism works when a project spans multiple batches.
+
+Once compilation and optional verification succeed, up to four workers write fresh output files with exclusive creation. Larger writer pools increased directory contention on the test Mac. Batches that overwrite existing files keep serial writes.
 
 ### Native preprocessing
 
@@ -149,6 +153,18 @@ The script groups real `.i` files into batches of approximately 128 MiB by defau
 
 The driver reports `front_ms` through literal conversion and the selected indexing stage, `total_ms` through the last requested stage, and `gpu_ms` for GPU commands including `lower_ms` for x86 lowering. These are separate medians. `setup_ms` covers preparation and input reads. `wall_ms` covers the whole request inside the compiler including any verification, repetitions and writes. `metal_allocs` counts explicit Metal buffer allocations in the request.
 
+Metal code generation reports the following additional counters. Stage times are independent medians, so their sums can differ from the median total.
+
+| Field | Measurement |
+|---|---|
+| `record_ms` | Host scheduling, declaration parsing, IR recording and any assembly work before submitting x86 lowering |
+| `ir_ops`, `staged_ops` | Total operations and operations copied during final packing on the last pass. A direct rebuild has zero staged operations. |
+| `stage_ms` | Buffer preparation and packing after host recording |
+| `lower_wall_ms` | Elapsed lowering time including staging, submission, GPU work and waiting for completion |
+| `lower_ms` | GPU command time within `lower_wall_ms` |
+| `elf_ms` | Host ELF assembly and merging after GPU completion |
+| `write_ms` | Object output time within `wall_ms`, outside `total_ms` |
+
 ### M3 Ultra measurements with preprocessed inputs
 
 One M3 Ultra with 80 GPU cores, 32 CPU cores and 512 GB of unified memory, running macOS 26.6.1. CPU means gpucc's host backend on that Mac. Times below are medians in milliseconds for complete warm traversals with `--objects --steady`. The kernel used nine repetitions, three batches and 32 workers. Applications used eleven repetitions, one batch and up to 24 workers. No timed traversal allocated additional Metal buffers.
@@ -216,7 +232,7 @@ The RTX 3090 figures are the project's published daemon wall times. The projects
 
 All 178 Mac-built application objects passed the host comparison. Linux runtime checks covered zlib and zstd 4 MiB round trips, Lua Fibonacci, a 10,000-row SQLite query and integrity check, and the mbedTLS 16 MiB SHA-256 benchmark. The C99 suite passed 39/39.
 
-### Native preprocessing measurements
+### Native preprocessing measurements at `aaa102e`
 
 Add `--native-pp` to the `bench_source` command above. The table compares the same compiler build with both preprocessors on the same Mac. Each daemon column reports the median of eleven consecutive warm requests per project. The standalone column uses `--requests 5` without `--steady` and measures five fresh compiler processes per project, including initialization. File system caches may be warm. The last row sums the five medians.
 
@@ -232,3 +248,21 @@ Add `--native-pp` to the `bench_source` command above. The table compares the sa
 The native Metal daemon reduced the sum of warm build times by **86% (7.15×)** compared with the Clang preprocessing path. Across those builds the preprocessing medians summed to 39.85 ms, including 0.44 ms of Metal commands. All 852 header paths across the five projects hit the syntax cache on each warm traversal. Fresh processes had zero hits. They also paid for worker and pipeline initialization. Avoiding subprocesses and reusing syntax account for much of the gain. CPU-only builds were faster on four of the five applications. SQLite benefited from Metal. The RTX 3090 comparison has the platform, optimizer and timing differences described above.
 
 Every one of the 178 native Metal application objects matched its Clang-preprocessed gpucc counterpart byte for byte. The Mac-built C99 suite also matched and passed 39/39 on Linux. Native outputs passed the same Linux application checks described above. The separate kernel check reproduced all 978 previously linked objects from preprocessed inputs.
+
+### Reducing Metal code generation overhead
+
+I used the saved baseline executable from `aaa102e` and ran both versions on the same M3 Ultra. The application tests use the source lists above with `--sources --native-pp --requests 15 --steady --jobs 32`. Each request writes new objects. The kernel test uses `--objects --kernel --mib 704 --requests 9 --steady --jobs 32` on preprocessed files and overwrites the previous objects. Each compiler ran in its own session. Values are warm medians in milliseconds, including client startup, IPC, reads and writes.
+
+| Workload | Previous Metal | Current Metal | Current Metal with host codegen | Current CPU |
+|---|---:|---:|---:|---:|
+| zlib | 8.57 | 8.14 | 7.64 | 6.45 |
+| Lua | 14.28 | 13.94 | 11.82 | 10.79 |
+| zstd | 15.47 | 14.48 | 13.85 | 12.72 |
+| mbedTLS | 24.08 | 20.90 | 20.19 | 17.74 |
+| SQLite | 28.39 | 27.96 | 27.92 | 34.88 |
+| **Sum of five application medians** | **90.79** | **85.41** | **81.42** | **82.58** |
+| Linux 6.12.6 SMP, 978 preprocessed files | 494.84 | 478.17 | 470.33 | 516.51 |
+
+The paired scan reduced the sum of application GPU lowering times from 0.917 to 0.662 ms. The corresponding lowering wall times on the new build summed to 3.476 ms, including 0.004 ms for staging. Command submission and waiting still cost more than the encoder itself. Fresh object writes and earlier scheduling of expensive inputs also contribute to the wall time change. The Metal front end with host code generation remained the fastest configuration across the five applications and on the kernel.
+
+Across three kernel batches, GPU lowering time fell from 2.568 to 1.427 ms. A separate warm verification recorded 4,728,525 IR operations with zero copied at final packing. All 978 objects matched the previously linked objects byte for byte. The 981 optimized inputs passed a separate differential check. The 178 application objects and C99 suite matched the previous compiler, and the Linux runtime checks passed.

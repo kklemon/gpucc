@@ -123,6 +123,23 @@ kernel void count_tokens(device const char* src [[buffer(0)]],
 
 // Exclusive scan in 256-thread groups. Each group writes one carry to
 // the next level; the host encodes all levels into one command buffer.
+template<typename T>
+inline void scan_block(device T* values, device T* totals, uint n, uint i, uint lane,
+                       uint simd, uint block, threadgroup T* sums) {
+    T x = i < n ? values[i] : T(0);
+    T p = simd_prefix_exclusive_sum(x);
+    if (lane == 31) sums[simd] = p + x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0) {
+        T s = lane < 8 ? sums[lane] : T(0);
+        T before = simd_prefix_exclusive_sum(s);
+        if (lane < 8) sums[lane] = before;
+        if (lane == 7) totals[block] = before + s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < n) values[i] = p + sums[simd];
+}
+
 kernel void prefix(device uint* values [[buffer(0)]],
                    device uint* totals [[buffer(1)]],
                    constant uint& n [[buffer(2)]],
@@ -131,23 +148,29 @@ kernel void prefix(device uint* values [[buffer(0)]],
                    uint simd [[simdgroup_index_in_threadgroup]],
                    uint block [[threadgroup_position_in_grid]]) {
     threadgroup uint sums[8];
-    uint x = i < n ? values[i] : 0;
-    uint p = simd_prefix_exclusive_sum(x);
-    if (lane == 31) sums[simd] = p + x;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd == 0) {
-        uint s = lane < 8 ? sums[lane] : 0;
-        uint before = simd_prefix_exclusive_sum(s);
-        if (lane < 8) sums[lane] = before;
-        if (lane == 7) totals[block] = before + s;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i < n) values[i] = p + sums[simd];
+    scan_block(values, totals, n, i, lane, simd, block, sums);
 }
 
 kernel void add_prefix(device uint* values [[buffer(0)]],
                        device const uint* totals [[buffer(1)]],
                        uint i [[thread_position_in_grid]]) {
+    values[i] += totals[i/256];
+}
+
+kernel void prefix_pair(device uint2* values [[buffer(0)]],
+                        device uint2* totals [[buffer(1)]],
+                        constant uint& n [[buffer(2)]],
+                        uint i [[thread_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]],
+                        uint block [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sums[8];
+    scan_block(values, totals, n, i, lane, simd, block, sums);
+}
+
+kernel void add_prefix_pair(device uint2* values [[buffer(0)]],
+                            device const uint2* totals [[buffer(1)]],
+                            uint i [[thread_position_in_grid]]) {
     values[i] += totals[i/256];
 }
 

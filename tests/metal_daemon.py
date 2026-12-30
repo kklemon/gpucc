@@ -59,6 +59,44 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         request("--check", "edit.i", "data.i")
         assert (root / "host.o").read_bytes() == obj.read_bytes()
 
+        # Reuse disjoint Metal input slices across unrelated requests. An
+        # edit can change the number of IR ops without changing token count.
+        batch = ["left.i", "middle.i", "right.i"]
+        (root / "left.i").write_text("int left(int x){return x+11;}")
+        (root / "right.i").write_text("int right(int x){return x-1;}")
+        middle = root / "middle.i"
+        middle.write_text("int mid(int x){return sizeof(x);}")
+        small = request("--check", "-j", "2", *batch)
+        before = (root / "middle.o").read_bytes()
+        request("--check", "edit.i")
+        reuse = request("--check", "-j", "2", *batch)
+        assert before == (root / "middle.o").read_bytes()
+        middle.write_text("int mid(int x){return !(x);}")
+        grown = request("--check", "-j", "2", *batch)
+        assert before != (root / "middle.o").read_bytes()
+        assert small["tokens"] == grown["tokens"]
+        if metal:
+            assert reuse["staged_ops"] == "0"
+            assert int(grown["ir_ops"]) > int(small["ir_ops"])
+            assert int(grown["staged_ops"]) > 0
+        middle.write_text("int mid(int x){return sizeof(x);}")
+        request("--check", *batch)
+        assert before == (root / "middle.o").read_bytes()
+        middle.write_text("int empty;")
+        request("--check", *reversed(batch))
+        assert request("--check", "middle.i").get("ir_ops", "0") == "0"
+        middle.write_text("int mid(int x){return x" + "+x" * 4000 + ";}")
+        request("--check", *batch)
+        middle.write_text("int mid(int x){return sizeof(x);}")
+        request("--check", *batch)
+        assert before == (root / "middle.o").read_bytes()
+        # Exact multiple of the SIMD width, with a separate end offset.
+        stats = request("--check", "--bench", "2", "--copies", "32", "edit.i")
+        if metal:
+            assert int(stats["ir_ops"]) > 0 and int(stats["ir_ops"]) % 32 == 0
+            assert stats["staged_ops"] == "0"
+        request("--check", "edit.i")
+
         # Mix raw and preprocessed files, with more inputs than subprocess
         # slots. Each preprocessor must see an independent macro environment.
         raw = [f"unit{i}.c" for i in range(12)]
