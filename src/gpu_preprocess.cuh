@@ -305,6 +305,12 @@ struct PpTuState {
     int32_t     err_code;
 #ifdef GPUCC_HOST_BACKEND
     mutable uint32_t counter;
+    // A cached preprocessing plan must never freeze __DATE__ or __TIME__.
+    uint32_t clock_begin = UINT32_MAX;
+    mutable bool used_clock = false;
+    void observe(uint32_t id) const {
+        if (clock_begin <= id && id - clock_begin < 2) used_clock = true;
+    }
 #endif
 };
 
@@ -603,6 +609,9 @@ __device__ __noinline__ int32_t pp_find_macro_epoch(
             const VfsMacroDef& hd = sh.defs[mv.def_id];
             if (hd.name_hash == h && hd.name_len == len &&
                 pp_streq_fast(sh.text + hd.name_off, name, len)) {
+#ifdef GPUCC_HOST_BACKEND
+                st.observe(mv.def_id);
+#endif
                 return (int32_t)cur;
             }
         }
@@ -4510,6 +4519,9 @@ __device__ __noinline__ int32_t pp_if_lookup_active(
         if (mv.tag16 == tag && mv.def_epoch <= ep && ep < mv.undef_epoch) {
             const VfsMacroDef& hd = sh->defs[mv.def_id];
             if (hd.name_hash == h && hd.name_len == len && dev_streq(sh->text + hd.name_off, hd.name_len, name, len)) {
+#ifdef GPUCC_HOST_BACKEND
+                st->observe(mv.def_id);
+#endif
                 return (int32_t)cur;
             }
         }

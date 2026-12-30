@@ -95,9 +95,9 @@ build/metal/gpucc-client --daemon-stop
 
 Host workers splice physical lines, remove comments, record identifier positions, compile macro definitions and link conditional branches. A compact tag identifies each directive. Links connect the arms of a conditional so the worker can skip nested inactive code. The daemon caches this immutable syntax for source files and headers by absolute path. It compares the complete input bytes once per path per request. This catches same-length edits even if timestamps stay unchanged. Missing paths get checked again on the next request. The cache retains up to 256 MiB of estimated syntax and file data between requests, evicting whole shards when necessary. Stopping the daemon clears it.
 
-Each worker evaluates includes and conditionals again with a private macro table. Function-like and recursive expansions use the shared gpucc preprocessor on the host. For chunks containing only simple object-like replacements, a Bloom filter selects potential matches. The host sends only the definition chains reachable from those candidates. Metal compares names along hash chains using the bucket head and macro epoch at each use. This preserves redefinitions and `#undef`. A prefix scan computes replacement offsets. A second kernel emits the expanded text directly into the lexer's shared source buffer. Mixed `.i` inputs bypass expansion. The CPU backend renders the same plan in host memory. Neither path caches expanded translation units or object files.
+When building a preprocessing plan, each worker evaluates includes and conditionals with a private macro table. Function-like and recursive expansions use the shared gpucc preprocessor on the host. For chunks containing only simple object-like replacements, a Bloom filter selects potential matches. The host sends only the definition chains reachable from those candidates. Metal compares names along hash chains using the bucket head and macro epoch at each use. This preserves redefinitions and `#undef`. A prefix scan computes replacement offsets. A second kernel emits the expanded text directly into the lexer's shared source buffer. Mixed `.i` inputs bypass expansion. The CPU backend renders the same plan in host memory. The driver generates fresh object files for every build.
 
-With `--kernel-manifest`, workers can reuse expansions of ordinary header chunks across batches and daemon requests. Each chunk can retain up to eight variants, so one header can serve files with different macro definitions or different incoming counter values. Each variant records which macros the worker read, including names that were undefined. Each parsed macro has a process-wide numeric identity. A changed file gets new identities even when its length and timestamp are unchanged or the allocator reuses storage. Workers check every dependency against their current macro table, including absence. They also check the file path for dynamic builtins and the starting value for `__COUNTER__`, then advance the counter on a hit. Conditional branches still run independently. Per-file command-line definitions, chunks joined across directives, ambiguous matches and dependency logs above 256 names cause the affected expansion to run locally. The 256 MiB syntax budget includes the slot arrays. Expansion records, text and dependencies have a separate 64 MiB budget. The daemon conservatively counts both evicted expansions and reservations lost in a race and clears all variants between requests once the estimate reaches 60 MiB. A full slot or exhausted budget falls back to local expansion on a miss.
+With `--kernel-manifest`, workers can reuse expansions of ordinary header chunks across batches and daemon requests. Each chunk can retain up to eight variants, so one header can serve files with different macro definitions or different incoming counter values. Each variant records which macros the worker read, including names that were undefined. Each parsed macro has a process-wide numeric identity. A changed file gets new identities even when its length and timestamp are unchanged or the allocator reuses storage. Workers check every dependency against their current macro table, including absence. They also check the file path for dynamic builtins and the starting value for `__COUNTER__`, then advance the counter on a hit. When constructing plans, workers evaluate conditional branches independently. Per-file command-line definitions, chunks joined across directives, ambiguous matches and dependency logs above 256 names cause the affected expansion to run locally. The 256 MiB syntax budget includes the slot arrays. Expansion records, text and dependencies have a separate 64 MiB budget. The daemon conservatively counts both evicted expansions and reservations lost in a race and clears all variants between requests once the estimate reaches 60 MiB. A full slot or exhausted budget falls back to local expansion on a miss.
 
 For kernel headers, the parser groups adjacent complete pieces of ordinary text up to 1 KiB. It preserves the original line offsets and stops at directives and split macro calls. One lookup validates the dependencies of the entire group. A per-file macro can therefore prevent reuse of neighboring lines as well.
 
@@ -182,6 +182,16 @@ For direct driver use, run the following from an object directory. Use an absolu
 ```
 
 The manifest selects `-mcmodel=kernel -mno-sse -funsigned-char` and GCC macro locations. It accepts a single target profile, with separate macro state for each file. The driver reuses parsed headers across all batches of a request. Workers reuse angle-include lookups only while the search path stays the same. Each new request checks the source and header bytes again. Batches default to 128 files because raw C sizes poorly predict the expanded size. Lower `--kernel-batch` on smaller machines or if a batch reaches the 1 GiB expanded limit.
+
+#### Reusing preprocessing plans
+
+For repeated builds, add `--kernel-plan-mib 1024` to a kernel manifest request through `gpucc-client`. The budget is per daemon and defaults to zero. A plan stores the host preprocessing decisions for one source file, including literal text, spans of shared expansions and the macro chains that remain for Metal to resolve. The CPU backend can render the same plan. Lexer hints are attached separately for each submission. Every build still runs code generation, assembles ELF and writes all requested objects.
+
+The daemon rereads the source and compares its bytes and per-file options. A source-only edit normally replaces just that plan. The compiler also checks the union of the previous include searches, including unsuccessful candidates that could now shadow a header. It invalidates all plans when a header changes, a missing candidate appears, the target profile, root or global options change, or the syntax or shared expansion cache is cleared. A C file included by another file counts as a header too. Files using clock macros, direct include probes or `#pragma once`, and files that produce preprocessing diagnostics, are replanned.
+
+On a complete first-batch hit, Metal can start from the staged plans while the CPU validates headers. If validation fails, the driver waits for that command to finish, discards its results and retries once with the plan cache empty. No speculative tokens reach code generation. The CPU path, partial first-batch hits and `--check` validate before expansion. In `--check` mode the host reconstructs each matching plan and compares its rendered bytes with the cached copy.
+
+`pp_plan_hits` counts reused plans, or plans compared in `--check` mode. `pp_plan_bytes` estimates retained plan storage, separate from the syntax, expansion, declaration and lexer budgets. The expansion counters count only work done in this request. A full plan hit can report zero expansion attempts. `pp_ms` includes validation time, which can overlap GPU execution.
 
 #### Parsed header declarations
 
@@ -390,6 +400,31 @@ python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-ba
 ```
 
 The checked kernel builds matched all 978 reference objects across CPU, Metal and Metal with host code generation. Linking the Mac objects with the existing assembly and boot wrapper reproduced the reference boot image and passed the two-CPU QEMU checks. Tests covered a dense input requiring larger token arrays, errors near its end, successful retry with cached header tokens and recovery from a preprocessing failure after prefetch. The Linux host build, AddressSanitizer runs, 39 C99 cases and five application workloads passed. The CUDA build was not tested.
+
+#### Reusing kernel preprocessing plans
+
+These are warm daemon rebuilds of all 978 Linux 6.12.6 SMP C files on one M3 Ultra using 32 workers. They include client startup, reading the configured source tree, compiling every function and writing 978 fresh objects. The timer excludes the initial build that populates the cache, configuration, export, checking, linking and boot. Each continuous result is the median of nine client requests. The paused results use five requests and exclude the two-second pause.
+
+| Files per batch | Plan budget | Cadence | Metal (ms) | Metal with host code generation (ms) | CPU (ms) |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 326 | Off (default) | Continuous | 371.636 | 364.067 | 580.761 |
+| 326 | 1024 MiB | Continuous | 276.522 | 265.030 | 492.084 |
+| 128 | 1024 MiB | Continuous | 360.847 | 348.192 | 579.789 |
+| 326 | 1024 MiB | Two-second pause | 391.730 | 380.603 | 568.387 |
+| 128 | 1024 MiB | Two-second pause | 418.172 | 404.100 | 625.138 |
+
+At 326 files per batch, enabling reuse cut median Metal client time by **25.6%** on the same binary. All nine requests finished in 272.606–277.790 ms. The daemon retained about 578 MiB of plans and validated all 978 on each build. Host preprocessing and staging fell from 144.957 to 44.988 ms, while measured GPU execution stayed close to 131 ms. Validation overlaps GPU work. Median object writes were 42.883 and 42.315 ms respectively. A separate comparison against `f22ab4a` went from 392.333 to 292.478 ms, with writes of 61.398 and 60.429 ms. After a two-second pause, the median time spent waiting for Metal reached 73.423 ms.
+
+In a copy of the tree I added a function to `init/main.c` and alternated its return value between 1234 and 5678, preserving file size and modification time. Nine full Metal rebuilds at 326 files per batch took **313.724 ms** at the median. Each reused 977 plans. Only `init__main.o` changed, and both versions matched separate standalone CPU builds with `--check`.
+
+To reproduce the continuous comparison, run the following commands. Add `--request-gap-ms 2000` and change the count to five for the paused run.
+
+```sh
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-batch 326 --jobs 32 --requests 9 --steady
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-batch 326 --kernel-plan-mib 1024 --jobs 32 --requests 9 --steady
+```
+
+The warm Metal build matched all 978 reference objects, as did checked builds across batch sizes and backends. Linking the warm objects with the reference assembly and boot wrapper reproduced the boot image byte for byte and passed the two-CPU QEMU checks. Tests on both platforms covered same-timestamp edits, changes to include priority, a missing required header during retry, cache limits and clock macros. The Linux AddressSanitizer runs, 39 C99 cases and five application workloads passed. CUDA was untested.
 
 ### M3 Ultra measurements with preprocessed inputs
 

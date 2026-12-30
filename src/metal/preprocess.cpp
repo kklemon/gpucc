@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <sys/stat.h>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -169,11 +170,20 @@ struct ExpansionSlot {
     }
 };
 
+struct SavedPlan {
+    vector<string> options;
+    PpPlan plan;
+    size_t bytes;
+};
+
 struct Parsed {
     string input;
     vector<Chunk> chunks;
     vector<Macro> macros;
     mutable std::unique_ptr<ExpansionSlot[]> slots;
+    // Manifest paths are unique. Only the worker compiling this main
+    // source accesses its plan. Header readers only use syntax and slots.
+    mutable std::unique_ptr<SavedPlan> saved;
     size_t bytes = 0;
 
     bool grouped;
@@ -332,6 +342,7 @@ struct HeaderCache::Impl {
     struct Entry {
         std::mutex mutex;
         uint64_t generation = 0;
+        bool header = false;
         Source source;
     };
     struct Shard {
@@ -362,9 +373,30 @@ struct HeaderCache::Impl {
     vector<Macro> defines;
     string root;
     Source profile;
+    vector<string> plan_options;
+    std::weak_ptr<const Parsed> plan_profile;
+    std::atomic<size_t> plan_hits{0}, plan_bytes{0};
+    size_t plan_budget = 0;
+    bool have_clock = false, warm = false, pending = false;
+
+    void discard() {
+        for (auto& shard : shards)
+            for (auto& [path, e] : shard.entries)
+                if (e.source) e.source->saved.reset();
+        plan_bytes = 0;
+    }
 
     string resolve(const string& path) const {
         return !path.empty() && path[0] == '/' ? path : root + path;
+    }
+
+    bool refresh(Entry& e, const string& path, bool group) {
+        auto fresh = read(path, e.source, group);
+        e.generation = generation;
+        if (fresh == e.source) return true;
+        if (e.source && e.source->saved) plan_bytes -= e.source->saved->bytes;
+        e.source = std::move(fresh);
+        return false;
     }
 
     Source load(const string& path, bool header = true) {
@@ -376,16 +408,55 @@ struct HeaderCache::Impl {
         lock.unlock();
         std::lock_guard entry_lock(e.mutex);
         if (e.generation != generation) {
-            auto fresh = read(path, e.source, header && profile);
-            if (fresh && header) {
+            bool unchanged = refresh(e, path, header && profile);
+            if (e.source && header) {
                 ++headers;
-                if (fresh == e.source) ++hits;
-                if (profile && !fresh->slots) fresh->slots.reset(new ExpansionSlot[fresh->chunks.size()]);
+                if (unchanged) ++hits;
+                if (profile && !e.source->slots) e.source->slots.reset(new ExpansionSlot[e.source->chunks.size()]);
             }
-            e.source = std::move(fresh);
-            e.generation = generation;
+            e.header = header;
+        } else if (header) {
+            e.header = true;
         }
         return e.source;
+    }
+
+    // Recheck the union of the previous request's include search paths,
+    // including failed candidates before the selected header. This also
+    // covers lookups served by the per-thread angle-include shortcut.
+    bool validate(const Parallel& parallel) {
+        std::atomic<bool> changed{false};
+        parallel(shards.size(), [&](size_t i) {
+            for (auto& [path, e] : shards[i].entries) {
+                if (!e.header || e.generation != generation-1) continue;
+                try {
+                    if (!e.source) {
+                        // Negative probes need no open or parse.
+                        struct stat info;
+                        if (::stat(path.c_str(), &info) == 0 || (errno != ENOENT && errno != ENOTDIR)) {
+                            changed = true;
+                            continue;
+                        }
+                    } else if (read(path, e.source, e.source->grouped) != e.source) {
+                        // A .c file can also be included by another unit.
+                        // Preserve its original chunking in either role.
+                        changed = true;
+                        continue;
+                    }
+                } catch (const runtime_error&) {
+                    // The edited sources might no longer include this file.
+                    // Let a real include diagnose it if still needed.
+                    changed = true;
+                    continue;
+                }
+                e.generation = generation;
+                if (e.source) {
+                    ++headers;
+                    ++hits;
+                }
+            }
+        });
+        return !changed;
     }
 };
 
@@ -393,13 +464,17 @@ HeaderCache::HeaderCache() : impl(new Impl) {}
 HeaderCache::~HeaderCache() = default;
 size_t HeaderCache::headers() const { return impl->headers; }
 size_t HeaderCache::hits() const { return impl->hits; }
+bool HeaderCache::warm() const { return impl->warm; }
+size_t HeaderCache::plan_hits() const { return impl->plan_hits; }
+size_t HeaderCache::plan_bytes() const { return impl->plan_bytes; }
 
-void HeaderCache::begin(const vector<string>& options, const string& root, const string& profile, bool check) {
+void HeaderCache::begin(const vector<string>& options, const string& root, const string& profile,
+                        bool check, size_t plan_budget) {
     auto& cache = *impl;
     ++cache.generation;
     cache.headers = cache.hits = 0;
     cache.check = check;
-    cache.root = (root.empty() ? fs::current_path() : fs::canonical(root)).string() + "/";
+    string base = (root.empty() ? fs::current_path() : fs::canonical(root)).string() + "/";
     cache.profile.reset();
     if (!profile.empty()) {
         if (!cache.pool) {
@@ -410,11 +485,22 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
         cache.profile = cache.load(fs::absolute(profile).string(), false);
         if (!cache.profile) throw runtime_error("cannot open target profile " + profile);
     }
+    cache.plan_budget = plan_budget;
+    cache.plan_hits = 0;
+    if (cache.plan_bytes && (!plan_budget || cache.plan_bytes > plan_budget ||
+        cache.root != base || cache.plan_options != options ||
+        cache.plan_profile.lock() != cache.profile)) cache.discard();
+    cache.pending = cache.plan_bytes != 0;
+    cache.warm = cache.pending && !check;
+    cache.root = std::move(base);
+    cache.plan_options = options;
+    cache.plan_profile = cache.profile;
     cache.dirs.clear();
     cache.defines.clear();
     std::time_t now = std::time(nullptr);
     std::tm local{};
-    if (localtime_r(&now, &local)) {
+    cache.have_clock = localtime_r(&now, &local) != nullptr;
+    if (cache.have_clock) {
         char macro[64];
         std::strftime(macro, sizeof(macro), "__DATE__ \"%b %e %Y\"", &local);
         cache.defines.emplace_back(macro);
@@ -437,7 +523,18 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
     }
 }
 
-void HeaderCache::finish() {
+bool HeaderCache::pending() const { return impl->pending; }
+
+bool HeaderCache::validate(const Parallel& parallel) {
+    impl->pending = false;
+    if (impl->validate(parallel)) return true;
+    impl->discard();
+    impl->warm = false;
+    impl->plan_hits = 0;
+    return false;
+}
+
+void HeaderCache::finish(bool success) {
     impl->searches.clear();
     impl->profile.reset();
     // The counter conservatively includes bytes from evicted headers.
@@ -447,21 +544,28 @@ void HeaderCache::finish() {
         impl->expanded_bytes = 0;
         impl->text_bytes = 0;
     }
-    size_t retained = 0;
+    size_t retained = 0, saved = 0;
+    bool discard = sweep || !success;
     for (auto& shard : impl->shards) {
         size_t bytes = 0;
         for (auto& row : shard.entries) {
             if (!row.second.source) continue;
+            auto& plan = row.second.source->saved;
+            if (plan && row.second.generation != impl->generation) plan.reset();
+            if (plan) saved += plan->bytes;
             if (sweep) row.second.source->slots.reset();
             bytes += row.second.source->bytes;
             if (row.second.source->slots) bytes += row.second.source->chunks.size()*sizeof(ExpansionSlot);
         }
         if (retained + bytes > (256u<<20) || shard.entries.size() > 512) {
+            discard = true;
             shard.entries.clear();
         } else {
             retained += bytes;
         }
     }
+    impl->plan_bytes = saved;
+    if (saved && discard) impl->discard();
 }
 
 namespace {
@@ -489,6 +593,7 @@ struct Unit {
     uint32_t nd = 0, np = 0, used = 0;
     size_t candidate_bytes = 0;
     bool in_headers = true;
+    bool reusable = true;
     std::unordered_set<const Parsed*> once{};
     std::unordered_set<string> oncePaths{};
     vector<Identifier> pending{};
@@ -689,6 +794,7 @@ struct Unit {
     }
 
     bool include(string_view arg, const string& path, int dir, bool next, unsigned depth, bool probe = false) {
+        if (probe) reusable = false;
         if (arg.size() < 3 || (arg.front() != '"' && arg.front() != '<') ||
             arg.back() != (arg.front() == '"' ? '"' : '>'))
             throw runtime_error("invalid #include " + string(arg));
@@ -828,6 +934,7 @@ struct Unit {
                     include(arg, path, dir, d == Op::IncludeNext, depth);
                 } else if (d == Op::Pragma) {
                     if (arg == "once") {
+                        reusable = false;
                         once.insert(&src);
                         if (!oncePaths.insert(fs::canonical(cache.resolve(path)).string()).second) return;
                     } else if (arg.substr(0, 4) == "pack") literal("#pragma " + c.text + "\n");
@@ -841,7 +948,7 @@ struct Unit {
         }
     }
 
-    void run(const string& path, const vector<string>& options) {
+    void run(const string& path, const vector<string>& options, Source src) {
         memset(w.heads, 0xff, sizeof(w.heads));
         memset(w.bounds, 0, sizeof(w.bounds));
         memset(w.bloom, 0, sizeof(w.bloom));
@@ -852,7 +959,10 @@ struct Unit {
             "#define __has_include(x) 0\n#define __has_include_next(x) 0\n#define _Pragma(x)\n";
         static const Parsed defaults{string(builtins)};
         for (auto& d : (cache.profile ? *cache.profile : defaults).macros) define(d);
-        for (auto& d : cache.defines) define(d);
+        // Don't publish clock-dependent expansions to other workers. Each
+        // reader must observe these lookups, including token-pasted names.
+        if (cache.have_clock) st.clock_begin = nd;
+        for (auto& d : cache.defines) define(d, !cache.have_clock || nd >= st.clock_begin+2);
         // The translation unit has its own include search path and macro
         // environment. All command-line definitions precede forced includes.
         dirs = cache.dirs;
@@ -879,7 +989,7 @@ struct Unit {
             if (opt.rfind("-include=", 0) == 0)
                 include("\"" + opt.substr(9) + "\"", "", -1, false, 0);
         }
-        auto src = cache.load(cache.resolve(path), false);
+        if (!src) src = cache.load(cache.resolve(path), false);
         if (!src) throw runtime_error("cannot open " + path);
         process(*src, path, -1, 0);
         if (in_headers) plan.header_bytes = plan.bytes.size() + plan.reused_bytes - candidate_bytes;
@@ -893,6 +1003,7 @@ struct Unit {
             while (id != PP_HASH_EMPTY && w.remap[id] == PP_HASH_EMPTY) {
                 w.remap[id] = plan.defs.size();
                 const auto& m = w.versions[id];
+                st.observe(m.def_id);
                 const auto& d = w.defs[m.def_id];
                 uint32_t off = plan.bytes.size();
                 plan.bytes.append(w.text+d.name_off, d.name_len);
@@ -907,11 +1018,52 @@ struct Unit {
 };
 } // namespace
 
-void HeaderCache::plan(const string& path, PpPlan& out, string& diagnostics, const vector<string>& options) {
+void HeaderCache::lookup(const string& path, PpInput& input, const vector<string>& options) {
+    // No insertions during this pass. Only a file's unique manifest
+    // worker updates its generation. The shared validation pass checks
+    // files which also appear as headers, even in another batch.
+    auto key = impl->resolve(path);
+    auto& entries = impl->shards[std::hash<string>{}(key) % impl->shards.size()].entries;
+    auto it = entries.find(key);
+    if (it == entries.end()) return;
+    auto& e = it->second;
+    if (!e.source || !e.source->saved || e.source->saved->options != options) return;
+    if (!e.header && !impl->refresh(e, key, e.source->grouped)) return;
+    input.cached = &e.source->saved->plan;
+    ++impl->plan_hits;
+}
+
+void HeaderCache::plan(const string& path, PpInput& input, string& diagnostics, const vector<string>& options) {
+    auto& out = input.local;
+    Source src;
+    if (impl->plan_budget) {
+        src = impl->load(impl->resolve(path), false);
+        if (!src) throw runtime_error("cannot open " + path);
+    }
     // Avoid allocating/zeroing the maximum arena on every compilation.
     static thread_local std::unique_ptr<Scratch> workspace(new Scratch);
-    Unit{*impl, out, diagnostics, *workspace}.run(path, options);
+    Unit unit{*impl, out, diagnostics, *workspace};
+    unit.run(path, options, src);
     if (out.reused_bytes) out.pool = impl->pool;
+    if (!src) return;
+    if (src->saved) {
+        if (impl->check && src->saved->options == options) {
+            if (src->saved->plan.render() != out.render())
+                throw runtime_error("cached preprocessing plan mismatch: " + path);
+            ++impl->plan_hits;
+        }
+        impl->plan_bytes -= src->saved->bytes;
+        src->saved.reset();
+    }
+    if (!unit.reusable || unit.st.used_clock || !diagnostics.empty()) return;
+    size_t size = sizeof(SavedPlan) + out.bytes.size() + out.pieces.size()*sizeof(PpPiece) +
+                  out.defs.size()*sizeof(PpDefinition) + options.size()*sizeof(string);
+    for (auto& opt : options) size += opt.size();
+    size_t used = impl->plan_bytes;
+    do {
+        if (used + size > impl->plan_budget) return;
+    } while (!impl->plan_bytes.compare_exchange_weak(used, used+size));
+    src->saved.reset(new SavedPlan{options, out, size});
 }
 
 string PpPlan::render() const {

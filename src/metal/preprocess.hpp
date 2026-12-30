@@ -1,6 +1,7 @@
 #pragma once
 #ifndef GPUCC_METAL_SHADER
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -54,10 +55,18 @@ struct PpPlan {
     std::vector<PpDefinition> defs;
     size_t bound = 0;
     uint32_t header_bytes = 0;
-    const TokenPrefix* replay = nullptr;
     size_t candidates = 0;
     size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
     std::string render() const;
+};
+
+// A cached plan lives through finish(). The lexer hint belongs only to
+// this submission and can point into a different cache on every rebuild.
+struct PpInput {
+    PpPlan local;
+    const PpPlan* cached = nullptr;
+    const TokenPrefix* replay = nullptr;
+    const PpPlan& plan() const { return cached ? *cached : local; }
 };
 
 class HeaderCache {
@@ -65,13 +74,20 @@ public:
     struct Impl;
     HeaderCache();
     ~HeaderCache();
-    void begin(const std::vector<std::string>& options, const std::string& root = {},
-               const std::string& profile = {}, bool check = false);
-    void plan(const std::string& path, PpPlan& out, std::string& diagnostics,
+    using Parallel = std::function<void(size_t, std::function<void(size_t)>)>;
+    void begin(const std::vector<std::string>& options, const std::string& root,
+               const std::string& profile, bool check, size_t plan_budget);
+    bool pending() const;
+    bool validate(const Parallel& parallel);
+    bool warm() const;
+    void lookup(const std::string& path, PpInput& input, const std::vector<std::string>& options);
+    void plan(const std::string& path, PpInput& input, std::string& diagnostics,
               const std::vector<std::string>& options = {});
-    void finish();
+    void finish(bool success);
     size_t headers() const;
     size_t hits() const;
+    size_t plan_hits() const;
+    size_t plan_bytes() const;
 private:
     std::unique_ptr<Impl> impl;
 };

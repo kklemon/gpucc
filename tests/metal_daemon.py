@@ -297,6 +297,78 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             manifest.write_text(invalid + "\n")
             request(*kernel, fail=True)
 
+        # A plan keeps the unresolved macro chains, including references
+        # into the shared expansion pool. Validate both reuse and eviction.
+        plans = [*kernel[:-1], "--kernel-plan-mib", "1", "-j", "2"]
+        early = tree / "early"
+        early.mkdir()
+        earlier = early / "config.h"
+        first = tree / "first.c"
+        second = tree / "second.c"
+        first.write_text("#include <config.h>\nint x = BASE + TARGET + LOCAL + 1;\n")
+        second.write_text('#include "first.c"\nint y = LOCAL;\n')
+        plan_rows = ["gpucc-kernel-v1", "first.c\t-Iearly\t-Ione\t-DLOCAL=2",
+                     "second.c\t-Iearly\t-Ione\t-DLOCAL=3"]
+        manifest.write_text("\n".join(plan_rows) + "\n")
+
+        def planned(hits, *extra):
+            stats = request(*plans, *extra)
+            assert int(stats["pp_plan_hits"]) == hits, stats
+            assert 0 < int(stats["pp_plan_bytes"]) <= 1 << 20
+            return [(root / name).read_bytes() for name in ("first.o", "second.o")]
+
+        def same_time(path, before, after):
+            stamp = path.stat()
+            assert len(before) == len(after) and before in path.read_text()
+            path.write_text(path.read_text().replace(before, after))
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+        original = planned(0)
+        assert planned(2, "--cpu") == planned(2, "--check") == original
+        same_time(second, "y = LOCAL", "y = 4    ")
+        changed = planned(1, "--kernel-batch", "2")
+        assert changed[0] == original[0] and changed[1] != original[1]
+        same_time(first, "+ 1;", "+ 2;")
+        assert all(a != b for a, b in zip(changed, planned(0)))
+        same_time(profile, "TARGET 9", "TARGET 8")
+        changed = planned(0)
+        earlier.write_text("#define BASE 42\n")
+        shadow = planned(0)
+        assert all(a != b for a, b in zip(changed, shadow))
+        same_time(earlier, "42", "43")
+        assert all(a != b for a, b in zip(shadow, planned(0)))
+        earlier.unlink()
+        assert planned(0) == changed
+        # A failed speculative pass must not publish any objects, even
+        # when the ordinary build then fails to resolve a required header.
+        required = tree / "one/config.h"
+        required.rename(earlier.with_suffix(".bak"))
+        assert "header not found" in request(*plans, fail=True)
+        assert [(root / p).read_bytes() for p in ("first.o", "second.o")] == changed
+        earlier.with_suffix(".bak").rename(required)
+        assert planned(0) == changed
+        same_time(manifest, "-DLOCAL=2", "-DLOCAL=7")
+        assert planned(1)[0] != changed[0]
+        planned(0, "-DOTHER=1")
+        request(*plans, "--kernel-plan-mib", "-1", fail=True)
+        assert request(*plans, "--kernel-plan-mib", "0")["pp_plan_bytes"] == "0"
+        planned(0)
+        second.write_text("#error plan_failure\n")
+        assert "plan_failure" in request(*plans, fail=True)
+        second.write_text("int y = 4;\n")
+        planned(0)
+        for text in ('const char *y = __DATE__;\n',
+                     '#define CAT(a,b) a##b\nconst char *y = CAT(__TI,ME__);\n',
+                     '#if __has_include("optional.h")\nint z;\n#endif\nint y;\n',
+                     '#pragma once\nint y;\n'):
+            second.write_text(text)
+            planned(1)
+            planned(1)
+        second.write_text("int" + " " * (1 << 20) + "y;\n")
+        planned(1)
+        planned(1)
+        same_time(profile, "TARGET 8", "TARGET 9")
+
         # Compare shared expansions to single-unit requests with no prior
         # state. Exercise negative lookups inside aliases, pasted names,
         # function arguments and a trailing call, plus changes to a
@@ -381,9 +453,12 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         (tree / "fill.c").write_text('#include "fill.h"\n')
         manifest.write_text("gpucc-kernel-v1\nfill.c\n")
         pad = " " * (6 << 20)
+        swept = False
         for i in range(10):
             (tree / "fill.h").write_text(f"int{pad}v = __LINE__ + {i};\n")
-            request(*kernel, "--cpu")
+            stats = request(*kernel, "--cpu", "--kernel-plan-mib", "16")
+            swept |= stats["pp_plan_bytes"] == "0"
+        assert swept
         manifest.write_text("gpucc-kernel-v1\nlines.c\n")
         for retained in ("0", "1"):
             assert request(*kernel)["pp_retained"] == retained

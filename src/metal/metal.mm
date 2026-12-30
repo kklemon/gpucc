@@ -222,13 +222,13 @@ struct MetalBackend::Impl {
         return total;
     }
 
-    double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
+    double preprocess(const std::vector<PpInput>& plans, std::vector<size_t>& sizes,
                       unsigned copies, bool allow_fusion, MetalStats& stats, const StagePlans& stage) {
         @autoreleasepool {
             allocations = 0;
             size_t count = plans.size(), bytes = 0, defs = 0, bound = 0;
             for (size_t i = 0; i < plans.size(); ++i) {
-                auto& p = plans[i];
+                auto& p = plans[i].plan();
                 if (p.pool && ppPool.contents != p.pool.get()) {
                     auto pages = p.pool;
                     ppPool = [device newBufferWithBytesNoCopy:pages.get()
@@ -263,7 +263,7 @@ struct MetalBackend::Impl {
             uint32_t n = 0, b = 0, m = 0;
             ends.resize(plans.size());
             for (uint32_t i = 0; i < plans.size(); ++i) {
-                auto& p = plans[i];
+                auto& p = plans[i].plan();
                 bases[i] = {b, m};
                 b += p.bytes.size();
                 m += p.defs.size();
@@ -274,7 +274,7 @@ struct MetalBackend::Impl {
             }
             std::vector<size_t> lengths(plans.size());
             auto copy_plan = [&](size_t i) {
-                const auto& p = plans[i];
+                const auto& p = plans[i].plan();
                 if (p.pieces.empty()) return;
                 memcpy(text+bases[i].bytes, p.bytes.data(), p.bytes.size());
                 if (!p.defs.empty()) memcpy(macros+bases[i].defs, p.defs.data(), p.defs.size()*sizeof(PpDefinition));
@@ -326,7 +326,7 @@ struct MetalBackend::Impl {
                 stats.allocations = allocations;
                 // Dispatch for a conservative capacity. The lexer reads
                 // the exact byte count from the final scan level.
-                for (size_t i = 0; i < plans.size(); ++i) sizes[i] = plans[i].bound;
+                for (size_t i = 0; i < plans.size(); ++i) sizes[i] = plans[i].plan().bound;
                 return 0;
             }
             auto cmd = [queue commandBuffer];
@@ -551,7 +551,7 @@ void MetalBackend::prefetch(MetalStats& stats) {
     }
 }
 size_t MetalBackend::prepare(bool index) { return impl->prepare(index); }
-double MetalBackend::preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
+double MetalBackend::preprocess(const std::vector<PpInput>& plans, std::vector<size_t>& sizes,
                                 unsigned copies, bool allow_fusion, MetalStats& stats, const StagePlans& stage) {
     return impl->preprocess(plans, sizes, copies, allow_fusion, stats, stage);
 }

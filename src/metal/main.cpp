@@ -200,7 +200,7 @@ struct Input {
     Slot& slot;
     size_t first;
     std::vector<string> files, sources;
-    std::vector<PpPlan> plans;
+    std::vector<PpInput> plans;
     std::vector<size_t> sizes, raw;
     std::vector<uint32_t> prefixes;
     std::vector<std::shared_ptr<const TokenPrefix>> replay;
@@ -211,14 +211,16 @@ struct Input {
     Input(Slot& slot, size_t first) : slot(slot), first(first) {}
 };
 
+struct RetryPlans {};
+
 struct BuildRequest {
     Session& session;
     explicit BuildRequest(Session& session) : session(session) {}
-    ~BuildRequest() { if (cache_started) session.cache.finish(); }
+    ~BuildRequest() { if (cache_started) session.cache.finish(false); }
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     unsigned copies = 1, repeat = 0, pipeline_mib = 0;
     unsigned kernel_batch = 0;
-    int token_mib = -1;
+    int token_mib = -1, plan_mib = -1;
     string manifest, kernel_root, profile;
     std::vector<std::vector<string>> per_file;
     bool cache_started = false;
@@ -242,6 +244,14 @@ struct BuildRequest {
         size_t lex_hits = 0, lex_tokens = 0;
         bool has_raw = false;
     } times;
+
+    bool validate_plans() {
+        return session.cache.validate([&](size_t n, std::function<void(size_t)> fn) {
+            // Many concurrent opens of small files contend on APFS.
+            session.workers.reserve(std::min(jobs, 4u));
+            session.workers.run(n, std::move(fn));
+        });
+    }
 
     void read_kernel(std::vector<string>& files);
     void load(Input& in, string& diagnostics);
@@ -303,16 +313,31 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         // Limit concurrent Clang processes and open descriptors. The
         // in-process path shares immutable headers among all workers.
         // Share one header snapshot across batches. Revalidate on every request.
+        const size_t width = std::min<size_t>({raw.size(), jobs, use_native ? jobs : 8u});
+        const size_t headers = cache_started ? cache.headers() : 0;
+        const size_t hits = cache_started ? cache.hits() : 0;
         if (use_native && !cache_started) {
             cache_started = true;
-            cache.begin(cpp, kernel_root, profile, check);
+            size_t budget = session.daemon && plan_mib > 0 ? size_t(plan_mib) << 20 : 0;
+            cache.begin(cpp, kernel_root, profile, check, budget);
             if (!manifest.empty()) {
                 size_t mib = token_mib < 0 ? 512 : token_mib;
                 session.declarations.begin(session.daemon ? mib << 20 : 0);
             }
         }
-        const size_t headers = cache.headers(), hits = cache.hits();
-        workers.reserve(std::min<size_t>({raw.size(), jobs, use_native ? jobs : 8u}));
+        if (!manifest.empty() && cache.warm()) {
+            // Bound APFS concurrency for rereads. Misses can still use
+            // all workers for expansion and every batch for staging.
+            workers.reserve(std::min<size_t>(width, 8));
+            workers.run(raw.size(), [&](size_t k) {
+                auto i = raw[k];
+                cache.lookup(files[i], plans[i], per_file[in.first+i]);
+            });
+        }
+        if (use_native && cache.pending() && (!metal || cache.plan_hits() != files.size()) &&
+            !validate_plans())
+            for (auto& input : plans) input.cached = nullptr;
+        workers.reserve(width);
         std::vector<string> messages(raw.size());
         std::vector<std::exception_ptr> failures(raw.size());
         workers.run(raw.size(), [&](size_t k) {
@@ -325,16 +350,20 @@ void BuildRequest::load(Input& in, string& diagnostics) {
                         const auto& hints = session.hints;
                         auto hint = hints.find(files[i]);
                         if (hint != hints.end()) {
-                            p.bytes.reserve(hint->second.bytes);
-                            p.pieces.reserve(hint->second.pieces);
+                            if (!p.cached) {
+                                p.local.bytes.reserve(hint->second.bytes);
+                                p.local.pieces.reserve(hint->second.pieces);
+                            }
                             prefix = hint->second.prefix.lock();
                         }
                     }
-                    if (per_file.empty()) cache.plan(files[i], p, messages[k]);
-                    else cache.plan(files[i], p, messages[k], per_file[in.first+i]);
-                    if (!metal) sources[i] = p.render();
+                    if (!p.cached) {
+                        if (per_file.empty()) cache.plan(files[i], p, messages[k]);
+                        else cache.plan(files[i], p, messages[k], per_file[in.first+i]);
+                    }
+                    if (!metal) sources[i] = p.plan().render();
                     // Metal checks directly against pp_emit's output.
-                    if (prefix && prefix->bytes.size() <= p.header_bytes &&
+                    if (prefix && prefix->bytes.size() <= p.plan().header_bytes &&
                         (metal || sources[i].compare(0, prefix->bytes.size(), prefix->bytes) == 0)) {
                         p.replay = prefix.get();
                         in.replay[i] = std::move(prefix);
@@ -358,13 +387,15 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         if (session.hints.size()+plans.size() > 4096) session.hints.clear();
         for (size_t i = 0; i < plans.size(); ++i) {
             auto& hint = session.hints[files[i]];
-            hint.bytes = std::min<size_t>(plans[i].bytes.size(), 4u<<20);
-            hint.pieces = std::min<size_t>(plans[i].pieces.size(), 32768);
+            hint.bytes = std::min<size_t>(plans[i].plan().bytes.size(), 4u<<20);
+            hint.pieces = std::min<size_t>(plans[i].plan().pieces.size(), 32768);
         }
     }
-    for (auto& p : plans) {
+    for (auto& input : plans) {
+        auto& p = input.plan();
         if (!manifest.empty()) in.prefixes.push_back(p.header_bytes);
         in.candidates += p.candidates;
+        if (input.cached) continue;
         times.expansions += p.expansions;
         times.reused += p.reused;
         times.reused_bytes += p.reused_bytes;
@@ -406,7 +437,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
                     throw runtime_error("cannot read input or size changed: " + files[i]);
             } else if (use_native && metal) {
                 if (check) {
-                    auto ref = plans[i].render();
+                    auto ref = plans[i].plan().render();
                     if (sizes[i] != ref.size() || memcmp(dest, ref.data(), sizes[i]))
                         throw runtime_error("Metal preprocessor mismatch: " + files[i]);
                 }
@@ -425,9 +456,20 @@ void BuildRequest::load(Input& in, string& diagnostics) {
 double BuildRequest::submit_front(Input& in, const std::function<void()>& work) {
 #ifdef __APPLE__
     return in.slot.gpu->run(in.gpu, [&] {
+        // A full first-batch hit lets Metal read its staged copy while
+        // we check headers. Never consume speculative tokens or start
+        // the next batch before validation. submit() drains on failure.
+        if (cache_started && session.cache.pending()) {
+            const auto start = Clock::now();
+            if (!validate_plans()) throw RetryPlans{};
+            in.pp_ms += ms(start, Clock::now());
+            in.headers = session.cache.headers();
+            in.hits = session.cache.hits();
+            session.workers.reserve(std::min<size_t>(jobs, in.files.size()));
+        }
         if (work) work();
         if (in.gpu.pp_fused && check)
-            session.workers.run(in.files.size(), [&](size_t i){ in.sources[i] = in.plans[i].render(); });
+            session.workers.run(in.files.size(), [&](size_t i){ in.sources[i] = in.plans[i].plan().render(); });
         in.plans.clear();
     });
 #else
@@ -646,6 +688,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "--kernel-manifest") manifest = value();
         else if (arg == "--kernel-root") kernel_root = value();
         else if (arg == "--kernel-batch") kernel_batch = number();
+        else if (arg == "--kernel-plan-mib") plan_mib = number(0);
         else if (arg == "--kernel-token-mib") token_mib = number(0);
         else if (arg == "--host-codegen") host_codegen = true;
         else if (arg == "-mcmodel=kernel") flags |= CF_KERNEL_MODEL;
@@ -663,7 +706,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             result = "gpucc [--metal|--cpu] [--host-codegen] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
                          "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char]\n"
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
-                         "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [-j N] [--check]\n"
+                         "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Target Linux x86-64 ELF. --bench skips object writes.\n";
             return;
@@ -674,8 +717,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         if (!files.empty() || !out.empty() || repeat || lex_only || index_only || kernel_batch > 512)
             throw runtime_error("--kernel-manifest requires object build, no other inputs or -o, batch <= 512");
         read_kernel(files);
-    } else if (!kernel_root.empty() || kernel_batch || token_mib >= 0)
-        throw runtime_error("--kernel-root, --kernel-batch and --kernel-token-mib require --kernel-manifest");
+    } else if (!kernel_root.empty() || kernel_batch || token_mib >= 0 || plan_mib >= 0)
+        throw runtime_error("--kernel-root, --kernel-batch, --kernel-token-mib and --kernel-plan-mib require --kernel-manifest");
     if (files.empty()) throw runtime_error("no input files (see --help)");
     if (index_only && lex_only) throw runtime_error("choose one stopping stage");
     codegen = !lex_only && !index_only;
@@ -776,7 +819,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     }
     if (pipeline) build(batches.back(), true);
     if (cache_started) {
-        session.cache.finish();
+        session.cache.finish(true);
         cache_started = false;
     }
     times.setup += ms(start, begin);
@@ -842,6 +885,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     }
     if (!manifest.empty()) {
         result.insert(result.size()-1, " pp_retained=" + std::to_string(times.retained));
+        snprintf(line, sizeof(line), " pp_plan_hits=%zu pp_plan_bytes=%zu",
+                 session.cache.plan_hits(), session.cache.plan_bytes());
+        result.insert(result.size()-1, line);
         snprintf(line, sizeof(line), " decl_hits=%zu decl_tokens=%zu decl_cache_bytes=%zu",
                  shared, shared_tokens, session.declarations.bytes());
         result.insert(result.size()-1, line);
@@ -858,7 +904,13 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
 }
 
 void run(Session& session, const Request& argv, string& result, string& diagnostics) {
-    BuildRequest{session}.run(argv, result, diagnostics);
+    try {
+        BuildRequest{session}.run(argv, result, diagnostics);
+    } catch (const RetryPlans&) {
+        // The cache has been emptied and the speculative command drained.
+        // Rebuild once with the new headers, before any object is published.
+        BuildRequest{session}.run(argv, result, diagnostics);
+    }
 }
 } // namespace
 
