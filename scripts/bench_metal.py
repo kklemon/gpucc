@@ -4,7 +4,7 @@ import argparse
 import os
 from statistics import median
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, sleep
 from pathlib import Path
 import subprocess
 
@@ -35,6 +35,8 @@ mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--requests", type=int, help="measure process vs daemon wall time over N traversals")
 mode.add_argument("--emit", type=Path, help="write checked Metal objects to a new directory without timing")
 parser.add_argument("--steady", action="store_true", help="time consecutive daemon rebuilds for each backend")
+parser.add_argument("--request-gap-ms", type=int, default=0,
+                    help="pause before each timed traversal, outside the timer (requires --requests)")
 args = parser.parse_args()
 if args.kernel_manifest:
     if args.pipeline or args.recursive or args.exclude or args.includes or args.defines:
@@ -52,6 +54,8 @@ if args.kernel and not args.objects:
     parser.error("--kernel needs --objects")
 if args.steady and not args.requests:
     parser.error("--steady needs --requests")
+if args.request_gap_ms < 0 or (args.request_gap_ms and not args.requests):
+    parser.error("--request-gap-ms needs --requests and a nonnegative delay")
 if args.pipeline and (not args.objects or not (args.requests or args.emit) or args.mib >= 1024):
     parser.error("--pipeline needs --objects, --requests or --emit, and --mib below 1024")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
@@ -137,12 +141,14 @@ def requests():
         if not args.objects:
             options.append("--index-only" if args.index else "--lex-only")
 
-        def traverse(binary, extra=()):
+        def traverse(binary, extra=(), gap_ms=0):
             if args.sources:
                 # Like bench.py, create fresh objects every trial. Cleanup
                 # takes place outside the timer in this private directory.
                 for obj in Path(tmp).glob("*.o"):
                     obj.unlink()
+            if gap_ms:
+                sleep(gap_ms / 1000)
             start = perf_counter()
             allocated = 0
             setup = wall = pp = gpu_pp = wait = 0.0
@@ -214,7 +220,7 @@ def requests():
             for name, binary, extra in order:
                 if args.steady and not times[name]:
                     traverse(binary, extra)
-                elapsed, allocated, details = traverse(binary, extra)
+                elapsed, allocated, details = traverse(binary, extra, args.request_gap_ms)
                 times[name].append(elapsed)
                 print(f"{name} {elapsed:.3f} ms, {allocated} Metal allocations{details}", flush=True)
         finally:
@@ -222,7 +228,8 @@ def requests():
         grouping = f"one request with {args.mib} MiB batches" if args.pipeline else f"{len(groups)} batches"
         if args.kernel_manifest:
             grouping = "one native kernel request"
-        print(f"{len(files)} files in {grouping}, median over {args.requests} traversals")
+        gap = f", {args.request_gap_ms} ms pause excluded" if args.request_gap_ms else ""
+        print(f"{len(files)} files in {grouping}, median over {args.requests} traversals{gap}")
         for name, samples in times.items():
             print(f"{name} {median(samples):.3f} ms")
 

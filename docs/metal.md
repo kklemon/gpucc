@@ -227,7 +227,7 @@ python3 scripts/bench_metal.py build/kernel-inputs --objects --kernel --jobs 32 
 python3 scripts/bench_metal.py path/to/sqlite-inputs --objects --jobs 24 --requests 11 --steady
 ```
 
-The script groups real `.i` files into batches of approximately 128 MiB by default. Without a stage option it measures lexing. With `--requests` it starts a private daemon, checks the Metal results before timing and stops the daemon on exit. `--steady` runs consecutive traversals of each backend after an additional warmup. Each traversal includes the client process for every batch, IPC, file reads and, for `--objects`, writes. For `.i` inputs these times exclude preprocessing, transfer between machines, verification, linking and boot.
+The script groups real `.i` files into batches of approximately 128 MiB by default. Without a stage option it measures lexing. With `--requests` it starts a private daemon, checks the Metal results before timing and stops the daemon on exit. `--steady` runs consecutive traversals of each backend after an additional warmup. Add `--request-gap-ms N` to sleep for N milliseconds after cleanup and before starting each timed traversal. There is no added delay between batches in the same traversal. Each traversal includes the client process for every batch, IPC, file reads and, for `--objects`, writes. For `.i` inputs these times exclude preprocessing, transfer between machines, verification, linking and boot.
 
 The driver reports `front_ms` through literal conversion and the selected indexing stage, `total_ms` through the last requested stage, and `gpu_ms` for GPU commands including `lower_ms` for x86 lowering. These are separate medians. `setup_ms` covers preparation and input reads. `wall_ms` covers the whole request inside the compiler including any verification, repetitions and writes. `metal_allocs` counts explicit Metal buffer allocations in the request.
 
@@ -347,6 +347,21 @@ I compared `b232d90` with the updated compiler on the same M3 Ultra using the th
 Metal wall time fell **12.4% at 128 files per batch** and **12.9% at 326**. At 326, preprocessing setup fell from 215.552 to 143.598 ms. The updated compiler reused 2,111,557 of 2,147,005 eligible groups, covering 1,825,107,877 bytes. Grouping reduces the number of lookups, so reuse counts differ from earlier measurements. The median time waiting for Metal increased from 21.179 to 40.205 ms as less host work overlapped GPU execution. Object writes took 59.663 and 59.938 ms respectively.
 
 The five checked builds switched batch sizes and backends in one daemon. Each build matched all 978 reference objects. The Linux CPU build also matched. Linking the 326-file Metal batches with the reference assembly and boot wrapper reproduced the reference boot image byte for byte and passed the two-CPU QEMU tests. Separate tests on both platforms exercised a complete input from shared text, physical line numbers, concurrent reuse, same-timestamp edits and a cache sweep after 60 MiB. The Linux AddressSanitizer runs, 39 C99 cases and five application workloads passed.
+
+#### Rebuilds after a pause
+
+Back-to-back requests measure sustained throughput. To approximate a developer pausing between builds, I also ran five requests per backend with a two-second gap on the same M3 Ultra. The table reports median client times in milliseconds, excluding the gap. The compiler stayed running and produced all 978 C objects each time.
+
+| Files per batch | Metal | Metal with host code generation | CPU | Time waiting for Metal on the full Metal path |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 661.241 | 657.446 | 709.862 | 179.423 |
+| 326 | 852.042 | 846.273 | 623.177 | 456.094 |
+
+Use the 128-file default for interactive Metal builds on this workload. The 326-file batches were faster for continuous Metal builds. At 326, most of the extra wall time after a pause appeared in `metal_wait_ms`, up from 40.205 ms. The timing does not identify the cause. The CPU backend at 326 was the fastest of these paused cases.
+
+```sh
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --jobs 32 --requests 5 --steady --request-gap-ms 2000
+```
 
 ### M3 Ultra measurements with preprocessed inputs
 
