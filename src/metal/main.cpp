@@ -736,6 +736,15 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     const bool pipeline = metal && batches.size() > 1;
     const bool preload = pipeline && !manifest.empty();
     const auto begin = Clock::now();
+#ifdef __APPLE__
+    // Start preparing both retained slots while the CPU reads headers.
+    if (metal && !manifest.empty()) {
+        for (size_t i = 0; i < std::min<size_t>(2, batches.size()); ++i) {
+            auto& in = batches[i];
+            if (in.slot.gpu) in.slot.gpu->prefetch(in.gpu);
+        }
+    }
+#endif
     for (size_t i = 0; i < batches.size(); ++i) {
         auto& current = batches[i];
         if (!preload || i != 1) load(current, diagnostics);

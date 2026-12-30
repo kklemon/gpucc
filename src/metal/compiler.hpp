@@ -112,6 +112,9 @@ struct MetalStats {
     size_t allocations = 0, submissions = 0;
     double wait_ms = 0;
     bool pp_fused = false;
+#ifdef __APPLE__
+    std::shared_ptr<struct MetalPrefetch> prefetch;
+#endif
     std::vector<uint32_t> replay;
 };
 
@@ -130,6 +133,7 @@ public:
     ~MetalBackend();
     MetalBackend(const MetalBackend&) = delete;
     MetalBackend& operator=(const MetalBackend&) = delete;
+    void prefetch(MetalStats& stats);
     size_t prepare(bool index);
     double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes, unsigned copies,
                       bool allow_fusion, MetalStats& stats, const StagePlans& stage);

@@ -41,7 +41,9 @@ kernel void index_blocks(device const uchar* kinds [[buffer(0)]],
                          device Span* spans [[buffer(2)]],
                          device const uint* total [[buffer(3)]],
                          device atomic_uint* error [[buffer(4)]],
+                         constant uint& capacity [[buffer(12)]],
                          uint i [[thread_position_in_grid]]) {
+    if (*total > capacity) return;
     uint begin = i * block_tokens, end = min(begin + block_tokens, *total);
     if (begin >= end) return;
     Span s = {{none, none}, {none, none}, 0};
@@ -76,7 +78,9 @@ kernel void merge_blocks(device const uchar* kinds [[buffer(0)]],
                          device const uint* total [[buffer(3)]],
                          device atomic_uint* error [[buffer(4)]],
                          constant uint& stride [[buffer(5)]],
+                         constant uint& capacity [[buffer(12)]],
                          uint i [[thread_position_in_grid]]) {
+    if (*total > capacity) return;
     uint base = i * fanout * stride;
     uint n = (*total + block_tokens-1) / block_tokens;
     if (base >= n) return;
@@ -98,4 +102,8 @@ kernel void merge_blocks(device const uchar* kinds [[buffer(0)]],
         a.has_eof |= b.has_eof;
     }
     spans[base] = a;
+}
+
+kernel void reset_index(device uint* error) {
+    *error = 0xffffffffu;
 }

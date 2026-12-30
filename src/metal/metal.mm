@@ -14,13 +14,19 @@ using Pipeline = id<MTLComputePipelineState>;
 using std::runtime_error;
 
 struct ReplayBuffer { Buffer buffer; };
+// A request may fail during host preprocessing, before it submits the
+// front end on this queue. Drain even then, before the next request.
+struct MetalPrefetch {
+    id<MTLCommandBuffer> command;
+    ~MetalPrefetch() { [command waitUntilCompleted]; }
+};
 static_assert(sizeof(PpSkip) == 24);
 struct MetalBackend::Impl {
     Batch& batch;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    Pipeline reduce, carry, snap, count, prefix, add, compact, indexBlocks, mergeBlocks, encodeX86, lowerX86;
-    Buffer src, kind, off, len, flags, val, ranges, ol, kf, starts, dfa, links, spans, error;
+    Pipeline reset, reduce, carry, snap, count, prefix, add, compact, indexBlocks, mergeBlocks, encodeX86, lowerX86;
+    Buffer src, kind, off, len, flags, val, ranges, ol, starts, dfa, links, spans, error;
     Pipeline ppResolve, ppEmit, checkPrefix, reservePrefix, restorePrefix;
     Buffer ppPieces, ppBases, ppBytes, ppDefs, ppSkips, ppPool;
     std::vector<Buffer> views;
@@ -35,6 +41,7 @@ struct MetalBackend::Impl {
         Buffer total() const { return levels[sizes.size()-1]; }
     } tokens, positions, groups;
 
+    std::chrono::steady_clock::time_point last_front{};
     size_t allocations = 0;
     void reserve(Buffer __strong& b, size_t bytes) {
         if (b.length >= bytes) return;
@@ -82,24 +89,26 @@ struct MetalBackend::Impl {
         prefixPair = pipeline(@"prefix_pair");
         addPair = pipeline(@"add_prefix_pair");
         compact = pipeline(@"compact");
+        reset = pipeline(@"reset_index");
         indexBlocks = pipeline(@"index_blocks");
         mergeBlocks = pipeline(@"merge_blocks");
         encodeX86 = pipeline(@"encode_x86");
         lowerX86 = pipeline(@"lower_x86");
     }
 
-    size_t prepare(bool index) {
-        allocations = 0;
+    void token_storage(size_t tokens, bool index) {
         auto& t = batch.ts;
-        size_t n = t.cap_tokens;
+        // Round to whole MiB of token kinds, matching reserve(). This
+        // keeps all arrays at the same high-water mark across requests.
+        constexpr size_t quantum = 1u << 20;
+        size_t n = std::min<size_t>(t.src_cap, (tokens + quantum - 1) & ~(quantum - 1));
+        t.cap_tokens = n;
         if (index) {
             reserve(links, n*4);
             reserve(spans, ((n+63)/64) * 5 * sizeof(uint32_t));
             reserve(error, 4);
             t.d_match = static_cast<uint32_t*>(links.contents);
         }
-        reserve(src, t.src_cap);
-        t.d_src = static_cast<char*>(src.contents);
         reserve(kind, n); reserve(off, n*4); reserve(len, n*4);
         reserve(flags, n*2); reserve(val, n*8);
         t.d_kind = static_cast<uint8_t*>(kind.contents);
@@ -107,11 +116,22 @@ struct MetalBackend::Impl {
         t.d_len = static_cast<uint32_t*>(len.contents);
         t.d_flags = static_cast<uint16_t*>(flags.contents);
         t.d_val = static_cast<uint64_t*>(val.contents);
+    }
+
+    size_t prepare(bool index) {
+        allocations = 0;
+        auto& t = batch.ts;
+        size_t n = t.src_cap;
+        reserve(src, n);
+        t.d_src = static_cast<char*>(src.contents);
+        // Estimate one token per four bytes. Small batches use the
+        // full bound. Dense input can grow the buffers after the scan.
+        token_storage(std::max((n+3)/4, size_t(kind.length)), index);
         uint32_t chunks = (t.src_size + 31) / 32;
         reserve(starts, chunks*4);
         reserve(dfa, chunks*4);
         reserve(ranges, chunks*8);
-        reserve(ol, n*4); reserve(kf, n*2);
+        reserve(ol, size_t(chunks)*TILE_TOKENS*4);
         prepare_scan(tokens, chunks);
         return allocations;
     }
@@ -418,26 +438,63 @@ struct MetalBackend::Impl {
                 dispatch(enc, reservePrefix, views.size()*REPLAY_WIDTH, {ppSkips, positions.input(), starts, ol});
             }
             if (!fuse) [enc setBytes:&t.src_size length:4 atIndex:3];
-            dispatch(enc, count, tokens.sizes[0], {src, ranges, tokens.input(), length, ol, kf, starts});
+            dispatch(enc, count, tokens.sizes[0], {src, ranges, tokens.input(), length, ol, starts});
             scan(enc, tokens);
-            dispatch(enc, compact, tokens.sizes[0]*32, {src, ranges, tokens.input(), length, kind, off, len, flags,
-                                             ol, kf, val, tokens.total()});
-            if (t.d_match) {
+            if (t.d_match && !stats.prefetch)
                 *static_cast<uint32_t*>(error.contents) = UINT32_MAX;
-                uint32_t blocks = (t.src_size + 63)/64;
-                auto total = tokens.total();
-                dispatch(enc, indexBlocks, blocks, {kind, links, spans, total, error});
-                for (uint32_t stride = 1; stride < blocks; stride *= 8) {
-                    [enc setBytes:&stride length:4 atIndex:5];
-                    dispatch(enc, mergeBlocks, (blocks+8*stride-1)/(8*stride), {kind, links, spans, total, error});
+            auto encode_output = [&](id<MTLComputeCommandEncoder> enc) {
+                [enc setBytes:&t.cap_tokens length:4 atIndex:12];
+                dispatch(enc, compact, tokens.sizes[0]*COMPACT_LANES,
+                         {src, ranges, tokens.input(), length, kind, off, len, flags, ol, val, tokens.total()});
+                if (t.d_match) {
+                    uint32_t blocks = (t.cap_tokens + 63)/64;
+                    auto total = tokens.total();
+                    dispatch(enc, indexBlocks, blocks, {kind, links, spans, total, error});
+                    for (uint32_t stride = 1; stride < blocks; stride *= 8) {
+                        [enc setBytes:&stride length:4 atIndex:5];
+                        dispatch(enc, mergeBlocks, (blocks+8*stride-1)/(8*stride), {kind, links, spans, total, error});
+                    }
                 }
-            }
-            if (fuse && !views.empty())
-                dispatch(enc, restorePrefix, views.size()*REPLAY_WIDTH, {ppSkips, positions.input(),
-                         tokens.input(), kind, off, len, flags, val, links});
+                if (fuse && !views.empty())
+                    dispatch(enc, restorePrefix, views.size()*REPLAY_WIDTH, {ppSkips, positions.input(),
+                             tokens.input(), kind, off, len, flags, val, links});
+            };
+            encode_output(enc);
             [enc endEncoding];
-            views.clear();
             submit(cmd, stats, work);
+            double elapsed = (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
+            if (stats.prefetch) {
+                auto init = stats.prefetch->command;
+                // The front end ran on the same queue. Drain the earlier
+                // command before inspecting its completion status.
+                [init waitUntilCompleted];
+                stats.prefetch->command = nil;
+                stats.prefetch.reset();
+                if (init.status != MTLCommandBufferStatusCompleted)
+                    throw runtime_error("Metal buffer prefetch failed");
+                elapsed += (init.GPUEndTime - init.GPUStartTime)*1000;
+            }
+            t.total_tokens = *static_cast<uint32_t*>(tokens.total().contents);
+            if (t.total_tokens > t.src_size) throw runtime_error("invalid token count");
+            if (t.total_tokens > t.cap_tokens) {
+                // The scan is exact. All output kernels check capacity
+                // before writing, so reuse the ranges and packed scratch.
+                // Do not rerun preprocessing or the overlapping host job.
+                size_t before = allocations;
+                token_storage(t.total_tokens + 16, t.d_match != nullptr);
+                stats.allocations += allocations - before;
+                auto retry = [queue commandBuffer];
+                auto output = [retry computeCommandEncoder];
+                if (!fuse) [output setBytes:&t.src_size length:4 atIndex:3];
+                if (fuse)
+                    for (Buffer view : views) [output useResource:view usage:MTLResourceUsageRead];
+                encode_output(output);
+                [output endEncoding];
+                submit(retry, stats);
+                elapsed += (retry.GPUEndTime - retry.GPUStartTime)*1000;
+            }
+            last_front = std::chrono::steady_clock::now();
+            views.clear();
             if (fuse && !stats.replay.empty()) {
                 auto p = static_cast<PpSkip*>(ppSkips.contents);
                 for (size_t i = 0; i < replayUnits.size(); ++i)
@@ -448,8 +505,6 @@ struct MetalBackend::Impl {
                 memset(t.d_src + t.src_size, 0, 16);
             }
 
-            t.total_tokens = *static_cast<uint32_t*>(tokens.total().contents);
-            if (t.total_tokens > t.src_size) throw runtime_error("invalid token count");
             if (t.d_match) {
                 auto* root = static_cast<const uint32_t*>(spans.contents);
                 auto bad = *static_cast<const uint32_t*>(error.contents);
@@ -467,13 +522,34 @@ struct MetalBackend::Impl {
                 td.tok_count = end - start;
                 start = end;
             }
-            return (cmd.GPUEndTime - cmd.GPUStartTime) * 1000;
+            return elapsed;
         }
     }
 };
 
 MetalBackend::MetalBackend(Batch& b) { @autoreleasepool { impl = new Impl(b); } }
 MetalBackend::~MetalBackend() { delete impl; }
+void MetalBackend::prefetch(MetalStats& stats) {
+    // After an idle interval the first dispatch using large buffers can
+    // stall before GPU execution. Request them during index initialization.
+    // Only prepare a real build, with no submissions between requests.
+    if (!impl->error || impl->src.length < (32u<<20) ||
+        std::chrono::steady_clock::now()-impl->last_front < std::chrono::milliseconds(500)) return;
+    @autoreleasepool {
+        auto cmd = [impl->queue commandBuffer];
+        auto enc = [cmd computeCommandEncoder];
+        for (Buffer b : {impl->kind, impl->off, impl->len, impl->flags, impl->val, impl->links,
+                         impl->dfa, impl->starts, impl->ol, impl->spans, impl->ranges, impl->src}) {
+            if (b) [enc useResource:b usage:MTLResourceUsageRead];
+        }
+        Impl::dispatch(enc, impl->reset, 1, {impl->error});
+        [enc endEncoding];
+        stats.prefetch = std::make_shared<MetalPrefetch>();
+        [cmd commit];
+        stats.prefetch->command = cmd;
+        ++stats.submissions;
+    }
+}
 size_t MetalBackend::prepare(bool index) { return impl->prepare(index); }
 double MetalBackend::preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
                                 unsigned copies, bool allow_fusion, MetalStats& stats, const StagePlans& stage) {

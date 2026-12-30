@@ -59,6 +59,23 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         request("--check", "edit.i", "data.i")
         assert (root / "host.o").read_bytes() == obj.read_bytes()
 
+        # Force a retry after the exact token scan, then reuse the grown
+        # buffers. Mix dense tiles, quoted literals and long identifiers.
+        dense = root / "dense.i"
+        edge = "".join("x" * n + ';L"abc";\n' for n in (254, 255, 256))
+        dense.write_text(edge + "([{;}])" * 170000)
+        stats = request("--index-only", "--check", dense.name)
+        assert int(stats["tokens"]) > 1 << 20
+        if metal:
+            assert stats["metal_submits"] == "2"
+            again = request("--index-only", "--check", dense.name)
+            assert again["metal_submits"] == "1" and again["metal_allocs"] == "0"
+        # A retry must still diagnose errors at the very end of the input.
+        dense.write_text(";" * 2200000 + "([)]")
+        assert "delimiter" in request("--index-only", dense.name, fail=True)
+        dense.write_text(";" * 2200000 + "([])")
+        request("--index-only", "--check", dense.name)
+
         # Reuse disjoint Metal input slices across unrelated requests. An
         # edit can change the number of IR ops without changing token count.
         batch = ["left.i", "middle.i", "right.i"]

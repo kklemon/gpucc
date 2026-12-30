@@ -128,7 +128,7 @@ kernel void reserve_prefix(device PpSkip* skips, device const uint* offsets,
     // Resume at a top-level token boundary in the final partial tile.
     for (uint j = first + lane; j < last; j += REPLAY_WIDTH) {
         starts[j] = replay | begin;
-        ol[j*tile] = min(64u, s.tokens - min(s.tokens, (j-first)*64));
+        ol[j*TILE_TOKENS] = min(64u, s.tokens - min(s.tokens, (j-first)*64));
     }
     if (!lane) starts[last] = end;
 }
@@ -136,10 +136,12 @@ kernel void reserve_prefix(device PpSkip* skips, device const uint* offsets,
 kernel void restore_prefix(device PpSkip* skips, device const uint* offsets,
                            device const uint* bases, device uchar* kind, device uint* off,
                            device uint* len, device ushort* flags, device ulong* val,
-                           device uint* links, uint tid [[thread_position_in_grid]]) {
+                           device uint* links, constant uint& capacity [[buffer(12)]],
+                           uint tid [[thread_position_in_grid]]) {
     device PpSkip& s = skips[tid/REPLAY_WIDTH];
     if (atomic_load_explicit(&s.mismatch, memory_order_relaxed)) return;
     uint begin = offsets[s.piece], base = bases[(begin+tile-1)/tile];
+    if (base + s.tokens > capacity) return;
     for (uint i = tid%REPLAY_WIDTH; i < s.tokens; i += REPLAY_WIDTH) {
         SavedToken t = s.data[i];
         kind[base+i] = t.kind;
@@ -156,13 +158,12 @@ kernel void count_tokens(device const char* src [[buffer(0)]],
                          device uint* counts [[buffer(2)]],
                          constant uint& n [[buffer(3)]],
                          device uint* ol [[buffer(4)]],
-                         device ushort* kf [[buffer(5)]],
-                         device const uint* starts [[buffer(6)]],
+                         device const uint* starts [[buffer(5)]],
                          uint i [[thread_position_in_grid]]) {
     uint a = starts[i];
     if (a & replay) {
         ranges[i] = uint2(a, a);
-        counts[i] = ol[i*tile];
+        counts[i] = ol[i*TILE_TOKENS];
         return;
     }
     uint b = n;
@@ -175,10 +176,11 @@ kernel void count_tokens(device const char* src [[buffer(0)]],
         }
     }
     ranges[i] = uint2(a,b);
-    // Use the same packed scratch format as the CUDA shared-memory path.
-    // Rare intervals exceeding its 16-bit lengths are re-lexed in compact.
-    counts[i] = b-a <= 65535
-        ? tokenize_range<true, true>(src, n, a, b, a, nullptr, nullptr, nullptr, nullptr, nullptr, a, ol, kf)
+    // Four bytes per cached token: relative offset, length, flags, kind.
+    // Dense tiles still return their full count. Compact re-lexes those
+    // tiles and intervals too long for 8-bit positions.
+    counts[i] = b-a <= 255
+        ? tokenize_range<true, false, TILE_TOKENS>(src, n, a, b, i*TILE_TOKENS, nullptr, nullptr, nullptr, nullptr, nullptr, a, ol)
         : tokenize_range<false>(src, n, a, b, 0, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
@@ -244,42 +246,45 @@ kernel void compact(device const char* src [[buffer(0)]],
                     device uint* len [[buffer(6)]],
                     device ushort* flags [[buffer(7)]],
                     device const uint* ol [[buffer(8)]],
-                    device const ushort* kf [[buffer(9)]],
-                    device ulong* val [[buffer(10)]],
-                    device const uint* total [[buffer(11)]],
+                    device ulong* val [[buffer(9)]],
+                    device const uint* total [[buffer(10)]],
+                    constant uint& capacity [[buffer(12)]],
                     uint tid [[thread_position_in_grid]]) {
-    uint i = tid / 32, lane = tid % 32;
+    if (*total > capacity) return;
+    uint i = tid / COMPACT_LANES, lane = tid % COMPACT_LANES;
     uint2 r = ranges[i];
     uint base = bases[i];
     uint end = (i+1)*tile < n ? bases[i+1] : *total;
     if (r.x & replay) {
         // A balanced prefix has no links to the suffix. Neutral entries
         // keep the indexer and the host's TU offset search independent.
-        for (uint j = base + lane; j < end; j += 32) {
+        for (uint j = base + lane; j < end; j += COMPACT_LANES) {
             kind[j] = TK_IDENT;
             off[j] = r.x & ~replay;
         }
         return;
     }
-    if (r.y - r.x > 65535) {
-        if (lane == 0) tokenize_range<true>(src, n, r.x, r.y, base, kind, off, len, nullptr, flags);
-        simdgroup_barrier(mem_flags::mem_device);
+    bool fallback = r.y - r.x > 255 || end - base > TILE_TOKENS;
+    if (fallback) {
+        // One lane writes and classifies the fallback tile. Other tiles
+        // in this SIMD group may still be using the packed path.
+        if (lane) return;
+        tokenize_range<true>(src, n, r.x, r.y, base, kind, off, len, nullptr, flags);
     }
-    for (uint j = base + lane; j < end; j += 32) {
+    for (uint j = base + lane; j < end; j += fallback ? 1 : COMPACT_LANES) {
         uint pos, length;
         uchar k;
-        if (r.y-r.x > 65535) {
+        if (fallback) {
             pos = off[j]; length = len[j]; k = kind[j];
         } else {
-            uint index = r.x + (j-base);
+            uint index = i*TILE_TOKENS + (j-base);
             uint packed = ol[index];
-            ushort token = kf[index];
-            pos = r.x + (packed >> 16);
-            length = packed & 0xffff;
-            k = uchar(token);
+            pos = r.x + (packed >> 24);
+            length = uchar(packed >> 16);
+            k = uchar(packed);
             off[j] = pos;
             len[j] = length;
-            flags[j] = token >> 8;
+            flags[j] = uchar(packed >> 8);
         }
         if (k == TK_IDENT) {
             device const char* s = src + pos;

@@ -487,7 +487,9 @@ __device__ __forceinline__ void lex_classify_and_store_one(
 
 #endif // GPUCC_METAL_SHADER
 
-template <bool EMIT, bool SMEM_OUT = false>
+// Metal can cache a bounded number of 4-byte records per interval of
+// at most 255 bytes. Keep counting even when the scratch space fills.
+template <bool EMIT, bool SMEM_OUT = false, uint32_t PACKED_LIMIT = 0>
 __device__ __forceinline__ uint32_t tokenize_range(
     LEX_DEVICE const char* __restrict__ src, uint32_t n,
     uint32_t p_start, uint32_t p_end,
@@ -511,7 +513,9 @@ __device__ __forceinline__ uint32_t tokenize_range(
         if (c == '\0') {
             if constexpr (EMIT) {
                 uint32_t idx = out_base + count;
-                if constexpr (SMEM_OUT) {
+                if constexpr (PACKED_LIMIT != 0) {
+                    if (count < PACKED_LIMIT) s_ol[idx] = ((i - b_src_base) << 24) | (1u << 16) | TK_EOF;
+                } else if constexpr (SMEM_OUT) {
                     s_ol[idx] = ((i - b_src_base) << 16) | 1u;
                     s_kf[idx] = (uint16_t)TK_EOF;
                 } else {
@@ -724,7 +728,10 @@ __device__ __forceinline__ uint32_t tokenize_range(
 
         if constexpr (EMIT) {
             uint32_t idx = out_base + count;
-            if constexpr (SMEM_OUT) {
+            if constexpr (PACKED_LIMIT != 0) {
+                if (count < PACKED_LIMIT)
+                    s_ol[idx] = ((tstart - b_src_base) << 24) | ((i - tstart) << 16) | (flags << 8) | kind;
+            } else if constexpr (SMEM_OUT) {
                 s_ol[idx] = ((tstart - b_src_base) << 16) | ((i - tstart) & 0xFFFFu);
                 s_kf[idx] = (uint16_t)kind | (uint16_t)(flags << 8);
             } else {
