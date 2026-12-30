@@ -43,6 +43,20 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write("x=(a[i++]!=b && c->d<=-3) ? a : 0; " * 70000)
     assert "verified" in driver(BACKEND, "--lex-only", "--check", "empty.i", "edges.i", "empty.i")
 
+    # Linux uses LONG_MAX as a switch label. Signed wraparound in the
+    # case iterator used to fill the entire table with spurious cases.
+    (work / "timeout.i").write_text("""
+        int timeout(long t) {
+            switch (t) {
+                case ((long)(~0UL >> 1)): return 1;
+                case 0: return 2;
+                default: return 3;
+            }
+        }
+    """)
+    driver(BACKEND, "--check", "-mcmodel=kernel", "timeout.i")
+    assert elf_sections(work / "timeout.o")[".text"][5] < 1024
+
     # Real multi-TU data, BSS, string, external, and function relocations.
     (work / "lib.c").write_text("""
         #if defined(__SSE2__) || defined(__SSE__) || defined(__MMX__)

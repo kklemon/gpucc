@@ -7733,13 +7733,15 @@ struct FuncCompilerT {
                     if (cur.match(TK_ELLIPSIS)) {
                         // GNU C case range: `case lo ... hi:` (used in Linux kernel & FFmpeg!)
                         val_hi = parse_const_expr(cur, *env, 0);
-                        if (val_hi - val > 256) val_hi = val + 256;
+                        if (val_hi > val && uint64_t(val_hi) - uint64_t(val) > 256) val_hi = val + 256;
                     }
                     cur.match(TK_COLON);
                     if (switch_depth > 0) {
                         for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
                             sc->cases[num_cases++] = {cv, a.pos, 0};
                             sc->switches[switch_depth - 1].case_count++;
+                            // schedule_timeout() uses LONG_MAX. Do not increment past it.
+                            if (cv == val_hi) break;
                         }
                     }
                     continue;
