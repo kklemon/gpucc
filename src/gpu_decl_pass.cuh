@@ -172,10 +172,19 @@ struct TokCursor {
     }
     __device__ __forceinline__ void skip_balanced(uint8_t open_k, uint8_t close_k) {
         if (kind() != open_k) return;
+#ifdef GPUCC_HOST_BACKEND
+        // The host driver indexes all three delimiter pairs. A cursor
+        // may represent only a subexpression, so respect its end.
+        if (ts->d_match) {
+            uint32_t m = ts->d_match[pos];
+            if (m > pos && m < end && kinds[m] == close_k) { pos = m + 1; return; }
+        }
+#else
         if (open_k == TK_LBRACE) {
             uint32_t m = __ldg(ts->d_match + pos);
             if (m != UINT32_MAX && m < end) { pos = m + 1; return; }
         }
+#endif
         int d = 1;
         pos++;
         while (pos < end && d > 0) {
@@ -961,9 +970,27 @@ struct ConstEval {
         lct = 0;
     }
 
+#ifdef GPUCC_HOST_BACKEND
+    // Jump over nested expressions only during top-level operator
+    // searches. Purity and identifier checks must still inspect them.
+    bool skip_nested(uint8_t kind, uint32_t& p, uint32_t end) const {
+        if ((kind != TK_LPAREN && kind != TK_LBRACK && kind != TK_LBRACE) || !cur.ts->d_match)
+            return false;
+        uint32_t close = cur.ts->d_match[p];
+        if (close <= p || close >= end) return false;
+        p = close;
+        return true;
+    }
+#endif
+
     __device__ __noinline__ bool check_const_p_range(uint32_t arg_s, uint32_t arg_e, int cdep, int64_t* out_val = nullptr) {
         if (cdep > 48 || arg_s >= arg_e || arg_e - arg_s > 16384) return false;
         while (arg_s + 1 < arg_e && cur.kinds[arg_s] == TK_LPAREN && cur.kinds[arg_e - 1] == TK_RPAREN) {
+#ifdef GPUCC_HOST_BACKEND
+            if (cur.ts->d_match && cur.ts->d_match[arg_s] == arg_e - 1) {
+                arg_s++; arg_e--; continue;
+            }
+#endif
             int d = 0; bool enc = true;
             for (uint32_t p = arg_s; p < arg_e - 1; p++) {
                 if (cur.kinds[p] == TK_LPAREN) d++;
@@ -978,6 +1005,9 @@ struct ConstEval {
             int pd = 0, bd = 0, sd = 0, qd = 0;
             for (uint32_t p = arg_s; p < arg_e; p++) {
                 uint8_t tk = cur.kinds[p];
+#ifdef GPUCC_HOST_BACKEND
+                if (skip_nested(tk, p, arg_e)) continue;
+#endif
                 if (tk == TK_LPAREN) pd++; else if (tk == TK_RPAREN) pd--;
                 else if (tk == TK_LBRACE) bd++; else if (tk == TK_RBRACE) bd--;
                 else if (tk == TK_LBRACK) sd++; else if (tk == TK_RBRACK) sd--;
@@ -1031,6 +1061,9 @@ struct ConstEval {
                 seg_s = p + 1; p = seg_s;
                 while (p < arg_e) {
                     uint8_t tk = cur.kinds[p];
+#ifdef GPUCC_HOST_BACKEND
+                    if (skip_nested(tk, p, arg_e)) { p++; continue; }
+#endif
                     if (tk == TK_LPAREN) pd++; else if (tk == TK_RPAREN) pd--;
                     else if (tk == TK_LBRACE) bd++; else if (tk == TK_RBRACE) bd--;
                     else if (tk == TK_LBRACK) sd++; else if (tk == TK_RBRACK) sd--;
@@ -1044,6 +1077,9 @@ struct ConstEval {
             int pd = 0, bd = 0, sd = 0;
             for (uint32_t p = arg_s; p < arg_e; p++) {
                 uint8_t tk = cur.kinds[p];
+#ifdef GPUCC_HOST_BACKEND
+                if (skip_nested(tk, p, arg_e)) continue;
+#endif
                 if (tk == TK_LPAREN) pd++; else if (tk == TK_RPAREN) pd--;
                 else if (tk == TK_LBRACE) bd++; else if (tk == TK_RBRACE) bd--;
                 else if (tk == TK_LBRACK) sd++; else if (tk == TK_RBRACK) sd--;
@@ -4815,7 +4851,11 @@ __device__ inline void run_tu_decl_pass_dev(
     uint32_t max_jobs_per_tu,
     uint32_t& out_num_jobs,
     DeclScratch* dscr = nullptr,
-    uint32_t init_num_jobs = 0)
+    uint32_t init_num_jobs = 0
+#ifdef GPUCC_HOST_BACKEND
+    , uint32_t* stop_at = nullptr
+#endif
+    )
 {
     if (env.num_types < TID_FIRST_CUSTOM) tu_init_builtin_types(env);
     if (dscr) { dscr->init(dscr->deferred_arr); }
@@ -4823,6 +4863,11 @@ __device__ inline void run_tu_decl_pass_dev(
     uint32_t n_jobs = init_num_jobs;
 
     while (cur.pos < cur.end && cur.kind() != TK_EOF) {
+#ifdef GPUCC_HOST_BACKEND
+        // Only the parser can identify a complete top-level declaration.
+        // Input is a byte threshold, output is the next token to parse.
+        if (stop_at && cur.tok_off() >= *stop_at) break;
+#endif
         if (cur.match(TK_SEMI)) continue;
         if (cur.kind() == TK_STATIC_ASSERT) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); cur.match(TK_SEMI); continue;
@@ -5166,6 +5211,9 @@ __device__ inline void run_tu_decl_pass_dev(
     next_top_decl:;
     }
 
+#ifdef GPUCC_HOST_BACKEND
+    if (stop_at) *stop_at = cur.pos;
+#endif
     env.single_threaded = 0; // re-enable atomics for parallel function compilation!
     out_num_jobs = n_jobs;
 }

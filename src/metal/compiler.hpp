@@ -15,6 +15,7 @@
 #include "../common.cuh"
 #include "../gpu_ir.cuh"
 
+struct TuEnv;
 namespace gpucc {
 using Bytes = std::vector<uint8_t>;
 
@@ -75,9 +76,21 @@ struct Batch {
 
 struct CompileStats {
     uint32_t functions = 0, assembled = 0;
+    uint32_t shared_tokens = 0;
     bool external = false;
 };
-Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats);
+class DeclCache {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    DeclCache();
+    ~DeclCache();
+    void begin();
+    size_t bytes() const;
+    void parse(const TokenStreamSoA&, TuDesc&, struct Workspace&, TuEnv&, uint32_t, CompileStats&);
+};
+Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats,
+              DeclCache* cache = nullptr, uint32_t header_bytes = 0);
 
 struct MetalStats {
     size_t allocations = 0, submissions = 0;

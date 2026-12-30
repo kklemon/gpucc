@@ -408,6 +408,8 @@ struct Unit {
     PpVfsShared sh{w.defs, w.params, w.text, nullptr, 0, nullptr, nullptr};
     PpScratch scr{w.scratch, 0, arena};
     uint32_t nd = 0, np = 0, used = 0;
+    size_t candidate_bytes = 0;
+    bool in_headers = true;
     std::unordered_set<const Parsed*> once{};
     std::unordered_set<string> oncePaths{};
     vector<Identifier> pending{};
@@ -562,6 +564,7 @@ struct Unit {
             auto b = id.hash & (buckets-1);
             plan.pieces.push_back({uint32_t(plan.bytes.size()), id.len, w.heads[b], st.epoch, 0});
             plan.bytes.append(text.data()+id.start, id.len);
+            candidate_bytes += id.len;
             plan.bound += std::max(id.len, w.bounds[b]);
             ++plan.candidates;
             prev = id.start + id.len;
@@ -670,6 +673,13 @@ struct Unit {
                     else taken.back() = true;
                 } else if (d == "endif") taken.pop_back();
                 else if (d.empty()) {
+                    // Restrict declaration sharing to text preceding the
+                    // first active line of C in the main file. Candidates
+                    // may shrink on Metal, so count only literal bytes.
+                    if (!depth && in_headers) {
+                        plan.header_bytes = plan.bytes.size() - candidate_bytes;
+                        in_headers = false;
+                    }
                     // A directive can split the argument list of a macro.
                     // Join only active lines, retaining physical locations.
                     if (!joined.balance && c.balance <= 0) {
@@ -757,6 +767,7 @@ struct Unit {
         auto src = cache.load(cache.resolve(path), false);
         if (!src) throw runtime_error("cannot open " + path);
         process(*src, path, -1, 0);
+        if (in_headers) plan.header_bytes = plan.bytes.size() - candidate_bytes;
         // Only ship chains referenced by a candidate. A kernel TU can
         // install tens of thousands of macros and use very few on Metal.
         // Older versions may be shared by multiple heads across #undef.

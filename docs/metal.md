@@ -175,6 +175,14 @@ For direct driver use, run the following from an object directory. Use an absolu
 
 The manifest selects `-mcmodel=kernel -mno-sse -funsigned-char` and GCC macro locations. It accepts a single target profile, with separate macro state for each file. The driver reuses parsed headers across all batches of a request. Workers reuse angle-include lookups only while the search path stays the same. Each new request checks the source and header bytes again. Batches default to 128 files because raw C sizes poorly predict the expanded size. Lower `--kernel-batch` on smaller machines or if a batch reaches the 1 GiB expanded limit.
 
+#### Parsed header declarations
+
+For `--kernel-manifest`, the host parser can reuse a common prefix of expanded headers before the first active line of C in the main file. It samples the input at 4 KiB intervals to find candidates in 256 KiB steps up to 2.5 MiB. On the third use of a candidate, a worker can save the parser state at the next complete top-level declaration boundary. It skips checkpoints with active packing state or file-scope assembly.
+
+Before reuse, the compiler compares **every expanded byte** in the saved prefix and checks the compile flags and the next token's byte offset. The worker copies the saved tables and initializers into its own workspace and adjusts source offsets and function body token positions. Later declarations can modify those private copies. Every file still goes through preprocessing, lexing and delimiter indexing. With `--check`, a hit also triggers a fresh host compilation without the declaration cache for byte-for-byte object comparison.
+
+The daemon can keep frequently used checkpoints across requests with a separate 256 MiB budget for estimated snapshot storage. `decl_hits` counts files that restored a checkpoint, `decl_tokens` counts tokens skipped in the declaration pass, and `decl_cache_bytes` estimates retained snapshot bytes. Worker order can affect which prefixes fit. Previous preprocessing sizes are hints for reserving space only.
+
 ### GCC-preprocessed reference
 
 From the gpucc root on Linux, run the preparation script against a trusted build. It reuses GCC options in Kbuild's saved commands, selects C members of the three main archives plus `init/version-timestamp.o`, and runs preprocessing with `-E -P -O0`. This selects unoptimized header paths consistent with gpucc. Using the original optimized `.i` files for linking left unresolved compile-time assertions in this configuration. The script writes unique basenames and a tab-separated mapping from output names to original object paths.
@@ -255,6 +263,22 @@ I reran the saved `23af39c` binary and the new build on the same M3 Ultra, using
 The default Metal build took **30.7% less wall time**. Preprocessing setup fell by 49.3% with shared expansions and parallel staging together. The median request reused 7,149,886 of 7,845,687 eligible header expansions (91.1%), representing 1.32 GB of text. These bytes still pass through the lexer and the rest of the compiler for each translation unit.
 
 The checked Metal build reproduced all 978 reference objects. The Linux host build independently matched them and the GCC-preprocessed token spellings. Relinking the Mac outputs reproduced the same boot image and passed the two-CPU QEMU checks. The five application workloads and C99 suite also reproduced their earlier objects.
+
+#### Reusing parsed kernel declarations
+
+I compared the saved `a9518e5` binary with the declaration cache and related parser changes on the same Mac and source export. The table shows median client time in milliseconds across nine warm requests with 32 workers and fresh outputs, including preprocessing and writes. The default is eight batches of up to 128 files. Adding `--kernel-batch 245` gives four batches for this export and needs more memory for each batch.
+
+| Backend | Previous, 128 | New, 128 | Previous, 245 | New, 245 |
+| --- | ---: | ---: | ---: | ---: |
+| Metal | 761.158 | 719.807 | 723.638 | 690.006 |
+| Metal with host code generation | 747.677 | 716.611 | 719.844 | 686.282 |
+| CPU | 974.859 | 936.829 | 906.602 | 873.821 |
+
+At a fixed batch size the Metal build took **5.4% less time at 128** and **4.6% less at 245**. With 128 files per batch the median request reused declarations in 627 files, skipping 167,103,840 tokens (35.1%) in the declaration pass. The median `record_ms` fell from 256.770 to 229.316 ms. This stage also includes literal conversion, IR recording and assembly. The changes include using the existing delimiter index for nested expressions, filtering repeated attempts to fold constant helpers and reserving space in preprocessing buffers.
+
+At 245 files per batch, the median request reused declarations in 646 files and skipped 170,838,930 tokens (35.9%). Preprocessing setup still took 330.353 ms. The two Metal paths were within 4 ms of each other. These measurements cover building the 978 C objects from configured sources. Linking and boot checks ran separately.
+
+I switched between both batch sizes and all three backends in one daemon with `--check`. Each of five traversals matched all 978 reference objects. The independent Linux host build also matched. Relinking the Mac objects reproduced the reference boot image byte for byte and passed the two-CPU QEMU checks. The five application builds and C99 suite reproduced their previous objects and passed the Linux runtime checks.
 
 ### M3 Ultra measurements with preprocessed inputs
 

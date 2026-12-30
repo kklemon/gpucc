@@ -291,7 +291,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
     (work / "guards.i").write_text("""
         extern void unresolved(void);
-        static int disabled(void) { return 0; }
+        static int leaf(void);
+        static int middle(void);
+        static int disabled(void) { return middle(); }
+        static int middle(void) { return leaf(); }
+        static int leaf(void) { return 0; }
         static void dead(void) { unresolved(); }
         void live(void) { if (disabled()) dead(); }
     """)

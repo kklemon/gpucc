@@ -153,6 +153,10 @@ struct Workspace {
     uint32_t used, ro_used;
 };
 
+} // namespace gpucc
+#include "decl_cache.hpp"
+namespace gpucc {
+
 // Keep only the data the ELF writer needs while workers advance to the
 // next TU. A whole batch shares one GPU dispatch for x86 lowering.
 struct ObjectData {
@@ -322,6 +326,19 @@ struct KernelJobs {
             assembly(e.asm_text + e.top_asm_offs[k], e.top_asm_lens[k]);
         // Propagate the constants used as configuration guards, including
         // static helpers that call another constant-returning helper.
+        // A later pass can only change the outcome through a call to a
+        // newly constant helper. Track names conservatively, including
+        // functions folded earlier in the current pass.
+        uint64_t folded[64]{};
+        auto bit = [](uint64_t hash) { return uint64_t(1) << ((hash >> 6) & 63); };
+        auto may_change = [&](uint32_t first, uint32_t last) {
+            for (uint32_t p = first; p+1 < last; ++p) {
+                if (ts.d_kind[p] != TK_IDENT || ts.d_kind[p+1] != TK_LPAREN) continue;
+                uint64_t h = ts.d_val[p];
+                if (folded[h & 63] & bit(h)) return true;
+            }
+            return false;
+        };
         for (int pass = 0; pass < 3; ++pass) {
             bool changed = false;
             for (uint32_t i = 0; i < count; ++i) {
@@ -332,15 +349,17 @@ struct KernelJobs {
                 int64_t value;
                 if (ts.d_kind[start] == TK_IF && ts.d_kind[start+1] == TK_LPAREN) {
                     auto rp = ts.d_match[start+1];
-                    if (rp+3 >= end || ts.d_kind[rp+1] != TK_RETURN ||
-                        !constant(start+2, rp, value) || !value) continue;
+                    if (rp+3 >= end || ts.d_kind[rp+1] != TK_RETURN) continue;
+                    if (pass && !may_change(start+2, end)) continue;
+                    if (!constant(start+2, rp, value) || !value) continue;
                     start = rp+1;
                     end = start+1;
                     while (end < j.body_end && ts.d_kind[end] != TK_SEMI) ++end;
                     ++end;
-                }
-                if (ts.d_kind[start] != TK_RETURN || ts.d_kind[end-1] != TK_SEMI ||
-                    !constant(start+1, end-1, value)) continue;
+                } else if (ts.d_kind[start] != TK_RETURN || ts.d_kind[end-1] != TK_SEMI ||
+                           (pass && !may_change(start+1, end-1))) continue;
+                if (ts.d_kind[end-1] != TK_SEMI || !constant(start+1, end-1, value)) continue;
+                folded[s.name_hash & 63] |= bit(s.name_hash);
                 s.is_inline_asm = 2;
                 s.body_start = uint32_t(value);
                 s.body_end = uint32_t(uint64_t(value) >> 32);
@@ -380,7 +399,8 @@ struct Recorder : X64IrRec {
     bool try_pop_rax_load(uint32_t) { return false; }
 };
 
-Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats) {
+Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats,
+              DeclCache* cache, uint32_t header_bytes) {
     thread_local std::unique_ptr<Workspace> workspace;
     // A failed TU may leave dirty sections. Discard that worker's pools on
     // the next request instead of exposing a partial initializer.
@@ -415,8 +435,10 @@ Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, C
 
     stats = {};
     auto& count = stats.functions;
-    run_tu_decl_pass_dev(ts, td, e, w.jobs, std::size(w.jobs), count, &w.sc.dscr);
-    if (td.error_code || count >= std::size(w.jobs)) throw runtime_error("declaration pass failed");
+    TuDesc rest = td;
+    if (cache) cache->parse(ts, rest, w, e, header_bytes, stats);
+    run_tu_decl_pass_dev(ts, rest, e, w.jobs, std::size(w.jobs), count, &w.sc.dscr, count);
+    if (rest.error_code || count >= std::size(w.jobs)) throw runtime_error("declaration pass failed");
     e.single_threaded = 1;
     if (e.num_syms > e.max_syms || e.num_data_relocs > e.max_data_relocs ||
         e.num_custom_secs > e.max_custom_secs) throw runtime_error("declaration capacity exceeded");

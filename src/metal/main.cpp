@@ -178,9 +178,11 @@ struct Slot {
 struct Session {
     Slot slots[2];
     HeaderCache cache;
+    DeclCache declarations;
     struct Estimate {
         double ms = 0;
         uint32_t tokens = 0, ops = 0;
+        uint32_t bytes = 0, pieces = 0;
     };
     // Hints may be stale (even the same relative name in another cwd).
     // They affect worker order and initial capacities only.
@@ -198,6 +200,7 @@ struct Input {
     std::vector<string> files, sources;
     std::vector<PpPlan> plans;
     std::vector<size_t> sizes, raw;
+    std::vector<uint32_t> prefixes;
     MetalStats gpu;
     size_t headers = 0, hits = 0, candidates = 0;
     double setup = 0, pp_ms = 0, pp_gpu = 0, front_gpu = 0, front_wall = 0;
@@ -297,6 +300,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         if (use_native && !cache_started) {
             cache_started = true;
             cache.begin(cpp, kernel_root, profile, check);
+            if (!manifest.empty()) session.declarations.begin();
         }
         const size_t headers = cache.headers(), hits = cache.hits();
         workers.reserve(std::min<size_t>({raw.size(), jobs, use_native ? jobs : 8u}));
@@ -306,6 +310,14 @@ void BuildRequest::load(Input& in, string& diagnostics) {
             auto i = raw[k];
             try {
                 if (use_native) {
+                    if (!manifest.empty()) {
+                        const auto& hints = session.hints;
+                        auto hint = hints.find(files[i]);
+                        if (hint != hints.end()) {
+                            plans[i].bytes.reserve(hint->second.bytes);
+                            plans[i].pieces.reserve(hint->second.pieces);
+                        }
+                    }
                     if (per_file.empty()) cache.plan(files[i], plans[i], messages[k]);
                     else cache.plan(files[i], plans[i], messages[k], per_file[in.first+i]);
                     if (!metal) sources[i] = plans[i].render();
@@ -324,7 +336,16 @@ void BuildRequest::load(Input& in, string& diagnostics) {
             if (failures[k]) std::rethrow_exception(failures[k]);
         }
     }
+    if (!manifest.empty() && plans.size() <= 4096) {
+        if (session.hints.size()+plans.size() > 4096) session.hints.clear();
+        for (size_t i = 0; i < plans.size(); ++i) {
+            auto& hint = session.hints[files[i]];
+            hint.bytes = std::min<size_t>(plans[i].bytes.size(), 4u<<20);
+            hint.pieces = std::min<size_t>(plans[i].pieces.size(), 32768);
+        }
+    }
     for (auto& p : plans) {
+        if (!manifest.empty()) in.prefixes.push_back(p.header_bytes);
         in.candidates += p.candidates;
         times.expansions += p.expansions;
         times.reused += p.reused;
@@ -465,7 +486,9 @@ void BuildRequest::build(Input& in, bool prefetched) {
             auto start_unit = schedule ? Clock::now() : t1;
             try {
                 if (prefetched) finish(i);
-                objects[in.first + i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr, counts[in.first + i]);
+                objects[in.first + i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr,
+                    counts[in.first + i], manifest.empty() ? nullptr : &session.declarations,
+                    manifest.empty() ? 0 : in.prefixes[i]);
                 if (schedule) cost[i] = ms(start_unit, Clock::now());
             } catch (const std::exception& e) {
                 throw runtime_error(files[i % files.size()] + ": " + e.what());
@@ -506,9 +529,11 @@ void BuildRequest::build(Input& in, bool prefetched) {
                         return op.op == IR_INT_CAST || op.op == IR_INT_BINARY || op.op == IR_INT_IMM;
                     });
                 }
+            }
+            if (lower || counts[in.first+i].shared_tokens) {
                 CompileStats reference;
                 if (objects[in.first + i] != compile(b.ts, b.units[i], flags, nullptr, reference))
-                    throw runtime_error("GPU codegen differs from host for " + files[i % files.size()]);
+                    throw runtime_error("object differs from independent host compilation for " + files[i % files.size()]);
             }
         });
         if (!pass && repeat) continue;
@@ -738,11 +763,13 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         }
     }
     double write_ms = ms(compiled, Clock::now());
-    size_t functions = 0, assembled = 0, external = 0;
+    size_t functions = 0, assembled = 0, external = 0, shared = 0, shared_tokens = 0;
     for (auto c : counts) {
         functions += c.functions;
         assembled += c.assembled;
         external += c.external;
+        shared += c.shared_tokens != 0;
+        shared_tokens += c.shared_tokens;
     }
     double mb = times.bytes / 1e6;
     char line[1024];
@@ -765,6 +792,11 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                  " pp_expansions=%zu pp_reused=%zu pp_reused_bytes=%zu",
                  native ? "native" : "clang", times.pp, times.pp_gpu, times.candidates,
                  times.headers, times.hits, times.expansions, times.reused, times.reused_bytes);
+        result.insert(result.size()-1, line);
+    }
+    if (!manifest.empty()) {
+        snprintf(line, sizeof(line), " decl_hits=%zu decl_tokens=%zu decl_cache_bytes=%zu",
+                 shared, shared_tokens, session.declarations.bytes());
         result.insert(result.size()-1, line);
     }
     if (check && lower)

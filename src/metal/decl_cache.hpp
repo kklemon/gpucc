@@ -1,0 +1,207 @@
+#pragma once
+#include <mutex>
+#include <unordered_map>
+
+// Included by compiler.cpp after the host parser and Workspace definitions.
+namespace gpucc {
+
+// A declaration checkpoint owns its input bytes and tables. Never retain a
+// pointer into a worker's arena or a Metal buffer across pipeline batches.
+struct DeclPrefix {
+    uint32_t source, start, tokens, flags, bss;
+    std::string bytes;
+    std::vector<TypeRec> types;
+    std::vector<FieldRec> fields;
+    std::vector<FuncParamRec> params;
+    std::vector<SymRec> symbols;
+    std::vector<FuncJob> jobs;
+    std::vector<CustomSecRec> sections;
+    std::vector<CustomDataItem> items;
+    std::vector<RelocRec> relocs;
+    std::vector<char> synth;
+    Bytes data, rodata;
+    int32_t names[TU_SYM_HASH_CAP], tags[TU_SYM_HASH_CAP];
+
+    static size_t size(const TuEnv& e, uint32_t n, uint32_t length) {
+        return sizeof(DeclPrefix) + length + e.num_types*sizeof(TypeRec) + e.num_fields*sizeof(FieldRec)
+             + e.num_params*sizeof(FuncParamRec) + e.num_syms*sizeof(SymRec) + n*sizeof(FuncJob)
+             + e.num_custom_secs*sizeof(CustomSecRec) + e.num_cdata_items*sizeof(CustomDataItem)
+             + e.num_data_relocs*sizeof(RelocRec) + e.synth_used + e.data_size + e.rodata_size;
+    }
+
+    DeclPrefix(const TuEnv& e, const FuncJob* jobs_, uint32_t n, const TuDesc& td, uint32_t next, uint32_t length)
+        : source(td.pp_off), start(td.tok_start), tokens(next-start), flags(e.compile_flags), bss(e.bss_size),
+          bytes(e.wave_src+source, length), types(e.types, e.types+e.num_types),
+          fields(e.fields, e.fields+e.num_fields), params(e.params, e.params+e.num_params),
+          symbols(e.syms, e.syms+e.num_syms), jobs(jobs_, jobs_+n),
+          sections(e.custom_secs, e.custom_secs+e.num_custom_secs),
+          items(e.cdata_items, e.cdata_items+e.num_cdata_items),
+          relocs(e.data_relocs, e.data_relocs+e.num_data_relocs), synth(e.synth_names, e.synth_names+e.synth_used),
+          data(e.data, e.data+e.data_size), rodata(e.rodata, e.rodata+e.rodata_size) {
+        memcpy(names, e.sym_hash, sizeof(names));
+        memcpy(tags, e.tag_hash, sizeof(tags));
+    }
+
+    bool matches(const TokenStreamSoA& ts, const TuDesc& td, uint32_t limit, uint32_t mode) const {
+        return flags == mode && tokens < td.tok_count && bytes.size() <= limit &&
+               ts.d_off[td.tok_start+tokens] == td.pp_off + bytes.size() &&
+               !memcmp(ts.d_src+td.pp_off, bytes.data(), bytes.size());
+    }
+
+    void restore(TuEnv& e, Workspace& w, const TuDesc& td, uint32_t& count) const {
+        auto copy = [](const auto& src, auto* dst) {
+            std::copy(src.begin(), src.end(), dst);
+            return uint32_t(src.size());
+        };
+        e.num_types = copy(types, e.types);
+        e.num_fields = copy(fields, e.fields);
+        e.num_params = copy(params, e.params);
+        e.num_syms = copy(symbols, e.syms);
+        e.num_custom_secs = copy(sections, e.custom_secs);
+        e.num_cdata_items = copy(items, e.cdata_items);
+        e.num_data_relocs = copy(relocs, e.data_relocs);
+        e.synth_used = copy(synth, e.synth_names);
+        e.data_size = copy(data, e.data);
+        e.rodata_size = copy(rodata, e.rodata);
+        e.bss_size = bss;
+        count = copy(jobs, w.jobs);
+        memcpy(e.sym_hash, names, sizeof(names));
+        memcpy(e.tag_hash, tags, sizeof(tags));
+
+        // Source offsets and token indices have different bases. Synthetic
+        // names and data/relocation offsets already refer to TU-local pools.
+        auto rebase = [&](uint32_t& off, uint32_t len) {
+            if (len && !(off & 0x80000000u)) off = td.pp_off + (off-source);
+        };
+        for (uint32_t i = 0; i < e.num_fields; ++i)
+            rebase(e.fields[i].name_off, e.fields[i].name_len);
+        for (uint32_t i = 0; i < e.num_params; ++i)
+            rebase(e.params[i].name_off, e.params[i].name_len);
+        for (uint32_t i = 0; i < e.num_custom_secs; ++i)
+            rebase(e.custom_secs[i].name_off, e.custom_secs[i].name_len);
+        for (uint32_t i = 0; i < e.num_syms; ++i) {
+            auto& s = e.syms[i];
+            rebase(s.name_off, s.name_len);
+            rebase(s.asm_name_off, s.asm_name_len);
+            rebase(s.alias_off, s.alias_len);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            auto& j = w.jobs[i];
+            j.tu_id = td.tu_id;
+            j.body_start = td.tok_start + (j.body_start-start);
+            j.body_end = td.tok_start + (j.body_end-start);
+        }
+    }
+};
+
+struct DeclCache::Impl {
+    struct Slot {
+        unsigned uses = 0, misses = 0;
+        bool building = false;
+        size_t size = 0;
+        std::shared_ptr<const DeclPrefix> prefix;
+    };
+    std::mutex mutex;
+    std::unordered_map<uint64_t, Slot> slots;
+    size_t retained = 0;
+    static constexpr size_t budget = 256u << 20;
+    static constexpr uint32_t step = 256u << 10, levels = 10;
+};
+
+DeclCache::DeclCache() : impl(new Impl) {}
+DeclCache::~DeclCache() = default;
+size_t DeclCache::bytes() const { return impl->retained; }
+
+void DeclCache::begin() {
+    auto& c = *impl;
+    c.retained = 0;
+    for (auto it = c.slots.begin(); it != c.slots.end();) {
+        auto& s = it->second;
+        // Expire one-off candidates and stale prefixes. An edit outside
+        // the sample should be able to establish a new checkpoint.
+        if (!s.prefix || s.uses - s.misses < 2) {
+            it = c.slots.erase(it);
+            continue;
+        }
+        c.retained += s.size;
+        s.uses = s.misses = 0;
+        s.building = false;
+        ++it;
+    }
+}
+
+void DeclCache::parse(const TokenStreamSoA& ts, TuDesc& td, Workspace& w, TuEnv& e,
+                      uint32_t limit, CompileStats& stats) {
+    auto& c = *impl;
+    uint32_t levels = std::min(limit / Impl::step, Impl::levels);
+    if (!levels) return;
+    // Sample the prefix for candidate selection only. A collision cannot
+    // make unrelated files share declarations: matches compares every byte.
+    uint64_t keys[Impl::levels];
+    uint64_t hash = 14695981039346656037ULL;
+    for (uint32_t i = 0; i < levels; ++i) {
+        for (uint32_t j = i*Impl::step; j < (i+1)*Impl::step; j += 4096) {
+            uint64_t sample;
+            memcpy(&sample, ts.d_src + td.pp_off + j, sizeof(sample));
+            hash = (hash ^ sample) * 1099511628211ULL;
+        }
+        keys[i] = hash;
+    }
+    std::shared_ptr<const DeclPrefix> prefix;
+    uint32_t save = 0, hit = 0;
+    {
+        std::lock_guard lock(c.mutex);
+        for (uint32_t i = 0; i < levels; ++i) {
+            auto& slot = c.slots[keys[i]];
+            ++slot.uses;
+            if (slot.prefix) {
+                prefix = slot.prefix;
+                hit = i+1;
+                save = 0;
+            } else if (slot.uses >= 3 && !slot.building && c.retained < Impl::budget) save = i+1;
+        }
+        if (save) c.slots[keys[save-1]].building = true;
+    }
+    if (hit && prefix->matches(ts, td, limit, e.compile_flags)) {
+        prefix->restore(e, w, td, stats.functions);
+        stats.shared_tokens = prefix->tokens;
+        td.tok_start += prefix->tokens;
+        td.tok_count -= prefix->tokens;
+    } else if (hit) {
+        std::lock_guard lock(c.mutex);
+        ++c.slots[keys[hit-1]].misses;
+    }
+    if (!save) return;
+
+    auto& count = stats.functions;
+    auto start = td.tok_start - stats.shared_tokens;
+    uint32_t next = td.pp_off + save*Impl::step;
+    run_tu_decl_pass_dev(ts, td, e, w.jobs, std::size(w.jobs), count, &w.sc.dscr, count, &next);
+    if (td.error_code || next < td.tok_start || next >= td.tok_start + td.tok_count ||
+        count >= std::size(w.jobs)) throw std::runtime_error("declaration checkpoint failed");
+    e.single_threaded = 1;
+    td.tok_count -= next - td.tok_start;
+    td.tok_start = next;
+    uint32_t length = ts.d_off[next] - td.pp_off;
+    // Packing stacks and assembly pools are deliberately not serialized.
+    // Continue parsing this unit normally when a prefix cannot be saved.
+    if (length > limit || next <= start || (ts.d_kind[next-1] != TK_SEMI && ts.d_kind[next-1] != TK_RBRACE) ||
+        e.pack_sp || e.pack_align || e.asm_text_used || e.num_types > e.max_types ||
+        e.num_fields > e.max_fields || e.num_params > e.max_params || e.num_syms > e.max_syms ||
+        e.num_custom_secs > e.max_custom_secs || e.num_cdata_items >= e.max_cdata_items ||
+        e.num_data_relocs > e.max_data_relocs || e.data_size > e.data_cap ||
+        e.rodata_size > e.rodata_cap || e.synth_used > e.synth_cap) return;
+    size_t size = DeclPrefix::size(e, count, length);
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.retained + size > Impl::budget) return;
+        c.retained += size;
+    }
+    TuDesc base = td;
+    base.tok_start = start;
+    auto saved = std::make_shared<DeclPrefix>(e, w.jobs, count, base, next, length);
+    std::lock_guard lock(c.mutex);
+    c.slots[keys[save-1]].size = size;
+    c.slots[keys[save-1]].prefix = std::move(saved);
+}
+} // namespace gpucc

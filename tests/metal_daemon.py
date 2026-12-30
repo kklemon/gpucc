@@ -319,6 +319,41 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         assert int(request(*kernel)["pp_reused"]) > 0
         assert all((root / f"share{i}.o").read_bytes() != single[i] for i in range(4))
 
+        # Give the declaration cache one complete 256 KiB prefix. Restore
+        # private types, symbol tables, relocations and body token offsets
+        # at different positions in the CPU and Metal input buffers.
+        decl = tree / "decl.h"
+        decl.write_text(
+            "typedef struct pair { int a; int b; } Pair;\n"
+            "enum { SEED = 11 };\n"
+            "static Pair value __attribute__((section(\".pair\"))) = { SEED, 3 };\n"
+            "static Pair *ref = &value;\n"
+            "extern int hook(int) asm(\"real_hook\");\n"
+            "static inline int read_pair(Pair *p) { return hook(p->a) + p->b; }\n"
+            + ";" * (257 * 1024) + "\n")
+        rows = []
+        for i in range(6):
+            (tree / f"decl{i}.c").write_text(
+                '#include "decl.h"\n' + f"int fn{i}(void) {{return read_pair(ref) + {i};}}\n")
+            rows.append(f"decl{i}.c")
+        manifest.write_text("gpucc-kernel-v1\n" + "\n".join(rows) + "\n")
+        objects = [root / f"decl{i}.o" for i in range(len(rows))]
+        stats = request(*kernel, "--kernel-batch", "2")
+        assert 0 < int(stats["decl_hits"]) < len(rows) and int(stats["decl_tokens"]) > 0
+        original = [obj.read_bytes() for obj in objects]
+        manifest.write_text("gpucc-kernel-v1\n" + "\n".join(reversed(rows)) + "\n")
+        stats = request(*kernel, "--cpu", "--kernel-batch", "3", "-j", "3")
+        assert int(stats["decl_hits"]) == len(rows)
+        assert [obj.read_bytes() for obj in objects] == original
+        # Change bytes outside the samples without moving token boundaries.
+        # A matching sample must never substitute for a full comparison.
+        stamp = decl.stat()
+        decl.write_text(decl.read_text().replace("SEED = 11", "SEED = 12"))
+        os.utime(decl, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert request(*kernel)["decl_hits"] == "0"
+        assert all(obj.read_bytes() != old for obj, old in zip(objects, original))
+        assert int(request(*kernel)["decl_hits"]) > 0
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)

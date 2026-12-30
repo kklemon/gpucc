@@ -26,6 +26,7 @@ struct PpPlan {
     std::vector<PpPiece> pieces;
     std::vector<PpDefinition> defs;
     size_t bound = 0;
+    uint32_t header_bytes = 0;
     size_t candidates = 0;
     size_t expansions = 0, reused = 0, reused_bytes = 0;
     std::string render() const;
