@@ -1,10 +1,11 @@
+#include <cstring>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <condition_variable>
 #include <filesystem>
-#include <fstream>
+#include <cstdio>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -12,9 +13,12 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "compiler.hpp"
+#include "daemon.hpp"
+extern char** environ;
 
 namespace {
 using namespace gpucc;
@@ -23,16 +27,10 @@ using std::string;
 using Clock = std::chrono::steady_clock;
 namespace fs = std::filesystem;
 
-string read_source(const string& name, const std::vector<string>& cpp) {
-    if (fs::path(name).extension() == ".i") {
-        std::ifstream in(name, std::ios::binary);
-        if (!in) throw runtime_error("cannot open " + name);
-        auto size = fs::file_size(name);
-        if (size >= (1u << 30)) throw runtime_error("input too large");
-        string result(size, 0);
-        if (!in.read(result.data(), size)) throw runtime_error("cannot read " + name);
-        return result;
-    }
+constexpr auto close_file = [](FILE* f){ fclose(f); };
+using File = std::unique_ptr<FILE, decltype(close_file)>;
+
+string preprocess(const string& name, const std::vector<string>& cpp, string& diagnostics) {
     // Only the preprocessor is external. Never pass filenames through a shell.
     // Match gpucc's user-space feature set. In particular, GCC/Clang feature
     // tests otherwise enable unsupported glibc binary128 declarations and
@@ -44,16 +42,26 @@ string read_source(const string& name, const std::vector<string>& cpp) {
     args.insert(args.end(), {"--", name.c_str(), nullptr});
     int fd[2];
     if (pipe(fd)) throw runtime_error("cannot open preprocessor pipe");
-    pid_t pid = fork();
-    if (!pid) {
-        close(fd[0]);
-        if (dup2(fd[1], STDOUT_FILENO) < 0) _exit(126);
-        close(fd[1]);
-        execvp("clang", const_cast<char* const*>(args.data()));
-        _exit(127);
+    // The daemon may have active Metal and worker threads. Spawn without
+    // running user code in a forked copy of the compiler.
+    File errors(tmpfile(), close_file);
+    if (!errors) {
+        close(fd[0]); close(fd[1]);
+        throw runtime_error("cannot capture preprocessor diagnostics");
+    }
+    posix_spawn_file_actions_t actions;
+    int rc = posix_spawn_file_actions_init(&actions);
+    pid_t pid;
+    if (!rc) {
+        rc = posix_spawn_file_actions_addclose(&actions, fd[0]);
+        if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO);
+        if (!rc) rc = posix_spawn_file_actions_addclose(&actions, fd[1]);
+        if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, fileno(errors.get()), STDERR_FILENO);
+        if (!rc) rc = posix_spawnp(&pid, "clang", &actions, nullptr, const_cast<char* const*>(args.data()), environ);
+        posix_spawn_file_actions_destroy(&actions);
     }
     close(fd[1]);
-    if (pid < 0) { close(fd[0]); throw runtime_error("fork failed"); }
+    if (rc) { close(fd[0]); throw runtime_error("cannot start clang"); }
     string result;
     char buf[16384];
     ssize_t n;
@@ -66,6 +74,11 @@ string read_source(const string& name, const std::vector<string>& cpp) {
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) throw runtime_error("waitpid failed");
     }
+    rewind(errors.get());
+    while (auto len = fread(buf, 1, sizeof(buf), errors.get())) {
+        diagnostics.append(buf, len);
+        if (diagnostics.size() >= (4 << 20)) break;
+    }
     if (n < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
         throw runtime_error("preprocessing failed for " + name);
     return result;
@@ -76,17 +89,16 @@ class Workers {
     std::vector<std::thread> threads;
     std::mutex mutex;
     std::condition_variable ready, done;
-    size_t epoch = 0, active = 0, count = 0;
+    size_t epoch = 0, active = 0, limit = 0, count = 0;
     std::atomic<size_t> next{0};
     bool stop = false;
     std::function<void(size_t)> job;
     std::exception_ptr error;
 
-    void loop() {
+    void loop(size_t id, size_t seen) {
         std::unique_lock lock(mutex);
-        size_t seen = 0;
         for (;;) {
-            ready.wait(lock, [&]{ return stop || seen != epoch; });
+            ready.wait(lock, [&]{ return stop || (active && id < limit && seen != epoch); });
             if (stop) return;
             seen = epoch;
             lock.unlock();
@@ -101,31 +113,28 @@ class Workers {
         }
     }
 public:
-    explicit Workers(size_t n) {
-        if (n <= 1) return;
-        try {
-            while (n--) threads.emplace_back([this]{ loop(); });
-        } catch (...) {
-            shutdown();
-            throw;
-        }
+    void reserve(size_t n) {
+        std::lock_guard lock(mutex);
+        limit = n;
+        while (n > 1 && threads.size() < n)
+            threads.emplace_back([this, id=threads.size(), seen=epoch]{ loop(id, seen); });
     }
-    ~Workers() { shutdown(); }
-    void shutdown() {
+    ~Workers() {
         { std::lock_guard lock(mutex); stop = true; }
         ready.notify_all();
         for (auto& t : threads) t.join();
     }
     void run(size_t n, std::function<void(size_t)> fn) {
-        if (threads.empty()) {
+        if (limit <= 1) {
             for (size_t i = 0; i < n; ++i) fn(i);
             return;
         }
         std::unique_lock lock(mutex);
         count = n; next = 0; job = std::move(fn);
-        active = threads.size(); ++epoch;
+        error = nullptr; active = limit; ++epoch;
         ready.notify_all();
         done.wait(lock, [&]{ return !active; });
+        job = {};
         if (error) std::rethrow_exception(error);
     }
 };
@@ -135,12 +144,22 @@ double median(std::vector<double> v) {
     return (v[v.size()/2] + v[(v.size()-1)/2]) * 0.5;
 }
 
-int run(int argc, char** argv) {
+struct Session {
+    Batch batch;
+    Workers workers;
+    std::vector<UnitIR> programs;
+#ifdef __APPLE__
+    std::unique_ptr<MetalBackend> gpu;
+#endif
+};
+
+void run(Session& session, const Request& argv, string& result, string& diagnostics) {
+    const size_t argc = argv.size();
     const auto start = Clock::now();
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     unsigned copies = 1, repeat = 0;
     uint32_t flags = 0;
-    bool check = false, lex_only = false;
+    bool check = false, lex_only = false, index_only = false, host_codegen = false;
 #ifdef __APPLE__
     bool metal = true;
 #else
@@ -148,7 +167,7 @@ int run(int argc, char** argv) {
 #endif
     string out;
     std::vector<string> files, cpp;
-    for (int i = 1; i < argc; ++i) {
+    for (size_t i = 1; i < argc; ++i) {
         string arg = argv[i];
         auto value = [&]() -> string {
             if (++i == argc) throw runtime_error("missing argument to " + arg);
@@ -161,35 +180,41 @@ int run(int argc, char** argv) {
             if (n < 1 || end != s.size()) throw runtime_error("invalid count for " + arg);
             return unsigned(n);
         };
+        if (arg == "--daemon-sock") { value(); continue; }
         if (arg == "-o") out = value();
         else if (arg == "-c") continue;
         else if (arg == "-j") jobs = number();
         else if (arg == "--cpu") metal = false;
         else if (arg == "--metal") metal = true;
+        else if (arg == "--host-codegen") host_codegen = true;
         else if (arg == "-mcmodel=kernel") flags |= CF_KERNEL_MODEL;
         else if (arg == "-mno-sse") flags |= CF_NO_SSE;
         else if (arg == "-funsigned-char") flags |= CF_UNSIGNED_CHAR;
         else if (arg == "--check") check = true;
         else if (arg == "--lex-only") lex_only = true;
+        else if (arg == "--index-only") index_only = true;
         else if (arg == "--bench") repeat = number();
         else if (arg == "--copies") copies = number();
         else if (arg == "-I" || arg == "-D") cpp.push_back(arg + value());
         else if (arg.rfind("-I", 0) == 0 || arg.rfind("-D", 0) == 0) cpp.push_back(arg);
         else if (arg == "-h" || arg == "--help") {
-            std::cout << "gpucc [--metal|--cpu] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
-                         "      [--check] [--lex-only] [--bench N [--copies N]]\n"
+            result = "gpucc [--metal|--cpu] [--host-codegen] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
+                         "      [--check] [--lex-only|--index-only] [--bench N [--copies N]]\n"
+                         "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Target Linux x86-64 ELF. --bench skips object writes.\n";
-            return 0;
+            return;
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);
         else files.push_back(arg);
     }
     if (files.empty()) throw runtime_error("no input files (see --help)");
-    if (!out.empty() && (files.size() != 1 || lex_only || repeat)) throw runtime_error("invalid -o");
+    if (index_only && lex_only) throw runtime_error("choose one stopping stage");
+    const bool codegen = !lex_only && !index_only;
+    if (!out.empty() && (files.size() != 1 || !codegen || repeat)) throw runtime_error("invalid -o");
     if (!repeat && copies != 1) throw runtime_error("--copies requires --bench");
     if (jobs > 256) throw runtime_error("too many workers");
-    std::vector<string> sources;
+    std::vector<string> sources(files.size());
     std::vector<fs::path> outputs;
-    if (!lex_only && !repeat) {
+    if (codegen && !repeat) {
         std::set<fs::path> unique;
         for (const auto& file : files) {
             fs::path path = out.empty() ? fs::path(file).filename().replace_extension(".o") : fs::path(out);
@@ -202,77 +227,144 @@ int run(int argc, char** argv) {
     if (flags & CF_UNSIGNED_CHAR) cpp.push_back("-funsigned-char");
     if (flags & CF_NO_SSE) cpp.push_back("-mno-sse");
     if (flags & CF_KERNEL_MODEL) cpp.push_back("-mcmodel=kernel");
-    for (auto& f : files) sources.push_back(read_source(f, cpp));
-    size_t input_size = 0;
-    for (const auto& s : sources) input_size += s.size()+1;
-    if (input_size * copies >= (1u << 30)) throw runtime_error("split inputs into batches below 1 GiB");
-    for (unsigned j = 1; j < copies; ++j)
-        for (size_t i = 0; i < files.size(); ++i) sources.push_back(sources[i]);
-    Batch b;
-    b.init(sources);
-    if (!lex_only) {
+    std::vector<size_t> sizes;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (fs::path(files[i]).extension() == ".i") sizes.push_back(fs::file_size(files[i]));
+        else {
+            sources[i] = preprocess(files[i], cpp, diagnostics);
+            sizes.push_back(sources[i].size());
+        }
+    }
+    auto& b = session.batch;
+    b.layout(sizes, copies);
+    if (!lex_only && !metal) {
         b.match.resize(b.ts.cap_tokens);
         b.ts.d_match = b.match.data();
     }
-    sources.clear();
+    size_t allocations = 0;
+    bool lower = metal && codegen && !host_codegen;
 #ifdef __APPLE__
-    std::unique_ptr<MetalLexer> gpu;
-    if (metal) gpu = std::make_unique<MetalLexer>(b);
+    if (metal) {
+        if (!session.gpu) session.gpu = std::make_unique<MetalBackend>(b);
+        allocations = session.gpu->prepare(!lex_only);
+    }
 #else
     if (metal) throw runtime_error("Metal requires macOS");
 #endif
     if (!metal) b.host_storage();
     const size_t n = b.units.size();
     jobs = std::min<size_t>(jobs, n);
-    Workers workers(jobs);
+    auto& workers = session.workers;
+    workers.reserve(jobs);
+    // Read directly into the shared input buffer. The daemon caches capacity,
+    // never file contents, token counts or compilation results.
+    workers.run(files.size(), [&](size_t i){
+        char* dest = b.ts.d_src + b.units[i].pp_off;
+        if (fs::path(files[i]).extension() == ".i") {
+            // Read the whole file directly into its slice. The macOS
+            // filebuf path spends most of a large batch copying input.
+            File in(fopen(files[i].c_str(), "rb"), close_file);
+            if (!in || fread(dest, 1, sizes[i], in.get()) != sizes[i] ||
+                fgetc(in.get()) != EOF || ferror(in.get()))
+                throw runtime_error("cannot read input or size changed: " + files[i]);
+        } else memcpy(dest, sources[i].data(), sizes[i]);
+        if (memchr(dest, 0, sizes[i])) throw runtime_error("embedded NUL in " + files[i]);
+        dest[sizes[i]] = 0;
+    });
+    size_t bytes = b.ts.src_size / copies;
+    for (size_t j = 1; j < copies; ++j)
+        memcpy(b.ts.d_src + bytes*j, b.ts.d_src, bytes);
+    memset(b.ts.d_src + b.ts.src_size, 0, 16);
     std::vector<Bytes> objects(n);
-    std::vector<double> totals, lex, device;
+    std::vector<uint32_t> counts(n);
+    auto& programs = session.programs;
+    if (lower) programs.resize(n);
+    std::vector<double> totals, lex, device, lowering;
     const auto prepared = Clock::now();
     auto ms = [](auto a, auto z){ return std::chrono::duration<double,std::milli>(z-a).count(); };
     for (unsigned pass = 0; pass <= repeat; ++pass) {
         const auto t0 = Clock::now();
-        double gpu_ms = 0;
+        double gpu_ms = 0, lower_ms = 0;
 #ifdef __APPLE__
-        if (metal) gpu_ms = gpu->run();
+        if (metal) gpu_ms = session.gpu->run();
 #endif
         workers.run(n, [&](size_t i){
             if (metal) b.finish_metal(i);
             else b.lex_cpu(i);
         });
+        if (!metal && !lex_only) workers.run(n, [&](size_t i){ b.index_tokens(i); });
         auto t1 = Clock::now();
-        if (!lex_only) workers.run(n, [&](size_t i){
-            b.index_tokens(i);
-            objects[i] = compile(b.ts, b.units[i], flags);
+        if (codegen) workers.run(n, [&](size_t i){
+            b.validate_codegen(i);
+            objects[i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr, counts[i]);
         });
+#ifdef __APPLE__
+        if (lower) {
+            lower_ms = session.gpu->lower(programs, allocations);
+            workers.run(n, [&](size_t i){ objects[i] = programs[i].assemble(b.ts.d_src); });
+        }
+#endif
         auto t2 = Clock::now();
-        if (!pass && check) workers.run(n, [&](size_t i){ b.verify(i); });
+        if (!pass && check) workers.run(n, [&](size_t i){
+            b.verify(i);
+            if (lower) {
+                uint32_t reference;
+                if (objects[i] != compile(b.ts, b.units[i], flags, nullptr, reference))
+                    throw runtime_error("GPU codegen differs from host for " + files[i % files.size()]);
+            }
+        });
         if (!pass && repeat) continue;
         lex.push_back(ms(t0, t1));
         totals.push_back(ms(t0, t2));
-        device.push_back(gpu_ms);
+        device.push_back(gpu_ms+lower_ms);
+        lowering.push_back(lower_ms);
     }
-    if (!lex_only && !repeat) {
+    if (codegen && !repeat) {
         for (size_t i = 0; i < n; ++i) {
             const auto& path = outputs[i];
-            std::ofstream stream(path, std::ios::binary);
-            stream.write(reinterpret_cast<const char*>(objects[i].data()), objects[i].size());
-            stream.close();
-            if (!stream) throw runtime_error("cannot write " + path.string());
+            auto* stream = fopen(path.c_str(), "wb");
+            if (!stream) throw runtime_error("cannot open " + path.string());
+            auto written = fwrite(objects[i].data(), 1, objects[i].size(), stream);
+            if (fclose(stream) || written != objects[i].size())
+                throw runtime_error("cannot write " + path.string());
         }
     }
+    size_t functions = 0;
+    for (auto c : counts) functions += c;
     size_t tokens = 0;
     for (auto& td : b.units) tokens += td.tok_count;
     double mb = (b.ts.src_size - n) / 1e6;
-    printf("%s jobs=%u units=%zu bytes=%zu tokens=%zu samples=%zu gpu_ms=%.3f lex_ms=%.3f "
-           "lex_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f%s\n",
+    char line[1024];
+    snprintf(line, sizeof(line), "%s jobs=%u units=%zu bytes=%zu tokens=%zu samples=%zu gpu_ms=%.3f front_ms=%.3f "
+           "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu lower_ms=%.3f%s\n",
            metal ? "metal" : "cpu", jobs, n, b.ts.src_size-n, tokens, totals.size(),
            median(device), median(lex), 1000*mb/median(lex), median(totals), 1000*mb/median(totals),
-           ms(start,prepared), ms(start,Clock::now()), check ? " verified" : "");
-    return 0;
+           ms(start,prepared), ms(start,Clock::now()), allocations, lower ? functions : size_t(0), functions, median(lowering), check ? " verified" : "");
+    result = line;
 }
 } // namespace
 
 int main(int argc, char** argv) {
-    try { return run(argc,argv); }
-    catch (const std::exception& e) { fprintf(stderr, "gpucc: %s\n", e.what()); return 1; }
+    Session session;
+    string out, err;
+    try {
+        Request args(argv, argv+argc);
+        if (argc >= 2 && args[1] == "--daemon") {
+            const char* env = getenv("GPUCC_DAEMON_SOCK");
+            string path = env && *env ? env : "/tmp/gpucc_metal_" + std::to_string(getuid()) + ".sock";
+            if (argc == 4 && args[2] == "--daemon-sock") path = args[3];
+            else if (argc != 2) throw runtime_error("usage: gpucc --daemon [--daemon-sock PATH]");
+            serve(path, [&](const Request& request, string& output, string& errors){
+                run(session, request, output, errors);
+            });
+        } else {
+            run(session, args, out, err);
+            std::cout << out;
+            std::cerr << err;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << err << "gpucc: " << e.what() << "\n";
+        return 1;
+    }
 }

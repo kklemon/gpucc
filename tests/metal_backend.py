@@ -56,6 +56,26 @@ with tempfile.TemporaryDirectory() as tmp:
         assert struct.unpack_from("<HH", data, 16) == (1, 62)
     assert "samples=3" in driver(BACKEND, "--bench", "3", "--copies", "4", "-j", "2", *sources)
 
+    # Force multiple prefix-scan levels for code and relocation offsets.
+    # Alternate branches, back edges, floating point and external calls.
+    with (work / "many.i").open("w") as f:
+        f.write("extern double adjust(double);\n")
+        for i in range(1024):
+            f.write(f"""
+                double fn{i}(double x, int n) {{
+                    for (int j = 0; j < n; j++) {{
+                        if (j & 1) x += adjust(x + {i}.25);
+                        else x -= adjust(x * 1.5);
+                    }}
+                    return x;
+                }}
+            """)
+    stats = driver(BACKEND, "--check", "many.i")
+    expected_count = 1024 if BACKEND == "--metal" else 0
+    assert f"gpu_functions={expected_count}" in stats.split() and "functions=1024" in stats.split()
+    driver(BACKEND, "--host-codegen", "many.i", "-o", "direct.o")
+    assert (work / "many.o").read_bytes() == (work / "direct.o").read_bytes()
+
     for text in ('int f(void) {', 'asm("nop");', 'int i __attribute__((section(".custom")));'):
         (work / "bad.i").write_text(text)
         driver(BACKEND, "bad.i", fail=True)

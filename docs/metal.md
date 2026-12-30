@@ -16,12 +16,27 @@ file build/answer.o
 
 The same make targets on Linux build and test the CPU path only. No CUDA SDK is needed. The Metal library is embedded in the macOS executable.
 
-* Use `--metal` (default on macOS) or `--cpu`. The CPU path uses one scalar lexer per translation unit. `-j N` caps the number of host workers.
+For repeated builds, use the client. The first request launches its sibling `gpucc` in the background.
+
+```sh
+build/metal/gpucc-client --check build/answer.c -o build/answer.o
+build/metal/gpucc-client build/answer.c -o build/answer.o
+build/metal/gpucc-client --daemon-stop
+```
+
+The daemon keeps its workers, compiler scratch, Metal pipelines and shared buffers alive. It rereads inputs on every request. Larger batches can grow the buffers, which retain their capacity until shutdown. Stop the daemon before switching builds or changing the preprocessor environment. It uses the server's environment and each client's working directory. Requests run serially, with parallel workers inside each batch.
+
+The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can connect. Set `GPUCC_DAEMON_SOCK` to a private absolute path to isolate a build. To run in the foreground for diagnostics, use `build/metal/gpucc --daemon` with that same environment variable. If a crash leaves a stale socket, check that the daemon has exited before removing the socket.
+
+## Compiler options
+
+* `--metal` is the macOS default. `--host-codegen` retains Metal lexing and indexing and uses the direct CPU emitter. `--cpu` uses the scalar lexer, host indexing and direct emitter. Use `-j N` to limit the number of CPU workers.
 * Use `.i` files for preprocessed C with comments removed and lines spliced, as produced by normal `-E` or `-E -P`. Preserve the file extension. Avoid `-C` and `-CC`.
 * For `.c`, the driver invokes Clang for preprocessing only, targeting Linux x86-64. It suppresses GCC/Clang feature probes for unsupported extensions. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, preprocess on Linux.
 * With multiple files, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
-* `--check` compares each TU's token count, kinds, offsets, lengths, flags and meaningful values against the scalar lexer on the first pass. It catches backend discrepancies, including splits across tile boundaries. It cannot detect bugs common to both backends.
-* `--lex-only` stops before delimiter indexing. `--bench N` warms up once, then measures N passes over resident preprocessed input without writing objects. `--copies N` can replicate inputs for a synthetic benchmark.
+* `--lex-only` stops before matching delimiters. `--index-only` includes matching parentheses, brackets and braces. The default produces ELF objects.
+* `--check` compares token counts, kinds, offsets, lengths, flags, meaningful values and any delimiter links against the scalar reference on the first pass. With Metal lowering it also checks every ELF byte against the direct emitter. Shared bugs can pass both checks.
+* `--bench N` runs one warmup and N measured passes over resident input, without writing objects. `--copies N` replicates inputs for synthetic benchmarks only.
 
 For example, to run the C99 suite through the Mac, first generate this file in the repository root on Linux.
 
@@ -35,38 +50,60 @@ Compile on macOS with `build/metal/gpucc --check c99.i -o c99.o`. On Linux, run 
 
 The Metal kernels compute quote and line-marker state over 32-byte tiles. A hierarchical SIMD scan propagates state across long lines. Each tile tokenizes from its first safe boundary through the next occupied tile's boundary. The scanner and keyword classifier come from `gpu_lexer.cuh`. A second prefix scan assigns output slots. The final kernel compacts tokens and computes identifier hashes in shared Metal buffers.
 
-Host workers decode numeric and character literals using the original parsers, including the double-precision float parser. They match delimiters, run the Arch A declaration pass and direct x86 emitter, then assemble ELF sections, symbols and relocations. Each worker exclusively owns a translation unit and its compiler scratch.
+Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Host workers handle literal conversion, including double-precision parsing, and run the shared declaration pass and Arch A instruction selection.
 
-This path omits the CUDA preprocessor, Arch D IR/optimizer, assembler, custom ELF sections, symbol aliases, daemon and linker. The flags `-mcmodel=kernel -mno-sse -funsigned-char` pass through to the shared emitter. The kernel measurements below cover **lexing only**. Building a whole kernel still needs a compiler that handles kernel assembly and section annotations.
+For GPU code generation the host records typed IR for all functions. The GPU runs the shared x86-64 encoder over individual instructions. Two exclusive prefix sums assign byte and relocation offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocation records. The host aligns functions, handles data and symbols, and writes the ELF files.
+
+The Metal path does not include the CUDA preprocessor, Arch D optimizer, assembler, custom ELF sections, symbol aliases or linker. The flags `-mcmodel=kernel -mno-sse -funsigned-char` pass through to the shared emitter. A complete Linux kernel build still requires support for assembly and section annotations.
 
 ## Measuring performance
 
 ```sh
-python3 scripts/bench_metal.py path/to/preprocessed/files --jobs 32
-python3 scripts/bench_metal.py path/to/sqlite/inputs --objects --samples 21
+# Resident input, sum of per-batch medians
+python3 scripts/bench_metal.py path/to/linux-inputs --index --jobs 32 --samples 11
+python3 scripts/bench_metal.py path/to/sqlite-inputs --objects --jobs 24 --samples 21
+
+# Whole traversals including file I/O, process launches and IPC
+python3 scripts/bench_metal.py path/to/linux-inputs --index --jobs 32 --requests 5
+python3 scripts/bench_metal.py path/to/sqlite-inputs --objects --jobs 24 --requests 11
 ```
 
-The script groups real `.i` inputs into batches of about 128 MiB, runs the two backends on the same files and sums batch medians. The driver reports GPU command time, lexer time including host literal handling, and total time through the selected stage. Setup includes input, preprocessing, allocations and pipeline creation. Wall time also covers the first pass, any verification, benchmark repetitions and object writes.
+The script groups real `.i` inputs into batches of about 128 MiB. Without a stage option it measures lexing. With `--requests` it starts a private daemon, warms both backends and checks the Metal results before timing. It alternates the traversal order and stops the daemon on exit. Standalone runs start one compiler process per batch. Daemon runs start one client process per batch. Both read files and, with `--objects`, write them. These measurements exclude preprocessing and linking.
+
+The driver reports `front_ms` through literal conversion and the selected indexing stage, `total_ms` through the last requested stage, and `gpu_ms` for GPU commands including `lower_ms` for x86 lowering. These are separate medians. `setup_ms` covers preparation and input reads. `wall_ms` covers the whole request inside the compiler including any verification, repetitions and writes. `metal_allocs` counts explicit Metal buffer allocations in the request. `gpu_functions` counts functions lowered on Metal.
 
 ### M3 Ultra measurements
 
-One 80-GPU-core, 32-CPU-core M3 Ultra with 512 GB of unified memory, macOS 26.6.1. All comparisons use the same compiler, with the lexer backend changed.
+One M3 Ultra with 80 GPU cores, 32 CPU cores and 512 GB of unified memory, running macOS 26.6.1. All times are milliseconds. CPU means gpucc's host backend on the same Mac.
 
-A Linux 6.12.6 x86-64 SMP build with GCC 14 and `KCFLAGS=-save-temps=obj` supplied 981 preprocessed C translation units with matching objects. The 18 batches contained 2,370,416,322 source bytes and 505,690,446 tokens including TU terminators. All matched the CPU lexer. Each row sums medians of 11 warm passes per batch.
+The Linux 6.12.6 x86-64 SMP build used GCC 14 and `KCFLAGS=-save-temps=obj`. I collected the 981 preprocessed C files that had corresponding sources and objects. Across 18 batches, all 505,690,446 tokens (including file terminators) and delimiter links matched the CPU reference. The 2,370,416,322-byte kernel workload **ends at indexing**. The application workloads go through object generation.
 
-| Host worker limit | Metal lexer | CPU lexer | Metal throughput | CPU throughput | CPU / Metal time |
-|---|---:|---:|---:|---:|---:|
-| 24 | 253.1 ms | 390.6 ms | 9.37 GB/s | 6.07 GB/s | 1.54× |
-| 32 | 252.7 ms | 344.9 ms | 9.38 GB/s | 6.87 GB/s | 1.36× |
+| End-to-end workload | Files | Metal standalone | Metal daemon | Metal daemon with host codegen | CPU standalone | CPU daemon |
+|---|---:|---:|---:|---:|---:|---:|
+| Linux indexing | 981 | 2859.87 | 407.39 | — | 3041.71 | 486.16 |
+| Lua 5.4.7 | 33 | 63.97 | 9.27 | 8.11 | 34.71 | 7.44 |
+| zlib 1.3.1 | 15 | 47.78 | 6.72 | 5.29 | 19.11 | 4.37 |
+| SQLite 3.47.2 | 2 | 51.08 | 17.22 | 16.12 | 31.62 | 24.15 |
 
-With 32 workers the GPU commands took 196.7 ms in aggregate. Starting a fresh process for each of the 18 batches, including file reads and allocation, took 3.22 s for Metal and 3.12 s for CPU (median of three full traversals). Setup dominates that usage.
+Each entry is the median of five whole traversals for Linux or eleven for each application. The worker limit was 32 for Linux and 24 for applications, capped at the number of files per batch. The warmed daemon allocated zero new Metal buffers in every timed traversal. For Linux, keeping Metal alive gave a 7.02× speedup over starting it for every batch. With both daemons warm, Metal was 1.19× faster than CPU.
 
-The following measurements include code generation and ELF construction. Each warm entry is the median of five runs of 21 measured passes. One-shot entries are median wall times reported by five fresh processes including reading `.i` files, setup and writing objects. The worker limit was 24, capped at the number of input files. These timings exclude external preprocessing and linking.
+| Resident inputs | Metal | Metal with host codegen | CPU |
+|---|---:|---:|---:|
+| Linux indexing | 269.57 | — | 389.01 |
+| Lua | 2.11 | 1.65 | 1.80 |
+| zlib | 1.73 | 1.11 | 0.95 |
+| SQLite | 12.88 | 12.51 | 20.71 |
 
-| Project | Files | Warm Metal | Warm CPU | One-shot Metal | One-shot CPU |
-|---|---:|---:|---:|---:|---:|
-| zlib 1.3.1 | 15 | 1.10 ms | 0.76 ms | 33.8 ms | 12.4 ms |
-| Lua 5.4.7 | 33 | 1.73 ms | 1.67 ms | 46.2 ms | 26.5 ms |
-| SQLite 3.47.2 | 2 | 12.94 ms | 20.12 ms | 41.4 ms | 28.1 ms |
+The resident table sums per-batch medians of 11 measured passes for Linux or 21 for applications. To repeat inside one daemon, pass `--compiler build/metal/gpucc-client` to the resident benchmark. To isolate the direct emitter, use `build/metal/gpucc-client --host-codegen --bench 21 -j 24 path/to/project/*.i`. Stop the daemon when finished.
 
-For these projects use the file lists and project defines in `scripts/bench.py`, with the GCC preprocessing command above. SQLite used `sqlite3.c` and `shell.c`, Lua excluded `luac.c`, and zlib used all 15 top-level C files. The Mac objects were linked and smoke-tested on Linux. The CPU path is useful for small inputs and one-shot invocations.
+The GPU generated code for all 4,351 functions in these applications and the ELF objects matched the direct emitter byte for byte. With the Metal front end held fixed, the direct CPU emitter was faster for all three applications. It avoids recording and staging IR and submitting an extra GPU command. The fastest measured path for SQLite used the Metal front end and CPU code generation. Lua and zlib favored the CPU daemon end to end.
+
+For the application inputs, use the GCC preprocessing flags above with the following files and defines.
+
+| Project | Sources | Additional flags |
+|---|---|---|
+| Lua | All `src/*.c` except `luac.c` | `-DLUA_USE_POSIX` |
+| zlib | All 15 top-level C files | `-DHAVE_UNISTD_H -D_LARGEFILE64_SOURCE=1` |
+| SQLite | `sqlite3.c` and `shell.c` | `-D_GNU_SOURCE -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION` |
+
+On Linux x86-64 the Mac-generated C99 suite passed 39/39, and the Lua, zlib and SQLite smoke tests passed. A two-vCPU QEMU boot used gpucc objects for `lib/union_find.c`, `lib/zstd/common/debug.c` and the userspace init program. GCC built the remaining kernel, including a boot-time check that exercised the gpucc union-find functions. Both that check and userspace init ran successfully.

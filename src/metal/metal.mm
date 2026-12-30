@@ -11,19 +11,30 @@ using Buffer = id<MTLBuffer>;
 using Pipeline = id<MTLComputePipelineState>;
 using std::runtime_error;
 
-struct MetalLexer::Impl {
+struct MetalBackend::Impl {
     Batch& batch;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    Pipeline reduce, carry, snap, count, prefix, add, compact;
-    Buffer src, kind, off, len, flags, val, ranges, ol, kf, starts, dfa;
-    std::vector<Buffer> levels;
-    std::vector<uint32_t> sizes;
+    Pipeline reduce, carry, snap, count, prefix, add, compact, indexBlocks, mergeBlocks, encodeX86, lowerX86;
+    Buffer src, kind, off, len, flags, val, ranges, ol, kf, starts, dfa, links, spans, error;
+    Buffer instructions, code, relocs, raw, rawRecords;
+    struct Scan {
+        std::vector<Buffer> levels;
+        std::vector<uint32_t> sizes;
+        Buffer input() const { return levels[0]; }
+        Buffer total() const { return levels[sizes.size()-1]; }
+    } tokens, positions, records;
 
-    Buffer buffer(size_t bytes) {
-        Buffer b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    size_t allocations = 0;
+    void reserve(Buffer __strong& b, size_t bytes) {
+        if (b.length >= bytes) return;
+        // Bound extra capacity for large batches and avoid reallocating on
+        // every small edit to a file.
+        size_t page = bytes < (1 << 20) ? 16384 : 1 << 20;
+        size_t rounded = (bytes + page - 1) & ~(page - 1);
+        b = [device newBufferWithLength:rounded options:MTLResourceStorageModeShared];
         if (!b) throw runtime_error("Metal buffer allocation failed");
-        return b;
+        ++allocations;
     }
 
     explicit Impl(Batch& b) : batch(b) {
@@ -54,29 +65,121 @@ struct MetalLexer::Impl {
         prefix = pipeline(@"prefix");
         add = pipeline(@"add_prefix");
         compact = pipeline(@"compact");
+        indexBlocks = pipeline(@"index_blocks");
+        mergeBlocks = pipeline(@"merge_blocks");
+        encodeX86 = pipeline(@"encode_x86");
+        lowerX86 = pipeline(@"lower_x86");
+    }
 
-        auto& t = b.ts;
-        src = buffer(t.src_cap);
-        memcpy(src.contents, t.d_src, t.src_cap);
-        t.d_src = static_cast<char*>(src.contents);
+    size_t prepare(bool index) {
+        allocations = 0;
+        auto& t = batch.ts;
         size_t n = t.cap_tokens;
-        kind = buffer(n); off = buffer(n*4); len = buffer(n*4);
-        flags = buffer(n*2); val = buffer(n*8);
+        if (index) {
+            reserve(links, n*4);
+            reserve(spans, ((n+63)/64) * 5 * sizeof(uint32_t));
+            reserve(error, 4);
+            t.d_match = static_cast<uint32_t*>(links.contents);
+        }
+        reserve(src, t.src_cap);
+        t.d_src = static_cast<char*>(src.contents);
+        reserve(kind, n); reserve(off, n*4); reserve(len, n*4);
+        reserve(flags, n*2); reserve(val, n*8);
         t.d_kind = static_cast<uint8_t*>(kind.contents);
         t.d_off = static_cast<uint32_t*>(off.contents);
         t.d_len = static_cast<uint32_t*>(len.contents);
         t.d_flags = static_cast<uint16_t*>(flags.contents);
         t.d_val = static_cast<uint64_t*>(val.contents);
         uint32_t chunks = (t.src_size + 31) / 32;
-        starts = buffer(chunks*4);
-        dfa = buffer(chunks*4);
-        ranges = buffer(chunks * 8);
-        ol = buffer(n*4); kf = buffer(n*2);
+        reserve(starts, chunks*4);
+        reserve(dfa, chunks*4);
+        reserve(ranges, chunks*8);
+        reserve(ol, n*4); reserve(kf, n*2);
+        prepare_scan(tokens, chunks);
+        return allocations;
+    }
+
+    void prepare_scan(Scan& work, uint32_t chunks) {
+        auto& sizes = work.sizes;
+        auto& levels = work.levels;
+        sizes.clear();
         for (;;) {
-            levels.push_back(buffer(chunks * 4));
+            if (levels.size() == sizes.size()) levels.push_back(nil);
+            reserve(levels[sizes.size()], chunks * 4);
             sizes.push_back(chunks);
             if (sizes.size() > 1 && chunks == 1) break;
             chunks = (chunks + 255) / 256;
+        }
+    }
+
+    static void dispatch(id<MTLComputeCommandEncoder> enc, Pipeline p, uint32_t n,
+                         std::initializer_list<Buffer> buffers) {
+        [enc setComputePipelineState:p];
+        unsigned index = 0;
+        for (Buffer b : buffers) {
+            if (b) [enc setBuffer:b offset:0 atIndex:index];
+            ++index;
+        }
+        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void scan(id<MTLComputeCommandEncoder> enc, Scan& work) {
+        auto& sizes = work.sizes;
+        auto& levels = work.levels;
+        for (size_t i = 0; i+1 < sizes.size(); ++i) {
+            [enc setBytes:&sizes[i] length:4 atIndex:2];
+            dispatch(enc, prefix, sizes[i+1]*256, {levels[i], levels[i+1]});
+        }
+        for (size_t i = sizes.size()-2; i > 0; --i)
+            dispatch(enc, add, sizes[i-1], {levels[i-1], levels[i]});
+    }
+
+    double lower(std::vector<UnitIR>& units, size_t& allocated) {
+        @autoreleasepool {
+            size_t n = 0;
+            for (auto& u : units) n += u.ops.size();
+            if (!n) return 0;
+            if (n >= (1ull<<28)) throw runtime_error("too many IR instructions in batch");
+            size_t before = allocations;
+            reserve(instructions, n*sizeof(IrOp));
+            reserve(code, n*16);
+            reserve(raw, n*16);
+            reserve(rawRecords, n*sizeof(RelocRec));
+            reserve(relocs, n*sizeof(RelocRec));
+            prepare_scan(positions, n+1);
+            prepare_scan(records, n+1);
+            allocated += allocations - before;
+            auto* input = static_cast<IrOp*>(instructions.contents);
+            auto* pos = static_cast<uint32_t*>(positions.input().contents);
+            auto* rec = static_cast<uint32_t*>(records.input().contents);
+            pos[n] = rec[n] = 0;
+            size_t base = 0;
+            for (auto& u : units) {
+                if (!u.ops.empty()) memcpy(input + base, u.ops.data(), u.ops.size()*sizeof(IrOp));
+                u.code = static_cast<const uint8_t*>(code.contents);
+                u.relocations = static_cast<const RelocRec*>(relocs.contents);
+                u.offsets = pos + base;
+                u.records = rec + base;
+                base += u.ops.size();
+            }
+            *static_cast<uint32_t*>(error.contents) = UINT32_MAX;
+            auto cmd = [queue commandBuffer];
+            auto enc = [cmd computeCommandEncoder];
+            dispatch(enc, encodeX86, n, {instructions, raw, rawRecords, positions.input(), records.input(), error});
+            scan(enc, positions);
+            scan(enc, records);
+            uint32_t count = n;
+            [enc setBytes:&count length:4 atIndex:7];
+            dispatch(enc, lowerX86, n, {instructions, positions.input(), records.input(), code,
+                                       relocs, raw, rawRecords, nil, error});
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (!cmd || cmd.status != MTLCommandBufferStatusCompleted)
+                throw runtime_error(cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal lowering failed");
+            if (*static_cast<uint32_t*>(error.contents) != UINT32_MAX)
+                throw runtime_error("invalid IR or instruction overflow in Metal lowering");
+            return (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
         }
     }
 
@@ -85,45 +188,49 @@ struct MetalLexer::Impl {
             auto& t = batch.ts;
             auto cmd = [queue commandBuffer];
             auto enc = [cmd computeCommandEncoder];
-            auto dispatch = [&](Pipeline p, uint32_t n, std::initializer_list<Buffer> buffers) {
-                [enc setComputePipelineState:p];
-                unsigned index = 0;
-                for (Buffer b : buffers) {
-                    if (b) [enc setBuffer:b offset:0 atIndex:index];
-                    ++index;
-                }
-                [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            };
-
             [enc setBytes:&t.src_size length:4 atIndex:2];
-            dispatch(reduce, sizes[0], {src, dfa});
-            for (uint32_t stride = 32; stride <= sizes[0]; stride *= 32) {
+            dispatch(enc, reduce, tokens.sizes[0], {src, dfa});
+            for (uint32_t stride = 32; stride <= tokens.sizes[0]; stride *= 32) {
                 [enc setBytes:&stride length:4 atIndex:1];
-                dispatch(carry, sizes[0]/stride, {dfa});
+                dispatch(enc, carry, tokens.sizes[0]/stride, {dfa});
             }
-            dispatch(snap, sizes[0], {src, starts, nil, dfa});
+            dispatch(enc, snap, tokens.sizes[0], {src, starts, nil, dfa});
             [enc setBytes:&t.src_size length:4 atIndex:3];
-            dispatch(count, sizes[0], {src, ranges, levels[0], nil, ol, kf, starts});
-            for (size_t i = 0; i+1 < levels.size(); ++i) {
-                [enc setBytes:&sizes[i] length:4 atIndex:2];
-                dispatch(prefix, sizes[i+1]*256, {levels[i], levels[i+1]});
+            dispatch(enc, count, tokens.sizes[0], {src, ranges, tokens.input(), nil, ol, kf, starts});
+            scan(enc, tokens);
+            dispatch(enc, compact, tokens.sizes[0]*32, {src, ranges, tokens.input(), nil, kind, off, len, flags,
+                                             ol, kf, val, tokens.total()});
+            if (t.d_match) {
+                *static_cast<uint32_t*>(error.contents) = UINT32_MAX;
+                uint32_t blocks = (t.src_size + 63)/64;
+                auto total = tokens.total();
+                dispatch(enc, indexBlocks, blocks, {kind, links, spans, total, error});
+                for (uint32_t stride = 1; stride < blocks; stride *= 8) {
+                    [enc setBytes:&stride length:4 atIndex:5];
+                    dispatch(enc, mergeBlocks, (blocks+8*stride-1)/(8*stride), {kind, links, spans, total, error});
+                }
             }
-            for (size_t i = levels.size()-2; i > 0; --i)
-                dispatch(add, sizes[i-1], {levels[i-1], levels[i]});
-            dispatch(compact, sizes[0]*32, {src, ranges, levels[0], nil, kind, off, len, flags,
-                                             ol, kf, val, levels.back()});
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             if (!cmd || cmd.status != MTLCommandBufferStatusCompleted)
                 throw runtime_error(cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal dispatch failed");
 
-            t.total_tokens = *static_cast<uint32_t*>(levels.back().contents);
+            t.total_tokens = *static_cast<uint32_t*>(tokens.total().contents);
             if (t.total_tokens > t.src_size) throw runtime_error("invalid token count");
+            if (t.d_match) {
+                auto* root = static_cast<const uint32_t*>(spans.contents);
+                auto bad = *static_cast<const uint32_t*>(error.contents);
+                bad = std::min(bad, std::min(root[0], root[2]));
+                if (bad != UINT32_MAX)
+                    throw runtime_error("unbalanced delimiter at byte " + std::to_string(t.d_off[bad]));
+            }
             uint32_t start = 0;
             for (auto& td : batch.units) {
                 uint32_t end = std::upper_bound(t.d_off + start, t.d_off + t.total_tokens,
                                                 td.pp_off + td.pp_len) - t.d_off;
+                if (end == start || t.d_kind[end-1] != TK_EOF || t.d_off[end-1] != td.pp_off + td.pp_len)
+                    throw runtime_error("missing TU terminator");
                 td.tok_start = start;
                 td.tok_count = end - start;
                 start = end;
@@ -133,7 +240,11 @@ struct MetalLexer::Impl {
     }
 };
 
-MetalLexer::MetalLexer(Batch& b) : impl(new Impl(b)) {}
-MetalLexer::~MetalLexer() { delete impl; }
-double MetalLexer::run() { return impl->run(); }
+MetalBackend::MetalBackend(Batch& b) { @autoreleasepool { impl = new Impl(b); } }
+MetalBackend::~MetalBackend() { delete impl; }
+size_t MetalBackend::prepare(bool index) { return impl->prepare(index); }
+double MetalBackend::lower(std::vector<UnitIR>& units, size_t& allocations) {
+    return impl->lower(units, allocations);
+}
+double MetalBackend::run() { return impl->run(); }
 } // namespace gpucc

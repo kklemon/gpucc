@@ -49,3 +49,4 @@ metal:
 	$(MAKE) -f src/metal/Makefile
 test-metal: metal
 	python3 tests/metal_backend.py build/metal/gpucc
+	python3 tests/metal_daemon.py build/metal/gpucc

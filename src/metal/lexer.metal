@@ -195,7 +195,12 @@ kernel void compact(device const char* src [[buffer(0)]],
             if (!h) h = 1;
             k = classify_keyword_hash_fast(s[0], h, length);
             val[j] = h;
+        } else {
+            val[j] = 0;
         }
         kind[j] = k;
     }
 }
+
+#include "index.metal"
+#include "codegen.metal"

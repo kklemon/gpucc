@@ -62,11 +62,17 @@ struct RelocRec {
     uint8_t  pad;
 };
 
+#ifdef GPUCC_METAL_SHADER
+#define GPUCC_X86_LOCAL thread
+#else
+#define GPUCC_X86_LOCAL
+#endif
+
 struct X64Asm {
-    uint8_t*  buf;
+    GPUCC_X86_LOCAL uint8_t*  buf;
     uint32_t  pos;
     uint32_t  cap;
-    RelocRec* relocs;
+    GPUCC_X86_LOCAL RelocRec* relocs;
     uint32_t  num_relocs;
     uint32_t  max_relocs;
     bool      overflow;
@@ -102,7 +108,7 @@ struct X64Asm {
             buf[at + 3] = (uint8_t)((v >> 24) & 0xFF);
         }
     }
-    __device__ __forceinline__ bool try_get_single_imm(uint32_t, int64_t&) const { return false; }
+    __device__ __forceinline__ bool try_get_single_imm(uint32_t, GPUCC_X86_LOCAL int64_t&) const { return false; }
     __device__ __forceinline__ bool try_pop_rax_load(uint32_t) { return false; }
     __device__ __forceinline__ void add_reloc(uint32_t off, uint32_t target_id, int32_t addend, uint8_t type, uint8_t tkind) {
         if (num_relocs < max_relocs) {
@@ -445,7 +451,9 @@ struct X64Asm {
     __device__ __forceinline__ void cvttss2si64(uint8_t rd, uint8_t xs) {
         emit8(0xF3); rex(true, rd, 0, xs); emit8(0x0F); emit8(0x2C); modrm(3, rd, xs);
     }
-    __device__ __forceinline__ void raw_bytes(const uint8_t* b, uint8_t n) {
+    __device__ __forceinline__ void raw_bytes(GPUCC_X86_LOCAL const uint8_t* b, uint8_t n) {
         for (uint8_t i = 0; i < n; i++) emit8(b[i]);
     }
 };
+
+#undef GPUCC_X86_LOCAL

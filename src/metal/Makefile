@@ -2,12 +2,16 @@
 OUT := build/metal
 SRC := src/metal
 CXXFLAGS ?= -O3 -std=c++17
-OBJECTS := $(OUT)/compiler.o $(OUT)/main.o
+OBJECTS := $(OUT)/compiler.o $(OUT)/main.o $(OUT)/daemon.o
 ifeq ($(shell uname),Darwin)
 OBJECTS += $(OUT)/metal.o
 LIB := $(OUT)/lexer.metallib
 LINK := -framework Metal -framework Foundation -Wl,-sectcreate,__TEXT,__gpucc,$(LIB)
 endif
+.PHONY: all
+all: $(OUT)/gpucc $(OUT)/gpucc-client
+$(OUT)/gpucc-client: src/gpucc_client.c | $(OUT)
+	$(CC) -O2 -DGPUCC_METAL_CLIENT $< -o $@
 $(OUT)/gpucc: $(OBJECTS) $(LIB)
 	$(CXX) $(OBJECTS) $(LINK) -pthread -o $@
 $(OUT):
@@ -16,7 +20,7 @@ $(OUT)/%.o: $(SRC)/%.cpp | $(OUT)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/metal.o: $(SRC)/metal.mm | $(OUT)
 	$(CXX) $(CXXFLAGS) -fobjc-arc -MMD -MP -c $< -o $@
-$(OUT)/lexer.metallib: $(SRC)/lexer.metal src/common.cuh src/gpu_lexer.cuh | $(OUT)
+$(OUT)/lexer.metallib: $(SRC)/lexer.metal $(SRC)/index.metal $(SRC)/codegen.metal src/gpu_x86_enc.cuh src/gpu_ir.cuh src/common.cuh src/gpu_lexer.cuh | $(OUT)
 	xcrun metal -std=metal3.1 -Wno-c++17-extensions -c $< -o $(OUT)/lexer.air
 	xcrun metallib $(OUT)/lexer.air -o $@
 -include $(OBJECTS:.o=.d)
