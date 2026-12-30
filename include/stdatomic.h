@@ -48,27 +48,28 @@ typedef struct { unsigned char __flag; } atomic_flag;
 #define ATOMIC_VAR_INIT(val) (val)
 #define atomic_init(obj, val) (*(obj) = (val))
 
-#define atomic_load_explicit(obj, order) (*(obj))
-#define atomic_load(obj) (*(obj))
-#define atomic_store_explicit(obj, val, order) (*(obj) = (val))
-#define atomic_store(obj, val) (*(obj) = (val))
+// x86-64 implementation. Aligned loads are atomic and already have acquire
+// semantics; every store and read-modify-write uses a locked instruction, which
+// is a full barrier, so the requested memory order is always satisfied.
+#define __gpucc_atomic_barrier() __asm__ volatile("" : : : "memory")
 
-#define atomic_exchange_explicit(obj, val, order) ({ __typeof__(*(obj)) __old = *(obj); *(obj) = (val); __old; })
+#define atomic_load_explicit(obj, order) \
+    ({ __typeof__(*(obj)) __ld = *(volatile __typeof__(*(obj)) *)(obj); __gpucc_atomic_barrier(); __ld; })
+#define atomic_load(obj) atomic_load_explicit(obj, memory_order_seq_cst)
+
+#define atomic_exchange_explicit(obj, val, order) \
+    ({ __typeof__(*(obj)) *__xp = (__typeof__(*(obj)) *)(obj); __typeof__(*(obj)) __xv = (val); \
+       __asm__ volatile("xchg %0, %1" : "+r"(__xv), "+m"(*__xp) : : "memory"); __xv; })
 #define atomic_exchange(obj, val) atomic_exchange_explicit(obj, val, memory_order_seq_cst)
-
-#define atomic_fetch_add_explicit(obj, arg, order) ({ __typeof__(*(obj)) __old = *(obj); *(obj) += (arg); __old; })
-#define atomic_fetch_add(obj, arg) atomic_fetch_add_explicit(obj, arg, memory_order_seq_cst)
-#define atomic_fetch_sub_explicit(obj, arg, order) ({ __typeof__(*(obj)) __old = *(obj); *(obj) -= (arg); __old; })
-#define atomic_fetch_sub(obj, arg) atomic_fetch_sub_explicit(obj, arg, memory_order_seq_cst)
-#define atomic_fetch_or_explicit(obj, arg, order)  ({ __typeof__(*(obj)) __old = *(obj); *(obj) |= (arg); __old; })
-#define atomic_fetch_or(obj, arg)  atomic_fetch_or_explicit(obj, arg, memory_order_seq_cst)
-#define atomic_fetch_and_explicit(obj, arg, order) ({ __typeof__(*(obj)) __old = *(obj); *(obj) &= (arg); __old; })
-#define atomic_fetch_and(obj, arg) atomic_fetch_and_explicit(obj, arg, memory_order_seq_cst)
-#define atomic_fetch_xor_explicit(obj, arg, order) ({ __typeof__(*(obj)) __old = *(obj); *(obj) ^= (arg); __old; })
-#define atomic_fetch_xor(obj, arg) atomic_fetch_xor_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_store_explicit(obj, val, order) ((void)atomic_exchange_explicit(obj, val, order))
+#define atomic_store(obj, val) atomic_store_explicit(obj, val, memory_order_seq_cst)
 
 #define atomic_compare_exchange_strong_explicit(obj, exp, des, s, f) \
-    ({ int __ok = (*(obj) == *(exp)); if (__ok) *(obj) = (des); else *(exp) = *(obj); __ok; })
+    ({ __typeof__(*(obj)) *__cp = (__typeof__(*(obj)) *)(obj); __typeof__(*(obj)) *__ce = (__typeof__(*(obj)) *)(exp); \
+       __typeof__(*(obj)) __cd = (des); __typeof__(*(obj)) __ca = *__ce; unsigned char __ok; \
+       __asm__ volatile("lock; cmpxchg %3, %1; sete %2" \
+                        : "+a"(__ca), "+m"(*__cp), "=q"(__ok) : "r"(__cd) : "memory", "cc"); \
+       if (!__ok) *__ce = __ca; (_Bool)__ok; })
 #define atomic_compare_exchange_strong(obj, exp, des) \
     atomic_compare_exchange_strong_explicit(obj, exp, des, memory_order_seq_cst, memory_order_seq_cst)
 #define atomic_compare_exchange_weak_explicit(obj, exp, des, s, f) \
@@ -76,11 +77,29 @@ typedef struct { unsigned char __flag; } atomic_flag;
 #define atomic_compare_exchange_weak(obj, exp, des) \
     atomic_compare_exchange_strong(obj, exp, des)
 
-#define atomic_thread_fence(order) ((void)0)
-#define atomic_signal_fence(order) ((void)0)
-#define atomic_flag_test_and_set_explicit(obj, order) ({ unsigned char __o = (obj)->__flag; (obj)->__flag = 1; __o; })
+// Read-modify-write through a compare-exchange loop; yields the old value.
+#define __gpucc_atomic_rmw(obj, op, arg) \
+    ({ __typeof__(*(obj)) *__rp = (__typeof__(*(obj)) *)(obj); __typeof__(arg) __ra = (arg); \
+       __typeof__(*(obj)) __ro = *(volatile __typeof__(*(obj)) *)__rp; \
+       while (!atomic_compare_exchange_strong(__rp, &__ro, (__typeof__(*(obj)))(__ro op __ra))) { } \
+       __ro; })
+
+#define atomic_fetch_add_explicit(obj, arg, order) __gpucc_atomic_rmw(obj, +, arg)
+#define atomic_fetch_add(obj, arg) atomic_fetch_add_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_fetch_sub_explicit(obj, arg, order) __gpucc_atomic_rmw(obj, -, arg)
+#define atomic_fetch_sub(obj, arg) atomic_fetch_sub_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_fetch_or_explicit(obj, arg, order)  __gpucc_atomic_rmw(obj, |, arg)
+#define atomic_fetch_or(obj, arg)  atomic_fetch_or_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_fetch_and_explicit(obj, arg, order) __gpucc_atomic_rmw(obj, &, arg)
+#define atomic_fetch_and(obj, arg) atomic_fetch_and_explicit(obj, arg, memory_order_seq_cst)
+#define atomic_fetch_xor_explicit(obj, arg, order) __gpucc_atomic_rmw(obj, ^, arg)
+#define atomic_fetch_xor(obj, arg) atomic_fetch_xor_explicit(obj, arg, memory_order_seq_cst)
+
+#define atomic_thread_fence(order) __asm__ volatile("mfence" : : : "memory")
+#define atomic_signal_fence(order) __gpucc_atomic_barrier()
+#define atomic_flag_test_and_set_explicit(obj, order) ((_Bool)atomic_exchange_explicit(&(obj)->__flag, 1, order))
 #define atomic_flag_test_and_set(obj) atomic_flag_test_and_set_explicit(obj, memory_order_seq_cst)
-#define atomic_flag_clear_explicit(obj, order) ((void)((obj)->__flag = 0))
+#define atomic_flag_clear_explicit(obj, order) atomic_store_explicit(&(obj)->__flag, 0, order)
 #define atomic_flag_clear(obj) atomic_flag_clear_explicit(obj, memory_order_seq_cst)
 
 #endif
