@@ -151,7 +151,7 @@ def requests():
                 sleep(gap_ms / 1000)
             start = perf_counter()
             allocated = 0
-            setup = wall = pp = gpu_pp = wait = 0.0
+            setup = wall = pp = gpu_pp = gpu = wait = 0.0
             hits = headers = submissions = fused = 0
             stages = {}
             for group in groups:
@@ -163,6 +163,7 @@ def requests():
                 allocated += int(stats["metal_allocs"])
                 submissions += int(stats.get("metal_submits", 0))
                 wait += float(stats.get("metal_wait_ms", 0))
+                gpu += float(stats.get("gpu_ms", 0))
                 fused += int(stats.get("pp_fused", 0))
                 setup += float(stats["setup_ms"])
                 wall += float(stats["wall_ms"])
@@ -193,7 +194,7 @@ def requests():
                 details += (f" lex_hits={stats['lex_hits']} lex_tokens={stats['lex_tokens']}"
                             f" lex_cache_bytes={stats['lex_cache_bytes']}")
             if submissions:
-                details += f" metal_submits={submissions} pp_fused={fused} metal_wait_ms={wait:.3f}"
+                details += f" metal_submits={submissions} pp_fused={fused} gpu_ms={gpu:.3f} metal_wait_ms={wait:.3f}"
             if args.objects:
                 details += "".join(f" {field}={ms:.3f}" for field, ms in stages.items())
             return elapsed, allocated, details

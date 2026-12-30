@@ -51,7 +51,9 @@ Compile on macOS with `build/metal/gpucc --check c99.i -o c99.o`. On Linux, run 
 
 ## What runs where
 
-The Metal kernels compute quote and line-marker state over 32-byte tiles. A hierarchical SIMD scan propagates state across long lines. Each tile tokenizes from its first safe boundary through the next occupied tile's boundary. The scanner and keyword classifier come from `gpu_lexer.cuh`. A second prefix scan assigns output slots. The final kernel compacts tokens and computes identifier hashes in shared Metal buffers.
+The Metal kernels compute quote and line-marker state over 32-byte tiles. A hierarchical SIMD scan propagates state across long lines. Each tile tokenizes from its first safe boundary through the next occupied tile's boundary. The scanner and keyword classifier come from `gpu_lexer.cuh`. Each tile has 16 temporary records of four bytes each for relative offset, length, flags and kind. The scanner keeps counting after the records fill. A second prefix scan assigns output slots. Four lanes per tile compact tokens and compute identifier hashes. If the interval exceeds 255 bytes or contains more than 16 tokens, one lane re-lexes it directly into those slots.
+
+For large inputs the Metal backend estimates one token per four source bytes and retains grown buffers. Inputs up to 1 MiB have room for one token per byte. The scan supplies the exact count before compaction. If it exceeds capacity, the output kernels guard their writes and the host grows the arrays. One additional submission repeats only compaction, delimiter indexing if selected and any token restoration. The original input, macro expansion, token counts and concurrent host work are reused.
 
 Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Host workers handle literal conversion (including double precision), declarations, parsing, and expression lowering.
 
@@ -73,6 +75,8 @@ python3 scripts/bench_metal.py build/kernel-inputs --kernel --objects --pipeline
 The driver keeps files in input order. It starts a new batch before adding a file that would exceed the byte target or the 512-file cap. A single large file stays intact. The target is based on source file sizes plus one separator per file. Expanded C can grow well beyond that estimate. Each batch must still fit below 1 GiB after preprocessing. Choose a target between 1 and 1023 MiB. The option requires object output and is incompatible with `--bench`. The entire argument list must fit the operating system's command line limit, and output basenames must be unique across the request.
 
 With at least two batches, Metal alternates between two sets of buffers and command queues. In a kernel manifest build, the CPU preprocesses the second batch while the GPU runs the first front end. For subsequent submissions, while the GPU lexes and indexes the next batch, the host finishes the previous one, including any GPU code generation on its own queue. One CPU worker pool handles both stages. Each worker converts the numeric literals of a unit before compiling it. The driver drains submitted work on errors and waits for all batches to pass compilation and optional checks before opening outputs. Filesystem failures during writing can still leave partial output. The CPU backend processes the same groups serially.
+
+For a new kernel manifest request, the daemon checks each slot before preprocessing. If the previous source buffer is at least 32 MiB and the last front end finished at least 500 ms ago, it can initialize the index error flag early and tell Metal which buffers the next pass will use. This lets buffer preparation overlap header reads and macro expansion. Each such command counts toward `metal_submits`. A failed build drains the command even if it never reaches the lexer. The daemon submits no keepalive work while idle.
 
 This mode is opt-in because both sets of Metal buffers can retain their peak capacity, and the driver keeps all completed objects until the final write. With `--pipeline-mib 512`, 512 MiB is the input target for each batch. Peak memory can be much higher. Without this option the driver keeps the original single-batch path. The benchmark script normally submits separate requests for each group. Use `--pipeline` with `--mib` to group inside the compiler instead.
 
@@ -357,11 +361,35 @@ Back-to-back requests measure sustained throughput. To approximate a developer p
 | 128 | 661.241 | 657.446 | 709.862 | 179.423 |
 | 326 | 852.042 | 846.273 | 623.177 | 456.094 |
 
-Use the 128-file default for interactive Metal builds on this workload. The 326-file batches were faster for continuous Metal builds. At 326, most of the extra wall time after a pause appeared in `metal_wait_ms`, up from 40.205 ms. The timing does not identify the cause. The CPU backend at 326 was the fastest of these paused cases.
+At `b3a4dd5`, the 128-file default was faster for interactive Metal builds and 326 files per batch was faster for continuous builds. At 326, most of the extra wall time after a pause appeared in `metal_wait_ms`, up from 40.205 ms. The timing does not identify the cause. The CPU backend at 326 was the fastest of these paused cases.
 
 ```sh
 python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --jobs 32 --requests 5 --steady --request-gap-ms 2000
 ```
+
+#### Reducing Metal startup and token compaction costs
+
+On the same M3 Ultra I reran `b3a4dd5` and the updated compiler against all 978 Linux 6.12.6 SMP C files with 32 workers. Each request reads the configured sources and writes fresh objects. Times are median client milliseconds over nine back-to-back builds or five builds with a two-second pause before each request. The pause, configuration, export, verification, linking and boot are outside the timer.
+
+| Files per batch | Cadence | Previous Metal | Updated Metal | Updated Metal with host code generation | Updated CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 128 | Continuous | 496.852 | 478.495 | 468.912 | 688.959 |
+| 326 | Continuous | 412.638 | 387.517 | 379.785 | 601.275 |
+| 128 | Two-second pause | 631.990 | 510.483 | 515.158 | 717.982 |
+| 326 | Two-second pause | 825.475 | 449.256 | 435.614 | 626.876 |
+
+With 326 files per batch, **all nine consecutive full Metal builds finished under 400 ms**, ranging from 380.873 to 397.364 ms. GPU execution fell from 188.669 to 131.133 ms and the median time waiting for Metal fell from 39.594 to 0.004 ms. Shorter GPU execution let host work cover nearly the entire wait. Median object writes took 43.099 ms before and 59.620 ms after the change.
+
+After a two-second pause the full Metal median fell **45.6%** at 326. The previous binary spent 454.604 ms waiting for Metal and the updated one spent 28.506 ms. Median object writes were 25.473 and 60.213 ms respectively. The old paused figures are from a separate five-request control with object comparisons after each timed request. Write times varied across runs, so the previous control also differs from the earlier paused measurements above. There is still a measurable pause penalty.
+
+On this configuration, 326 files per batch was fastest for both cadences. The default remains 128 to accommodate other kernel configurations and smaller systems. To reproduce the sustained and paused runs, use
+
+```sh
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-batch 326 --jobs 32 --requests 9 --steady
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-batch 326 --jobs 32 --requests 5 --steady --request-gap-ms 2000
+```
+
+The checked kernel builds matched all 978 reference objects across CPU, Metal and Metal with host code generation. Linking the Mac objects with the existing assembly and boot wrapper reproduced the reference boot image and passed the two-CPU QEMU checks. Tests covered a dense input requiring larger token arrays, errors near its end, successful retry with cached header tokens and recovery from a preprocessing failure after prefetch. The Linux host build, AddressSanitizer runs, 39 C99 cases and five application workloads passed. The CUDA build was not tested.
 
 ### M3 Ultra measurements with preprocessed inputs
 
