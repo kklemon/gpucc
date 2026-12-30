@@ -358,6 +358,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             assert int(stats["pp_reused_bytes"]) > len(payload)
             assert (root / "lines.o").read_bytes() == expected_lines
 
+        # Fill the expansion pool with ten distinct versions of one
+        # header. After the 60 MiB sweep even the unchanged lines.h must
+        # be expanded once before a plan can use its offsets again.
+        (tree / "fill.c").write_text('#include "fill.h"\n')
+        manifest.write_text("gpucc-kernel-v1\nfill.c\n")
+        pad = " " * (6 << 20)
+        for i in range(10):
+            (tree / "fill.h").write_text(f"int{pad}v = __LINE__ + {i};\n")
+            request(*kernel, "--cpu")
+        manifest.write_text("gpucc-kernel-v1\nlines.c\n")
+        for retained in ("0", "1"):
+            assert request(*kernel)["pp_retained"] == retained
+            assert (root / "lines.o").read_bytes() == expected_lines
+
         # Only a dependency of the expanded header changes. Repeated
         # same-length edits exercise reuse of the allocator's addresses.
         settings = tree / "settings.h"
