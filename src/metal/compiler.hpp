@@ -51,6 +51,7 @@ struct UnitIR {
     }
     const uint8_t* code = nullptr;
     const RelocRec* relocations = nullptr;
+    void prepare_elf();
     Bytes assemble(const char* source);
 };
 
@@ -102,7 +103,7 @@ public:
     double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes, unsigned copies,
                       bool allow_fusion, MetalStats& stats);
     void map_ir(std::vector<UnitIR>& units);
-    LowerStats lower(std::vector<UnitIR>& units, MetalStats& stats);
+    LowerStats lower(std::vector<UnitIR>& units, MetalStats& stats, const std::function<void()>& work);
     double run(MetalStats& stats, const std::function<void()>& work);
 };
 #endif

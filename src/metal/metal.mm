@@ -281,7 +281,7 @@ struct MetalBackend::Impl {
         }
     }
 
-    LowerStats lower(std::vector<UnitIR>& units, MetalStats& stats) {
+    LowerStats lower(std::vector<UnitIR>& units, MetalStats& stats, const std::function<void()>& work) {
         @autoreleasepool {
             auto begin = std::chrono::steady_clock::now();
             size_t n = 0;
@@ -290,7 +290,7 @@ struct MetalBackend::Impl {
                 if (u.count && (!u.mapped || u.base != n)) packed = false;
                 n += u.count;
             }
-            if (!n) return {};
+            if (!n) { work(); return {}; }
             if (n >= (1ull<<28)) throw runtime_error("too many IR instructions in batch");
             size_t before = allocations;
             // An edit may shift all subsequent units. Rescue any live
@@ -336,7 +336,7 @@ struct MetalBackend::Impl {
             dispatch(enc, lowerX86, n, {instructions, local, groups.input(), code,
                                        relocs, raw, rawRecords, nil, error});
             [enc endEncoding];
-            submit(cmd, stats);
+            submit(cmd, stats, work);
             if (*static_cast<uint32_t*>(error.contents) != UINT32_MAX)
                 throw runtime_error("invalid IR or instruction overflow in Metal lowering");
             return {(cmd.GPUEndTime - cmd.GPUStartTime)*1000, stage, n, packed ? 0 : n};
@@ -412,8 +412,8 @@ double MetalBackend::preprocess(const std::vector<PpPlan>& plans, std::vector<si
     return impl->preprocess(plans, sizes, copies, allow_fusion, stats);
 }
 void MetalBackend::map_ir(std::vector<UnitIR>& units) { impl->map_ir(units); }
-LowerStats MetalBackend::lower(std::vector<UnitIR>& units, MetalStats& stats) {
-    return impl->lower(units, stats);
+LowerStats MetalBackend::lower(std::vector<UnitIR>& units, MetalStats& stats, const std::function<void()>& work) {
+    return impl->lower(units, stats, work);
 }
 double MetalBackend::run(MetalStats& stats, const std::function<void()>& work) {
     return impl->run(stats, work);

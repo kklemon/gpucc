@@ -114,8 +114,35 @@ inline std::vector<Alias> resolve_aliases(TuEnv& e, const char* source) {
     return aliases;
 }
 
+// Linkage and symbol order are known before Metal produces relocations.
+// Keep the original indices until code offsets and alias values are final.
+struct ElfPlan {
+    static constexpr uint32_t needs_reference = 1u << 31;
+    std::vector<uint32_t> map;
+    std::vector<uint32_t> indices[2];
+    size_t definitions, name_bytes;
+
+    void prepare(const std::vector<SymRec>& syms) {
+        map.assign(syms.size(), 0);
+        for (auto& list : indices) list.clear();
+        definitions = name_bytes = 0;
+        for (uint32_t i = 0; i < syms.size(); ++i) {
+            const auto& s = syms[i];
+            if ((s.kind != SYM_VAR && s.kind != SYM_FUNC) || s.linkage == LINK_LOCAL) continue;
+            // Aliases can become defined during final section layout.
+            bool required = s.is_defined || s.is_weak || s.is_alias;
+            if (required) {
+                ++definitions;
+                name_bytes += (s.asm_name_len ? s.asm_name_len : s.name_len) + 1;
+            }
+            indices[s.linkage == LINK_STATIC].push_back(required ? i : i | needs_reference);
+        }
+    }
+};
+
 inline Bytes elf(TuEnv& env, const char* source, Sections& output,
-                 const std::vector<Alias>& aliases, const uint32_t* sizes = nullptr) {
+                 const std::vector<Alias>& aliases, const uint32_t* sizes = nullptr,
+                 ElfPlan* plan = nullptr) {
     layout_data(env, output, aliases);
     const auto& text = output.text.bytes;
     const auto& relocations = output.text.relocs;
@@ -127,9 +154,11 @@ inline Bytes elf(TuEnv& env, const char* source, Sections& output,
     using Section = Elf64_Shdr_Dev;
 
     std::vector<Sym> symbols(1);
+    if (plan) symbols.reserve(SYMTAB + plan->definitions);
     for (uint16_t i = 1; i < SYMTAB; ++i)
         symbols.push_back({0, 3, 0, i, 0, 0});  // STT_SECTION
-    std::vector<uint32_t> map(env.num_syms);
+    std::vector<uint32_t> host_map(plan ? 0 : env.num_syms);
+    auto& map = plan ? plan->map : host_map;
     // Header-heavy TUs can have thousands of unused extern declarations.
     // Emit undefined names for actual references. The assembly object
     // contributes any additional references during the merge.
@@ -141,14 +170,13 @@ inline Bytes elf(TuEnv& env, const char* source, Sections& output,
     mark(env.data_relocs, env.num_data_relocs);
     for (auto& sec : output.custom) mark(sec.relocs.data(), sec.relocs.size());
     std::string strings(1, '\0');
+    if (plan) strings.reserve(1 + plan->name_bytes);
     uint32_t first_global = 0;
     for (int local : {1, 0}) {
         if (!local) first_global = symbols.size();
-        for (uint32_t i = 0; i < env.num_syms; ++i) {
+        auto emit = [&](uint32_t i) {
             const SymRec& s = env.syms[i];
-            if ((s.kind != SYM_VAR && s.kind != SYM_FUNC) || s.linkage == LINK_LOCAL ||
-                (s.linkage == LINK_STATIC) != local) continue;
-            if (!s.is_defined && !s.is_weak && !map[i]) continue;
+            if (!s.is_defined && !s.is_weak && !map[i]) return;
             if (s.section >= SYMTAB) throw std::runtime_error("invalid symbol section");
             uint32_t name = strings.size();
             uint32_t off = s.asm_name_len ? s.asm_name_off : s.name_off;
@@ -163,6 +191,18 @@ inline Bytes elf(TuEnv& env, const char* source, Sections& output,
             map[i] = symbols.size();
             symbols.push_back({name, uint8_t((binding << 4) | type), 0, section,
                                section ? uint64_t(s.val) : 0, size});
+        };
+        if (plan) {
+            for (auto entry : plan->indices[local]) {
+                uint32_t i = entry & ~ElfPlan::needs_reference;
+                if (!(entry & ElfPlan::needs_reference) || map[i]) emit(i);
+            }
+        } else {
+            for (uint32_t i = 0; i < env.num_syms; ++i) {
+                const auto& s = env.syms[i];
+                if ((s.kind == SYM_VAR || s.kind == SYM_FUNC) && s.linkage != LINK_LOCAL &&
+                    (s.linkage == LINK_STATIC) == local) emit(i);
+            }
         }
     }
 

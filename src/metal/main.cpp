@@ -354,7 +354,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     std::vector<CompileStats> counts(n);
     auto& programs = session.programs;
     std::vector<size_t> selected(check && lower ? n : 0);
-    std::vector<double> totals, lex, device, lowering, record, staging, lower_wall, assembly;
+    std::vector<double> totals, lex, device, lowering, record, staging, lower_wall, elf_prep, assembly;
     size_t ir_ops = 0, staged_ops = 0;
     // Start expensive TUs early, especially those needing an external
     // assembler. The history affects scheduling only, never input order.
@@ -365,7 +365,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     auto ms = [](auto a, auto z){ return std::chrono::duration<double,std::milli>(z-a).count(); };
     for (unsigned pass = 0; pass <= repeat; ++pass) {
         const auto t0 = Clock::now();
-        double gpu_ms = 0, lower_ms = 0, stage_ms = 0;
+        double gpu_ms = 0, lower_ms = 0, stage_ms = 0, prep_ms = 0;
         auto prepare_codegen = [&] {
             if (!pass && (schedule || lower)) {
                 if (lower) programs.resize(n);
@@ -428,7 +428,11 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         auto lowered = recorded;
 #ifdef __APPLE__
         if (lower) {
-            auto stats = session.gpu->lower(programs, gpu);
+            auto stats = session.gpu->lower(programs, gpu, [&] {
+                auto begin = Clock::now();
+                workers.run(n, [&](size_t i){ programs[i].prepare_elf(); });
+                prep_ms = ms(begin, Clock::now());
+            });
             lower_ms = stats.gpu_ms;
             stage_ms = stats.stage_ms;
             ir_ops = stats.ops;
@@ -467,6 +471,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         lowering.push_back(lower_ms);
         record.push_back(ms(t1, recorded));
         staging.push_back(stage_ms);
+        elf_prep.push_back(prep_ms);
         lower_wall.push_back(ms(recorded, lowered));
         assembly.push_back(ms(lowered, t2));
     }
@@ -529,8 +534,8 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
              gpu.submissions, gpu.wait_ms, int(gpu.pp_fused));
     result.insert(result.size()-1, line);
     if (lower) {
-        snprintf(line, sizeof(line), " ir_ops=%zu staged_ops=%zu record_ms=%.3f stage_ms=%.3f lower_wall_ms=%.3f elf_ms=%.3f",
-                 ir_ops, staged_ops, median(record), median(staging), median(lower_wall), median(assembly));
+        snprintf(line, sizeof(line), " ir_ops=%zu staged_ops=%zu record_ms=%.3f stage_ms=%.3f lower_wall_ms=%.3f elf_prep_ms=%.3f elf_ms=%.3f",
+                 ir_ops, staged_ops, median(record), median(staging), median(lower_wall), median(elf_prep), median(assembly));
         result.insert(result.size()-1, line);
     }
     if (!raw.empty()) {

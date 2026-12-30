@@ -122,7 +122,7 @@ def requests():
                 fused += int(stats.get("pp_fused", 0))
                 setup += float(stats["setup_ms"])
                 wall += float(stats["wall_ms"])
-                for field in ("record_ms", "stage_ms", "lower_ms", "lower_wall_ms", "elf_ms", "write_ms"):
+                for field in ("record_ms", "stage_ms", "lower_ms", "lower_wall_ms", "elf_prep_ms", "elf_ms", "write_ms"):
                     if field in stats:
                         stages[field] = stages.get(field, 0.0) + float(stats[field])
                 if args.sources:

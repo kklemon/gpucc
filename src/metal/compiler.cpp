@@ -156,6 +156,7 @@ struct Workspace {
 // Keep only the data the ELF writer needs while workers advance to the
 // next TU. A whole batch shares one GPU dispatch for x86 lowering.
 struct ObjectData {
+    ElfPlan plan;
     std::vector<SymRec> syms;
     std::vector<Alias> aliases;
     std::vector<uint32_t> sizes;
@@ -192,6 +193,10 @@ void UnitIR::append(const IrOp* ops, uint32_t n) {
     count += n;
 }
 
+void UnitIR::prepare_elf() {
+    data->plan.prepare(data->syms);
+}
+
 Bytes UnitIR::assemble(const char* source) {
     auto& d = *data;
     TuEnv e{};
@@ -218,7 +223,7 @@ Bytes UnitIR::assemble(const char* source) {
         output.append(e, d.function_symbols[i], code + begin.code, end.code - begin.code,
                       relocations + begin.relocs, end.relocs - begin.relocs, begin.code);
     }
-    return merge(elf(e, source, output, d.aliases, d.sizes.data()), d.assembly);
+    return merge(elf(e, source, output, d.aliases, d.sizes.data(), &d.plan), d.assembly);
 }
 
 // Only emit header helpers that survive constant folding. Referencing a
