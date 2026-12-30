@@ -14,6 +14,8 @@ parser.add_argument("--compiler", type=Path, default=Path("build/metal/gpucc"))
 parser.add_argument("--jobs", type=int, default=24)
 parser.add_argument("--samples", type=int, default=11)
 parser.add_argument("--mib", type=int, default=128, help="approximate input bytes per batch in MiB")
+parser.add_argument("--pipeline", action="store_true",
+                    help="submit all files together and split inside the compiler using --mib")
 stage = parser.add_mutually_exclusive_group()
 stage.add_argument("--objects", action="store_true", help="include codegen and ELF")
 stage.add_argument("--index", action="store_true", help="include structural indexing")
@@ -39,7 +41,11 @@ if args.kernel and not args.objects:
     parser.error("--kernel needs --objects")
 if args.steady and not args.requests:
     parser.error("--steady needs --requests")
+if args.pipeline and (not args.objects or not (args.requests or args.emit) or args.mib >= 1024):
+    parser.error("--pipeline needs --objects, --requests or --emit, and --mib below 1024")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
+if args.pipeline:
+    flags += ["--pipeline-mib", str(args.mib)]
 if args.native_pp:
     flags.append("--native-pp")
 if args.sources:
@@ -56,9 +62,17 @@ else:
     files = sorted(p for p in args.directory.rglob("*.i") if p.is_file())
 if not files or min(args.jobs, args.samples, args.mib) <= 0:
     parser.error("provide matching inputs and positive counts")
+if args.pipeline and len({p.stem for p in files}) != len(files):
+    parser.error("--pipeline needs unique input basenames")
+if args.kernel and not args.sources:
+    print("Kernel object build from preprocessed .i files. Excludes preprocessing, linking and boot.",
+          flush=True)
 
 
 def batches():
+    if args.pipeline:
+        yield files
+        return
     batch = []
     size = 0
     for path in files:
@@ -122,7 +136,8 @@ def requests():
                 fused += int(stats.get("pp_fused", 0))
                 setup += float(stats["setup_ms"])
                 wall += float(stats["wall_ms"])
-                for field in ("record_ms", "stage_ms", "lower_ms", "lower_wall_ms", "elf_prep_ms", "elf_ms", "write_ms"):
+                for field in ("record_ms", "stage_ms", "lower_ms", "lower_wall_ms", "elf_prep_ms",
+                              "elf_ms", "write_ms", "pipeline_ms"):
                     if field in stats:
                         stages[field] = stages.get(field, 0.0) + float(stats[field])
                 if args.sources:
@@ -132,6 +147,8 @@ def requests():
                     headers += int(stats.get("pp_headers", 0))
             elapsed = (perf_counter()-start)*1000
             details = f", setup={setup:.3f} wall={wall:.3f} pp={pp:.3f}" if args.sources else ""
+            if args.pipeline:
+                details += f" batches={stats['batches']}"
             if args.native_pp:
                 details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
             if submissions:
@@ -167,7 +184,8 @@ def requests():
                 print(f"{name} {elapsed:.3f} ms, {allocated} Metal allocations{details}", flush=True)
         finally:
             subprocess.run([client, "--daemon-stop"], cwd=tmp, env=env, check=True)
-        print(f"{len(files)} files in {len(groups)} batches, median over {args.requests} traversals")
+        grouping = f"one request with {args.mib} MiB batches" if args.pipeline else f"{len(groups)} batches"
+        print(f"{len(files)} files in {grouping}, median over {args.requests} traversals")
         for name, samples in times.items():
             print(f"{name} {median(samples):.3f} ms")
 

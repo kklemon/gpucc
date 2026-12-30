@@ -164,8 +164,18 @@ double median(std::vector<double> v) {
     return (v[v.size()/2] + v[(v.size()-1)/2]) * 0.5;
 }
 
-struct Session {
+// A slot owns every Metal buffer touched by a batch. Reuse it only
+// after the previous consumer has finished verification and ELF assembly.
+struct Slot {
     Batch batch;
+    std::vector<UnitIR> programs;
+#ifdef __APPLE__
+    std::unique_ptr<MetalBackend> gpu;
+#endif
+};
+
+struct Session {
+    Slot slots[2];
     HeaderCache cache;
     struct Estimate {
         double ms = 0;
@@ -175,17 +185,30 @@ struct Session {
     // They affect worker order and initial capacities only.
     std::unordered_map<string, Estimate> hints;
     Workers workers;
-    std::vector<UnitIR> programs;
-#ifdef __APPLE__
-    std::unique_ptr<MetalBackend> gpu;
-#endif
 };
 
-void run(Session& session, const Request& argv, string& result, string& diagnostics) {
-    const size_t argc = argv.size();
-    const auto start = Clock::now();
+double ms(Clock::time_point a, Clock::time_point z) {
+    return std::chrono::duration<double, std::milli>(z-a).count();
+}
+
+struct Input {
+    Slot& slot;
+    size_t first;
+    std::vector<string> files, sources;
+    std::vector<PpPlan> plans;
+    std::vector<size_t> sizes, raw;
+    MetalStats gpu;
+    size_t headers = 0, hits = 0, candidates = 0;
+    double setup = 0, pp_ms = 0, pp_gpu = 0, front_gpu = 0, front_wall = 0;
+
+    Input(Slot& slot, size_t first) : slot(slot), first(first) {}
+};
+
+struct BuildRequest {
+    Session& session;
+    explicit BuildRequest(Session& session) : session(session) {}
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
-    unsigned copies = 1, repeat = 0;
+    unsigned copies = 1, repeat = 0, pipeline_mib = 0;
     uint32_t flags = 0;
     bool native = false, check = false, lex_only = false, index_only = false, host_codegen = false;
 #ifdef __APPLE__
@@ -193,8 +216,306 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
 #else
     bool metal = false;
 #endif
+    bool codegen = false, lower = false;
+    std::vector<string> cpp;
+    std::vector<Bytes> objects;
+    std::vector<CompileStats> counts;
+    struct {
+        double setup = 0, totals = 0, lex = 0, device = 0, lowering = 0, record = 0;
+        double staging = 0, lower_wall = 0, elf_prep = 0, assembly = 0, wait = 0, pp = 0, pp_gpu = 0;
+        size_t bytes = 0, tokens = 0, ir_ops = 0, staged_ops = 0, selected = 0;
+        size_t allocations = 0, submissions = 0, fused = 0, headers = 0, hits = 0, candidates = 0;
+        bool has_raw = false;
+    } times;
+
+    void load(Input& in, string& diagnostics);
+    double submit_front(Input& in, const std::function<void()>& work);
+    void build(Input& in, bool prefetched);
+    void run(const Request& argv, string& result, string& diagnostics);
+};
+
+void BuildRequest::load(Input& in, string& diagnostics) {
+    const auto start = Clock::now();
+    const auto& files = in.files;
+    auto& workers = session.workers;
+    auto& cache = session.cache;
+    auto& gpu = in.gpu;
+    auto& plans = in.plans;
+    auto& sources = in.sources;
+    sources.resize(files.size());
+    auto& sizes = in.sizes;
+    const auto& raw = in.raw;
+    const bool use_native = native && !raw.empty();
+    auto& b = in.slot.batch;
+#ifdef __APPLE__
+    if (metal && !in.slot.gpu) in.slot.gpu = std::make_unique<MetalBackend>(b);
+#endif
+    const auto pp_start = Clock::now();
+    plans.resize(use_native ? files.size() : 0);
+    if (!raw.empty()) {
+        // Limit concurrent Clang processes and open descriptors. The
+        // in-process path shares immutable headers among all workers.
+        if (use_native) cache.begin(cpp);
+        workers.reserve(std::min<size_t>({raw.size(), jobs, use_native ? jobs : 8u}));
+        std::vector<string> messages(raw.size());
+        std::vector<std::exception_ptr> failures(raw.size());
+        workers.run(raw.size(), [&](size_t k) {
+            auto i = raw[k];
+            try {
+                if (use_native) {
+                    cache.plan(files[i], plans[i], messages[k]);
+                    if (!metal) sources[i] = plans[i].render();
+                } else sources[i] = preprocess(files[i], cpp, messages[k]);
+                sizes[i] = sources[i].size();
+            } catch (...) {
+                failures[k] = std::current_exception();
+            }
+        });
+        if (use_native) cache.finish();
+        for (size_t k = 0; k < raw.size(); ++k) {
+            diagnostics.append(messages[k], 0, (4 << 20) - diagnostics.size());
+            if (failures[k]) std::rethrow_exception(failures[k]);
+        }
+    }
+    for (auto& p : plans) in.candidates += p.candidates;
+    if (use_native) {
+        in.headers = cache.headers();
+        in.hits = cache.hits();
+    }
+#ifdef __APPLE__
+    // Mixed input needs host writes between expansion and lexing. Bench
+    // mode deliberately expands once, then times repeated front ends.
+    if (use_native && metal)
+        in.pp_gpu = in.slot.gpu->preprocess(plans, sizes, copies, !repeat && raw.size() == files.size(), gpu);
+#endif
+    in.pp_ms = ms(pp_start, Clock::now());
+    b.layout(sizes, copies);
+    if (!lex_only && !metal) {
+        if (b.match.size() < b.ts.cap_tokens) b.match.resize(b.ts.cap_tokens);
+        b.ts.d_match = b.match.data();
+    }
+#ifdef __APPLE__
+    if (metal) gpu.allocations += in.slot.gpu->prepare(!lex_only);
+#else
+    if (metal) throw runtime_error("Metal requires macOS");
+#endif
+    if (!metal) b.host_storage();
+    const size_t n = b.units.size();
+    workers.reserve(std::min<size_t>(jobs, n));
+    if (!gpu.pp_fused) {
+        // Raw native Metal units already occupy their final input slices.
+        workers.run(files.size(), [&](size_t i){
+            char* dest = b.ts.d_src + b.units[i].pp_off;
+            if (fs::path(files[i]).extension() == ".i") {
+                // Read the whole file directly into its slice. The macOS
+                // filebuf path spends most of a large batch copying input.
+                File input(fopen(files[i].c_str(), "rb"), close_file);
+                if (!input || fread(dest, 1, sizes[i], input.get()) != sizes[i] ||
+                    fgetc(input.get()) != EOF || ferror(input.get()))
+                    throw runtime_error("cannot read input or size changed: " + files[i]);
+            } else if (use_native && metal) {
+                if (check) {
+                    auto ref = plans[i].render();
+                    if (sizes[i] != ref.size() || memcmp(dest, ref.data(), sizes[i]))
+                        throw runtime_error("Metal preprocessor mismatch: " + files[i]);
+                }
+            } else memcpy(dest, sources[i].data(), sizes[i]);
+            if (memchr(dest, 0, sizes[i])) throw runtime_error("embedded NUL in " + files[i]);
+            dest[sizes[i]] = 0;
+        });
+        size_t bytes = b.ts.src_size / copies;
+        for (size_t j = 1; j < copies; ++j)
+            memcpy(b.ts.d_src + bytes*j, b.ts.d_src, bytes);
+        memset(b.ts.d_src + b.ts.src_size, 0, 16);
+    }
+    in.setup = ms(start, Clock::now());
+}
+
+double BuildRequest::submit_front(Input& in, const std::function<void()>& work) {
+#ifdef __APPLE__
+    return in.slot.gpu->run(in.gpu, [&] {
+        if (work) work();
+        if (in.gpu.pp_fused && check)
+            session.workers.run(in.files.size(), [&](size_t i){ in.sources[i] = in.plans[i].render(); });
+        in.plans.clear();
+    });
+#else
+    throw runtime_error("Metal requires macOS");
+#endif
+}
+
+void BuildRequest::build(Input& in, bool prefetched) {
+    auto& workers = session.workers;
+    auto& b = in.slot.batch;
+    auto& gpu = in.gpu;
+    const auto& files = in.files;
+    const size_t n = b.units.size();
+    workers.reserve(std::min<size_t>(jobs, n));
+    auto& programs = in.slot.programs;
+    std::vector<size_t> selected(check && lower ? n : 0);
+    std::vector<double> totals, lex, device, lowering, record, staging, lower_wall, elf_prep, assembly;
+    size_t ir_ops = 0, staged_ops = 0;
+    // Start expensive TUs early, especially those needing an external
+    // assembler. The history affects scheduling only, never input order.
+    const bool schedule = codegen && n > jobs && jobs > 1;
+    std::vector<size_t> order(schedule ? n : 0);
+    std::vector<double> cost(order.size());
+    for (unsigned pass = 0; pass <= repeat; ++pass) {
+        const auto t0 = Clock::now();
+        double gpu_ms = 0, lower_ms = 0, stage_ms = 0, prep_ms = 0;
+        auto prepare_codegen = [&] {
+            if (!pass && (schedule || lower)) {
+                if (lower) programs.resize(n);
+                if (session.hints.size() + files.size() > 4096) session.hints.clear();
+                std::iota(order.begin(), order.end(), 0);
+                for (size_t i = 0; i < n; ++i) {
+                    auto it = session.hints.find(files[i % files.size()]);
+                    Session::Estimate estimate;
+                    if (it != session.hints.end()) estimate = it->second;
+                    if (schedule) cost[i] = estimate.ms;
+                    if (lower) {
+                        programs[i].tokens = estimate.tokens;
+                        programs[i].capacity = estimate.ops;
+                    }
+                }
+            }
+            if (schedule) {
+                std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) {
+                    return cost[i] > cost[j];
+                });
+            }
+#ifdef __APPLE__
+            if (lower) in.slot.gpu->map_ir(programs);
+#endif
+        };
+        if (prefetched) {
+            gpu_ms = in.front_gpu;
+            prepare_codegen();
+        } else if (metal) {
+            gpu_ms = submit_front(in, prepare_codegen);
+        }
+        auto finish = [&](size_t i) {
+            if (gpu.pp_fused && check) {
+                const auto& td = b.units[i];
+                if (td.pp_len != in.sources[i].size() ||
+                    memcmp(b.ts.d_src + td.pp_off, in.sources[i].data(), td.pp_len))
+                    throw runtime_error("Metal preprocessor mismatch: " + files[i]);
+            }
+            if (metal) b.finish_metal(i);
+            else b.lex_cpu(i);
+        };
+        // The pipeline can convert literals just before compiling each
+        // independent unit. Keep a separate pass for front-end benchmarks.
+        if (!prefetched) workers.run(n, finish);
+        if (!metal && !lex_only) workers.run(n, [&](size_t i){ b.index_tokens(i); });
+        auto t1 = Clock::now();
+        if (!metal) prepare_codegen();
+        if (codegen) workers.run(n, [&](size_t k){
+            auto i = schedule ? order[k] : k;
+            auto start_unit = schedule ? Clock::now() : t1;
+            try {
+                if (prefetched) finish(i);
+                objects[in.first + i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr, counts[in.first + i]);
+                if (schedule) cost[i] = ms(start_unit, Clock::now());
+            } catch (const std::exception& e) {
+                throw runtime_error(files[i % files.size()] + ": " + e.what());
+            }
+        });
+        auto recorded = Clock::now();
+        auto lowered = recorded;
+#ifdef __APPLE__
+        if (lower) {
+            auto stats = in.slot.gpu->lower(programs, gpu, [&] {
+                auto begin = Clock::now();
+                workers.run(n, [&](size_t i){ programs[i].prepare_elf(); });
+                prep_ms = ms(begin, Clock::now());
+            });
+            lower_ms = stats.gpu_ms;
+            stage_ms = stats.stage_ms;
+            ir_ops = stats.ops;
+            staged_ops = stats.staged;
+            lowered = Clock::now();
+            workers.run(n, [&](size_t i){
+                try {
+                    objects[in.first + i] = programs[i].assemble(b.ts.d_src);
+                } catch (const std::exception& e) {
+                    throw runtime_error(files[i % files.size()] + ": " + e.what());
+                }
+            });
+        }
+#endif
+        auto t2 = Clock::now();
+        if (!pass && check) workers.run(n, [&](size_t i){
+            b.verify(i);
+            if (lower) {
+                // Count only final, submitted operations. Recording a count
+                // before constant folding would include discarded expressions.
+                const auto& u = programs[i];
+                if (u.count) {
+                    selected[i] = std::count_if(u.mapped, u.mapped + u.count, [](const IrOp& op) {
+                        return op.op == IR_INT_CAST || op.op == IR_INT_BINARY || op.op == IR_INT_IMM;
+                    });
+                }
+                CompileStats reference;
+                if (objects[in.first + i] != compile(b.ts, b.units[i], flags, nullptr, reference))
+                    throw runtime_error("GPU codegen differs from host for " + files[i % files.size()]);
+            }
+        });
+        if (!pass && repeat) continue;
+        lex.push_back(in.front_wall + ms(t0, t1));
+        totals.push_back(in.front_wall + ms(t0, t2));
+        device.push_back(gpu_ms+lower_ms);
+        lowering.push_back(lower_ms);
+        record.push_back(ms(t1, recorded));
+        staging.push_back(stage_ms);
+        elf_prep.push_back(prep_ms);
+        lower_wall.push_back(ms(recorded, lowered));
+        assembly.push_back(ms(lowered, t2));
+    }
+    if ((schedule || lower) && files.size() <= 4096) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            auto& estimate = session.hints[files[i]];
+            if (schedule) estimate.ms = cost[i];
+            if (lower) {
+                estimate.tokens = b.units[i].tok_count;
+                estimate.ops = programs[i].count;
+            }
+        }
+    }
+    times.bytes += b.ts.src_size - n;
+    for (auto& td : b.units) times.tokens += td.tok_count;
+    times.ir_ops += ir_ops;
+    times.staged_ops += staged_ops;
+    for (auto count : selected) times.selected += count;
+    times.allocations += gpu.allocations;
+    times.submissions += gpu.submissions;
+    times.fused += gpu.pp_fused;
+    times.wait += gpu.wait_ms;
+    times.has_raw |= !in.raw.empty();
+    times.pp += in.pp_ms;
+    times.pp_gpu += in.pp_gpu;
+    times.candidates += in.candidates;
+    times.headers += in.headers;
+    times.hits += in.hits;
+    times.setup += in.setup;
+    times.totals += median(totals);
+    times.lex += median(lex);
+    times.device += median(device);
+    times.lowering += median(lowering);
+    times.record += median(record);
+    times.staging += median(staging);
+    times.lower_wall += median(lower_wall);
+    times.elf_prep += median(elf_prep);
+    times.assembly += median(assembly);
+    in.sources.clear();
+    in.plans.clear();
+}
+
+void BuildRequest::run(const Request& argv, string& result, string& diagnostics) {
+    const size_t argc = argv.size();
+    const auto start = Clock::now();
     string out;
-    std::vector<string> files, cpp;
+    std::vector<string> files;
     for (size_t i = 1; i < argc; ++i) {
         string arg = argv[i];
         auto value = [&]() -> string {
@@ -223,13 +544,14 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         else if (arg == "--lex-only") lex_only = true;
         else if (arg == "--index-only") index_only = true;
         else if (arg == "--bench") repeat = number();
+        else if (arg == "--pipeline-mib") pipeline_mib = number();
         else if (arg == "--copies") copies = number();
         else if (arg == "-I" || arg == "-D") cpp.push_back(arg + value());
         else if (arg.rfind("-I", 0) == 0 || arg.rfind("-D", 0) == 0) cpp.push_back(arg);
         else if (arg == "-h" || arg == "--help") {
             result = "gpucc [--metal|--cpu] [--host-codegen] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
                          "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char]\n"
-                         "      [--check] [--lex-only|--index-only] [--bench N [--copies N]]\n"
+                         "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Target Linux x86-64 ELF. --bench skips object writes.\n";
             return;
@@ -238,11 +560,13 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     }
     if (files.empty()) throw runtime_error("no input files (see --help)");
     if (index_only && lex_only) throw runtime_error("choose one stopping stage");
-    const bool codegen = !lex_only && !index_only;
+    codegen = !lex_only && !index_only;
+    lower = metal && codegen && !host_codegen;
+    if (pipeline_mib && (!codegen || repeat || pipeline_mib >= 1024))
+        throw runtime_error("--pipeline-mib requires object output and a target below 1024 MiB");
     if (!out.empty() && (files.size() != 1 || !codegen || repeat)) throw runtime_error("invalid -o");
     if (!repeat && copies != 1) throw runtime_error("--copies requires --bench");
     if (jobs > 256) throw runtime_error("too many workers");
-    std::vector<string> sources(files.size());
     std::vector<fs::path> outputs;
     bool fresh = true;
     if (codegen && !repeat) {
@@ -260,231 +584,59 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     if (flags & CF_UNSIGNED_CHAR) cpp.push_back("-funsigned-char");
     if (flags & CF_NO_SSE) cpp.push_back("-mno-sse");
     if (flags & CF_KERNEL_MODEL) cpp.push_back("-mcmodel=kernel");
-    auto& workers = session.workers;
-    std::vector<size_t> sizes(files.size()), raw;
-    for (size_t i = 0; i < files.size(); ++i) {
-        if (fs::path(files[i]).extension() == ".i") sizes[i] = fs::file_size(files[i]);
-        else raw.push_back(i);
-    }
-    native = native && !raw.empty();
-    auto& b = session.batch;
-#ifdef __APPLE__
-    if (metal && !session.gpu) session.gpu = std::make_unique<MetalBackend>(b);
-#endif
-    const auto pp_start = Clock::now();
-    std::vector<PpPlan> plans(native ? files.size() : 0);
-    if (!raw.empty()) {
-        // Limit concurrent Clang processes and open descriptors. The
-        // in-process path shares immutable headers among all workers.
-        if (native) session.cache.begin(cpp);
-        workers.reserve(std::min<size_t>({raw.size(), jobs, native ? jobs : 8u}));
-        std::vector<string> messages(raw.size());
-        std::vector<std::exception_ptr> failures(raw.size());
-        workers.run(raw.size(), [&](size_t k) {
-            auto i = raw[k];
-            try {
-                if (native) {
-                    session.cache.plan(files[i], plans[i], messages[k]);
-                    if (!metal) sources[i] = plans[i].render();
-                } else sources[i] = preprocess(files[i], cpp, messages[k]);
-                sizes[i] = sources[i].size();
-            } catch (...) {
-                failures[k] = std::current_exception();
-            }
-        });
-        if (native) session.cache.finish();
-        for (size_t k = 0; k < raw.size(); ++k) {
-            diagnostics.append(messages[k], 0, (4 << 20) - diagnostics.size());
-            if (failures[k]) std::rethrow_exception(failures[k]);
-        }
-    }
-    size_t candidates = 0;
-    for (auto& p : plans) candidates += p.candidates;
-    MetalStats gpu;
-    double pp_gpu = 0;
-#ifdef __APPLE__
-    // Mixed input needs host writes between expansion and lexing. Bench
-    // mode deliberately expands once, then times repeated front ends.
-    if (native && metal)
-        pp_gpu = session.gpu->preprocess(plans, sizes, copies, !repeat && raw.size() == files.size(), gpu);
-#endif
-    const auto pp_end = Clock::now();
-    b.layout(sizes, copies);
-    if (!lex_only && !metal) {
-        if (b.match.size() < b.ts.cap_tokens) b.match.resize(b.ts.cap_tokens);
-        b.ts.d_match = b.match.data();
-    }
-    bool lower = metal && codegen && !host_codegen;
-#ifdef __APPLE__
-    if (metal) gpu.allocations += session.gpu->prepare(!lex_only);
-#else
-    if (metal) throw runtime_error("Metal requires macOS");
-#endif
-    if (!metal) b.host_storage();
-    const size_t n = b.units.size();
+
+    const size_t n = files.size() * copies;
     jobs = std::min<size_t>(jobs, n);
-    workers.reserve(jobs);
-    if (!gpu.pp_fused) {
-        // Raw native Metal units already occupy their final input slices.
-        workers.run(files.size(), [&](size_t i){
-            char* dest = b.ts.d_src + b.units[i].pp_off;
-            if (fs::path(files[i]).extension() == ".i") {
-                // Read the whole file directly into its slice. The macOS
-                // filebuf path spends most of a large batch copying input.
-                File in(fopen(files[i].c_str(), "rb"), close_file);
-                if (!in || fread(dest, 1, sizes[i], in.get()) != sizes[i] ||
-                    fgetc(in.get()) != EOF || ferror(in.get()))
-                    throw runtime_error("cannot read input or size changed: " + files[i]);
-            } else if (native && metal) {
-                if (check) {
-                    auto ref = plans[i].render();
-                    if (sizes[i] != ref.size() || memcmp(dest, ref.data(), sizes[i]))
-                        throw runtime_error("Metal preprocessor mismatch: " + files[i]);
-                }
-            } else memcpy(dest, sources[i].data(), sizes[i]);
-            if (memchr(dest, 0, sizes[i])) throw runtime_error("embedded NUL in " + files[i]);
-            dest[sizes[i]] = 0;
-        });
-        size_t bytes = b.ts.src_size / copies;
-        for (size_t j = 1; j < copies; ++j)
-            memcpy(b.ts.d_src + bytes*j, b.ts.d_src, bytes);
-        memset(b.ts.d_src + b.ts.src_size, 0, 16);
-    }
-    std::vector<Bytes> objects(n);
-    std::vector<CompileStats> counts(n);
-    auto& programs = session.programs;
-    std::vector<size_t> selected(check && lower ? n : 0);
-    std::vector<double> totals, lex, device, lowering, record, staging, lower_wall, elf_prep, assembly;
-    size_t ir_ops = 0, staged_ops = 0;
-    // Start expensive TUs early, especially those needing an external
-    // assembler. The history affects scheduling only, never input order.
-    const bool schedule = codegen && n > jobs && jobs > 1;
-    std::vector<size_t> order(schedule ? n : 0);
-    std::vector<double> cost(order.size());
-    const auto prepared = Clock::now();
-    auto ms = [](auto a, auto z){ return std::chrono::duration<double,std::milli>(z-a).count(); };
-    for (unsigned pass = 0; pass <= repeat; ++pass) {
-        const auto t0 = Clock::now();
-        double gpu_ms = 0, lower_ms = 0, stage_ms = 0, prep_ms = 0;
-        auto prepare_codegen = [&] {
-            if (!pass && (schedule || lower)) {
-                if (lower) programs.resize(n);
-                if (session.hints.size() + files.size() > 4096) session.hints.clear();
-                std::iota(order.begin(), order.end(), 0);
-                for (size_t i = 0; i < n; ++i) {
-                    auto it = session.hints.find(files[i % files.size()]);
-                    Session::Estimate estimate;
-                    if (it != session.hints.end()) estimate = it->second;
-                    if (schedule) cost[i] = estimate.ms;
-                    if (lower) {
-                        programs[i].tokens = estimate.tokens;
-                        programs[i].capacity = estimate.ops;
-                    }
-                }
-            }
-            if (schedule) {
-                std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) {
-                    return cost[i] > cost[j];
-                });
-            }
-#ifdef __APPLE__
-            if (lower) session.gpu->map_ir(programs);
-#endif
-        };
-#ifdef __APPLE__
-        // These tasks need no lexer outputs. The encoder reads its own
-        // staged copies of the preprocessing data throughout this work.
-        if (metal) gpu_ms = session.gpu->run(gpu, [&] {
-            prepare_codegen();
-            if (gpu.pp_fused && check)
-                workers.run(n, [&](size_t i){ sources[i] = plans[i].render(); });
-            plans.clear();
-        });
-#endif
-        workers.run(n, [&](size_t i){
-            if (gpu.pp_fused && check) {
-                const auto& td = b.units[i];
-                if (td.pp_len != sources[i].size() ||
-                    memcmp(b.ts.d_src + td.pp_off, sources[i].data(), td.pp_len))
-                    throw runtime_error("Metal preprocessor mismatch: " + files[i]);
-            }
-            if (metal) b.finish_metal(i);
-            else b.lex_cpu(i);
-        });
-        if (!metal && !lex_only) workers.run(n, [&](size_t i){ b.index_tokens(i); });
-        auto t1 = Clock::now();
-        if (!metal) prepare_codegen();
-        if (codegen) workers.run(n, [&](size_t k){
-            auto i = schedule ? order[k] : k;
-            auto start_unit = schedule ? Clock::now() : t1;
-            try {
-                objects[i] = compile(b.ts, b.units[i], flags, lower ? &programs[i] : nullptr, counts[i]);
-                if (schedule) cost[i] = ms(start_unit, Clock::now());
-            } catch (const std::exception& e) {
-                throw runtime_error(files[i % files.size()] + ": " + e.what());
-            }
-        });
-        auto recorded = Clock::now();
-        auto lowered = recorded;
-#ifdef __APPLE__
-        if (lower) {
-            auto stats = session.gpu->lower(programs, gpu, [&] {
-                auto begin = Clock::now();
-                workers.run(n, [&](size_t i){ programs[i].prepare_elf(); });
-                prep_ms = ms(begin, Clock::now());
-            });
-            lower_ms = stats.gpu_ms;
-            stage_ms = stats.stage_ms;
-            ir_ops = stats.ops;
-            staged_ops = stats.staged;
-            lowered = Clock::now();
-            workers.run(n, [&](size_t i){
-                try {
-                    objects[i] = programs[i].assemble(b.ts.d_src);
-                } catch (const std::exception& e) {
-                    throw runtime_error(files[i % files.size()] + ": " + e.what());
-                }
-            });
+    // Keep each translation unit intact. The limit applies to input bytes,
+    // while Batch::layout checks the expanded length of every batch.
+    const size_t target = size_t(pipeline_mib) << 20;
+    std::vector<Input> batches;
+    size_t bytes = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        bool raw = fs::path(files[i]).extension() != ".i";
+        size_t length = raw && !target ? 0 : fs::file_size(files[i]);
+        if (!i || (target && (bytes + length + 1 > target || batches.back().files.size() == 512))) {
+            batches.emplace_back(session.slots[metal ? batches.size() % 2 : 0], i);
+            bytes = 0;
         }
-#endif
-        auto t2 = Clock::now();
-        if (!pass && check) workers.run(n, [&](size_t i){
-            b.verify(i);
-            if (lower) {
-                // Count only final, submitted operations. Recording a count
-                // before constant folding would include discarded expressions.
-                const auto& u = programs[i];
-                if (u.count) {
-                    selected[i] = std::count_if(u.mapped, u.mapped + u.count, [](const IrOp& op) {
-                        return op.op == IR_INT_CAST || op.op == IR_INT_BINARY || op.op == IR_INT_IMM;
-                    });
-                }
-                CompileStats reference;
-                if (objects[i] != compile(b.ts, b.units[i], flags, nullptr, reference))
-                    throw runtime_error("GPU codegen differs from host for " + files[i % files.size()]);
-            }
-        });
-        if (!pass && repeat) continue;
-        lex.push_back(ms(t0, t1));
-        totals.push_back(ms(t0, t2));
-        device.push_back(gpu_ms+lower_ms);
-        lowering.push_back(lower_ms);
-        record.push_back(ms(t1, recorded));
-        staging.push_back(stage_ms);
-        elf_prep.push_back(prep_ms);
-        lower_wall.push_back(ms(recorded, lowered));
-        assembly.push_back(ms(lowered, t2));
+        auto& batch = batches.back();
+        if (raw) batch.raw.push_back(batch.files.size());
+        batch.files.push_back(std::move(files[i]));
+        batch.sizes.push_back(length);
+        bytes += length + 1;
     }
-    if ((schedule || lower) && files.size() <= 4096) {
-        for (size_t i = 0; i < files.size(); ++i) {
-            auto& estimate = session.hints[files[i]];
-            if (schedule) estimate.ms = cost[i];
-            if (lower) {
-                estimate.tokens = b.units[i].tok_count;
-                estimate.ops = programs[i].count;
-            }
+
+    auto& workers = session.workers;
+    const bool pipeline = metal && batches.size() > 1;
+    const auto begin = Clock::now();
+    for (size_t i = 0; i < batches.size(); ++i) {
+        auto& current = batches[i];
+        load(current, diagnostics);
+        if (!i) {
+            // Validate the size and copy count before allocating per-unit results.
+            objects.resize(n);
+            counts.resize(n);
+        }
+        if (pipeline) {
+            // The previous slot is ready. Consume it while this slot's
+            // GPU front end runs. Queues and buffers are independent, but
+            // both stages share one worker pool and respect the -j limit.
+            auto start_front = Clock::now();
+            double previous = 0;
+            current.front_gpu = submit_front(current, [&] {
+                if (!i) return;
+                auto start_build = Clock::now();
+                build(batches[i-1], true);
+                previous = ms(start_build, Clock::now());
+            });
+            // Charge overlapping time only to the previous batch.
+            current.front_wall = ms(start_front, Clock::now()) - previous;
+        } else {
+            build(current, false);
         }
     }
+    if (pipeline) build(batches.back(), true);
+    times.setup += ms(start, begin);
     const auto compiled = Clock::now();
     if (codegen && !repeat) {
         // Only publish after all codegen and verification have succeeded.
@@ -520,35 +672,38 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         assembled += c.assembled;
         external += c.external;
     }
-    size_t tokens = 0;
-    for (auto& td : b.units) tokens += td.tok_count;
-    double mb = (b.ts.src_size - n) / 1e6;
+    double mb = times.bytes / 1e6;
     char line[1024];
     snprintf(line, sizeof(line), "%s jobs=%u units=%zu bytes=%zu tokens=%zu samples=%zu gpu_ms=%.3f front_ms=%.3f "
            "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu asm_functions=%zu asm_external_tus=%zu lower_ms=%.3f write_ms=%.3f%s\n",
-           metal ? "metal" : "cpu", jobs, n, b.ts.src_size-n, tokens, totals.size(),
-           median(device), median(lex), 1000*mb/median(lex), median(totals), 1000*mb/median(totals),
-           ms(start,prepared), ms(start,Clock::now()), gpu.allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, median(lowering), write_ms, check ? " verified" : "");
+           metal ? "metal" : "cpu", jobs, n, times.bytes, times.tokens, size_t(repeat ? repeat : 1),
+           times.device, times.lex, 1000*mb/times.lex, times.totals, 1000*mb/times.totals,
+           times.setup, ms(start,Clock::now()), times.allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check ? " verified" : "");
     result = line;
-    snprintf(line, sizeof(line), " metal_submits=%zu metal_wait_ms=%.3f pp_fused=%d",
-             gpu.submissions, gpu.wait_ms, int(gpu.pp_fused));
+    snprintf(line, sizeof(line), " metal_submits=%zu metal_wait_ms=%.3f pp_fused=%zu batches=%zu",
+             times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);
     if (lower) {
         snprintf(line, sizeof(line), " ir_ops=%zu staged_ops=%zu record_ms=%.3f stage_ms=%.3f lower_wall_ms=%.3f elf_prep_ms=%.3f elf_ms=%.3f",
-                 ir_ops, staged_ops, median(record), median(staging), median(lower_wall), median(elf_prep), median(assembly));
+                 times.ir_ops, times.staged_ops, times.record, times.staging, times.lower_wall, times.elf_prep, times.assembly);
         result.insert(result.size()-1, line);
     }
-    if (!raw.empty()) {
+    if (times.has_raw) {
         snprintf(line, sizeof(line), " pp=%s pp_ms=%.3f pp_gpu_ms=%.3f pp_candidates=%zu pp_headers=%zu pp_hits=%zu",
-                 native ? "native" : "clang", ms(pp_start, pp_end), pp_gpu, candidates,
-                 native ? session.cache.headers() : 0, native ? session.cache.hits() : 0);
+                 native ? "native" : "clang", times.pp, times.pp_gpu, times.candidates,
+                 times.headers, times.hits);
         result.insert(result.size()-1, line);
     }
-    if (!selected.empty()) {
-        size_t count = 0;
-        for (size_t k : selected) count += k;
-        result.insert(result.size() - 1, " gpu_integer_ops=" + std::to_string(count));
+    if (check && lower)
+        result.insert(result.size() - 1, " gpu_integer_ops=" + std::to_string(times.selected));
+    if (batches.size() > 1) {
+        snprintf(line, sizeof(line), " pipeline_ms=%.3f", ms(begin, compiled));
+        result.insert(result.size() - 1, line);
     }
+}
+
+void run(Session& session, const Request& argv, string& result, string& diagnostics) {
+    BuildRequest{session}.run(argv, result, diagnostics);
 }
 } // namespace
 

@@ -186,6 +186,43 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         assert outputs[0].read_bytes() != serial[0]
         assert [p.read_bytes() for p in outputs[1:]] == serial[1:]
 
+        # Five batches reuse both slots. Alternate raw and preprocessed
+        # inputs, including data-only units with no lowering submission.
+        parts = ["a.c", "b.i", "c.c", "d.i", "e.c"]
+        padding = " " * 530000 + "\n"
+        for i, name in enumerate(parts):
+            body = (f"int v{i} = {i};" if i == 2 else
+                    f"extern int f(int); int g{i}(int x) {{return f(x) + {i};}}")
+            (root / name).write_text(padding + body + "\n")
+        targets = [(root / name).with_suffix(".o") for name in parts]
+        request("--cpu", "--native-pp", *parts)
+        reference = [p.read_bytes() for p in targets]
+        pipeline = ["--native-pp", "--check", "--pipeline-mib", "1"]
+        for jobs, extra in ((4, []), (1, ["--host-codegen"]), (2, [])):
+            stats = request(*pipeline, "-j", str(jobs), *extra, *parts)
+            assert stats["units"] == stats["batches"] == "5"
+            assert float(stats["pipeline_ms"]) > 0
+            assert [p.read_bytes() for p in targets] == reference
+            if metal:
+                assert stats["pp_fused"] == "3"
+                assert stats["metal_submits"] == ("5" if extra else "9")
+                if not extra:
+                    assert 0 <= float(stats["elf_prep_ms"]) <= float(stats["lower_wall_ms"])
+
+        # A failure while consuming batch 4 must drain batch 5, leave
+        # existing outputs untouched and allow a new client to reuse both.
+        fourth = root / parts[3]
+        saved = fourth.read_text()
+        for body in ('int z(void) __attribute__((alias("missing")));', 'int z(void){'):
+            fourth.write_text(padding + body + "\n")
+            targets[0].write_bytes(b"keep")
+            targets[-1].unlink()
+            request(*pipeline, *parts, fail=True)
+            assert targets[0].read_bytes() == b"keep" and not targets[-1].exists()
+            fourth.write_text(saved)
+            request(*pipeline, *parts)
+            assert [p.read_bytes() for p in targets] == reference
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)

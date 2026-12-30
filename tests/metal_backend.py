@@ -291,6 +291,10 @@ with tempfile.TemporaryDirectory() as tmp:
         driver(BACKEND, "bad.i", fail=True)
         assert not (work / "bad.o").exists()
     driver(BACKEND, "--bench", "0", "empty.i", fail=True)
+    for opts in (["--bench", "1"], ["--index-only"], ["--lex-only"]):
+        driver(BACKEND, "--pipeline-mib", "1", *opts, "empty.i", fail=True)
+    for target in ("0", "1024"):
+        driver(BACKEND, "--pipeline-mib", target, "empty.i", fail=True)
     driver(BACKEND, "empty.i", "-o", "empty.i", fail=True)
 
     if sys.platform == "linux" and platform.machine() == "x86_64":

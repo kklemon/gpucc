@@ -35,6 +35,7 @@ The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can conn
 * For `.c`, the driver defaults to Clang for preprocessing, targeting Linux x86-64. It suppresses feature probes for unsupported compiler builtins and SIMD intrinsics. Up to eight preprocessors run concurrently, bounded by `-j`. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, supply a Linux header tree or preprocess on Linux.
 * Use `--native-pp` to preprocess raw C in process and reuse parsed headers in the daemon. Supply all include paths explicitly. See [Native preprocessing](#native-preprocessing) for coverage.
 * With multiple files, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
+* `--pipeline-mib N` splits a large object build into batches within one request. See [Pipelined batches](#pipelined-batches) for memory and timing details.
 * `--lex-only` stops before matching delimiters. `--index-only` includes matching parentheses, brackets and braces. The default produces ELF objects.
 * `--check` compares token counts, kinds, offsets, lengths, flags, meaningful values and any delimiter links against the scalar reference on the first pass. With Metal lowering it also checks every ELF byte against host code generation. The first verified Metal pass reports `gpu_integer_ops` for the selected integer casts and binary expressions that survived folding. Shared bugs can pass both checks.
 * `--bench N` runs one warmup and N measured passes over resident input, without writing objects. `--copies N` replicates inputs for synthetic benchmarks only.
@@ -53,11 +54,26 @@ The Metal kernels compute quote and line-marker state over 32-byte tiles. A hier
 
 Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Host workers handle literal conversion (including double precision), declarations, parsing, and expression lowering.
 
-The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. The encoder computes local byte and relocation offsets together in each 32-lane SIMD group. One paired scan of the group totals supplies the global offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
+The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. The encoder computes local byte and relocation offsets together in each 32-lane SIMD group. One paired scan of the group totals supplies the global offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. During Metal lowering, host workers group symbols by linkage, estimate string table sizes and prepare the relocation maps. They defer the choice of referenced externs, final symbol addresses and alias values until the GPU supplies the code and relocation offsets. Data-only batches do the same preparation without submitting empty GPU work. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
 
 The first build packs per-file IR into a shared Metal buffer. For subsequent builds the daemon remembers instruction counts, token counts and worker times for up to 4,096 file names. It uses those estimates to start expensive units early and assign disjoint slices of the existing buffer. Workers generate every function again. When a unit outgrows its slice or its token count changes, it uses host storage. Before submitting work, the driver checks the actual lengths and repacks the batch if any live slice moved or spilled. The same mechanism works when a project spans multiple batches.
 
 Once compilation and optional verification succeed, up to four workers write fresh output files with exclusive creation. Larger writer pools increased directory contention on the test Mac. Batches that overwrite existing files keep serial writes.
+
+### Pipelined batches
+
+For a large object build, submit the entire input list to the daemon once. The following examples use 512 MiB batches, 32 host workers and the Linux x86-64 kernel code model.
+
+```sh
+build/metal/gpucc-client --pipeline-mib 512 -j 32 -mcmodel=kernel -mno-sse -funsigned-char build/kernel-inputs/*.i
+python3 scripts/bench_metal.py build/kernel-inputs --kernel --objects --pipeline --mib 512 --requests 9 --steady --jobs 32
+```
+
+The driver keeps files in input order. It starts a new batch before adding a file that would exceed the byte target or the 512-file cap. A single large file stays intact. The target is based on source file sizes plus one separator per file. Expanded C can grow well beyond that estimate. Each batch must still fit below 1 GiB after preprocessing. Choose a target between 1 and 1023 MiB. The option requires object output and is incompatible with `--bench`. The entire argument list must fit the operating system's command line limit, and output basenames must be unique across the request.
+
+With at least two batches, Metal alternates between two sets of buffers and command queues. While the GPU lexes and indexes the next batch, the host finishes the previous one, including any GPU code generation on its own queue. One CPU worker pool handles both stages. Each worker converts the numeric literals of a unit before compiling it. The driver drains submitted work on errors and waits for all batches to pass compilation and optional checks before opening outputs. Filesystem failures during writing can still leave partial output. The CPU backend processes the same groups serially.
+
+This mode is opt-in because both sets of Metal buffers can retain their peak capacity, and the driver keeps all completed objects until the final write. With `--pipeline-mib 512`, 512 MiB is the input target for each batch. Peak memory can be much higher. Without this option the driver keeps the original single-batch path. The benchmark script normally submits separate requests for each group. Use `--pipeline` with `--mib` to group inside the compiler instead.
 
 ### Native preprocessing
 
@@ -157,6 +173,8 @@ The driver reports `front_ms` through literal conversion and the selected indexi
 
 `metal_submits` counts command buffers committed during the whole request, including any warmup and repeated passes. `metal_wait_ms` sums time spent inside `waitUntilCompleted` after independent host work. It can include GPU execution, queueing and the host wakeup. It overlaps with GPU and wall times. The benchmark script sums both counters over all batches in a traversal.
 
+The driver reports `batches` per request. For multiple batches, `pipeline_ms` measures elapsed time from loading the first batch through completing the last, including any verification and excluding output writes. Stage counters sum across the batches. In the Metal pipeline, `front_ms` excludes time spent compiling the previous batch, and `record_ms` includes per-file literal conversion. `pp_fused` counts batches with fused preprocessing. Use client wall time for comparisons.
+
 Metal code generation reports the following additional counters. Stage times are independent medians, so their sums can differ from the median total.
 
 | Field | Measurement |
@@ -166,6 +184,7 @@ Metal code generation reports the following additional counters. Stage times are
 | `stage_ms` | Buffer preparation and packing after host recording |
 | `lower_wall_ms` | Elapsed lowering time including staging, submission, GPU work and waiting for completion |
 | `lower_ms` | GPU command time within `lower_wall_ms` |
+| `elf_prep_ms` | Host symbol ordering, name sizing and relocation map preparation within `lower_wall_ms`. This can overlap `lower_ms`. |
 | `elf_ms` | Host ELF assembly and merging after GPU completion |
 | `write_ms` | Object output time within `wall_ms`, outside `total_ms` |
 
@@ -290,3 +309,22 @@ For full Metal the application sum fell by 5.9%. GPU lowering still took 3.926 m
 In a separate test I instrumented the three waits in `0faf07d` with the same steady clock and interleaved 21 builds per version per application. The sum of median blocked times fell from 14.874 to 11.984 ms (19.4%). The corresponding sum of client times fell from 85.297 to 81.431 ms. The difference between the two runs illustrates the variation in client and filesystem timings.
 
 All 178 application objects and the C99 test object matched `0faf07d` byte for byte. The Linux runtime checks passed, including 39/39 C99 tests. All 978 kernel objects matched the previously linked build. The separate 981 optimized inputs passed differential checks.
+
+### Overlapping lowering and successive kernel batches
+
+**The Mac timer starts with preprocessed files.** This test compiles 978 Linux 6.12.6 SMP `.i` files (2,088,831,339 bytes) into 978 objects on the M3 Ultra. Each measurement includes client startup, reads and object writes. It excludes source preprocessing, transfer to the Mac, assembly-only files, linking and boot. The [published CUDA SMP benchmark](benchmarks.md#1-end-to-end-compilation-time) starts from 1,648 C files and includes preprocessing. The two kernel workloads cannot establish a GPU speed ratio.
+
+I reran the saved `d45c29d` compiler and the new compiler with 32 workers. Each row gives median elapsed milliseconds across nine warm daemon traversals. The first two rows use separate requests per batch. The last two use one request with `--pipeline`. The CPU column processes each group serially with parallel workers inside the group.
+
+| Input grouping | Full Metal | Metal with host codegen | CPU | Full Metal blocked time |
+|---|---:|---:|---:|---:|
+| `d45c29d`, three requests at 704 MiB | 478.938 | 469.525 | 522.684 | 190.392 |
+| New driver, three requests at 704 MiB | 472.897 | 466.695 | 521.284 | 184.703 |
+| One request, three 704 MiB batches | 351.958 | 343.366 | 494.854 | 65.642 |
+| One request, four 512 MiB batches | 339.464 | 331.279 | 510.210 | 47.966 |
+
+With the original grouping the median combined time for lowering and final ELF assembly fell from 11.944 to 8.329 ms. The same change had little effect on the five raw C applications. Their summed Metal medians were 81.285 and 81.207 ms over 15 trials per application.
+
+The 512 MiB pipeline cut full Metal client time by 29.1% relative to the saved compiler. This includes the effect of fewer client requests and a different batch size. In a separate control using one request, four equal-target batches and the same per-unit literal conversion, waiting for each front end before starting host compilation took 461.923 ms. Overlapping the stages took 338.517 ms across 12 warm trials.
+
+All 978 objects matched the previously linked kernel objects byte for byte on both Metal paths. The full Metal rebuild recorded 4,728,525 IR operations with no copies at final packing. The separate 981 optimized inputs passed differential checks. The 178 application objects and the C99 test object matched `d45c29d` when built with 1 MiB batches. All application runtime checks and 39 C99 tests passed on Linux.

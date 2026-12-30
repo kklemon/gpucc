@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+from time import perf_counter
 
 
 def main():
@@ -14,6 +15,7 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for the .i files and object map")
     parser.add_argument("-j", type=int, default=8)
     args = parser.parse_args()
+    start = perf_counter()
     tree = args.tree.resolve()
     members = {Path("init/version-timestamp.o")}
     for archive in ("vmlinux.a", "lib/lib.a", "arch/x86/lib/lib.a"):
@@ -58,6 +60,7 @@ def main():
         for name, obj in mapping.items():
             print(name, obj, sep="\t", file=f)
     print(f"{len(mapping)} C inputs, {len(members)-len(mapping)} assembly inputs excluded")
+    print(f"Configured source tree to preprocessed inputs and object map in {perf_counter()-start:.3f} s")
 
 
 if __name__ == "__main__":
