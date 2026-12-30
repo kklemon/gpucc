@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include "preprocess.hpp"
@@ -45,6 +46,7 @@ struct Chunk {
     string directive, text;
     vector<Identifier> ids{};
     vector<uint32_t> breaks{};
+    int balance = 0;
     uint32_t link = 0; // next conditional arm or index into the definition pool
 };
 
@@ -176,6 +178,7 @@ struct Parsed {
                     c.text.append(t);
                     c.text += '\n';
                     parens += scan(c, pos);
+                    c.balance = parens;
                     // A function-like macro can have a newline before '('.
                     join = parens > 0 || (!t.empty() && is_ident_cont_ch(t.back()));
                     if (!join) parens = 0;
@@ -263,10 +266,30 @@ struct HeaderCache::Impl {
         size_t bytes = 0;
     };
     std::array<Shard, 64> shards;
+    // Angle includes with the same search path are independent of the
+    // including file. Give each worker its own lock-free lookup path
+    // during expansion. Entries borrow immutable sources until finish().
+    struct Search {
+        struct Hit { const Parsed* source; string path; int dir; };
+        vector<string> dirs;
+        std::unordered_map<string, Hit> resolved;
+    };
+    std::mutex search_mutex;
+    std::unordered_map<std::thread::id, Search> searches;
+    Search& search() {
+        std::lock_guard<std::mutex> lock(search_mutex);
+        return searches[std::this_thread::get_id()];
+    }
     std::atomic<size_t> headers{0}, hits{0};
     uint64_t generation = 0;
     vector<string> dirs;
     vector<Macro> defines;
+    string root;
+    Source profile;
+
+    string resolve(const string& path) const {
+        return !path.empty() && path[0] == '/' ? path : root + path;
+    }
 
     Source load(const string& path, bool header = true) {
         auto& shard = shards[std::hash<string>{}(path) % shards.size()];
@@ -291,10 +314,16 @@ HeaderCache::~HeaderCache() = default;
 size_t HeaderCache::headers() const { return impl->headers; }
 size_t HeaderCache::hits() const { return impl->hits; }
 
-void HeaderCache::begin(const vector<string>& options) {
+void HeaderCache::begin(const vector<string>& options, const string& root, const string& profile) {
     auto& cache = *impl;
     ++cache.generation;
     cache.headers = cache.hits = 0;
+    cache.root = (root.empty() ? fs::current_path() : fs::canonical(root)).string() + "/";
+    cache.profile.reset();
+    if (!profile.empty()) {
+        cache.profile = cache.load(fs::absolute(profile).string(), false);
+        if (!cache.profile) throw runtime_error("cannot open target profile " + profile);
+    }
     cache.dirs.clear();
     cache.defines.clear();
     std::time_t now = std::time(nullptr);
@@ -323,6 +352,8 @@ void HeaderCache::begin(const vector<string>& options) {
 }
 
 void HeaderCache::finish() {
+    impl->searches.clear();
+    impl->profile.reset();
     size_t retained = 0;
     for (auto& shard : impl->shards) {
         if (retained + shard.bytes > (256u<<20) || shard.entries.size() > 512) {
@@ -337,6 +368,7 @@ namespace {
 constexpr uint32_t buckets = 16384, maxDefs = 65534, arena = 8<<20;
 struct Scratch {
     uint16_t heads[buckets];
+    uint16_t remap[maxDefs];
     uint32_t bounds[buckets], bloom[PP_BLOOM_WORDS], complex[PP_BLOOM_WORDS];
     VfsMacroDef defs[maxDefs];
     VfsMacroParam params[maxDefs];
@@ -356,6 +388,8 @@ struct Unit {
     std::unordered_set<const Parsed*> once{};
     std::unordered_set<string> oncePaths{};
     vector<Identifier> pending{};
+    vector<string> dirs;
+    HeaderCache::Impl::Search& search = cache.search();
 
     void define(const Macro& m) {
         if (m.text.empty() || nd == maxDefs || used+m.text.size() > arena || np+m.params.size() > maxDefs)
@@ -384,6 +418,7 @@ struct Unit {
                        const Chunk* chunk = nullptr) {
         PpExpCtx ctx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr,
                      0, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
+        ctx.gcc_locations = bool(cache.profile);
         if (chunk && !chunk->breaks.empty()) {
             ctx.origin = input.data();
             ctx.origin_len = input.size();
@@ -440,14 +475,26 @@ struct Unit {
         if (arg.size() < 3 || (arg.front() != '"' && arg.front() != '<') ||
             arg.back() != (arg.front() == '"' ? '"' : '>'))
             throw runtime_error("invalid #include " + string(arg));
+        const bool reuse = !probe && !next && arg.front() == '<';
+        string key;
+        if (reuse) {
+            key = arg;
+            auto it = search.resolved.find(key);
+            if (it != search.resolved.end()) {
+                const auto& hit = it->second;
+                if (!once.count(hit.source)) process(*hit.source, hit.path, hit.dir, depth+1);
+                return true;
+            }
+        }
         fs::path name(arg.substr(1, arg.size()-2));
         int first = next ? dir+1 : (arg.front() == '"' || name.is_absolute() ? -1 : 0);
-        for (int i = first; i < (int)cache.dirs.size(); ++i) {
-            auto base = i < 0 ? fs::path(path).parent_path() : fs::path(cache.dirs[i]);
+        for (int i = first; i < (int)dirs.size(); ++i) {
+            auto base = i < 0 ? fs::path(path).parent_path() : fs::path(dirs[i]);
             auto p = (base / name).string();
             if (probe) {
-                if (fs::is_regular_file(p)) return true;
-            } else if (auto h = cache.load(fs::absolute(p).string())) {
+                if (fs::is_regular_file(cache.resolve(p))) return true;
+            } else if (auto h = cache.load(cache.resolve(p))) {
+                if (reuse) search.resolved.emplace(std::move(key), HeaderCache::Impl::Search::Hit{h.get(), p, i});
                 if (!once.count(h.get())) process(*h, p, i, depth+1);
                 return true;
             }
@@ -483,9 +530,12 @@ struct Unit {
     void process(const Parsed& src, const string& path, int dir, unsigned depth) {
         if (depth > 128) throw runtime_error("include nesting exceeds 128");
         vector<bool> taken;
+        Chunk joined{};
         VfsFileEntry file{};
         GpuVfs vfs{};
-        file.path_len = path.size();
+        // Kbuild uses -fmacro-prefix-map=./= for reproducible __FILE__.
+        if (cache.profile && path.rfind("./", 0) == 0) file.path_off = 2;
+        file.path_len = path.size() - file.path_off;
         vfs.d_paths = const_cast<char*>(path.c_str());
         vfs.num_files = 1;
         vfs.d_files = &file;
@@ -521,7 +571,29 @@ struct Unit {
                     if (taken.back() || (d == "elif" && !test())) i = c.link;
                     else taken.back() = true;
                 } else if (d == "endif") taken.pop_back();
-                else if (d.empty()) emit(c, line, vfs);
+                else if (d.empty()) {
+                    // A directive can split the argument list of a macro.
+                    // Join only active lines, retaining physical locations.
+                    if (!joined.balance && c.balance <= 0) {
+                        emit(c, line, vfs);
+                    } else if (!joined.balance) {
+                        joined = c;
+                    } else {
+                        uint32_t pos = joined.text.size();
+                        joined.breaks.resize(line - joined.line, pos);
+                        for (auto off : c.breaks) joined.breaks.push_back(pos + off);
+                        for (auto id : c.ids) {
+                            id.start += pos;
+                            joined.ids.push_back(id);
+                        }
+                        joined.text += c.text;
+                        joined.balance += c.balance;
+                        if (joined.balance <= 0) {
+                            emit(joined, joined.line, vfs);
+                            joined = {};
+                        }
+                    }
+                }
                 else if (d == "define") define(src.macros[c.link]);
                 else if (d == "undef") {
                     auto name = word(arg);
@@ -534,18 +606,19 @@ struct Unit {
                 } else if (d == "pragma") {
                     if (arg == "once") {
                         once.insert(&src);
-                        if (!oncePaths.insert(fs::canonical(path).string()).second) return;
+                        if (!oncePaths.insert(fs::canonical(cache.resolve(path)).string()).second) return;
                     } else if (arg.substr(0, 4) == "pack") literal("#pragma " + c.text + "\n");
                 } else if (d == "warning") diagnostics += path + ":" + std::to_string(line) + ": " + c.text + "\n";
                 else if (d == "error") throw runtime_error("#error " + c.text);
                 else throw runtime_error("unsupported #" + d + " (use the default Clang preprocessor)");
             }
+            if (joined.balance) emit(joined, joined.line, vfs);
         } catch (const runtime_error& e) {
             throw runtime_error(path + ":" + std::to_string(line) + ": " + e.what());
         }
     }
 
-    void run(const string& path) {
+    void run(const string& path, const vector<string>& options) {
         memset(w.heads, 0xff, sizeof(w.heads));
         memset(w.bounds, 0, sizeof(w.bounds));
         memset(w.bloom, 0, sizeof(w.bloom));
@@ -555,27 +628,65 @@ struct Unit {
             "#define __STDC__ 1\n#define __STDC_HOSTED__ 1\n#define __STDC_VERSION__ 199901L\n"
             "#define __has_include(x) 0\n#define __has_include_next(x) 0\n#define _Pragma(x)\n";
         static const Parsed defaults{string(builtins)};
-        for (auto& d : defaults.macros) define(d);
+        for (auto& d : (cache.profile ? *cache.profile : defaults).macros) define(d);
         for (auto& d : cache.defines) define(d);
-        auto src = cache.load(fs::absolute(path).string(), false);
+        // The translation unit has its own include search path and macro
+        // environment. All command-line definitions precede forced includes.
+        dirs = cache.dirs;
+        for (const auto& opt : options) {
+            if (opt.rfind("-I", 0) == 0) dirs.push_back(opt.substr(2));
+            else if (opt.rfind("-D", 0) == 0) {
+                string d = opt.substr(2);
+                auto eq = d.find('=');
+                if (eq == string::npos) d += " 1";
+                else d[eq] = ' ';
+                define(Macro(d));
+            } else if (opt.rfind("-U", 0) == 0) {
+                auto name = string_view(opt).substr(2);
+                pp_undef_macro(st, sh, name.data(), name.size(), fnv1a_hash(name.data(), name.size()));
+            } else if (opt.rfind("-include=", 0) != 0) {
+                throw runtime_error("unsupported per-file option: " + opt);
+            }
+        }
+        if (search.dirs != dirs) {
+            search.resolved.clear();
+            search.dirs = dirs;
+        }
+        for (const auto& opt : options) {
+            if (opt.rfind("-include=", 0) == 0)
+                include("\"" + opt.substr(9) + "\"", "", -1, false, 0);
+        }
+        auto src = cache.load(cache.resolve(path), false);
         if (!src) throw runtime_error("cannot open " + path);
         process(*src, path, -1, 0);
-        uint32_t base = plan.bytes.size();
-        plan.bytes.append(w.text, used);
-        for (uint32_t i = 0; i < st.num_macros; ++i) {
-            auto& m = w.versions[i];
-            auto& d = w.defs[m.def_id];
-            plan.defs.push_back({base+d.name_off, d.name_len, base+d.body_off, d.body_len,
-                                 m.undef_epoch, m.next == PP_HASH_EMPTY ? PP_LITERAL : uint32_t(m.next)});
+        // Only ship chains referenced by a candidate. A kernel TU can
+        // install tens of thousands of macros and use very few on Metal.
+        // Older versions may be shared by multiple heads across #undef.
+        std::fill_n(w.remap, st.num_macros, PP_HASH_EMPTY);
+        for (auto& piece : plan.pieces) {
+            if (piece.head == PP_LITERAL) continue;
+            uint32_t id = piece.head;
+            while (id != PP_HASH_EMPTY && w.remap[id] == PP_HASH_EMPTY) {
+                w.remap[id] = plan.defs.size();
+                const auto& m = w.versions[id];
+                const auto& d = w.defs[m.def_id];
+                uint32_t off = plan.bytes.size();
+                plan.bytes.append(w.text+d.name_off, d.name_len);
+                plan.bytes.append(w.text+d.body_off, d.body_len);
+                plan.defs.push_back({off, d.name_len, off+d.name_len, d.body_len, m.undef_epoch, m.next});
+                id = m.next;
+            }
+            piece.head = w.remap[piece.head];
         }
+        for (auto& d : plan.defs) d.next = d.next == PP_HASH_EMPTY ? PP_LITERAL : w.remap[d.next];
     }
 };
 } // namespace
 
-void HeaderCache::plan(const string& path, PpPlan& out, string& diagnostics) {
+void HeaderCache::plan(const string& path, PpPlan& out, string& diagnostics, const vector<string>& options) {
     // Avoid allocating/zeroing the maximum arena on every compilation.
     static thread_local std::unique_ptr<Scratch> workspace(new Scratch);
-    Unit{*impl, out, diagnostics, *workspace}.run(path);
+    Unit{*impl, out, diagnostics, *workspace}.run(path, options);
 }
 
 string PpPlan::render() const {

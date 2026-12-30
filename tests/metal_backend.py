@@ -1,6 +1,7 @@
 """Integration checks for the optional Metal/host driver. No CUDA required."""
 from pathlib import Path
 import platform
+import shutil
 import struct
 import subprocess
 import sys
@@ -312,6 +313,36 @@ with tempfile.TemporaryDirectory() as tmp:
     driver(BACKEND, "empty.i", "-o", "empty.i", fail=True)
 
     if sys.platform == "linux" and platform.machine() == "x86_64":
+        if shutil.which("gcc") and shutil.which("ar"):
+            # One Kbuild-style saved command, plus the three archive
+            # indices used by the exporter. No kernel download required.
+            tree = work / "linux"
+            for archive in ("vmlinux.a", "lib/lib.a", "arch/x86/lib/lib.a"):
+                (tree / archive).parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["ar", "cr", archive], cwd=tree, check=True)
+            (tree / "include/generated").mkdir(parents=True)
+            (tree / "include/generated/autoconf.h").write_text("#define CONFIG_TEST 42\n")
+            (tree / "init").mkdir()
+            (tree / "init/version-timestamp.c").write_text(
+                "#if __STDC_HOSTED__ || !__has_builtin(__builtin_expect)\n#error target profile\n#endif\n"
+                "const char *module = KBUILD_MODNAME;\nint value = CONFIG_TEST;\n")
+            (tree / "init/.version-timestamp.o.cmd").write_text(
+                "savedcmd_init/version-timestamp.o := gcc -nostdinc -m64 -mno-sse -mcmodel=kernel "
+                "-fno-PIE -funsigned-char -ffreestanding -fmacro-prefix-map=./= -std=gnu11 "
+                "-I./include -include ./include/generated/autoconf.h -DKBUILD_MODNAME='\"version\"' "
+                "-c -o init/version-timestamp.o init/version-timestamp.c\n"
+                "deps_init/version-timestamp.o := \\\n  include/generated/autoconf.h \\\n\n")
+            prepare = [sys.executable, ROOT / "scripts/prepare_metal_kernel.py"]
+            subprocess.run([*prepare, "--native", tree, "meta"], cwd=work, check=True)
+            assert not list((work / "meta").glob("*.i"))
+            assert (work / "meta/sources.list").read_text().splitlines() == [
+                "include/generated/autoconf.h", "init/version-timestamp.c"]
+            driver("--kernel-manifest", "meta/kernel.tsv", "--kernel-root", "linux")
+            subprocess.run([*prepare, tree, "reference"], cwd=work, check=True)
+            driver("-mcmodel=kernel", "-mno-sse", "-funsigned-char",
+                   "reference/init__version-timestamp.i", "-o", "reference.o")
+            assert (work / "init__version-timestamp.o").read_bytes() == (work / "reference.o").read_bytes()
+
         subprocess.run(["cc", "-no-pie", "sections.o", "inline.o", "scope.o", "guards.o", "ints.o",
                         "-o", "mixed"], cwd=work, check=True)
         subprocess.run([work / "mixed"], cwd=work, check=True)

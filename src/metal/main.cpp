@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <cstdio>
 #include <functional>
 #include <fcntl.h>
@@ -207,8 +208,13 @@ struct Input {
 struct BuildRequest {
     Session& session;
     explicit BuildRequest(Session& session) : session(session) {}
+    ~BuildRequest() { if (cache_started) session.cache.finish(); }
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     unsigned copies = 1, repeat = 0, pipeline_mib = 0;
+    unsigned kernel_batch = 0;
+    string manifest, kernel_root, profile;
+    std::vector<std::vector<string>> per_file;
+    bool cache_started = false;
     uint32_t flags = 0;
     bool native = false, check = false, lex_only = false, index_only = false, host_codegen = false;
 #ifdef __APPLE__
@@ -228,11 +234,42 @@ struct BuildRequest {
         bool has_raw = false;
     } times;
 
+    void read_kernel(std::vector<string>& files);
     void load(Input& in, string& diagnostics);
     double submit_front(Input& in, const std::function<void()>& work);
     void build(Input& in, bool prefetched);
     void run(const Request& argv, string& result, string& diagnostics);
 };
+
+void BuildRequest::read_kernel(std::vector<string>& files) {
+    std::ifstream in(manifest);
+    if (!in) throw runtime_error("cannot open kernel manifest " + manifest);
+    string row;
+    if (!std::getline(in, row) || row != "gpucc-kernel-v1")
+        throw runtime_error("invalid kernel manifest version");
+    auto dir = fs::absolute(manifest).parent_path();
+    profile = (dir / "predefs.h").string();
+    if (kernel_root.empty()) kernel_root = dir.string();
+    while (std::getline(in, row)) {
+        auto end = row.find('\t');
+        fs::path path = row.substr(0, end);
+        if (path.is_absolute() || path.extension() != ".c" || path.lexically_normal() != path ||
+            path.begin()->string() == ".." || row.find('\r') != string::npos || row.find('\0') != string::npos)
+            throw runtime_error("invalid kernel manifest path or row " + std::to_string(files.size()+2));
+        files.push_back(path.string());
+        auto& options = per_file.emplace_back();
+        while (end != string::npos) {
+            auto start = end+1;
+            end = row.find('\t', start);
+            options.push_back(row.substr(start, end-start));
+        }
+    }
+    if (in.bad()) throw runtime_error("failed reading kernel manifest " + manifest);
+    native = true;
+    flags |= CF_KERNEL_MODEL | CF_NO_SSE | CF_UNSIGNED_CHAR;
+    // Raw .c size is a poor predictor of the expanded kernel headers.
+    if (!kernel_batch) kernel_batch = 128;
+}
 
 void BuildRequest::load(Input& in, string& diagnostics) {
     const auto start = Clock::now();
@@ -255,7 +292,12 @@ void BuildRequest::load(Input& in, string& diagnostics) {
     if (!raw.empty()) {
         // Limit concurrent Clang processes and open descriptors. The
         // in-process path shares immutable headers among all workers.
-        if (use_native) cache.begin(cpp);
+        // Share one header snapshot across batches. Revalidate on every request.
+        if (use_native && !cache_started) {
+            cache_started = true;
+            cache.begin(cpp, kernel_root, profile);
+        }
+        const size_t headers = cache.headers(), hits = cache.hits();
         workers.reserve(std::min<size_t>({raw.size(), jobs, use_native ? jobs : 8u}));
         std::vector<string> messages(raw.size());
         std::vector<std::exception_ptr> failures(raw.size());
@@ -263,7 +305,8 @@ void BuildRequest::load(Input& in, string& diagnostics) {
             auto i = raw[k];
             try {
                 if (use_native) {
-                    cache.plan(files[i], plans[i], messages[k]);
+                    if (per_file.empty()) cache.plan(files[i], plans[i], messages[k]);
+                    else cache.plan(files[i], plans[i], messages[k], per_file[in.first+i]);
                     if (!metal) sources[i] = plans[i].render();
                 } else sources[i] = preprocess(files[i], cpp, messages[k]);
                 sizes[i] = sources[i].size();
@@ -271,17 +314,16 @@ void BuildRequest::load(Input& in, string& diagnostics) {
                 failures[k] = std::current_exception();
             }
         });
-        if (use_native) cache.finish();
+        if (use_native) {
+            in.headers = cache.headers() - headers;
+            in.hits = cache.hits() - hits;
+        }
         for (size_t k = 0; k < raw.size(); ++k) {
             diagnostics.append(messages[k], 0, (4 << 20) - diagnostics.size());
             if (failures[k]) std::rethrow_exception(failures[k]);
         }
     }
     for (auto& p : plans) in.candidates += p.candidates;
-    if (use_native) {
-        in.headers = cache.headers();
-        in.hits = cache.hits();
-    }
 #ifdef __APPLE__
     // Mixed input needs host writes between expansion and lexing. Bench
     // mode deliberately expands once, then times repeated front ends.
@@ -536,6 +578,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "--cpu") metal = false;
         else if (arg == "--metal") metal = true;
         else if (arg == "--native-pp") native = true;
+        else if (arg == "--kernel-manifest") manifest = value();
+        else if (arg == "--kernel-root") kernel_root = value();
+        else if (arg == "--kernel-batch") kernel_batch = number();
         else if (arg == "--host-codegen") host_codegen = true;
         else if (arg == "-mcmodel=kernel") flags |= CF_KERNEL_MODEL;
         else if (arg == "-mno-sse") flags |= CF_NO_SSE;
@@ -552,12 +597,19 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             result = "gpucc [--metal|--cpu] [--host-codegen] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
                          "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char]\n"
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
+                         "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Target Linux x86-64 ELF. --bench skips object writes.\n";
             return;
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);
         else files.push_back(arg);
     }
+    if (!manifest.empty()) {
+        if (!files.empty() || !out.empty() || repeat || lex_only || index_only || kernel_batch > 512)
+            throw runtime_error("--kernel-manifest requires object build, no other inputs or -o, batch <= 512");
+        read_kernel(files);
+    } else if (!kernel_root.empty() || kernel_batch)
+        throw runtime_error("--kernel-root and --kernel-batch require --kernel-manifest");
     if (files.empty()) throw runtime_error("no input files (see --help)");
     if (index_only && lex_only) throw runtime_error("choose one stopping stage");
     codegen = !lex_only && !index_only;
@@ -573,10 +625,17 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         std::set<fs::path> unique;
         for (const auto& file : files) {
             fs::path path = out.empty() ? fs::path(file).filename().replace_extension(".o") : fs::path(out);
+            if (!manifest.empty()) {
+                string flat = file;
+                for (size_t i = 0; (i = flat.find('/', i)) != string::npos; i += 2)
+                    flat.replace(i, 1, "__");
+                path = fs::path(flat).replace_extension(".o");
+            }
             if (!unique.insert(path).second) throw runtime_error("duplicate output " + path.string());
             if (fs::exists(path)) {
                 fresh = false;
-                if (fs::equivalent(file, path)) throw runtime_error("output would overwrite input " + file);
+                if (fs::equivalent(fs::path(kernel_root) / file, path))
+                    throw runtime_error("output would overwrite input " + file);
             }
             outputs.push_back(path);
         }
@@ -590,12 +649,13 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     // Keep each translation unit intact. The limit applies to input bytes,
     // while Batch::layout checks the expanded length of every batch.
     const size_t target = size_t(pipeline_mib) << 20;
+    const size_t cap = kernel_batch ? kernel_batch : (target ? 512 : 0);
     std::vector<Input> batches;
     size_t bytes = 0;
     for (size_t i = 0; i < files.size(); ++i) {
         bool raw = fs::path(files[i]).extension() != ".i";
-        size_t length = raw && !target ? 0 : fs::file_size(files[i]);
-        if (!i || (target && (bytes + length + 1 > target || batches.back().files.size() == 512))) {
+        size_t length = raw && !target ? 0 : fs::file_size(fs::path(kernel_root) / files[i]);
+        if (!i || (target && bytes + length + 1 > target) || (cap && batches.back().files.size() == cap)) {
             batches.emplace_back(session.slots[metal ? batches.size() % 2 : 0], i);
             bytes = 0;
         }
@@ -636,6 +696,10 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         }
     }
     if (pipeline) build(batches.back(), true);
+    if (cache_started) {
+        session.cache.finish();
+        cache_started = false;
+    }
     times.setup += ms(start, begin);
     const auto compiled = Clock::now();
     if (codegen && !repeat) {

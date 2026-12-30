@@ -205,7 +205,7 @@ struct MetalBackend::Impl {
                 count += p.pieces.size();
                 bytes += p.bytes.size();
                 defs += p.defs.size();
-                bound += (p.defs.empty() ? sizes[i] : p.bound) + 1;
+                bound += (p.pieces.empty() ? sizes[i] : p.bound) + 1;
                 if (count >= (1u<<30) || bytes > UINT32_MAX || defs > UINT32_MAX ||
                     bound >= (1u<<30)/copies)
                     throw runtime_error("split native preprocessor batch below 1 GiB");
@@ -215,8 +215,9 @@ struct MetalBackend::Impl {
             reserve(src, bound*copies + 16);
             reserve(ppPieces, count*sizeof(PpPiece));
             reserve(ppBases, plans.size()*sizeof(PpBase));
-            reserve(ppBytes, bytes);
-            reserve(ppDefs, defs*sizeof(PpDefinition));
+            // Literal-only and empty sources still need valid buffer bindings.
+            reserve(ppBytes, std::max<size_t>(1, bytes));
+            reserve(ppDefs, std::max<size_t>(1, defs)*sizeof(PpDefinition));
             prepare_scan(positions, count);
             auto pieces = static_cast<PpPiece*>(ppPieces.contents);
             auto bases = static_cast<PpBase*>(ppBases.contents);
@@ -228,9 +229,9 @@ struct MetalBackend::Impl {
             for (uint32_t i = 0; i < plans.size(); ++i) {
                 auto& p = plans[i];
                 bases[i] = {b, m};
-                if (!p.defs.empty()) {
+                if (!p.pieces.empty()) {
                     memcpy(text+b, p.bytes.data(), p.bytes.size());
-                    memcpy(macros+m, p.defs.data(), p.defs.size()*sizeof(PpDefinition));
+                    if (!p.defs.empty()) memcpy(macros+m, p.defs.data(), p.defs.size()*sizeof(PpDefinition));
                     for (auto piece : p.pieces) {
                         // A replaced identifier includes two spaces.
                         minimum += piece.head == PP_LITERAL ? piece.len : std::min(piece.len, 2u);
@@ -241,7 +242,7 @@ struct MetalBackend::Impl {
                     m += p.defs.size();
                 }
                 ends.push_back(n);
-                uint32_t hole = p.defs.empty() ? sizes[i]+1 : 1;
+                uint32_t hole = p.pieces.empty() ? sizes[i]+1 : 1;
                 pieces[n++] = {0, hole, PP_HOLE, 0, i};
             }
             stats.allocations += allocations;

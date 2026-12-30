@@ -919,6 +919,7 @@ struct PpExpCtx {
 #ifdef GPUCC_HOST_BACKEND
     // A macro body uses its invocation site. Arguments that still point
     // into the input use their own physical line, including line splices.
+    bool gcc_locations = false;
     const char* origin = nullptr;
     uint32_t origin_len = 0, first_line = 0;
     const std::vector<uint32_t>* breaks = nullptr;
@@ -938,9 +939,16 @@ __device__ __noinline__ void pp_expand_buffer(
     PpOutBuf& out, const int32_t* hideset, int hs_len, int depth,
     const PpSpanSkip* skips = nullptr, int num_skips = 0);
 
-// Verify an already-expanded parameter slice (>=128B) is balanced & safe to skip during rescanning
+// A short argument can also contain a self-referential macro that must
+// stay disabled after prescan. Keep the device fast path unchanged.
+#ifdef GPUCC_HOST_BACKEND
+static constexpr uint32_t PP_CLEAN_MIN = 1;
+#else
+static constexpr uint32_t PP_CLEAN_MIN = 128;
+#endif
+// Verify an already-expanded parameter slice is balanced and safe to skip.
 __device__ __noinline__ bool pp_is_clean_span(const char* s, uint32_t len) {
-    if (len < 128u) return false;
+    if (len < PP_CLEAN_MIN) return false;
     uint32_t e = len;
     while (e > 0 && is_space_ch((unsigned char)s[e - 1])) e--;
     if (e == 0 || is_ident_cont_ch((unsigned char)s[e - 1])) return false;
@@ -1184,6 +1192,14 @@ __device__ __noinline__ void pp_substitute_and_expand(
     uint32_t blen = m.body_len;
     if (blen == 0) return;
 
+#ifdef GPUCC_HOST_BACKEND
+    // Each argument is expanded once, even when later parameters contain
+    // __COUNTER__. Keep the device's small per-thread stack unchanged.
+    constexpr int memo_slots = PP_MAX_PARAMS + 1;
+#else
+    constexpr int memo_slots = 4;
+#endif
+
     // Ultra-fast path 1: 1-param numeric paste suffix (e.g. UINT64_C(0x1000001) -> 0x1000001UL)!
     if ((m.flags & VMD_PASTE_SUFFIX) && nargs >= 1) {
         const char* a = arg_buf + arg_off[0];
@@ -1218,9 +1234,9 @@ __device__ __noinline__ void pp_substitute_and_expand(
             }
             if (m.is_variadic && !m.has_named_va) p_fchar_mask |= (1ULL << ('_' & 63u));
         }
-        uint32_t arg_memo_off[4];
-        uint32_t arg_memo_len[4];
-        uint8_t  arg_memo_st[4] = {0, 0, 0, 0};
+        uint32_t arg_memo_off[memo_slots];
+        uint32_t arg_memo_len[memo_slots];
+        uint8_t  arg_memo_st[memo_slots] = {};
         bool is_1p = (m.num_params == 1 && !m.is_variadic);
         const char*   p0_str = nullptr;
         uint32_t      p0_len = 0u;
@@ -1261,7 +1277,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                 }
                 if (pidx >= 0) {
                     if (pidx < nargs) {
-                        if (pidx < 4 && arg_memo_st[pidx]) {
+                        if (pidx < memo_slots && arg_memo_st[pidx]) {
                             out.puts(out.buf + arg_memo_off[pidx], arg_memo_len[pidx]);
                         } else {
                             const char* a = arg_buf + arg_off[pidx];
@@ -1276,7 +1292,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                     pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, hideset, hs_len, depth + 1);
                                 }
                             }
-                            if (pidx < 4 && !out.overflow && out.len <= out.cap) {
+                            if (pidx < memo_slots && !out.overflow && out.len <= out.cap) {
                                 arg_memo_off[pidx] = s0;
                                 arg_memo_len[pidx] = out.len - s0;
                                 arg_memo_st[pidx]  = 1;
@@ -1324,10 +1340,10 @@ __device__ __noinline__ void pp_substitute_and_expand(
         if (m.is_variadic && !m.has_named_va) p_fchar_mask |= (1ULL << ('_' & 63u));
     }
 
-    // Per-invocation memoization of expanded parameters (4 slots -> compact stack frame!)
-    uint32_t arg_memo_off[4];
-    uint32_t arg_memo_len[4];
-    uint8_t  arg_memo_st[4] = {0, 0, 0, 0};
+    // Per-invocation memoization of expanded parameters
+    uint32_t arg_memo_off[memo_slots];
+    uint32_t arg_memo_len[memo_slots];
+    uint8_t  arg_memo_st[memo_slots] = {};
 
     uint32_t smark = scr.mark();
     uint32_t sub_cap = 0;
@@ -1449,7 +1465,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                         while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                         while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
                         sub.puts(a, al);
-                    } else if (pidx < 4 && arg_memo_st[pidx]) {
+                    } else if (pidx < memo_slots && arg_memo_st[pidx]) {
                         uint32_t ms = sub.len;
                         sub.puts(sub_buf + arg_memo_off[pidx], arg_memo_len[pidx]);
                         if (can_skip && arg_memo_st[pidx] == 2 && !sub.overflow && sub.len <= sub.cap && n_skips < 16) {
@@ -1478,10 +1494,10 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                 pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, sub, hideset, hs_len, depth + 1);
                             }
                         }
-                        if (pidx < 4 && !sub.overflow && sub.len <= sub.cap) {
+                        if (pidx < memo_slots && !sub.overflow && sub.len <= sub.cap) {
                             uint32_t alen = sub.len - s0;
                             uint8_t mst = 1;
-                            if (can_skip && alen >= 128u && (was_pre || pp_is_clean_span(sub_buf + s0, alen))) {
+                            if (can_skip && alen >= PP_CLEAN_MIN && (was_pre || pp_is_clean_span(sub_buf + s0, alen))) {
                                 mst = 2;
                                 uint32_t q = j;
                                 while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
@@ -1791,7 +1807,7 @@ __device__ __noinline__ void pp_expand_buffer(
             uint32_t ilen = j - i;
             const char* id = in + i;
 #ifdef GPUCC_HOST_BACKEND
-            cur_line = ctx.physical_line(id, cur_line);
+            cur_line = ctx.gcc_locations && depth ? line_no : ctx.physical_line(id, cur_line);
 #endif
 
             if (c == '_' && ilen >= 8 && id[1] == '_') {
@@ -2286,8 +2302,11 @@ __device__ __noinline__ void pp_expand_buffer(
                                     }
                                 }
 #ifdef GPUCC_HOST_BACKEND
-                                // Clang expands __LINE__ in a multiline macro body at the closing paren.
-                                pp_substitute_and_expand<TRACK_MUT>(ctx, ctx.physical_line(in+k-1, cur_line + arg_lines), mid, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth, c_pre_mask);
+                                // GCC uses the opening identifier for __LINE__ in a macro body,
+                                // Clang the closing parenthesis. Alias tokens from a previous
+                                // expansion must not suppress fresh calls inside the arguments.
+                                auto at = ctx.gcc_locations ? cur_line : ctx.physical_line(in+k-1, cur_line + arg_lines);
+                                pp_substitute_and_expand<TRACK_MUT>(ctx, at, mid, in, arg_off, arg_len, nargs, out, hideset, hs_len, depth, c_pre_mask);
 #else
                                 pp_substitute_and_expand<TRACK_MUT>(ctx, cur_line, mid, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth, c_pre_mask);
 #endif

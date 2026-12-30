@@ -35,8 +35,10 @@ public:
     struct Impl;
     HeaderCache();
     ~HeaderCache();
-    void begin(const std::vector<std::string>& options);
-    void plan(const std::string& path, PpPlan& out, std::string& diagnostics);
+    void begin(const std::vector<std::string>& options, const std::string& root = {},
+               const std::string& profile = {});
+    void plan(const std::string& path, PpPlan& out, std::string& diagnostics,
+              const std::vector<std::string>& options = {});
     void finish();
     size_t headers() const;
     size_t hits() const;

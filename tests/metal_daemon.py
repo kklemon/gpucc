@@ -223,6 +223,63 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             request(*pipeline, *parts)
             assert [p.read_bytes() for p in targets] == reference
 
+        # The saved build commands may give identically named C files
+        # different macro environments and search paths. Exercise both
+        # on the same worker and share a forced header across batches.
+        tree = root / "tree"
+        tree.mkdir()
+        manifest = tree / "kernel.tsv"
+        profile = tree / "predefs.h"
+        profile.write_text("#define TARGET 8\n#define DROP 1\n")
+        (tree / "forced.h").write_text(
+            "#if defined(DROP) || !defined(LOCAL) || !defined(__code_model_kernel__)\n"
+            "#error flags must precede forced includes\n#endif\n"
+            'const char *header = __FILE__;\n#include <config.h>\n'
+            "#define VALUE(a,b,c,d,x) ((x)+(x))\n"
+            "#define INC(x) ((x)+1)\n#define ALIAS INC\n"
+            "#define LOC(x) (__LINE__ + (x))\n")
+        rows = ["gpucc-kernel-v1"]
+        targets = []
+        for i, name in enumerate(("one", "two")):
+            sub = tree / name
+            sub.mkdir()
+            (sub / "config.h").write_text(f"#define BASE {10+i}\n")
+            (sub / "core.c").write_text(
+                "int f(void) { return TARGET + BASE + LOCAL + VALUE(0,0,0,0,__COUNTER__)\n"
+                "+ __COUNTER__ + ALIAS(ALIAS(4)) + LOC(\n"
+                "#if LOCAL == 1\n__LINE__\n#else\n7\n#endif\n); }\n")
+            rows.append(f"{name}/core.c\t-I{name}\t-include=./forced.h\t-UDROP\t-DLOCAL={i+1}")
+            targets.append(root / f"{name}__core.o")
+        manifest.write_text("\n".join(rows) + "\n")
+        kernel = ["--kernel-manifest", "tree/kernel.tsv", "--kernel-batch", "1", "-j", "1", "--check"]
+        stats = request(*kernel)
+        assert stats["pp"] == "native" and stats["pp_headers"] == "3" and stats["batches"] == "2"
+        expected = [p.read_bytes() for p in targets]
+        for i, arg in enumerate((2, 7)):
+            (root / "expected.i").write_text(
+                'const char *header = "forced.h";\n'
+                f"int f(void) {{ return 8 + {10+i} + {i+1} + ((0)+(0)) + 1"
+                f" + ((((4)+1))+1) + (2 + ({arg})); }}\n")
+            request("--cpu", "-mcmodel=kernel", "-mno-sse", "-funsigned-char", "expected.i")
+            assert expected[i] == (root / "expected.o").read_bytes()
+        assert request(*kernel, "--kernel-root", str(tree))["pp_hits"] == "3"
+        stamp = profile.stat()
+        profile.write_text(profile.read_text().replace("TARGET 8", "TARGET 9"))
+        os.utime(profile, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        bad = tree / "two/config.h"
+        bad.rename(tree / "save.h")
+        assert "header not found" in request(*kernel, fail=True)
+        assert [p.read_bytes() for p in targets] == expected
+        (tree / "save.h").rename(bad)
+        request(*kernel)
+        assert all(p.read_bytes() != old for p, old in zip(targets, expected))
+        for extra in (["edit.i"], ["--bench", "1"], ["--kernel-batch", "513"], ["-o", "out.o"]):
+            request(*kernel, *extra, fail=True)
+        for invalid in ("wrong-version", "gpucc-kernel-v1\n../bad.c", "gpucc-kernel-v1\none/core.c\t-bad",
+                        "gpucc-kernel-v1\none/core.c\none/core.c"):
+            manifest.write_text(invalid + "\n")
+            request(*kernel, fail=True)
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)

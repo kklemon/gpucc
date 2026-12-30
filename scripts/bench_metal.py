@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("directory", type=Path, help="tree of .i files or, with --sources, a .c file or directory")
+parser.add_argument("directory", type=Path, help="tree of .i files, --sources path or --kernel-manifest directory")
 parser.add_argument("--compiler", type=Path, default=Path("build/metal/gpucc"))
 parser.add_argument("--jobs", type=int, default=24)
 parser.add_argument("--samples", type=int, default=11)
@@ -20,6 +20,10 @@ stage = parser.add_mutually_exclusive_group()
 stage.add_argument("--objects", action="store_true", help="include codegen and ELF")
 stage.add_argument("--index", action="store_true", help="include structural indexing")
 parser.add_argument("--kernel", action="store_true", help="use kernel code model, no SSE and unsigned char")
+parser.add_argument("--kernel-manifest", action="store_true",
+                    help="build kernel.tsv in the input directory with native preprocessing")
+parser.add_argument("--kernel-root", type=Path, help="separate configured source tree for kernel.tsv")
+parser.add_argument("--kernel-batch", type=int, help="maximum translation units per native kernel batch")
 parser.add_argument("--sources", action="store_true", help="compile .c files, including preprocessing")
 parser.add_argument("--native-pp", action="store_true", help="use gpucc preprocessing for --sources")
 parser.add_argument("--recursive", action="store_true", help="include source subdirectories")
@@ -31,6 +35,12 @@ mode.add_argument("--requests", type=int, help="measure process vs daemon wall t
 mode.add_argument("--emit", type=Path, help="write checked Metal objects to a new directory without timing")
 parser.add_argument("--steady", action="store_true", help="time consecutive daemon rebuilds for each backend")
 args = parser.parse_args()
+if args.kernel_manifest:
+    if args.pipeline or args.recursive or args.exclude or args.includes or args.defines:
+        parser.error("use the manifest's file list and flags, and --kernel-batch for batching")
+    args.sources = args.native_pp = True
+elif args.kernel_root or args.kernel_batch is not None:
+    parser.error("--kernel-root and --kernel-batch require --kernel-manifest")
 if args.sources:
     if not (args.requests or args.emit) or args.index:
         parser.error("--sources needs --requests or --emit for a complete object build")
@@ -48,7 +58,15 @@ if args.pipeline:
     flags += ["--pipeline-mib", str(args.mib)]
 if args.native_pp:
     flags.append("--native-pp")
-if args.sources:
+if args.kernel_manifest:
+    manifest = (args.directory / "kernel.tsv").resolve()
+    flags += ["--kernel-manifest", str(manifest)]
+    if args.kernel_root:
+        flags += ["--kernel-root", str(args.kernel_root.resolve())]
+    if args.kernel_batch is not None:
+        flags += ["--kernel-batch", str(args.kernel_batch)]
+    files = [Path(row.split("\t", 1)[0]) for row in manifest.read_text().splitlines()[1:]]
+elif args.sources:
     flags += ["-I" + str(p.resolve()) for p in args.includes] + ["-D" + d for d in args.defines]
     if args.directory.is_file():
         files = [args.directory] if args.directory.suffix == ".c" else []
@@ -70,6 +88,9 @@ if args.kernel and not args.sources:
 
 
 def batches():
+    if args.kernel_manifest:
+        yield []  # The driver reads the file list from the manifest in flags.
+        return
     if args.pipeline:
         yield files
         return
@@ -147,7 +168,7 @@ def requests():
                     headers += int(stats.get("pp_headers", 0))
             elapsed = (perf_counter()-start)*1000
             details = f", setup={setup:.3f} wall={wall:.3f} pp={pp:.3f}" if args.sources else ""
-            if args.pipeline:
+            if args.pipeline or args.kernel_manifest:
                 details += f" batches={stats['batches']}"
             if args.native_pp:
                 details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
@@ -185,13 +206,15 @@ def requests():
         finally:
             subprocess.run([client, "--daemon-stop"], cwd=tmp, env=env, check=True)
         grouping = f"one request with {args.mib} MiB batches" if args.pipeline else f"{len(groups)} batches"
+        if args.kernel_manifest:
+            grouping = "one native kernel request"
         print(f"{len(files)} files in {grouping}, median over {args.requests} traversals")
         for name, samples in times.items():
             print(f"{name} {median(samples):.3f} ms")
 
 
 if args.emit:
-    if not args.objects or len({p.stem for p in files}) != len(files):
+    if not args.objects or (not args.kernel_manifest and len({p.stem for p in files}) != len(files)):
         parser.error("--emit needs --objects and unique input basenames")
     args.emit.mkdir(parents=True)
     for group in batches():
