@@ -1,0 +1,41 @@
+#include "preprocess.hpp"
+
+// Only a Bloom filter has been applied to candidates. Resolve collisions
+// and #undef on the device before scanning variable replacement lengths.
+kernel void pp_resolve(device PpPiece* pieces, device const PpBase* bases,
+                       device const uchar* bytes, device const PpDefinition* defs,
+                       device uint* lengths, uint i [[thread_position_in_grid]]) {
+    PpPiece p = pieces[i];
+    PpBase base = bases[p.unit];
+    uint len = p.len;
+    if (p.head < PP_HOLE) {
+        uint id = p.head;
+        p.head = PP_LITERAL;
+        while (id != PP_LITERAL) {
+            PpDefinition d = defs[base.defs + id];
+            id = d.next;
+            if (p.epoch >= d.until || d.len != p.len) continue;
+            uint j = 0;
+            while (j < d.len && bytes[base.bytes+d.name+j] == bytes[base.bytes+p.off+j]) ++j;
+            if (j != d.len) continue;
+            p.off = d.body;
+            p.len = d.size;
+            p.head = 0; // replacement, with one space on each side
+            len = d.size + 2;
+            break;
+        }
+        pieces[i] = p;
+    }
+    lengths[i] = len;
+}
+
+kernel void pp_emit(device const PpPiece* pieces, device const PpBase* bases,
+                    device const uchar* bytes, device const uint* offsets,
+                    device uchar* output, uint i [[thread_position_in_grid]]) {
+    PpPiece p = pieces[i];
+    if (p.head == PP_HOLE) return; // .i files and TU terminators are filled by the host
+    uint dst = offsets[i], src = bases[p.unit].bytes + p.off;
+    if (p.head != PP_LITERAL) output[dst++] = ' ';
+    for (uint j = 0; j < p.len; ++j) output[dst+j] = bytes[src+j];
+    if (p.head != PP_LITERAL) output[dst+p.len] = ' ';
+}

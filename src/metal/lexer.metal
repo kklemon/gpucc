@@ -204,3 +204,4 @@ kernel void compact(device const char* src [[buffer(0)]],
 
 #include "index.metal"
 #include "codegen.metal"
+#include "preprocess.metal"

@@ -73,6 +73,92 @@ with tempfile.TemporaryDirectory() as tmp:
         assert struct.unpack_from("<HH", data, 16) == (1, 62)
     assert "samples=3" in driver(BACKEND, "--bench", "3", "--copies", "4", "-j", "2", *sources)
 
+    # Check the in-process preprocessor independently of its own reference
+    # renderer. Compare the resulting objects with Clang -E on the same tree.
+    (work / "first").mkdir()
+    (work / "last").mkdir()
+    (work / "first" / "choice.h").write_text("""
+        #pragma once
+        #if defined(SEEN)
+        #error pragma once failed
+        #endif
+        #define SEEN
+        #if !defined(__has_include) || !__has_include_next(<choice.h>)
+        #error expected a second choice.h
+        #endif
+        #include_next <choice.h>
+    """)
+    (work / "last" / "choice.h").write_text("#define CHOICE 27\n")
+    (work / "native.c").write_text(r'''
+        #define HEADER <choice.h>
+        #include HEADER
+        #include <choice.h>
+        #if 0
+        #if 1
+        #error nested inactive branches
+        #endif
+        #elif 0
+        #error false condition
+        #endif
+        #define CAT(x, y) x ## y
+        #define STR(x) #x
+        #define EXPAND(x) STR(x)
+        #define VERSION X.Y.Z
+        #define X 1
+        #define Y 5
+        #define Z 6
+        #define HERE(x, y) (x+y+__LINE__)
+        #define ADD(x, ...) (x + __VA_ARGS__)
+        #define ALIAS ADD
+        #define U 99
+        // Same 14-bit FNV bucket. Always compare the full spelling.
+        #define NAME439 208
+        #define NAME710 13
+        int collisions[] = { NAME710, NAME439 };
+        #undef NAME710
+        int NAME710 = NAME439;
+        #define VALUE 4
+        int before = VALUE;
+        #undef VALUE
+        int VALUE = CHOICE;
+        #define VALUE 7
+        int after = VALUE;
+        #if !defined(VALUE) || VALUE < 3
+        #error wrong macro version
+        #elif defined(CHOICE) && (CHOICE == 27) && !__has_include(<absent.h>)
+        int CAT(hello, world) = 23U;
+        #else
+        #error conditional failed
+        #endif
+        const char* version = EXPAND(VERSION);
+        const char* raw = "X // no \" /* comment */";
+        const char* quoted = STR( X  /* collapsed */ Y );
+        const char* file = __FILE__;
+        int counters[] = { __COUNTER__, __COUNTER__ };
+        int result(void) {
+            /* #error */ return ALIAS(1, \
+                2) + HERE(3,
+                4) + CHOICE + VALUE;
+        }
+    ''')
+    pp = ["-Ifirst", "-Ilast", "native.c"]
+    driver("--cpu", *pp)
+    ref = (work / "native.o").read_bytes()
+    for backend in {"--cpu", BACKEND}:
+        stats = driver(backend, "--native-pp", "--check", *pp)
+        assert "pp=native" in stats and "pp_headers=2" in stats
+        assert int(stats.split("pp_candidates=")[1].split()[0]) > 0
+        assert (work / "native.o").read_bytes() == ref
+    driver(BACKEND, "--native-pp", "--check", "--bench", "2", "--copies", "3",
+           "empty.i", *pp, "lib.c", "-DN=13")
+    # Drive the variable-length expansion scan through three levels.
+    (work / "scan.c").write_text("#define X 12345\n#define Y\n" + "Y X + " * 40000 + "0\n")
+    driver(BACKEND, "--native-pp", "--lex-only", "--check", "scan.c")
+    for text in ("#include <missing.h>", "#if 1\n", "#else\n", "/*", "#error stop", "x\0y"):
+        (work / "pp-error.c").write_text(text)
+        driver(BACKEND, "--native-pp", "pp-error.c", fail=True)
+        assert not (work / "pp-error.o").exists()
+
     # Force multiple prefix-scan levels for code and relocation offsets.
     # Alternate branches, back edges, floating point and external calls.
     with (work / "many.i").open("w") as f:

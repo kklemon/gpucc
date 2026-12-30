@@ -1,0 +1,601 @@
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <ctime>
+#include <filesystem>
+#include <mutex>
+#include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include "preprocess.hpp"
+#include "host.hpp"
+#define __constant__
+#include "../gpu_preprocess.cuh"
+
+namespace gpucc {
+namespace {
+using std::string;
+using std::string_view;
+using std::vector;
+using std::runtime_error;
+namespace fs = std::filesystem;
+constexpr size_t limit = 1u << 30;
+
+string_view trim(string_view s) {
+    while (!s.empty() && is_space_ch(s.front())) s.remove_prefix(1);
+    while (!s.empty() && is_space_ch(s.back())) s.remove_suffix(1);
+    return s;
+}
+
+string_view word(string_view& s) {
+    size_t n = 0;
+    while (n < s.size() && is_ident_cont_ch(s[n])) ++n;
+    auto w = s.substr(0, n);
+    s = trim(s.substr(n));
+    return w;
+}
+
+struct Identifier {
+    uint32_t start, len;
+    uint64_t hash;
+};
+struct Chunk {
+    uint32_t line;
+    string directive, text;
+    vector<Identifier> ids{};
+    vector<uint32_t> breaks{};
+    uint32_t link = 0; // next conditional arm or index into the definition pool
+};
+
+// Scan only unquoted identifiers. pp-numbers include suffixes and exponent
+// signs, so a macro named U or e cannot split a numeric literal.
+int scan(Chunk& c, size_t i) {
+    auto& s = c.text;
+    int balance = 0;
+    while (i < s.size()) {
+        char ch = s[i++];
+        if (ch == '"' || ch == '\'') {
+            while (i < s.size() && s[i] != ch) {
+                if (s[i] == '\\' && i+1 < s.size()) ++i;
+                ++i;
+            }
+            if (i < s.size()) ++i;
+        } else if (ch >= '0' && ch <= '9') {
+            while (i < s.size() && (is_ident_cont_ch(s[i]) || s[i] == '.' ||
+                   ((s[i] == '+' || s[i] == '-') && strchr("eEpP", s[i-1])))) ++i;
+        } else if (is_ident_start_ch(ch)) {
+            uint32_t start = i-1;
+            while (i < s.size() && is_ident_cont_ch(s[i])) ++i;
+            uint32_t n = i-start;
+            c.ids.push_back({start, n, fnv1a_hash(s.data()+start, n)});
+        } else if (ch == '(') ++balance;
+        else if (ch == ')') --balance;
+    }
+    return balance;
+}
+
+// Immutable #define records, including parameter hashes. Offsets are
+// relative to one definition until it is installed in a TU's private arena.
+struct Macro {
+    VfsMacroDef def{};
+    vector<VfsMacroParam> params;
+    string text;
+
+    explicit Macro(string_view arg) {
+        static thread_local uint32_t global[PP_GBLOOM_WORDS];
+        VfsMacroParam temp[PP_MAX_PARAMS];
+        uint32_t n = 0, count = 0, used = 0;
+        text.resize(2*arg.size()+32);
+        auto id = vfs_parse_define_shared(arg.data(), arg.size(), &def, &n, 1,
+            temp, &count, PP_MAX_PARAMS, text.data(), &used, text.size(), global);
+        if (id != 0 || used > text.size() || count > PP_MAX_PARAMS ||
+            def.num_params + def.has_named_va > int(count)) {
+            text.clear(); // Only diagnose malformed definitions if active.
+            return;
+        }
+        params.assign(temp, temp+count);
+        text.resize(used);
+        string_view body(text.data()+def.body_off, def.body_len);
+        if (body.find('#') != string_view::npos) def.flags |= VMD_HAS_HASH;
+        if (def.num_params >= 0 || (def.flags & VMD_HAS_HASH)) return;
+        if (!body.empty() && is_ident_start_ch(body[0]) &&
+            std::all_of(body.begin(), body.end(), is_ident_cont_ch)) {
+            def.extra_flags |= VMDX_SINGLE_IDENT;
+        } else if (body.size() <= 256) {
+            Chunk tokens{0, {}, string(body)};
+            scan(tokens, 0);
+            if (tokens.ids.empty()) def.flags |= VMD_SIMPLE_LIT;
+        }
+    }
+};
+
+struct Parsed {
+    string input;
+    vector<Chunk> chunks;
+    vector<Macro> macros;
+    size_t bytes = 0;
+
+    explicit Parsed(string raw) : input(std::move(raw)) {
+        if (input.find('\0') != string::npos) throw runtime_error("embedded NUL in source");
+        // Splice before recognizing comments, including split delimiters.
+        string s;
+        s.reserve(input.size());
+        vector<size_t> splices;
+        for (size_t i = 0; i < input.size(); ++i) {
+            char ch = input[i];
+            if (ch == '\r') {
+                if (input[i+1] == '\n') ++i;
+                ch = '\n';
+            }
+            if (ch == '\n' && !s.empty() && s.back() == '\\') {
+                s.pop_back();
+                splices.push_back(s.size());
+            } else s += ch;
+        }
+        s += '\n';
+        string line;
+        uint32_t physical = 1, start = 1;
+        size_t splice = 0;
+        vector<uint32_t> breaks;
+        int parens = 0;
+        char quote = 0;
+        bool block = false, comment = false, join = false;
+        for (size_t i = 0; i < s.size(); ++i) {
+            char ch = s[i];
+            while (splice < splices.size() && splices[splice] <= i) {
+                ++physical;
+                ++splice;
+                breaks.push_back(line.size());
+            }
+            if (ch == '\n') {
+                ++physical;
+                if (block) {
+                    breaks.push_back(line.size());
+                    continue;
+                }
+                comment = false;
+                auto t = trim(line);
+                if (quote && (t.empty() || t.front() != '#'))
+                    throw runtime_error("unterminated string or character literal");
+                quote = 0;
+                if (!t.empty() && t.front() == '#') {
+                    auto arg = trim(t.substr(1));
+                    auto dir = word(arg);
+                    if (!dir.empty()) chunks.push_back({start, string(dir), string(arg), {}});
+                    parens = 0;
+                    join = false;
+                } else if (!t.empty() || join) {
+                    if (!join) chunks.push_back({start, {}, {}, {}});
+                    auto& c = chunks.back();
+                    size_t pos = c.text.size();
+                    if (pos) c.breaks.push_back(pos);
+                    uint32_t left = t.data()-line.data();
+                    for (auto off : breaks)
+                        c.breaks.push_back(pos + std::clamp(off, left, uint32_t(left+t.size())) - left);
+                    c.text.append(t);
+                    c.text += '\n';
+                    parens += scan(c, pos);
+                    // A function-like macro can have a newline before '('.
+                    join = parens > 0 || (!t.empty() && is_ident_cont_ch(t.back()));
+                    if (!join) parens = 0;
+                }
+                breaks.clear();
+                line.clear();
+                start = physical;
+            } else if (comment) continue;
+            else if (block) {
+                if (ch == '*' && s[i+1] == '/') { ++i; block = false; }
+            } else if (quote) {
+                line += ch;
+                if (ch == quote) quote = 0;
+                else if (ch == '\\' && s[i+1] != '\n') line += s[++i];
+            } else if (ch == '/' && s[i+1] == '*') {
+                ++i;
+                block = true;
+                line += ' ';
+            } else if (ch == '/' && s[i+1] == '/') comment = true;
+            else {
+                if (ch == '"' || ch == '\'') quote = ch;
+                line += ch == '\v' ? ' ' : ch;
+            }
+        }
+        if (block) throw runtime_error("unterminated block comment");
+        // Link each arm to the next #elif, #else or #endif once. This
+        // also makes repeated guarded includes constant-time after lookup.
+        vector<uint32_t> arms;
+        bytes = input.capacity() + chunks.capacity()*sizeof(Chunk);
+        for (uint32_t i = 0; i < chunks.size(); ++i) {
+            auto& c = chunks[i];
+            bytes += c.text.capacity() + c.directive.capacity() + c.ids.capacity()*sizeof(Identifier) +
+                     c.breaks.capacity()*sizeof(uint32_t);
+            const auto& d = c.directive;
+            if (d.empty()) continue;
+            if (d == "define") {
+                c.link = macros.size();
+                macros.emplace_back(c.text);
+                auto& m = macros.back();
+                bytes += m.text.capacity() + m.params.capacity()*sizeof(VfsMacroParam);
+            } else if (d == "if" || d == "ifdef" || d == "ifndef") arms.push_back(i);
+            else if (d == "elif" || d == "else" || d == "endif") {
+                if (arms.empty() || (chunks[arms.back()].directive == "else" && d != "endif"))
+                    throw runtime_error("unexpected #" + d);
+                chunks[arms.back()].link = i;
+                if (d == "endif") arms.pop_back();
+                else arms.back() = i;
+            }
+        }
+        if (!arms.empty()) throw runtime_error("unterminated conditional");
+        bytes += macros.capacity()*sizeof(Macro);
+    }
+};
+
+using Source = std::shared_ptr<const Parsed>;
+Source read(const string& path, const Source& cached = {}) {
+    auto close = [](FILE* f){ fclose(f); };
+    std::unique_ptr<FILE, decltype(close)> fp(fopen(path.c_str(), "rb"), close);
+    if (!fp) {
+        if (errno == ENOENT || errno == ENOTDIR) return {};
+        throw runtime_error("cannot open " + path);
+    }
+    auto n = fs::file_size(path);
+    if (n >= limit) throw runtime_error("input too large: " + path);
+    string raw(n, 0);
+    if (fread(raw.data(), 1, n, fp.get()) != n || fgetc(fp.get()) != EOF || ferror(fp.get()))
+        throw runtime_error("cannot read input or size changed: " + path);
+    if (cached && raw == cached->input) return cached;
+    try { return std::make_shared<Parsed>(std::move(raw)); }
+    catch (const runtime_error& e) { throw runtime_error(path + ": " + e.what()); }
+}
+
+} // namespace
+
+// Entries contain syntax only. Every request rechecks even negative paths
+// and compares the actual file bytes once, including on coarse-mtime volumes.
+struct HeaderCache::Impl {
+    struct Entry {
+        uint64_t generation = 0;
+        Source source;
+    };
+    struct Shard {
+        std::mutex mutex;
+        std::unordered_map<string, Entry> entries;
+        size_t bytes = 0;
+    };
+    std::array<Shard, 64> shards;
+    std::atomic<size_t> headers{0}, hits{0};
+    uint64_t generation = 0;
+    vector<string> dirs;
+    vector<Macro> defines;
+
+    Source load(const string& path, bool header = true) {
+        auto& shard = shards[std::hash<string>{}(path) % shards.size()];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto& e = shard.entries[path];
+        if (e.generation != generation) {
+            auto fresh = read(path, e.source);
+            if (fresh && header) {
+                ++headers;
+                if (fresh == e.source) ++hits;
+            }
+            if (e.source) shard.bytes -= e.source->bytes;
+            if (fresh) shard.bytes += fresh->bytes;
+            e = {generation, std::move(fresh)};
+        }
+        return e.source;
+    }
+};
+
+HeaderCache::HeaderCache() : impl(new Impl) {}
+HeaderCache::~HeaderCache() = default;
+size_t HeaderCache::headers() const { return impl->headers; }
+size_t HeaderCache::hits() const { return impl->hits; }
+
+void HeaderCache::begin(const vector<string>& options) {
+    auto& cache = *impl;
+    ++cache.generation;
+    cache.headers = cache.hits = 0;
+    cache.dirs.clear();
+    cache.defines.clear();
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+    if (localtime_r(&now, &local)) {
+        char macro[64];
+        std::strftime(macro, sizeof(macro), "__DATE__ \"%b %e %Y\"", &local);
+        cache.defines.emplace_back(macro);
+        std::strftime(macro, sizeof(macro), "__TIME__ \"%H:%M:%S\"", &local);
+        cache.defines.emplace_back(macro);
+    }
+    for (auto& arg : options) {
+        if (arg.rfind("-I", 0) == 0) {
+            auto dir = arg.substr(2);
+            if (std::find(cache.dirs.begin(), cache.dirs.end(), dir) == cache.dirs.end())
+                cache.dirs.push_back(dir);
+        } else if (arg.rfind("-D", 0) == 0) {
+            string d = arg.substr(2);
+            auto eq = d.find('=');
+            if (eq == string::npos) d += " 1";
+            else d[eq] = ' ';
+            cache.defines.emplace_back(d);
+        } else if (arg == "-funsigned-char") cache.defines.emplace_back("__CHAR_UNSIGNED__ 1");
+        else if (arg == "-mcmodel=kernel") cache.defines.emplace_back("__code_model_kernel__ 1");
+    }
+}
+
+void HeaderCache::finish() {
+    size_t retained = 0;
+    for (auto& shard : impl->shards) {
+        if (retained + shard.bytes > (256u<<20) || shard.entries.size() > 512) {
+            shard.entries.clear();
+            shard.bytes = 0;
+        }
+        retained += shard.bytes;
+    }
+}
+
+namespace {
+constexpr uint32_t buckets = 16384, maxDefs = 65534, arena = 8<<20;
+struct Scratch {
+    uint16_t heads[buckets];
+    uint32_t bounds[buckets], bloom[PP_BLOOM_WORDS], complex[PP_BLOOM_WORDS];
+    VfsMacroDef defs[maxDefs];
+    VfsMacroParam params[maxDefs];
+    PpMacroVer versions[maxDefs];
+    char text[arena], scratch[arena], expanded[arena];
+};
+
+struct Unit {
+    HeaderCache::Impl& cache;
+    PpPlan& plan;
+    string& diagnostics;
+    Scratch& w;
+    PpTuState st{w.heads, buckets, w.versions, 0, maxDefs, w.bloom, nullptr, 0, 0, 0};
+    PpVfsShared sh{w.defs, w.params, w.text, nullptr, 0, nullptr, nullptr};
+    PpScratch scr{w.scratch, 0, arena};
+    uint32_t nd = 0, np = 0, used = 0;
+    std::unordered_set<const Parsed*> once{};
+    std::unordered_set<string> oncePaths{};
+    vector<Identifier> pending{};
+
+    void define(const Macro& m) {
+        if (m.text.empty() || nd == maxDefs || used+m.text.size() > arena || np+m.params.size() > maxDefs)
+            throw runtime_error("invalid #define or macro capacity exceeded");
+        uint32_t id = nd++;
+        auto& d = w.defs[id];
+        d = m.def;
+        d.name_off += used;
+        d.body_off += used;
+        d.param_start = np;
+        for (auto param : m.params) {
+            param.off += used;
+            w.params[np++] = param;
+        }
+        memcpy(w.text+used, m.text.data(), m.text.size());
+        used += m.text.size();
+        if (d.flags & VMD_SIMPLE_LIT) {
+            auto& bound = w.bounds[d.name_hash & (buckets-1)];
+            bound = std::max(bound, d.body_len+2);
+        } else bloom_set(w.complex, PP_BLOOM_MASK, d.name_hash);
+        pp_install_macro_def(st, sh, id);
+        if (st.err_code) throw runtime_error("macro table exhausted");
+    }
+
+    string_view expand(const string& input, uint32_t line, const GpuVfs& vfs,
+                       const Chunk* chunk = nullptr) {
+        PpExpCtx ctx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr,
+                     0, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
+        if (chunk && !chunk->breaks.empty()) {
+            ctx.origin = input.data();
+            ctx.origin_len = input.size();
+            ctx.first_line = line;
+            ctx.breaks = &chunk->breaks;
+        }
+        PpOutBuf out{w.expanded, arena, 0, false};
+        scr.pos = 0;
+        pp_expand_buffer(ctx, line, input.data(), input.size(), out, nullptr, 0, 0);
+        if (out.overflow) throw runtime_error("macro expansion exceeds 8 MiB");
+        std::replace(w.expanded, w.expanded+out.len, '\v', ' ');
+        return {w.expanded, out.len};
+    }
+
+    void literal(string_view text) {
+        if ((plan.bound += text.size()) >= limit) throw runtime_error("preprocessed input too large");
+        while (!text.empty()) {
+            if (plan.pieces.empty() || plan.pieces.back().head != PP_LITERAL || plan.pieces.back().len >= 128)
+                plan.pieces.push_back({uint32_t(plan.bytes.size()), 0, PP_LITERAL, 0, 0});
+            auto& p = plan.pieces.back();
+            uint32_t n = std::min<size_t>(128-p.len, text.size());
+            plan.bytes.append(text.data(), n);
+            p.len += n;
+            text.remove_prefix(n);
+        }
+    }
+
+    void emit(const Chunk& c, uint32_t line, const GpuVfs& vfs) {
+        pending.clear();
+        for (auto id : c.ids) {
+            if (pp_is_special_builtin(c.text.data()+id.start, id.len) ||
+                bloom_test(w.complex, PP_BLOOM_MASK, id.hash)) {
+                literal(expand(c.text, line, vfs, &c));
+                return;
+            }
+            if (bloom_test(w.bloom, PP_BLOOM_MASK, id.hash) &&
+                w.heads[id.hash & (buckets-1)] != PP_HASH_EMPTY) pending.push_back(id);
+        }
+        string_view text = c.text;
+        size_t prev = 0;
+        for (auto id : pending) {
+            literal(text.substr(prev, id.start-prev));
+            auto b = id.hash & (buckets-1);
+            plan.pieces.push_back({uint32_t(plan.bytes.size()), id.len, w.heads[b], st.epoch, 0});
+            plan.bytes.append(text.data()+id.start, id.len);
+            plan.bound += std::max(id.len, w.bounds[b]);
+            ++plan.candidates;
+            prev = id.start + id.len;
+        }
+        literal(text.substr(prev));
+    }
+
+    bool include(string_view arg, const string& path, int dir, bool next, unsigned depth, bool probe = false) {
+        if (arg.size() < 3 || (arg.front() != '"' && arg.front() != '<') ||
+            arg.back() != (arg.front() == '"' ? '"' : '>'))
+            throw runtime_error("invalid #include " + string(arg));
+        fs::path name(arg.substr(1, arg.size()-2));
+        int first = next ? dir+1 : (arg.front() == '"' || name.is_absolute() ? -1 : 0);
+        for (int i = first; i < (int)cache.dirs.size(); ++i) {
+            auto base = i < 0 ? fs::path(path).parent_path() : fs::path(cache.dirs[i]);
+            auto p = (base / name).string();
+            if (probe) {
+                if (fs::is_regular_file(p)) return true;
+            } else if (auto h = cache.load(fs::absolute(p).string())) {
+                if (!once.count(h.get())) process(*h, p, i, depth+1);
+                return true;
+            }
+        }
+        if (probe) return false;
+        throw runtime_error("header not found: " + string(arg) + " (supply -I for Linux headers)");
+    }
+
+    // Probe through the same search list as #include. Leave a bare
+    // identifier alone so that defined(__has_include) also works.
+    string probes(string expr, const string& path, int dir, uint32_t line, const GpuVfs& vfs) {
+        size_t i = 0;
+        while ((i = expr.find("__has_include", i)) != string::npos) {
+            size_t start = i;
+            i += 13;
+            if (start && is_ident_cont_ch(expr[start-1])) continue;
+            bool next = expr.compare(i, 5, "_next") == 0;
+            if (next) i += 5;
+            while (i < expr.size() && is_space_ch(expr[i])) ++i;
+            if (expr[i] != '(') continue;
+            auto end = expr.find(')', ++i);
+            if (end == string::npos) throw runtime_error("unterminated __has_include");
+            auto name = trim(string_view(expr).substr(i, end-i));
+            if (!name.empty() && name.front() != '<' && name.front() != '"')
+                name = trim(expand(string(name), line, vfs));
+            bool found = include(name, path, dir, next, 0, true);
+            expr.replace(start, end+1-start, found ? "1" : "0");
+            i = start+1;
+        }
+        return expr;
+    }
+
+    void process(const Parsed& src, const string& path, int dir, unsigned depth) {
+        if (depth > 128) throw runtime_error("include nesting exceeds 128");
+        vector<bool> taken;
+        VfsFileEntry file{};
+        GpuVfs vfs{};
+        file.path_len = path.size();
+        vfs.d_paths = const_cast<char*>(path.c_str());
+        vfs.num_files = 1;
+        vfs.d_files = &file;
+        uint32_t line = 1;
+        try {
+            for (size_t i = 0; i < src.chunks.size();) {
+                const auto& c = src.chunks[i++];
+                line = c.line;
+                const auto& d = c.directive;
+                string_view arg = c.text;
+                auto test = [&] {
+                    if (d == "ifdef" || d == "ifndef") {
+                        auto id = word(arg);
+                        if (id.empty() || !is_ident_start_ch(id[0])) throw runtime_error("missing macro name");
+                        auto h = fnv1a_hash(id.data(), id.size());
+                        bool found = pp_find_macro_epoch(st, sh, id.data(), id.size(), h, st.epoch) >= 0 ||
+                                     pp_is_special_builtin(id.data(), id.size());
+                        return found != (d == "ifndef");
+                    }
+                    if (arg.empty()) throw runtime_error("empty #" + d);
+                    string resolved;
+                    if (arg.find("__has_include") != string_view::npos) {
+                        resolved = probes(c.text, path, dir, line, vfs);
+                        arg = resolved;
+                    }
+                    scr.pos = 0;
+                    return pp_eval_if_expr(st, sh, vfs, 0, line, arg.data(), arg.size(), scr) != 0;
+                };
+                if (d == "if" || d == "ifdef" || d == "ifndef") {
+                    taken.push_back(test());
+                    if (!taken.back()) i = c.link;
+                } else if (d == "elif" || d == "else") {
+                    if (taken.back() || (d == "elif" && !test())) i = c.link;
+                    else taken.back() = true;
+                } else if (d == "endif") taken.pop_back();
+                else if (d.empty()) emit(c, line, vfs);
+                else if (d == "define") define(src.macros[c.link]);
+                else if (d == "undef") {
+                    auto name = word(arg);
+                    if (name.empty() || !is_ident_start_ch(name[0])) throw runtime_error("missing macro name");
+                    pp_undef_macro(st, sh, name.data(), name.size(), fnv1a_hash(name.data(), name.size()));
+                } else if (d == "include" || d == "include_next") {
+                    if (!arg.empty() && arg.front() != '"' && arg.front() != '<')
+                        arg = trim(expand(c.text, line, vfs));
+                    include(arg, path, dir, d == "include_next", depth);
+                } else if (d == "pragma") {
+                    if (arg == "once") {
+                        once.insert(&src);
+                        if (!oncePaths.insert(fs::canonical(path).string()).second) return;
+                    } else if (arg.substr(0, 4) == "pack") literal("#pragma " + c.text + "\n");
+                } else if (d == "warning") diagnostics += path + ":" + std::to_string(line) + ": " + c.text + "\n";
+                else if (d == "error") throw runtime_error("#error " + c.text);
+                else throw runtime_error("unsupported #" + d + " (use the default Clang preprocessor)");
+            }
+        } catch (const runtime_error& e) {
+            throw runtime_error(path + ":" + std::to_string(line) + ": " + e.what());
+        }
+    }
+
+    void run(const string& path) {
+        memset(w.heads, 0xff, sizeof(w.heads));
+        memset(w.bounds, 0, sizeof(w.bounds));
+        memset(w.bloom, 0, sizeof(w.bloom));
+        memset(w.complex, 0, sizeof(w.complex));
+        static constexpr string_view builtins =
+#include "../x86_linux_predefs.inc"
+            "#define __STDC__ 1\n#define __STDC_HOSTED__ 1\n#define __STDC_VERSION__ 199901L\n"
+            "#define __has_include(x) 0\n#define __has_include_next(x) 0\n#define _Pragma(x)\n";
+        static const Parsed defaults{string(builtins)};
+        for (auto& d : defaults.macros) define(d);
+        for (auto& d : cache.defines) define(d);
+        auto src = cache.load(fs::absolute(path).string(), false);
+        if (!src) throw runtime_error("cannot open " + path);
+        process(*src, path, -1, 0);
+        uint32_t base = plan.bytes.size();
+        plan.bytes.append(w.text, used);
+        for (uint32_t i = 0; i < st.num_macros; ++i) {
+            auto& m = w.versions[i];
+            auto& d = w.defs[m.def_id];
+            plan.defs.push_back({base+d.name_off, d.name_len, base+d.body_off, d.body_len,
+                                 m.undef_epoch, m.next == PP_HASH_EMPTY ? PP_LITERAL : uint32_t(m.next)});
+        }
+    }
+};
+} // namespace
+
+void HeaderCache::plan(const string& path, PpPlan& out, string& diagnostics) {
+    // Avoid allocating/zeroing the maximum arena on every compilation.
+    static thread_local std::unique_ptr<Scratch> workspace(new Scratch);
+    Unit{*impl, out, diagnostics, *workspace}.run(path);
+}
+
+string PpPlan::render() const {
+    string out;
+    out.reserve(bytes.size());
+    for (auto& p : pieces) {
+        uint32_t id = p.head;
+        while (id != PP_LITERAL) {
+            auto& d = defs[id];
+            if (p.epoch < d.until && d.len == p.len &&
+                !memcmp(bytes.data()+d.name, bytes.data()+p.off, p.len)) {
+                out += ' ';
+                out.append(bytes, d.body, d.size);
+                out += ' ';
+                break;
+            }
+            id = d.next;
+        }
+        if (id == PP_LITERAL) out.append(bytes, p.off, p.len);
+    }
+    return out;
+}
+} // namespace gpucc

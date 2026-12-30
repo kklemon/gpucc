@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "compiler.hpp"
 #include "daemon.hpp"
+#include "preprocess.hpp"
 extern char** environ;
 
 namespace {
@@ -163,6 +164,7 @@ double median(std::vector<double> v) {
 
 struct Session {
     Batch batch;
+    HeaderCache cache;
     Workers workers;
     std::vector<UnitIR> programs;
 #ifdef __APPLE__
@@ -176,7 +178,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     unsigned copies = 1, repeat = 0;
     uint32_t flags = 0;
-    bool check = false, lex_only = false, index_only = false, host_codegen = false;
+    bool native = false, check = false, lex_only = false, index_only = false, host_codegen = false;
 #ifdef __APPLE__
     bool metal = true;
 #else
@@ -203,6 +205,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         else if (arg == "-j") jobs = number();
         else if (arg == "--cpu") metal = false;
         else if (arg == "--metal") metal = true;
+        else if (arg == "--native-pp") native = true;
         else if (arg == "--host-codegen") host_codegen = true;
         else if (arg == "-mcmodel=kernel") flags |= CF_KERNEL_MODEL;
         else if (arg == "-mno-sse") flags |= CF_NO_SSE;
@@ -215,7 +218,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         else if (arg == "-I" || arg == "-D") cpp.push_back(arg + value());
         else if (arg.rfind("-I", 0) == 0 || arg.rfind("-D", 0) == 0) cpp.push_back(arg);
         else if (arg == "-h" || arg == "--help") {
-            result = "gpucc [--metal|--cpu] [--host-codegen] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
+            result = "gpucc [--metal|--cpu] [--host-codegen] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
                          "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char]\n"
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N]]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
@@ -251,39 +254,53 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
         if (fs::path(files[i]).extension() == ".i") sizes[i] = fs::file_size(files[i]);
         else raw.push_back(i);
     }
+    native = native && !raw.empty();
+    auto& b = session.batch;
+#ifdef __APPLE__
+    if (metal && !session.gpu) session.gpu = std::make_unique<MetalBackend>(b);
+#endif
+    const auto pp_start = Clock::now();
+    std::vector<PpPlan> plans(native ? files.size() : 0);
     if (!raw.empty()) {
-        // Bound the number of processes and open descriptors even for a
-        // large -j. Keep diagnostics ordered by input, independent of exit order.
-        workers.reserve(std::min<size_t>({raw.size(), jobs, 8}));
+        // Limit concurrent Clang processes and open descriptors. The
+        // in-process path shares immutable headers among all workers.
+        if (native) session.cache.begin(cpp);
+        workers.reserve(std::min<size_t>({raw.size(), jobs, native ? jobs : 8u}));
         std::vector<string> messages(raw.size());
         std::vector<std::exception_ptr> failures(raw.size());
         workers.run(raw.size(), [&](size_t k) {
             auto i = raw[k];
             try {
-                sources[i] = preprocess(files[i], cpp, messages[k]);
+                if (native) {
+                    session.cache.plan(files[i], plans[i], messages[k]);
+                    if (!metal || check) sources[i] = plans[i].render();
+                } else sources[i] = preprocess(files[i], cpp, messages[k]);
                 sizes[i] = sources[i].size();
             } catch (...) {
                 failures[k] = std::current_exception();
             }
         });
+        if (native) session.cache.finish();
         for (size_t k = 0; k < raw.size(); ++k) {
             diagnostics.append(messages[k], 0, (4 << 20) - diagnostics.size());
             if (failures[k]) std::rethrow_exception(failures[k]);
         }
     }
-    auto& b = session.batch;
+    size_t allocations = 0;
+    double pp_gpu = 0;
+#ifdef __APPLE__
+    if (native && metal)
+        pp_gpu = session.gpu->preprocess(plans, sizes, copies, allocations);
+#endif
+    const auto pp_end = Clock::now();
     b.layout(sizes, copies);
     if (!lex_only && !metal) {
         if (b.match.size() < b.ts.cap_tokens) b.match.resize(b.ts.cap_tokens);
         b.ts.d_match = b.match.data();
     }
-    size_t allocations = 0;
     bool lower = metal && codegen && !host_codegen;
 #ifdef __APPLE__
-    if (metal) {
-        if (!session.gpu) session.gpu = std::make_unique<MetalBackend>(b);
-        allocations = session.gpu->prepare(!lex_only);
-    }
+    if (metal) allocations += session.gpu->prepare(!lex_only);
 #else
     if (metal) throw runtime_error("Metal requires macOS");
 #endif
@@ -291,8 +308,7 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
     const size_t n = b.units.size();
     jobs = std::min<size_t>(jobs, n);
     workers.reserve(jobs);
-    // Read directly into the shared input buffer. The daemon caches capacity,
-    // never file contents, token counts or compilation results.
+    // Raw native Metal units already occupy their final input slices.
     workers.run(files.size(), [&](size_t i){
         char* dest = b.ts.d_src + b.units[i].pp_off;
         if (fs::path(files[i]).extension() == ".i") {
@@ -302,6 +318,9 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
             if (!in || fread(dest, 1, sizes[i], in.get()) != sizes[i] ||
                 fgetc(in.get()) != EOF || ferror(in.get()))
                 throw runtime_error("cannot read input or size changed: " + files[i]);
+        } else if (native && metal) {
+            if (check && (sizes[i] != sources[i].size() || memcmp(dest, sources[i].data(), sizes[i])))
+                throw runtime_error("Metal preprocessor mismatch: " + files[i]);
         } else memcpy(dest, sources[i].data(), sizes[i]);
         if (memchr(dest, 0, sizes[i])) throw runtime_error("embedded NUL in " + files[i]);
         dest[sizes[i]] = 0;
@@ -396,6 +415,14 @@ void run(Session& session, const Request& argv, string& result, string& diagnost
            median(device), median(lex), 1000*mb/median(lex), median(totals), 1000*mb/median(totals),
            ms(start,prepared), ms(start,Clock::now()), allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, median(lowering), check ? " verified" : "");
     result = line;
+    if (!raw.empty()) {
+        size_t candidates = 0;
+        for (auto& p : plans) candidates += p.candidates;
+        snprintf(line, sizeof(line), " pp=%s pp_ms=%.3f pp_gpu_ms=%.3f pp_candidates=%zu pp_headers=%zu pp_hits=%zu",
+                 native ? "native" : "clang", ms(pp_start, pp_end), pp_gpu, candidates,
+                 native ? session.cache.headers() : 0, native ? session.cache.hits() : 0);
+        result.insert(result.size()-1, line);
+    }
     if (!selected.empty()) {
         size_t count = 0;
         for (size_t k : selected) count += k;

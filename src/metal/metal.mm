@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include "compiler.hpp"
+#include "preprocess.hpp"
 
 namespace gpucc {
 using Buffer = id<MTLBuffer>;
@@ -17,6 +18,8 @@ struct MetalBackend::Impl {
     id<MTLCommandQueue> queue;
     Pipeline reduce, carry, snap, count, prefix, add, compact, indexBlocks, mergeBlocks, encodeX86, lowerX86;
     Buffer src, kind, off, len, flags, val, ranges, ol, kf, starts, dfa, links, spans, error;
+    Pipeline ppResolve, ppEmit;
+    Buffer ppPieces, ppBases, ppBytes, ppDefs;
     Buffer instructions, code, relocs, raw, rawRecords;
     struct Scan {
         std::vector<Buffer> levels;
@@ -58,6 +61,8 @@ struct MetalBackend::Impl {
                 throw runtime_error("expected Apple GPU with 32-lane SIMD and 256-thread groups");
             return ps;
         };
+        ppResolve = pipeline(@"pp_resolve");
+        ppEmit = pipeline(@"pp_emit");
         snap = pipeline(@"snap");
         reduce = pipeline(@"reduce_tiles");
         carry = pipeline(@"carry_dfa");
@@ -132,6 +137,76 @@ struct MetalBackend::Impl {
         }
         for (size_t i = sizes.size()-2; i > 0; --i)
             dispatch(enc, add, sizes[i-1], {levels[i-1], levels[i]});
+    }
+
+    double preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
+                      unsigned copies, size_t& allocated) {
+        @autoreleasepool {
+            allocations = 0;
+            size_t count = plans.size(), bytes = 0, defs = 0, bound = 0;
+            for (size_t i = 0; i < plans.size(); ++i) {
+                auto& p = plans[i];
+                count += p.pieces.size();
+                bytes += p.bytes.size();
+                defs += p.defs.size();
+                bound += (p.defs.empty() ? sizes[i] : p.bound) + 1;
+                if (count >= (1u<<30) || bytes > UINT32_MAX || defs > UINT32_MAX ||
+                    bound >= (1u<<30)/copies)
+                    throw runtime_error("split native preprocessor batch below 1 GiB");
+            }
+            // Each bucket tracks the largest possible replacement so even
+            // a Bloom false positive fits. Reuse the lexer input allocation.
+            reserve(src, bound*copies + 16);
+            reserve(ppPieces, count*sizeof(PpPiece));
+            reserve(ppBases, plans.size()*sizeof(PpBase));
+            reserve(ppBytes, bytes);
+            reserve(ppDefs, defs*sizeof(PpDefinition));
+            prepare_scan(positions, count);
+            auto pieces = static_cast<PpPiece*>(ppPieces.contents);
+            auto bases = static_cast<PpBase*>(ppBases.contents);
+            auto text = static_cast<char*>(ppBytes.contents);
+            auto macros = static_cast<PpDefinition*>(ppDefs.contents);
+            uint32_t n = 0, b = 0, m = 0;
+            std::vector<uint32_t> ends;
+            for (uint32_t i = 0; i < plans.size(); ++i) {
+                auto& p = plans[i];
+                bases[i] = {b, m};
+                if (!p.defs.empty()) {
+                    memcpy(text+b, p.bytes.data(), p.bytes.size());
+                    memcpy(macros+m, p.defs.data(), p.defs.size()*sizeof(PpDefinition));
+                    for (auto piece : p.pieces) {
+                        piece.unit = i;
+                        pieces[n++] = piece;
+                    }
+                    b += p.bytes.size();
+                    m += p.defs.size();
+                }
+                ends.push_back(n);
+                uint32_t hole = p.defs.empty() ? sizes[i]+1 : 1;
+                pieces[n++] = {0, hole, PP_HOLE, 0, i};
+            }
+            auto cmd = [queue commandBuffer];
+            auto enc = [cmd computeCommandEncoder];
+            dispatch(enc, ppResolve, n, {ppPieces, ppBases, ppBytes, ppDefs, positions.input()});
+            scan(enc, positions);
+            dispatch(enc, ppEmit, n, {ppPieces, ppBases, ppBytes, positions.input(), src});
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (!cmd || cmd.status != MTLCommandBufferStatusCompleted)
+                throw runtime_error(cmd.error ? cmd.error.localizedDescription.UTF8String : "Metal preprocessing failed");
+            auto offsets = static_cast<const uint32_t*>(positions.input().contents);
+            uint32_t start = 0;
+            for (size_t i = 0; i < plans.size(); ++i) {
+                uint32_t end = offsets[ends[i]];
+                if (!plans[i].defs.empty()) sizes[i] = end-start;
+                start = end + pieces[ends[i]].len;
+            }
+            if (start > bound || start != *static_cast<const uint32_t*>(positions.total().contents))
+                throw runtime_error("invalid Metal preprocessing offsets");
+            allocated += allocations;
+            return (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
+        }
     }
 
     double lower(std::vector<UnitIR>& units, size_t& allocated) {
@@ -243,6 +318,10 @@ struct MetalBackend::Impl {
 MetalBackend::MetalBackend(Batch& b) { @autoreleasepool { impl = new Impl(b); } }
 MetalBackend::~MetalBackend() { delete impl; }
 size_t MetalBackend::prepare(bool index) { return impl->prepare(index); }
+double MetalBackend::preprocess(const std::vector<PpPlan>& plans, std::vector<size_t>& sizes,
+                                unsigned copies, size_t& allocations) {
+    return impl->preprocess(plans, sizes, copies, allocations);
+}
 double MetalBackend::lower(std::vector<UnitIR>& units, size_t& allocations) {
     return impl->lower(units, allocations);
 }

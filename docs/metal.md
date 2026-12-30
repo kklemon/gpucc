@@ -32,7 +32,8 @@ The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can conn
 
 * `--metal` is the macOS default. `--host-codegen` retains Metal lexing and indexing and uses the host emitter. `--cpu` uses the scalar lexer, host indexing and the host emitter. Use `-j N` to limit the number of CPU workers.
 * Use `.i` files for preprocessed C with comments removed and lines spliced, as produced by normal `-E` or `-E -P`. Preserve the file extension. Avoid `-C` and `-CC`.
-* For `.c`, the driver invokes Clang for preprocessing, targeting Linux x86-64. It suppresses feature probes for unsupported compiler builtins and SIMD intrinsics. Up to eight preprocessors run concurrently, bounded by `-j`. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, supply a Linux header tree or preprocess on Linux.
+* For `.c`, the driver defaults to Clang for preprocessing, targeting Linux x86-64. It suppresses feature probes for unsupported compiler builtins and SIMD intrinsics. Up to eight preprocessors run concurrently, bounded by `-j`. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, supply a Linux header tree or preprocess on Linux.
+* Use `--native-pp` to preprocess raw C in process and reuse parsed headers in the daemon. Supply all include paths explicitly. See [Native preprocessing](#native-preprocessing) for coverage.
 * With multiple files, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
 * `--lex-only` stops before matching delimiters. `--index-only` includes matching parentheses, brackets and braces. The default produces ELF objects.
 * `--check` compares token counts, kinds, offsets, lengths, flags, meaningful values and any delimiter links against the scalar reference on the first pass. With Metal lowering it also checks every ELF byte against host code generation. The first verified Metal pass reports `gpu_integer_ops` for the selected integer casts and binary expressions that survived folding. Shared bugs can pass both checks.
@@ -54,12 +55,35 @@ Metal matches delimiters in 64-token blocks. Each merge combines up to eight adj
 
 The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. Two exclusive prefix sums assign byte and relocation offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
 
+### Native preprocessing
+
+Use `--native-pp` with either backend. For example, from the project root run
+
+```sh
+h=/path/to/linux/usr/include
+build/metal/gpucc-client --metal --native-pp --check -Iinclude \
+  -I"$h/x86_64-linux-gnu" -I"$h" tests/c99_torture.c -o build/c99.o
+build/metal/gpucc-client --metal --native-pp -Iinclude \
+  -I"$h/x86_64-linux-gnu" -I"$h" tests/c99_torture.c -o build/c99.o
+build/metal/gpucc-client --daemon-stop
+```
+
+Host workers splice physical lines, remove comments, record identifier positions, compile macro definitions and link conditional branches. The daemon caches this immutable syntax for source files and headers by absolute path. It compares the complete input bytes once per path per request. This catches same-length edits even if timestamps stay unchanged. Missing paths get checked again on the next request. The cache retains up to 256 MiB of estimated syntax and file data between requests, evicting whole shards when necessary. Stopping the daemon clears it.
+
+Each worker evaluates includes and conditionals again with a private macro table. Function-like and recursive expansions use the shared gpucc preprocessor on the host. For chunks containing only simple object-like replacements, a Bloom filter selects potential matches. Metal compares names along hash chains using the bucket head and macro epoch at each use. This preserves redefinitions and `#undef`. A prefix scan computes replacement offsets. A second kernel emits the expanded text directly into the lexer's shared source buffer. Mixed `.i` inputs bypass expansion. The CPU backend renders the same plan in host memory. Neither path caches expanded translation units or object files.
+
+This experimental path supports explicit `-I` and `-D`, quoted and angle includes, `#include_next`, direct `__has_include` probes, `#pragma once`, conditional directives, stringification, token pasting and variadic macros. It assumes x86-64 Linux and has no implicit system header search. It shares the research compiler's macro and expression limits. Builtins, pragmas and diagnostics have partial coverage. `#line` and numeric line markers in raw C are unsupported. Use the default Clang path for broader compatibility. The native path has been tested on the applications below. The Linux kernel tests still start with GCC-preprocessed files.
+
+`--check` also compares the native Metal expansion byte for byte with the CPU renderer before tokenization. This detects device errors. An independent check is to build the same C files with and without `--native-pp` and compare the resulting objects.
+
+The driver reports the chosen `pp` backend, preprocessing time `pp_ms` within setup and Metal preprocessing command time `pp_gpu_ms` within that interval. `pp_candidates` counts potential macro matches, including false positives. `pp_headers` counts distinct headers read and `pp_hits` counts those with reusable syntax from earlier requests. Timing with `--bench` excludes preprocessing from the repeated passes. Use the client or the source benchmark for end-to-end results.
+
 ### Assembly and kernel code
 
 * Simple inline instructions that gpucc translates into raw bytes stay on the normal code generation path. Functions with remaining textual assembly use the project's in-process x86 assembler. File-scope assembly and unsupported syntax go through Clang's integrated assembler targeting x86-64 Linux. A failed assembly or object merge fails the compilation. Clang never compiles a C function for this backend.
 * `gpu_functions` counts functions lowered on Metal. `asm_functions` counts functions routed to host assembly. `asm_external_tus` counts translation units requiring the external assembler, including units with only file-scope directives. A single object may contain code from both paths.
 * `-mcmodel=kernel` also enables reachability analysis for static helpers after constant folding. It follows calls, data references, aliases and assembly references, and inlines selected helpers for immediate constraints and constant guards. Use `-mno-sse -funsigned-char` alongside it for the tested configuration.
-* The Metal driver does not include the CUDA preprocessor, Arch D optimizer or a linker. GNU C and assembly support are partial. In particular, a successful object comparison checks the Metal implementation against the host implementation. Both share parsing, assembly and ELF logic. Link and execute the result on the target.
+* The Metal driver shares preprocessor routines with CUDA. The CUDA kernels, Multi-PCH, Arch D optimizer and linker are outside this backend. GNU C and assembly support are partial. In particular, a successful object comparison checks the Metal implementation against the host implementation. Both share parsing, assembly and ELF logic. Link and execute the result on the target.
 
 To exercise the project's assembly suites, preprocess on Linux. Preserve GNU attributes for the kernel test.
 
@@ -173,6 +197,8 @@ m=benchmarks/mbedtls-2.28.9
 bench_source "$m/library" -I"$m/include" -I"$m/library" -D_POSIX_C_SOURCE=200112L
 ```
 
+### Clang preprocessing measurements
+
 Each timed traversal starts with an empty object directory. The preprocessor runs again on every request. To retain the checked outputs, replace `--requests 11 --steady` with `--emit` and a new output directory for each project.
 
 | Raw source to objects | C files | M3 Ultra Metal, ms | Of which setup, ms | [Published RTX 3090, ms](benchmarks.md#1-end-to-end-compilation-time) |
@@ -186,6 +212,23 @@ Each timed traversal starts with an empty object directory. The preprocessor run
 
 The five libraries and applications total 178 files. The sum of their Metal medians was 663.76 ms, including 608.65 ms of setup (separate medians). With the previous serial preprocessor the same Mac took 513.49 ms for Lua, 225.24 ms for zlib and 109.78 ms for SQLite. The new driver uses up to eight simultaneous Clang processes. Starting them and expanding headers still dominate on the Mac.
 
-The RTX 3090 figures are the project's published daemon wall times. The projects, application source lists and feature defines match [the CUDA benchmark script](../scripts/bench.py). The CUDA run uses GPU preprocessing and Arch D. The Mac uses Clang preprocessing, host parsing and Metal lowering. System headers, hardware, code generation and timing statistics differ. The Mac reports medians of eleven consecutive runs. The upstream script selects the run with the lowest compiler wall time from two warm application trials. The separate 567 ms RTX 3090 Linux result includes preprocessing for 1,648 C files in an expanded configuration. The Metal Linux test covers 978 preprocessed files in a smaller configuration. Those kernel times cannot establish a relative speedup.
+The RTX 3090 figures are the project's published daemon wall times. The projects, application source lists and feature defines match [the CUDA benchmark script](../scripts/bench.py). The CUDA run uses GPU preprocessing and Arch D. The Mac results in this table use Clang preprocessing, host parsing and Metal lowering. System headers, hardware, code generation and timing statistics differ. The Mac reports medians of eleven consecutive runs. The upstream script selects the run with the lowest compiler wall time from two warm application trials. The separate 567 ms RTX 3090 Linux result includes preprocessing for 1,648 C files in an expanded configuration. The Metal Linux test covers 978 preprocessed files in a smaller configuration. Those kernel times cannot establish a relative speedup.
 
 All 178 Mac-built application objects passed the host comparison. Linux runtime checks covered zlib and zstd 4 MiB round trips, Lua Fibonacci, a 10,000-row SQLite query and integrity check, and the mbedTLS 16 MiB SHA-256 benchmark. The C99 suite passed 39/39.
+
+### Native preprocessing measurements
+
+Add `--native-pp` to the `bench_source` command above. The table compares the same compiler build with both preprocessors on the same Mac. Each daemon column reports the median of eleven consecutive warm requests per project. The standalone column uses `--requests 5` without `--steady` and measures five fresh compiler processes per project, including initialization. File system caches may be warm. The last row sums the five medians.
+
+| Raw C to new objects, ms | Metal with Clang | Metal native | Native with Metal front end and host codegen | CPU native | Standalone Metal native | [Published RTX 3090](benchmarks.md#1-end-to-end-compilation-time) |
+|---|---:|---:|---:|---:|---:|---:|
+| zlib | 57.79 | 8.64 | 8.00 | 6.93 | 62.34 | 21.0 |
+| Lua | 120.86 | 14.81 | 12.57 | 11.90 | 96.09 | 29.5 |
+| zstd | 110.22 | 15.41 | 14.43 | 13.33 | 108.05 | 34.4 |
+| mbedTLS | 289.11 | 24.44 | 23.14 | 20.51 | 134.26 | 48.7 |
+| SQLite | 79.29 | 28.63 | 27.92 | 35.11 | 151.31 | 62.8 |
+| **Sum** | **657.26** | **91.92** | **86.05** | **87.78** | **552.04** | **196.4** |
+
+The native Metal daemon reduced the sum of warm build times by **86% (7.15×)** compared with the Clang preprocessing path. Across those builds the preprocessing medians summed to 39.85 ms, including 0.44 ms of Metal commands. All 852 header paths across the five projects hit the syntax cache on each warm traversal. Fresh processes had zero hits. They also paid for worker and pipeline initialization. Avoiding subprocesses and reusing syntax account for much of the gain. CPU-only builds were faster on four of the five applications. SQLite benefited from Metal. The RTX 3090 comparison has the platform, optimizer and timing differences described above.
+
+Every one of the 178 native Metal application objects matched its Clang-preprocessed gpucc counterpart byte for byte. The Mac-built C99 suite also matched and passed 39/39 on Linux. Native outputs passed the same Linux application checks described above. The separate kernel check reproduced all 978 previously linked objects from preprocessed inputs.

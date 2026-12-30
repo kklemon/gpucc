@@ -19,6 +19,7 @@ stage.add_argument("--objects", action="store_true", help="include codegen and E
 stage.add_argument("--index", action="store_true", help="include structural indexing")
 parser.add_argument("--kernel", action="store_true", help="use kernel code model, no SSE and unsigned char")
 parser.add_argument("--sources", action="store_true", help="compile .c files, including preprocessing")
+parser.add_argument("--native-pp", action="store_true", help="use gpucc preprocessing for --sources")
 parser.add_argument("--recursive", action="store_true", help="include source subdirectories")
 parser.add_argument("--exclude", action="append", default=[], help="skip a source or directory name, e.g. luac.c")
 parser.add_argument("-I", dest="includes", type=Path, action="append", default=[])
@@ -32,13 +33,15 @@ if args.sources:
     if not (args.requests or args.emit) or args.index:
         parser.error("--sources needs --requests or --emit for a complete object build")
     args.objects = True
-elif args.includes or args.defines or args.exclude or args.recursive:
-    parser.error("-I, -D, --recursive and --exclude require --sources")
+elif args.native_pp or args.includes or args.defines or args.exclude or args.recursive:
+    parser.error("--native-pp, -I, -D, --recursive and --exclude require --sources")
 if args.kernel and not args.objects:
     parser.error("--kernel needs --objects")
 if args.steady and not args.requests:
     parser.error("--steady needs --requests")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
+if args.native_pp:
+    flags.append("--native-pp")
 if args.sources:
     flags += ["-I" + str(p.resolve()) for p in args.includes] + ["-D" + d for d in args.defines]
     if args.directory.is_file():
@@ -104,7 +107,8 @@ def requests():
                     obj.unlink()
             start = perf_counter()
             allocated = 0
-            setup = wall = 0.0
+            setup = wall = pp = gpu_pp = 0.0
+            hits = headers = 0
             for group in groups:
                 cmd = [binary, *options, *extra, *group]
                 result = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True)
@@ -114,7 +118,16 @@ def requests():
                 allocated += int(stats["metal_allocs"])
                 setup += float(stats["setup_ms"])
                 wall += float(stats["wall_ms"])
-            return (perf_counter()-start)*1000, allocated, setup, wall
+                if args.sources:
+                    pp += float(stats.get("pp_ms", 0))
+                    gpu_pp += float(stats.get("pp_gpu_ms", 0))
+                    hits += int(stats.get("pp_hits", 0))
+                    headers += int(stats.get("pp_headers", 0))
+            elapsed = (perf_counter()-start)*1000
+            details = f", setup={setup:.3f} wall={wall:.3f} pp={pp:.3f}" if args.sources else ""
+            if args.native_pp:
+                details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
+            return elapsed, allocated, details
 
         cases = [
             ("Metal standalone", compiler, ["--metal"]),
@@ -138,9 +151,8 @@ def requests():
             for name, binary, extra in order:
                 if args.steady and not times[name]:
                     traverse(binary, extra)
-                elapsed, allocated, setup, wall = traverse(binary, extra)
+                elapsed, allocated, details = traverse(binary, extra)
                 times[name].append(elapsed)
-                details = f", setup={setup:.3f} wall={wall:.3f}" if args.sources else ""
                 print(f"{name} {elapsed:.3f} ms, {allocated} Metal allocations{details}", flush=True)
         finally:
             subprocess.run([client, "--daemon-stop"], cwd=tmp, env=env, check=True)

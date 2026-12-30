@@ -81,6 +81,49 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         assert "first_diagnostic" in err and "expected_diagnostic" not in err
         assert not (root / "first.o").exists()
 
+        # Replay with immutable header syntax and independent macro state.
+        # Compare to the previous Clang request, then edit without changing
+        # the length or mtime. No translation-unit output may be cached.
+        expected = [p.read_bytes() for p in outputs]
+        opts = ["--native-pp", "--check", "-j", "12"]
+        first = request(*opts, *inputs)
+        assert first["pp_headers"] == "1" and first["pp_hits"] == "0"
+        assert [p.read_bytes() for p in outputs] == expected
+        warm = request(*opts, *inputs)
+        assert warm["pp_hits"] == "1" and warm["metal_allocs"] == "0"
+        stamp = header.stat()
+        header.write_text("#define BASE 10\n")
+        os.utime(header, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert request(*opts, *inputs)["pp_hits"] == "0"
+        assert [p.read_bytes() for p in outputs] == serial
+        header.write_text("#define BASE (SWITCH + 10)\n")
+        request(*opts, "-DSWITCH=0", *inputs)
+        old = outputs[0].read_bytes()
+        assert request(*opts, "-DSWITCH=4", *inputs)["pp_hits"] == "1"
+        assert old != outputs[0].read_bytes()
+        sub = root / "headers"
+        sub.mkdir()
+        header.rename(sub / "value.h")
+        request(*opts, "-DSWITCH=0", "-Iheaders", *inputs)
+        assert old == outputs[0].read_bytes()
+        header.write_text("#define BASE 22\n")
+        request(*opts, "-DSWITCH=0", "-Iheaders", *inputs)
+        assert [p.read_bytes() for p in outputs] == expected
+        header.unlink()
+        assert "header not found" in request(*opts, *inputs, fail=True)
+        # An error may not pollute the next request.
+        header.write_text("#define BASE 10\n")
+        request(*opts, *inputs)
+        assert [p.read_bytes() for p in outputs] == serial
+
+        edit = root / raw[0]
+        stamp = edit.stat()
+        edit.write_text(edit.read_text().replace("N 0", "N 8"))
+        os.utime(edit, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        request(*opts, *inputs)
+        assert outputs[0].read_bytes() != serial[0]
+        assert [p.read_bytes() for p in outputs[1:]] == serial[1:]
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)
