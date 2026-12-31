@@ -18,9 +18,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
-#include <spawn.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include "../gnu_ar.hpp"
 #include "compiler.hpp"
@@ -28,7 +26,7 @@
 #include "arm64_macho.hpp"
 #include "daemon.hpp"
 #include "preprocess.hpp"
-extern char** environ;
+#include "clang_driver.hpp"
 
 namespace {
 using namespace gpucc;
@@ -39,84 +37,6 @@ namespace fs = std::filesystem;
 
 constexpr auto close_file = [](FILE* f){ fclose(f); };
 using File = std::unique_ptr<FILE, decltype(close_file)>;
-
-string clang_input(const string& name, const std::vector<string>& cpp, string& diagnostics,
-                   bool arm64, bool assembly = false) {
-    // Clang only preprocesses C. Standalone assembler sources use the
-    // integrated assembler, with preprocessing for uppercase .S.
-    // Never pass filenames through a shell.
-    // Match gpucc's user-space feature set. In particular, GCC/Clang feature
-    // tests otherwise enable unsupported glibc binary128 declarations and
-    // __atomic_* builtins in libraries such as SQLite. Clang also
-    // advertises SIMD intrinsics that gpucc's scalar front end lacks.
-    std::vector<const char*> args{"clang", "-target", arm64 ? "arm64-apple-macos11" : "x86_64-unknown-linux-gnu"};
-    if (assembly) {
-        args.insert(args.end(), {"-c", "-fPIC", "-Qunused-arguments", "-x",
-            fs::path(name).extension() == ".S" ? "assembler-with-cpp" : "assembler", "-o", "-"});
-    } else args.insert(args.end(), {"-E", "-P", "-std=gnu99", "-x", "c"});
-    if (!arm64) args.insert(args.end(), {"-Wno-builtin-macro-redefined",
-        "-U__GNUC__", "-U__clang__", "-U__clang_major__", "-U__has_extension",
-        "-U__has_builtin", "-U__SSE2__", "-U__SSE__", "-U__MMX__"});
-    for (auto& s : cpp)
-        if (!assembly || s.rfind("-I",0) == 0 || s.rfind("-D",0) == 0) args.push_back(s.c_str());
-    args.insert(args.end(), {"--", name.c_str(), nullptr});
-    int fd[2];
-    // Do not let a concurrent clang inherit this pipe's write end and
-    // delay EOF until an unrelated translation unit finishes.
-#ifdef __APPLE__
-    if (pipe(fd)) throw runtime_error("cannot open preprocessor pipe");
-#else
-    if (pipe2(fd, O_CLOEXEC)) throw runtime_error("cannot open preprocessor pipe");
-#endif
-    // The daemon may have active Metal and worker threads. Spawn without
-    // running user code in a forked copy of the compiler.
-    File errors(tmpfile(), close_file);
-    if (!errors) {
-        close(fd[0]); close(fd[1]);
-        throw runtime_error("cannot capture preprocessor diagnostics");
-    }
-    posix_spawn_file_actions_t actions;
-    int rc = posix_spawn_file_actions_init(&actions);
-    pid_t pid;
-    if (!rc) {
-        rc = posix_spawn_file_actions_addclose(&actions, fd[0]);
-        if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO);
-        if (!rc) rc = posix_spawn_file_actions_addclose(&actions, fd[1]);
-        if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, fileno(errors.get()), STDERR_FILENO);
-        posix_spawnattr_t attr;
-        if (!rc) rc = posix_spawnattr_init(&attr);
-        if (!rc) {
-#ifdef __APPLE__
-            rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
-#endif
-            if (!rc) rc = posix_spawnp(&pid, "clang", &actions, &attr, const_cast<char* const*>(args.data()), environ);
-            posix_spawnattr_destroy(&attr);
-        }
-        posix_spawn_file_actions_destroy(&actions);
-    }
-    close(fd[1]);
-    if (rc) { close(fd[0]); throw runtime_error("cannot start clang"); }
-    string result;
-    char buf[16384];
-    ssize_t n;
-    while ((n = read(fd[0], buf, sizeof(buf))) != 0) {
-        if (n < 0) { if (errno == EINTR) continue; break; }
-        result.append(buf, n);
-    }
-    close(fd[0]);
-    int status;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) throw runtime_error("waitpid failed");
-    }
-    rewind(errors.get());
-    while (auto len = fread(buf, 1, sizeof(buf), errors.get())) {
-        diagnostics.append(buf, len);
-        if (diagnostics.size() >= (4 << 20)) break;
-    }
-    if (n < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
-        throw runtime_error((assembly ? "assembly failed for " : "preprocessing failed for ") + name);
-    return result;
-}
 
 // Ask the installed toolchain for the Darwin target environment once
 // per language mode. The query has no source input. Subsequent native requests
@@ -941,6 +861,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     const size_t argc = argv.size();
     const auto start = Clock::now();
     string out, archive;
+    DarwinLink link;
+    bool compile_only = false, explicit_link = false;
     std::vector<string> files;
     for (size_t i = 1; i < argc; ++i) {
         string arg = argv[i];
@@ -964,7 +886,14 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             archive = value();
             if (archive.empty()) throw runtime_error("missing archive name");
         }
-        else if (arg == "-c") continue;
+        else if (arg == "-c") compile_only = true;
+        else if (arg == "--link") explicit_link = true;
+        else if (arg == "-framework") {
+            link.options.push_back(arg);
+            link.options.push_back(value());
+        } else if (arg == "-L" || arg == "-l" || arg == "-F") link.options.push_back(arg+value());
+        else if (arg.rfind("-L",0) == 0 || arg.rfind("-l",0) == 0 || arg.rfind("-F",0) == 0 ||
+                 arg == "-Wl,-dead_strip" || arg == "-pthread") link.options.push_back(arg);
         else if (arg == "-j") jobs = number();
         else if (arg == "--cpu") metal = false;
         else if (arg == "--metal") metal = true;
@@ -999,6 +928,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Default --target=x86_64-linux (ELF). --target=arm64-darwin emits native Mach-O objects.\n"
                          "Darwin .s and .S inputs use Clang's assembler. Uppercase .S also runs its preprocessor.\n"
+                         "On macOS, use -o PROGRAM or --link with arm64-darwin for an executable. -c or -o FILE.o emits objects.\n"
+                         "Darwin linking accepts .o, .a, .dylib, -l, -L, -framework, -F, -pthread and -Wl,-dead_strip.\n"
                          "Darwin preprocessing accepts -std=gnu99 (default), -std=gnu11 or -std=gnu17.\n"
                          "--arm-gpu-limit N sends ARM64 definitions over N tokens to CPU workers (N >= 48).\n"
                          "--bench skips object writes.\n";
@@ -1027,6 +958,18 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     lower = metal && codegen && !host_codegen && !arm64;
     if (pipeline_mib && (!codegen || repeat || pipeline_mib >= 1024))
         throw runtime_error("--pipeline-mib requires object output and a target below 1024 MiB");
+    bool linking = explicit_link;
+#ifdef __APPLE__
+    // Match gpucc's named executable convention. Keep the Metal driver's
+    // existing loose-object default for a batch without an output name.
+    if (arm64 && !compile_only && !out.empty() && fs::path(out).extension() != ".o") linking = true;
+#endif
+    if (linking) {
+        if (!arm64 || compile_only || !codegen || repeat || !archive.empty())
+            throw runtime_error("linking requires arm64-darwin without -c, --emit-archive or a stopping stage");
+        link.prepare(files,out.empty() ? "a.out" : out);
+        out.clear();
+    } else if (!link.options.empty()) throw runtime_error("link options require a Darwin executable build");
     if (!out.empty() && (files.size() != 1 || !codegen || repeat)) throw runtime_error("invalid -o");
     if (!archive.empty()) {
         if (!out.empty() || !codegen || repeat)
@@ -1046,7 +989,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     if (jobs > 256) throw runtime_error("too many workers");
     std::vector<fs::path> outputs;
     bool fresh = true;
-    if (codegen && !repeat) {
+    if (codegen && !repeat && !linking) {
         std::set<fs::path> unique;
         for (const auto& file : files) {
             fs::path path = out.empty() ? fs::path(file).filename().replace_extension(".o") : fs::path(out);
@@ -1190,36 +1133,28 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         asm_ms = ms(start_asm, Clock::now());
     }
     const auto compiled = Clock::now();
-    if (!archive.empty()) {
+    if (linking) {
+        link.publish(objects,diagnostics);
+    } else if (!archive.empty()) {
         publish_archive(archive, outputs, objects, arm64);
     } else if (codegen && !repeat) {
         // Only publish after all codegen and verification have succeeded.
         // Exclusive creation prevents aliases on case-insensitive volumes
         // from racing one another. Keep overwrites in input order.
         const bool parallel = fresh && n > 1 && jobs > 1;
-        auto write_object = [&](size_t i) {
+        auto write_one = [&](size_t i) {
             const auto& path = outputs[i];
-            int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | (parallel ? O_EXCL : O_TRUNC), 0666);
-            if (fd < 0) throw runtime_error("cannot open " + path.string() + ": " + strerror(errno));
-            const auto& obj = objects[i];
-            size_t done = 0;
-            while (done < obj.size()) {
-                auto wrote = write(fd, obj.data() + done, obj.size() - done);
-                if (wrote < 0 && errno == EINTR) continue;
-                if (wrote <= 0) break;
-                done += wrote;
-            }
-            if (close(fd) || done != obj.size()) throw runtime_error("cannot write " + path.string());
+            write_object(path,objects[i],parallel);
         };
         if (parallel) {
             // Above four writers directory contention dominated on APFS.
             workers.reserve(std::min(jobs, 4u));
-            workers.run(n, write_object);
+            workers.run(n, write_one);
         } else {
-            for (size_t i = 0; i < n; ++i) write_object(i);
+            for (size_t i = 0; i < n; ++i) write_one(i);
         }
     }
-    double write_ms = ms(compiled, Clock::now());
+    double write_ms = ms(compiled, Clock::now()) - link.elapsed;
     size_t functions = 0, assembled = 0, external = assembly.size(), shared = 0, shared_tokens = 0, state_hits = 0;
     for (auto c : counts) {
         functions += c.functions;
@@ -1238,6 +1173,10 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
            times.totals+asm_ms, (times.totals+asm_ms) ? 1000*mb/(times.totals+asm_ms) : 0.0,
            times.setup, ms(start,Clock::now()), times.allocations, arm64 ? times.gpu_parsed : metal && !host_codegen ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check && !batches.empty() ? " verified" : "");
     result = line;
+    if (linking) {
+        snprintf(line, sizeof(line), " link_ms=%.3f link_inputs=%zu",link.elapsed,link.inputs.size()-n);
+        result.insert(result.size()-1, line);
+    }
     if (!assembly.empty()) {
         snprintf(line, sizeof(line), " asm_inputs=%zu asm_ms=%.3f", assembly.size(), asm_ms);
         result.insert(result.size()-1, line);

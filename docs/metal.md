@@ -52,7 +52,7 @@ Compile on macOS with `build/metal/gpucc --check c99.i -o c99.o`. On Linux, run 
 
 ## Native ARM64 objects
 
-Use `--target=arm64-darwin` on Apple Silicon to build a small native executable. Clang preprocesses raw C and invokes the system linker. gpucc parses and encodes the functions in both objects.
+Use `--target=arm64-darwin` on Apple Silicon to build a small native executable. gpucc parses and encodes the C functions. Clang handles the default preprocessing and invokes the macOS system linker.
 
 ```sh
 mkdir -p build/arm
@@ -70,12 +70,18 @@ int sum(int n) {
 }
 int main(void) { return sum(4) != 26; }
 EOF
-../metal/gpucc --target=arm64-darwin --check square.c main.c
-otool -rtv main.o
-clang square.o main.o -o example
+../metal/gpucc --target=arm64-darwin --check square.c main.c -o example
 ./example
 cd ../..
 ```
+
+### Building and linking on macOS
+
+For the Darwin target on macOS a named output such as `-o example` requests a linked executable. Use `--link` to default to `a.out`. With no output name or link request the driver keeps the usual loose-object behavior. Use `-c` to force object output regardless of the name, or use a name ending in `.o`. Linux can cross-compile Darwin objects and archives. Linking requires macOS.
+
+Link requests accept C and assembly sources, objects, archives, dynamic libraries and SDK stubs. Use `-L`, `-l`, `-framework`, `-F`, `-pthread` and `-Wl,-dead_strip` for libraries and frameworks. For example, `gpucc --target=arm64-darwin main.c libmedia.a -framework CoreVideo -o demo`. Individual source files may share a basename when linking. The driver creates a private staging directory in the destination directory, passes only object files and link inputs to the linker driver, checks the executable header, and renames the result after a successful link. A failed build leaves an existing executable intact.
+
+`link_ms` measures the Clang linker driver and system linker. `link_inputs` counts existing file inputs to the link, excluded from source, function and token counters. An object-only link uses zero Metal submissions. The Lua test builds each executable from 33 C sources in one request. Metal parsed all 1,136 functions in the interpreter and 1,143 in the bytecode compiler. The FFmpeg round trip builds its driver and links seven archives and three macOS frameworks in one request.
 
 ### Supported C subset
 

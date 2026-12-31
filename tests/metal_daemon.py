@@ -614,6 +614,21 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             assert (root / "version.o").read_bytes() == versions.setdefault(std,clang) == clang
         assert len(set(versions.values())) == 3
 
+        if metal:
+            target = "--target=arm64-darwin"
+            (root / "entry.c").write_text("long version(void); int main(void){return version()!=201112L;}")
+            program = root / "linked"
+            request(target, "--native-pp", "-std=gnu11", "version.c", "entry.c", "-o", program)
+            subprocess.run([program], cwd=root, check=True)
+            error = request(target, "entry.c", "-o", program, fail=True)
+            assert "Darwin link failed" in error
+            subprocess.run([program], cwd=root, check=True)
+            request(target, "-std=gnu11", "version.c")
+            result = request(target, "entry.c", "version.o", "-o", program)
+            assert result["link_inputs"] == "1" and int(result["gpu_parsed"]) > 0
+            subprocess.run([program], cwd=root, check=True)
+            assert not list(root.glob(".gpucc-link-*"))
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)

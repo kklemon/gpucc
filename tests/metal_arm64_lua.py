@@ -116,8 +116,17 @@ with tempfile.TemporaryDirectory() as tmp:
     clang_lua = link(ref, "lua", "interp")
     clang_luac = link(ref, "luac", "compiler")
     compile_checked(work, sources)
-    lua = link(work, "lua", "interp")
-    luac = link(work, "luac", "compiler")
+    def executable(name, omit):
+        inputs = [f for f in sources if f.stem != omit]
+        report = run(cc, target, *pp, "--check", *inputs, "-o", name, cwd=work).decode()
+        info = dict(x.split("=", 1) for x in report.split() if "=" in x)
+        assert info["gpu_parsed"] == info["functions"] and int(info["units"]) == len(inputs)
+        assert int(info["link_inputs"]) == 0 and float(info["link_ms"]) > 0
+        print(name, info["gpu_parsed"], "GPU functions, link", info["link_ms"], "ms", flush=True)
+        return work / name
+
+    lua = executable("interp", "luac")
+    luac = executable("compiler", "lua")
 
     (work / "test.lua").write_text(fixture)
     expected = run(clang_lua, "-E", "test.lua", cwd=work, timeout=15)

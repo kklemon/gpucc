@@ -160,8 +160,17 @@ with tempfile.TemporaryDirectory() as directory:
     reference = None
     for driver, library in [("clang","clang"), ("gpucc","clang"), ("clang","gpucc"), ("gpucc","gpucc")]:
         paths = [(root / lib if library=="clang" else archives) / (lib+".a") for lib in libs]
-        subprocess.run([*clang, "-Wl,-dead_strip", driver+".o", *paths, *frameworks, "-o", "roundtrip"],
-                       cwd=work, check=True, timeout=120)
+        if driver == library == "gpucc":
+            report = subprocess.check_output([cc, "--check", "--target=arm64-darwin", "-std=gnu17",
+                                              *sys.argv[4:], include, "roundtrip.c", "-Wl,-dead_strip",
+                                              *paths, *frameworks, "-o", "roundtrip"],
+                                             cwd=work, text=True, timeout=120)
+            direct = dict(x.split("=", 1) for x in report.split() if "=" in x)
+            assert direct["gpu_parsed"] == stats["functions"] and int(direct["link_inputs"]) == len(paths)
+            print("Driver link", direct["link_ms"], "ms", flush=True)
+        else:
+            subprocess.run([*clang, "-Wl,-dead_strip", driver+".o", *paths, *frameworks, "-o", "roundtrip"],
+                           cwd=work, check=True, timeout=120)
         output = work / "video.mkv"
         output.unlink(missing_ok=True)
         subprocess.run([work / "roundtrip"], cwd=work, check=True, timeout=120)

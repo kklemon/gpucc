@@ -3804,6 +3804,49 @@ with tempfile.TemporaryDirectory() as d:
         (work / "bad_jump.i").write_text(illegal)
         run("--check", "bad_jump.i", fail=True)
 
+    # The Darwin executable path only gives the system linker objects,
+    # archives and linker options. Extensionless -c still emits an object.
+    (work / "link.c").write_text("int part(int); int main(void){return part(17)!=42;}")
+    (work / "part.i").write_text("int triple(int); int part(int x){return triple(x-3);}")
+    (work / "triple.S").write_text(".text\n.globl _triple\n_triple:\nadd w0,w0,w0,lsl #1\nret\n")
+    run("-c", "link.c", "-o", "unnamed")
+    assert struct.unpack_from("<I", (work / "unnamed").read_bytes(), 12)[0] == 1
+    run("--link", "-c", "link.c", fail=True)
+    run("--link", "--emit-archive", "lib.a", "link.c", fail=True)
+    run("--link", "link.c", "-o", "link.c", fail=True)
+    run("-lm", "-c", "link.c", fail=True)
+    if metal and platform.machine() == "arm64":
+        program = work / "my program"
+        args = ["link.c", "part.i", "triple.S", "-o", program]
+        stats = run("--native-pp", "--check", *args)
+        assert stats["units"] == "3" and stats["asm_inputs"] == "1"
+        assert stats["functions"] == stats["gpu_parsed"] == "2"
+        assert float(stats["link_ms"]) > 0 and stats["link_inputs"] == "0"
+        assert struct.unpack_from("<4I", program.read_bytes()) == (0xfeedfacf, 0x100000c, 0, 2)
+        assert not any((work / name).exists() for name in ("link.o", "part.o", "triple.o"))
+        subprocess.run([program], cwd=work, check=True)
+        saved = program.read_bytes()
+        run("link.c", "-o", program, fail=True)
+        run("link.c", "broken.s", "-o", program, fail=True)
+        assert program.read_bytes() == saved and not list(work.glob(".gpucc-link-*"))
+        run("--cpu", "--emit-archive", "libpiece.a", "part.i", "triple.S")
+        run("link.c", "-o", "link.o")
+        stats = run("--link", "link.o", "libpiece.a", "-Wl,-dead_strip")
+        assert stats["units"] == stats["metal_submits"] == "0" and stats["link_inputs"] == "2"
+        subprocess.run([work / "a.out"], cwd=work, check=True)
+        for mode in ([], ["--cpu"]):
+            run(*mode, "link.c", "-L", ".", "-lpiece", "-framework", "CoreFoundation", "-o", program)
+            subprocess.run([program], cwd=work, check=True)
+        for folder, source in (("dir a","link.c"),("dir b","part.i")):
+            (work / folder).mkdir()
+            (work / folder / "same.c").write_bytes((work / source).read_bytes())
+        run("dir a/same.c", "triple.S", "dir b/same.c", "-o", program)
+        subprocess.run([program], cwd=work, check=True)
+        assert not list(work.glob(".gpucc-link-*"))
+    elif not metal:
+        run("--link", "link.c", "-o", "unavailable", fail=True)
+        assert not (work / "unavailable").exists()
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
