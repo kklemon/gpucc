@@ -4,7 +4,7 @@
 // compact path. The host resolves direct call signatures in token order.
 // Results list instruction fixups in emission order. A data site covers a
 // pair of instructions, with an import going through the global offset table.
-enum : uint32_t { ARM_DATA_SITE = 0x80000000u, ARM_LABEL_SITE = 0x40000000u, ARM_IMPORT = 0x80000000u };
+enum : uint32_t { ARM_DATA_SITE = 0x80000000u, ARM_LABEL_SITE = 0x40000000u, ARM_TLS = 0x20000000u, ARM_IMPORT = 0x80000000u };
 struct ArmFlowJob {
     ArmJob range;
     uint32_t targets, bindings;
@@ -146,8 +146,15 @@ struct ArmFlowParser {
             if (ref.index == ARM_ENUM) return p.immediate(ref.upper, ARM_INT);
             if (p.out->calls >= job->targets+job->bindings || p.depth == 8) return false;
             uint32_t r = 8+p.depth;
-            p.values[p.depth++] = {r, ref.type, ref.upper};
+            p.values[p.depth++] = {r, ref.type & ~ARM_TLS, ref.upper};
             sites[p.out->calls++] = ArmCall{p.used | ARM_DATA_SITE, ref.index & ~ARM_IMPORT};
+            if (ref.type & ARM_TLS) {
+                // Darwin TLV resolvers preserve all expression registers.
+                // Pass the descriptor in x0, call its thunk and keep the
+                // thread-specific address returned in x0.
+                return p.emit(0x90000000u) && p.emit(0xf9400000u) &&
+                       p.emit(0xf9400010u) && p.emit(0xd63f0200u) && p.emit(0xaa0003e0u | r);
+            }
             uint32_t base = ref.index & ARM_IMPORT ? 0xf9400000u : 0x91000000u;
             return p.emit(0x90000000u | r) && p.emit(base | (r << 5) | r);
         }
@@ -1605,7 +1612,10 @@ struct ArmFlowParser {
                     p.depth = 0;
                     falls = false;
                 } else if (!label(true)) return false;
-            } else if (p.take(TK_STATIC)) {
+            } else if (p.take(TK_STATIC) || p.take(TK_THREAD)) {
+                if (k == TK_THREAD) {
+                    if (!p.take(TK_STATIC)) return false;
+                } else p.take(TK_THREAD);
                 if (stack[level-1].kind != TK_LBRACE || !local_statics(stack[level-1].scope)) return false;
             } else if (p.take(TK_BREAK) || p.take(TK_CONTINUE)) {
                 if (!transfer(k == TK_BREAK)) return false;

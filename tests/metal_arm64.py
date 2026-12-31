@@ -1917,6 +1917,80 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","ar_main.c","objects.a","-o","ar_main"],cwd=work,check=True)
         subprocess.run([work / "ar_main"],cwd=work,check=True,timeout=10)
 
+    # Darwin thread-local descriptors must work in both directions
+    # across the linker, including first access on newly created threads.
+    (work / "thread.i").write_text("""
+        typedef struct { long x; int y; } Item;
+        _Thread_local Item state = { 11, 7 };
+        __thread int counts[8];
+        static _Thread_local long shared_name = 41;
+        extern _Thread_local long from_clang;
+        Item *address(void) { return &state; }
+        long step(unsigned i) {
+            static __thread long private_count = 2;
+            _Thread_local static int z;
+            ++z;
+            private_count+=2;
+            state.x+=from_clang;
+            counts[i%8]++;
+            return state.x+counts[i%8]+(++shared_name)+private_count+z;
+        }
+    """)
+    (work / "thread_user.i").write_text("""
+        extern __thread int counts[8];
+        extern _Thread_local long from_clang;
+        static __thread long shared_name = 22;
+        long probe(int i) { return counts[i]+from_clang+shared_name++; }
+    """)
+    tls_sources = ["thread.i","thread_user.i"]
+    run("--cpu",*tls_sources)
+    tls = (work / "thread.o").read_bytes()
+    for symbol in (b"__thread_data",b"__thread_bss",b"__thread_vars",b"__tlv_bootstrap"):
+        assert symbol+b"\0" in tls
+    stats = run("--check",*tls_sources)
+    assert int(stats["gpu_parsed"]) == (3 if metal else 0)
+    assert tls == (work / "thread.o").read_bytes()
+    run("--check","--arm-gpu-limit","48","--emit-archive","libtls.a",*tls_sources)
+    if metal and platform.machine() == "arm64":
+        (work / "thread_main.c").write_text("""
+            #include <pthread.h>
+            typedef struct { long x; int y; } Item;
+            extern _Thread_local Item state;
+            extern _Thread_local int counts[8];
+            _Thread_local long from_clang = 100;
+            Item *address(void);
+            long step(unsigned),probe(int);
+            static void *worker(void *ptr) {
+                int *id=ptr;
+                if (address()!=&state || state.x!=11 || state.y!=7 || from_clang!=100) return ptr;
+                from_clang+=*id;
+                state.y=*id;
+                for (unsigned i=0;i<1024;i++) {
+                    long x=11+(i+1)*from_clang, n=i/8+1;
+                    if (step(i)!=x+n+42+i+4+2*i+i+1 || state.x!=x || state.y!=*id) return ptr;
+                    if (probe(i%8)!=n+from_clang+22+i || counts[i%8]!=n) return ptr;
+                }
+                return 0;
+            }
+            int main(void) {
+                pthread_t threads[12];
+                int ids[12];
+                for (int i=0;i<12;i++) {
+                    ids[i]=i+1;
+                    if (pthread_create(&threads[i],0,worker,&ids[i])) return 1;
+                }
+                for (int i=0;i<12;i++) {
+                    void *failed=0;
+                    if (pthread_join(threads[i],&failed) || failed) return 2;
+                }
+                int id=13;
+                return worker(&id)!=0;
+            }
+        """)
+        for group in [["thread.o","thread_user.o"], ["libtls.a"]]:
+            subprocess.run(["clang","-O2","thread_main.c",*group,"-o","thread_main"],cwd=work,check=True)
+            subprocess.run([work / "thread_main"],cwd=work,check=True,timeout=15)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -1943,6 +2017,11 @@ with tempfile.TemporaryDirectory() as d:
                 '_Alignas(3) int x;',
                 'long f(){return sizeof(long[2147483648][2147483648]);}',
                 'struct X { int len; char v[]; }; long f(struct X *p){return sizeof(p->v);}',
+                "_Thread_local int a; int a;",
+                "_Thread_local int a; int *b=&a;",
+                "_Thread_local int f(){return 1;}",
+                'static __thread int bad __attribute__((section("custom")));',
+                "int f(void){ _Thread_local int i; return ++i; }",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

@@ -572,7 +572,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         if (grouped && !p.take(TK_RPAREN)) throw runtime_error("invalid ARM64 grouped declarator");
         g.attrs = attrs;
         while (p.peek() == TK_ATTRIBUTE) p.pos = g.attrs.parse(ts,p.pos,p.end);
-        if (g.attrs.unsupported || !g.attrs.alias.empty())
+        if (g.attrs.unsupported || !g.attrs.alias.empty() || (g.attrs.tls && !g.attrs.section.empty()))
             throw runtime_error("unsupported ARM64 object attribute on " + g.name);
         bool record = arm_record(g.type);
         uint32_t stride = record ? records.at(g.type-ARM_RECORD).size : arm_size(g.type);
@@ -625,6 +625,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         auto it = global_names.find(spelling(p.pos++));
                         if (it == global_names.end()) throw runtime_error("unknown ARM64 object initializer at byte " + std::to_string(p.off[p.pos-1]));
                         target = it->second;
+                        if (globals[target].attrs.tls) throw runtime_error("nonconstant ARM64 TLS address");
                         if (address && p.take(TK_LBRACK)) {
                             if (!globals[target].count) throw runtime_error("subscript of scalar object");
                             if (!integer_expr(p,value)) throw runtime_error("invalid ARM64 address index");
@@ -816,7 +817,8 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             auto& old = globals[entry.first->second];
             if (old.count == ARM_UNKNOWN_COUNT && g.count) old.count = g.count;
             if (g.count == ARM_UNKNOWN_COUNT && old.count) g.count = old.count;
-            if (old.type != g.type || old.count != g.count || (old.initialized && g.initialized) ||
+            if (old.type != g.type || old.count != g.count || old.attrs.tls != g.attrs.tls ||
+                (old.initialized && g.initialized) ||
                 (!ext && old.local != g.local))
                 throw runtime_error("conflicting ARM64 objects named " + g.name);
             if (old.section == MachImage::undefined || g.initialized) {

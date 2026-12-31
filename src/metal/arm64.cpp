@@ -532,6 +532,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
             if (op == TK_STATIC && !ext && !local) local = true;
             else if (op == TK_EXTERN && !local && !ext) ext = true;
+            else if (op == TK_THREAD && !attrs.tls) attrs.tls = true;
             else if (op == TK_INLINE && !inlined) inlined = true;
             else if (op == TK_NORETURN || op == TK_EXTENSION) {}
             else break;
@@ -559,6 +560,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 j = ts.d_match[j];
             }
         }
+        if (attrs.tls && (alias || (function && !initializer)))
+            throw runtime_error("invalid thread-local declaration");
         if (j == end) throw runtime_error("incomplete ARM64 declaration");
         else if (ts.d_kind[j] == TK_SEMI) {
             uint32_t head = alias ? start+1 : spec;
@@ -697,7 +700,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     else enumerators.erase(old.name);
                 }
             };
-            uint32_t func_string = UINT32_MAX;
+            uint32_t func_string = UINT32_MAX, tls_uses = 0;
             for (uint32_t k = body+1; k < j; ++k) {
                 auto op = ts.d_kind[k];
                 if (!saved.empty()) restore_enums(k);
@@ -883,7 +886,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     flow = true;
                     continue;
                 }
-                if (op == TK_STATIC) {
+                if (op == TK_STATIC || op == TK_THREAD) {
                     // The device manages lexical scopes. Record each use of
                     // static storage here so it has a relocation slot, even
                     // when a nested automatic variable shadows the name.
@@ -892,6 +895,13 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     uint32_t past = ts.d_match[scope];
                     auto first = refs.size();
                     auto begin = k+1;
+                    ArmAttributes storage;
+                    if (op == TK_THREAD || (begin < past && ts.d_kind[begin] == TK_THREAD)) {
+                        if (begin >= past || ts.d_kind[begin] != (op == TK_THREAD ? TK_STATIC : TK_THREAD))
+                            throw runtime_error("expected static thread-local declaration");
+                        storage.tls = true;
+                        ++begin;
+                    }
                     uint32_t head = begin;
                     while (head < past && arm_qualifier(ts.d_kind[head])) ++head;
                     uint32_t type = ARM_INVALID, after = 0;
@@ -923,7 +933,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     }
                     while (k < past && ts.d_kind[k] != TK_SEMI) ++k;
                     if (k == past) throw runtime_error("unterminated ARM64 static declaration");
-                    variable(ts, begin, k+1, true, false, true, type, after);
+                    variable(ts, begin, k+1, true, false, true, type, after,storage);
                     for (size_t n = first; n < refs.size(); ++n) {
                         if (refs[n].index == ARM_LABEL) continue;
                         statics.push_back({spelling(ts, refs[n].token), refs[n], past});
@@ -937,6 +947,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                         return v.name == spelling(ts, k);
                     });
                     if (it != statics.rend()) {
+                        tls_uses += globals[it->ref.index].attrs.tls;
                         refs.push_back({k, it->ref.index, it->ref.type, globals[it->ref.index].count});
                         if (ts.d_kind[k+1] == TK_LPAREN) { call_tokens.push_back(k); ++calls; }
                         continue;
@@ -1007,6 +1018,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     auto found = global_names.find(spelling(ts, k));
                     if (found != global_names.end()) {
                         auto& g = globals[found->second];
+                        tls_uses += g.attrs.tls;
                         auto t = g.type | (g.count ? ARM_ARRAY : ARM_LVALUE);
                         refs.push_back({k, found->second, t, g.count});
                         flow = true;
@@ -1084,6 +1096,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             need_types |= calls != 0;
             definitions.push_back({{start, j+1}, body, 0, flow, local, calls,
                                    ref_start, uint32_t(refs.size()-ref_start)});
+            definitions.back().tls_uses = tls_uses;
             if (attributed) {
                 attributes.push_back(attrs);
                 definitions.back().attributes = uint32_t(attributes.size());
@@ -1184,6 +1197,7 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
                 ref.index != ARM_LABEL && ref.index != ARM_EVAL && !arm_fp(ref.type)) {
                 bool ext = ref.index & ARM_FUNCTION ? resolve(ts, ref.token).symbol == UINT32_MAX
                                                     : globals[ref.index].section == MachImage::undefined;
+                if (!(ref.index & ARM_FUNCTION) && globals[ref.index].attrs.tls) ref.type |= ARM_TLS;
                 if (ext) ref.index |= ARM_IMPORT;
             }
             batch.refs[job.first_ref+i] = ref;
@@ -1240,15 +1254,32 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
         auto target = image.symbols.at(symbols.at(a.target).symbol);
         image.add(a.name,target.section,target.offset,false,a.descriptor);
     }
+    // Public and private names designate TLV descriptors. Initial bytes
+    // and their relocations instead belong to the per-thread template.
+    uint32_t bootstrap = UINT32_MAX;
+    std::vector<std::string> templates;
     for (auto& g : globals) {
         if (g.section == MachImage::undefined) continue;
         bool record = arm_record(g.type);
         uint32_t stride = record ? records[g.type-ARM_RECORD].size : arm_size(g.type);
         uint32_t align = record ? records[g.type-ARM_RECORD].align : stride;
-        g.section = image.custom(g.attrs.section,false,g.section);
+        if (g.attrs.tls) g.section = g.initialized ? MachImage::thread_data : MachImage::thread_bss;
+        else g.section = image.custom(g.attrs.section,false,g.section);
         g.offset = image.allocate(g.section, MachImage::checked(uint64_t(stride)*(g.count ? g.count : 1)),
                                   std::max(align,g.attrs.align));
-        g.symbol = image.add(g.name, g.section, g.offset, g.local, g.attrs.descriptor);
+        if (g.attrs.tls) {
+            if (bootstrap == UINT32_MAX) {
+                bootstrap = image.add("_tlv_bootstrap");
+                templates.reserve(globals.size());
+            }
+            templates.push_back(g.name+"$tlv$init");
+            auto init = image.add(templates.back(),g.section,g.offset,true);
+            auto at = image.allocate(MachImage::thread_vars,24,8);
+            g.symbol = image.add(g.name,MachImage::thread_vars,at,g.local,g.attrs.descriptor);
+            auto& table = image.sections[MachImage::thread_vars].fixups;
+            table.push_back({at,MachImage::address,bootstrap});
+            table.push_back({at+16,MachImage::address,init});
+        } else g.symbol = image.add(g.name, g.section, g.offset, g.local, g.attrs.descriptor);
     }
     auto object_symbol = [&](Global& g) {
         if (g.symbol == UINT32_MAX) g.symbol = image.add(g.name);
@@ -1304,11 +1335,12 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             if (site.word & ARM_DATA_SITE) {
                 uint32_t symbol = address_symbol(site.token);
                 bool ext = image.symbols.at(symbol).section == MachImage::undefined;
+                bool tls = !(site.token & ARM_FUNCTION) && globals.at(site.token).attrs.tls;
                 if (word+1 >= f.count || (words[word] & ~31u) != 0x90000000u ||
-                    (words[word+1] & ~1023u) != (ext ? 0xf9400000u : 0x91000000u))
+                    (words[word+1] & ~1023u) != (ext || tls ? 0xf9400000u : 0x91000000u))
                     throw runtime_error("invalid ARM64 data relocation");
-                text.fixups.push_back({offset+word*4, ext ? MachImage::got : MachImage::page, symbol});
-                text.fixups.push_back({offset+word*4+4, ext ? MachImage::gotoff : MachImage::pageoff, symbol});
+                text.fixups.push_back({offset+word*4, tls ? MachImage::tlvp : ext ? MachImage::got : MachImage::page, symbol});
+                text.fixups.push_back({offset+word*4+4, tls ? MachImage::tlvpoff : ext ? MachImage::gotoff : MachImage::pageoff, symbol});
             } else {
                 if (word >= f.count || words[word] != 0x94000000u)
                     throw runtime_error("invalid ARM64 call relocation");

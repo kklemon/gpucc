@@ -547,7 +547,7 @@ struct ArmAttributes {
     std::string_view section, alias;
     uint32_t align = 0;
     uint16_t descriptor = 0;
-    bool unsupported = false;
+    bool unsupported = false, tls = false;
     uint32_t parse(const TokenStreamSoA&, uint32_t, uint32_t);
 };
 struct ArmUnit {
@@ -557,9 +557,9 @@ struct ArmUnit {
         uint32_t body, index;
         bool flow, local;
         uint32_t calls, refs, bindings;
-        uint32_t attributes = 0;
+        uint32_t attributes = 0, tls_uses = 0;
         uint32_t tokens() const { return range.end-range.first; }
-        uint32_t capacity() const { return 32 + 3*tokens(); }
+        uint32_t capacity() const { return 32 + 3*tokens() + 3*tls_uses; }
     };
     struct Global {
         std::string name;

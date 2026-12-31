@@ -35,11 +35,11 @@ struct MachReader {
 // Darwin SDK. Section and symbol indices are remapped after all inputs
 // have contributed their definitions, imports and relocation records.
 struct MachImage {
-    enum : uint32_t { text, constants, data, bss, undefined = UINT32_MAX };
+    enum : uint32_t { text, constants, data, bss, thread_vars, thread_data, thread_bss, undefined = UINT32_MAX };
     enum : uint32_t {
         address = 0x0e000000, branch = 0x2d000000,
         page = 0x3d000000, pageoff = 0x4c000000,
-        got = 0x5d000000, gotoff = 0x6c000000
+        got = 0x5d000000, gotoff = 0x6c000000, tlvp = 0x8d000000, tlvpoff = 0x9c000000
     };
     struct Fixup { uint32_t offset, kind, symbol; };
     struct Section {
@@ -59,7 +59,10 @@ struct MachImage {
         {"__text", "__TEXT", 0x80000400, 2},
         {"__const", "__TEXT", 0, 3},
         {"__data", "__DATA", 0, 3},
-        {"__bss", "__DATA", 1, 3}
+        {"__bss", "__DATA", 1, 3},
+        {"__thread_vars", "__DATA", 0x13, 3},
+        {"__thread_data", "__DATA", 0x11, 0},
+        {"__thread_bss", "__DATA", 0x12, 0}
     };
     std::vector<Symbol> symbols;
     uint32_t content = 0;
@@ -127,8 +130,9 @@ struct MachImage {
         // All zero-fill sections follow file-backed sections.
         std::vector<uint32_t> order;
         for (uint32_t i = 0; i < sections.size(); ++i)
-            if (i != bss && (i == text || sections[i].size)) order.push_back(i);
+            if (i != bss && i != thread_bss && (i == text || sections[i].size)) order.push_back(i);
         if (sections[bss].size) order.push_back(bss);
+        if (sections[thread_bss].size) order.push_back(thread_bss);
         for (auto i : order) {
             auto& s = sections[i];
             s.number = ++nsects;
@@ -136,7 +140,7 @@ struct MachImage {
             memory = (memory + mask) & ~mask;
             s.addr = checked(memory);
             memory += s.size;
-            if (&s != &sections[bss]) file = memory;
+            if (i != bss && i != thread_bss) file = memory;
         }
         uint32_t cmds = 72 + 80*nsects + 24 + 24 + 80;
         content = 32 + cmds;
@@ -171,7 +175,7 @@ struct MachImage {
             auto& s = sections[i];
             label(s.section); label(s.segment);
             wide(s.addr); wide(s.size);
-            put(&s == &sections[bss] ? 0 : content+s.addr);
+            put(i == bss || i == thread_bss ? 0 : content+s.addr);
             put(s.align); put(s.reloc); put(s.fixups.size());
             put(s.flags); cursor += 12;
         }
