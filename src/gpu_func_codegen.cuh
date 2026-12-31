@@ -8291,6 +8291,10 @@ struct FuncCompilerT {
             }
         }
 
+        // Reaching the } of main returns 0 (C99 5.1.2.2.3)
+        const SymRec& fsym = env->syms[func_sym_id];
+        if (fsym.name_hash == decl_fnv1a_cstr("main") && fsym.name_len == 4) a.mov_ri32(RAX, 0);
+
         // Epilogue (all return statements jump here!)
         uint32_t epi_pos = a.pos;
         for (uint32_t r = 0; r < num_rets; r++) a.patch_branch(sc->ret_patches[r], epi_pos);

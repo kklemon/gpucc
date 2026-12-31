@@ -1605,6 +1605,9 @@ struct LeanCompiler {
             a.patch_branch(wb->goto_ir[g], tgt);
         }
 
+        const SymRec& fsym = env->syms[func_sym_id];
+        if (fsym.name_hash == decl_fnv1a_cstr("main") && fsym.name_len == 4) a.mov_ri32(RAX, 0);
+
         uint32_t epil = a.pos;
         for (uint32_t i = 0; i < nret; i++) a.patch_branch(wb->ret_p[i], epil);
         a.leave();
