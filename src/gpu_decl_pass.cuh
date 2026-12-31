@@ -2572,6 +2572,7 @@ __device__ inline bool layout_struct_fields_dev(
             f.offset = 0;
             f.bit_offset = 0;
             if (f.bit_width == 255) f.bit_width = 0;
+            else if (f.bit_width != 0) fsz = (f.bit_width + 7u) / 8u;
             if (fsz > max_size) max_size = fsz;
         } else {
             if (f.bit_width != 0) {
@@ -2583,11 +2584,17 @@ __device__ inline bool layout_struct_fields_dev(
                 } else {
                     uint32_t bw = f.bit_width;
                     uint32_t total_bit = cur_off * 8 + cur_bit;
+                    if (field_align_ov > 0) total_bit = (total_bit + field_align_ov * 8u - 1u) / (field_align_ov * 8u) * (field_align_ov * 8u);
                     uint32_t unit_start_bit = (total_bit / unit_bits) * unit_bits;
-                    if (!packed && pack_align != 1 && (total_bit + bw > unit_start_bit + unit_bits)) {
-                        total_bit = unit_start_bit + unit_bits;
+                    uint32_t base_byte = unit_start_bit / 8;
+                    if (total_bit + bw > unit_start_bit + unit_bits) {
+                        if (!field_packed && pack_align == 0) {
+                            total_bit = unit_start_bit + unit_bits;
+                            base_byte = total_bit / 8;
+                        } else {
+                            base_byte = total_bit / 8;  // its bits can still end in the byte after the unit
+                        }
                     }
-                    uint32_t base_byte = (total_bit / unit_bits) * (unit_bits / 8);
                     f.offset = base_byte;
                     f.bit_offset = (uint8_t)(total_bit - base_byte * 8);
                     total_bit += bw;
@@ -4388,12 +4395,13 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
     }
 }
 
-static __device__ __noinline__ void emit_global_bitfield(TokCursor& cur, TuEnv& env, uint32_t off, const FieldRec& f, int depth, const LocalTypedefTable* ltabs) {
+static __device__ __noinline__ void emit_global_bitfield(TokCursor& cur, TuEnv& env, uint32_t off, uint32_t tid, uint8_t bit_off, uint8_t bit_width, int depth, const LocalTypedefTable* ltabs) {
     GlobalInitVal v = eval_global_scalar_init(cur, env, depth, ltabs);
-    uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
-    uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
-    uint32_t fsz = env.types[f.type_id].size;
-    for (uint32_t b = 0; b < fsz && off + b < env.data_cap; b++) env.data[off + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
+    uint64_t bits = (env.types[tid].kind == TY_BOOL) ? (uint64_t)(v.is_float ? v.fval != 0.0 : v.ival != 0) :
+                    v.is_float ? (uint64_t)(int64_t)v.fval : (uint64_t)v.ival;
+    if (bit_width < 64) bits &= (1ULL << bit_width) - 1ULL;
+    for (uint32_t b = 0; b * 8u < (uint32_t)bit_off + bit_width && off + b < env.data_cap; b++)
+        env.data[off + b] |= (uint8_t)(b * 8u >= bit_off ? bits >> (b * 8u - bit_off) : bits << (bit_off - b * 8u));
 }
 
 static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
@@ -4720,12 +4728,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                         }
                         cur.match(TK_ASSIGN);
                         if (bw > 0) {
-                            GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                            uint64_t mask = (bw >= 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
-                            uint64_t bits = ((uint64_t)v.ival & mask) << bo;
-                            uint32_t fsz = env.types[cur_tid].size;
-                            for (uint32_t b = 0; b < fsz && cur_off + b < env.data_cap; b++)
-                                env.data[cur_off + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
+                            emit_global_bitfield(cur, env, cur_off, cur_tid, bo, bw, depth + 1, ltabs);
                         } else {
                             emit_global_init(cur, env, cur_off, cur_tid, depth + 1, target_sec, ltabs);
                         }
@@ -4738,7 +4741,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                 if (fidx < t.members_count) {
                     const FieldRec& f = env.fields[t.members_start + fidx];
                     if (f.bit_width > 0) {
-                        emit_global_bitfield(cur, env, data_off + f.offset, f, depth + 1, ltabs);
+                        emit_global_bitfield(cur, env, data_off + f.offset, f.type_id, f.bit_offset, f.bit_width, depth + 1, ltabs);
                     } else if (!try_fast_int(data_off + f.offset, f.type_id)) {
                         emit_global_init(cur, env, data_off + f.offset, f.type_id, depth + 1, target_sec, ltabs);
                     }
@@ -4778,7 +4781,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
             if (seen++ > 0 && !next_elided_init(cur)) return;
             uint32_t mt  = f ? f->type_id : t.base;
             uint32_t off = data_off + (f ? f->offset : i * env.types[mt].size);
-            if (f && f->bit_width > 0) emit_global_bitfield(cur, env, off, *f, depth + 1, ltabs);
+            if (f && f->bit_width > 0) emit_global_bitfield(cur, env, off, f->type_id, f->bit_offset, f->bit_width, depth + 1, ltabs);
             else emit_global_init(cur, env, off, mt, depth + 1, target_sec, ltabs);
         }
     }

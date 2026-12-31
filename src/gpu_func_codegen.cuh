@@ -1686,10 +1686,31 @@ struct FuncCompilerT {
         emit_store_slow(tid, base_reg, disp, seg);
     }
 
-    // Extract bitfield after loading storage unit into RAX
-    __device__ __noinline__ void emit_bitfield_extract(uint32_t tid, uint8_t bit_off, uint8_t bit_width) {
-        if (bit_width == 0 || bit_width >= 64) return;
+    // A packed bit-field can end in the byte after its storage unit
+    __device__ __forceinline__ bool bitfield_straddles(uint32_t tid, uint8_t bit_off, uint8_t bit_width) const {
+        return (uint32_t)bit_off + bit_width > env->types[tid].size * 8u;
+    }
+    __device__ __forceinline__ static uint32_t unsigned_tid_of_size(uint32_t sz) {
+        return sz == 1u ? TID_U8 : sz == 2u ? TID_U16 : sz == 4u ? TID_U32 : TID_U64;
+    }
+
+    // Load the bit-field at [RAX] into RAX (clobbers RCX, and RDX if it straddles)
+    __device__ __noinline__ void emit_bitfield_load(uint32_t tid, uint8_t bit_off, uint8_t bit_width, uint8_t seg = 0) {
         const TypeRec& t = env->types[tid];
+        if (bitfield_straddles(tid, bit_off, bit_width)) {
+            a.mov_rr64(RDX, RAX);
+            emit_load(unsigned_tid_of_size(t.size), RDX, 0, seg);
+            a.shr_i64(RAX, bit_off);
+            a.push(RAX);
+            emit_load(TID_U8, RDX, (int32_t)t.size, seg);
+            a.shl_i64(RAX, (uint8_t)(t.size * 8u - bit_off));
+            a.pop(RCX);
+            a.or_rr64(RAX, RCX);
+            bit_off = 0;
+        } else {
+            emit_load(tid, RAX, 0, seg);
+        }
+        if (bit_width >= 64) return;
         if (t.is_unsigned || t.kind == TY_BOOL) {
             if (bit_off > 0) a.shr_i64(RAX, bit_off);
             uint64_t mask = (1ULL << bit_width) - 1ULL;
@@ -1719,8 +1740,18 @@ struct FuncCompilerT {
         a.and_rr64(RAX, RCX);         // val & mask
         a.mov_rr64(R10, RAX);         // save masked value
         if (bit_off > 0) a.shl_i64(R10, bit_off);
-        // Load existing storage unit into RDX
         a.push(RAX);
+        if (bitfield_straddles(tid, bit_off, bit_width)) {
+            uint32_t size = env->types[tid].size;
+            uint32_t hi_bits = (uint32_t)bit_off + bit_width - size * 8u;
+            a.mov_rr64(RDX, RAX);
+            a.shr_i64(RDX, (uint8_t)(size * 8u - bit_off));
+            emit_load(TID_U8, R11, (int32_t)size, seg);
+            a.and_ri64(RAX, (int32_t)(0xFFu & ~((1u << hi_bits) - 1u)));
+            a.or_rr64(RAX, RDX);
+            emit_store(TID_U8, R11, (int32_t)size, seg);
+        }
+        // Load existing storage unit into RDX
         emit_load(tid, R11, 0, seg);
         a.mov_rr64(RDX, RAX);
         a.pop(RAX);
@@ -3550,8 +3581,8 @@ struct FuncCompilerT {
                             if (off > 0) a.add_ri64(RAX, (int32_t)off);
                             if (!new_as) new_as = env->types[f.type_id].addr_space;
                             if (env->types[f.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[f.type_id])) {
-                                emit_load(f.type_id, RAX, 0, new_as);
-                                if (f.bit_width > 0) emit_bitfield_extract(f.type_id, f.bit_offset, f.bit_width);
+                                if (f.bit_width > 0) emit_bitfield_load(f.type_id, f.bit_offset, f.bit_width, new_as);
+                                else emit_load(f.type_id, RAX, 0, new_as);
                             }
                             v = {f.type_id, true, f.bit_offset, f.bit_width, new_as};
                         } else break;
@@ -3617,8 +3648,8 @@ struct FuncCompilerT {
                 if (off > 0) a.add_ri64(RAX, (int32_t)off);
                 if (!new_as) new_as = env->types[f.type_id].addr_space;
                 if (env->types[f.type_id].kind != TY_ARRAY && !ty_is_agg(env->types[f.type_id])) {
-                    emit_load(f.type_id, RAX, 0, new_as);
-                    if (f.bit_width > 0) emit_bitfield_extract(f.type_id, f.bit_offset, f.bit_width);
+                    if (f.bit_width > 0) emit_bitfield_load(f.type_id, f.bit_offset, f.bit_width, new_as);
+                    else emit_load(f.type_id, RAX, 0, new_as);
                 }
                 v = {f.type_id, true, f.bit_offset, f.bit_width, new_as};
             } else if (k == TK_LPAREN) {
@@ -3659,8 +3690,8 @@ struct FuncCompilerT {
                     emit_store(lv.type_id, RCX, 0);
                     a.movsd_rr(XMM0, XMM2); // return OLD value!
                 } else {
-                    emit_load(lv.type_id, RAX, 0, lv.addr_space);
-                    if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
+                    if (lv.bit_width > 0) emit_bitfield_load(lv.type_id, lv.bit_off, lv.bit_width, lv.addr_space);
+                    else emit_load(lv.type_id, RAX, 0, lv.addr_space);
                     a.mov_rr64(R11, RAX); // save OLD value
                     int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)(env->types[env->types[lv.type_id].base].size ? env->types[env->types[lv.type_id].base].size : 1) : 1;
                     if (!is_inc) step = -step;
@@ -3873,8 +3904,8 @@ struct FuncCompilerT {
                 a.pop(RCX);
                 emit_store(lv.type_id, RCX, 0);
             } else {
-                emit_load(lv.type_id, RAX, 0, lv.addr_space);
-                if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
+                if (lv.bit_width > 0) emit_bitfield_load(lv.type_id, lv.bit_off, lv.bit_width, lv.addr_space);
+                else emit_load(lv.type_id, RAX, 0, lv.addr_space);
                 int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)(env->types[env->types[lv.type_id].base].size ? env->types[env->types[lv.type_id].base].size : 1) : 1;
                 if (!is_inc) step = -step;
                 a.add_ri64(RAX, (int32_t)step);
@@ -5424,8 +5455,8 @@ struct FuncCompilerT {
         else a.push(RAX);
 
         a.mov_rm64(RAX, RSP, 8);
-        emit_load(lv.type_id, RAX, 0, lv.addr_space);
-        if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
+        if (lv.bit_width > 0) emit_bitfield_load(lv.type_id, lv.bit_off, lv.bit_width, lv.addr_space);
+        else emit_load(lv.type_id, RAX, 0, lv.addr_space);
         if (ty_is_float(env->types[lv.type_id])) a.movsd_rr(XMM1, XMM0);
         else a.mov_rr64(RCX, RAX);
 
