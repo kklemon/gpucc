@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from metal_arm64_workloads import record_coverage
+
 pp = sys.argv[3:]
 if (len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or
         sys.platform != "darwin" or platform.machine() != "arm64"):
@@ -83,6 +85,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert stats["units"] == 219 and len(objects) == 227
     assert stats["gpu_parsed"] == stats["functions"] and stats["gpu_parse_tokens"] == stats["definition_tokens"]
     assert stats["gpu_declarations"] == stats["arm_declarations"]
+    record_coverage(dict(pp=metrics["pp"], **stats))
 
     # Read the object lists from CMake without replaying shell commands.
     # Relink tools at their original temporary paths for CTest.

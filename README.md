@@ -44,6 +44,20 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 ## Quickstart
 
+### Apple Silicon
+
+The experimental [Metal backend](docs/metal.md#native-arm64-objects) builds separately with Xcode and the Metal toolchain. Select `--target=arm64-darwin` to generate and link native Mach-O code. The Metal driver defaults to Linux x86-64 object output.
+
+```sh
+make -j4 metal
+build/metal/gpucc --target=arm64-darwin --native-pp --check tests/c99_torture.c -lm -o build/metal/c99
+build/metal/c99
+```
+
+On an M3 Ultra this ran all 39 C99 checks. Metal parsed all 20 functions. Compare `gpu_parsed` with `functions` and `gpu_parse_tokens` with `definition_tokens` to measure GPU coverage. The host resolves types, lays out records and writes objects. Clang drives the system linker. Run `make test-metal` for the backend and ABI tests or [check real applications against Clang](docs/metal.md#application-coverage).
+
+### Linux with CUDA
+
 **Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
 
 ```bash

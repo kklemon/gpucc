@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+from metal_arm64_workloads import record_coverage
+
 pp = sys.argv[3:]
 if len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or sys.platform != "darwin" or platform.machine() != "arm64":
     raise SystemExit("usage on Apple Silicon: metal_arm64_lua.py GPUCC LUA_SOURCE_DIR [--native-pp]")
@@ -39,6 +41,8 @@ def compile_checked(work, files, *opts):
     if pp:
         assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert int(stats["units"]) == len(files)
+    if files == sources:
+        record_coverage(stats)
     assert stats["functions"] == stats["gpu_parsed"] and int(stats["functions"]) > 0
     assert int(stats["gpu_parallel_blocks"]) >= 75
     assert 0 < int(stats["gpu_parallel_tokens"]) <= int(stats["gpu_parse_tokens"])

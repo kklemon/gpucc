@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 
+from metal_arm64_workloads import record_coverage
+
 pp = sys.argv[3:]
 neon = '--neon' in pp
 if neon:
@@ -133,6 +135,7 @@ with tempfile.TemporaryDirectory() as directory:
     compile_checked("--cpu")
     expected = [(work / obj).read_bytes() for obj in objects]
     stats = compile_checked("--check")
+    record_coverage(stats)
     assert int(stats["functions"]) > 5000 and stats["gpu_parsed"] == stats["functions"]
     assert stats["gpu_parse_tokens"] == stats["definition_tokens"]
     assert stats["asm_external_tus"] == "0"

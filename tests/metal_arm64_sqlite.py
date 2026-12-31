@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+from metal_arm64_workloads import record_coverage
+
 pp = sys.argv[3:]
 if len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or sys.platform != "darwin" or platform.machine() != "arm64":
     raise SystemExit("usage on Apple Silicon: metal_arm64_sqlite.py GPUCC SQLITE_AMALGAMATION_DIR [--native-pp]")
@@ -107,6 +109,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert int(stats["functions"]) > 0 and stats["functions"] == stats["gpu_parsed"]
     assert int(stats["units"]) == 2 and [obj.read_bytes() for obj in objects] == expected
+    record_coverage(stats)
     mixed = run(cc, target, *pp, "--check", "--arm-gpu-limit", "256", *sources).decode()
     share = dict(x.split("=", 1) for x in mixed.split() if "=" in x)
     assert 0 < int(share["gpu_parse_tokens"]) < int(share["definition_tokens"])

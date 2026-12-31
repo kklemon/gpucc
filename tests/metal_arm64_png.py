@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+from metal_arm64_workloads import record_coverage
+
 pp = sys.argv[3:]
 if (len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or
         sys.platform != "darwin" or platform.machine() != "arm64"):
@@ -63,6 +65,7 @@ with tempfile.TemporaryDirectory() as directory:
             else:
                 assert int(report["gpu_parsed"]) > 0 and report["gpu_parsed"] == report["functions"]
                 assert report["gpu_parse_tokens"] == report["definition_tokens"]
+                record_coverage(report)
             for obj in objects:
                 assert obj.read_bytes() == expected[obj], obj.name
             print(" ".join(f"{k}={report[k]}" for k in ("units", "functions", "gpu_parsed",

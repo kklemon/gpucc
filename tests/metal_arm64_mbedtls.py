@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 
+from metal_arm64_workloads import record_coverage
+
 pp = sys.argv[3:]
 if len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or sys.platform != "darwin" or platform.machine() != "arm64":
     raise SystemExit("usage on Apple Silicon: metal_arm64_mbedtls.py GPUCC MBEDTLS_SOURCE_DIR [--native-pp]")
@@ -45,6 +47,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert stats["gpu_parse_tokens"] == stats["definition_tokens"]
         assert [o.read_bytes() for o in objects] == baseline
         if sources == library:
+            record_coverage(stats)
             mixed = build(sources, "--check", "--arm-gpu-limit", "256")
             assert 0 < int(mixed["gpu_parse_tokens"]) < int(mixed["definition_tokens"])
             for obj, want in zip(objects, baseline):

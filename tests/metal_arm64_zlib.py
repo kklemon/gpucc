@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from metal_arm64_workloads import record_coverage
+
 pp = sys.argv[3:]
 if len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or sys.platform != "darwin" or platform.machine() != "arm64":
     raise SystemExit("usage on Apple Silicon: metal_arm64_zlib.py GPUCC ZLIB_SOURCE_DIR [--native-pp]")
@@ -34,6 +36,7 @@ with tempfile.TemporaryDirectory() as directory:
     if pp:
         assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert int(stats["units"]) == len(modules)
+    record_coverage(stats)
     assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) >= 140
     for obj, want in zip(objects, expected):
         assert (work / obj).read_bytes() == want, obj
