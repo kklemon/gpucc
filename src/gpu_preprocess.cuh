@@ -6061,6 +6061,13 @@ __global__ void k_vfs_predecode_dirs(
     uint32_t rlen = (rest_e > rest_s) ? (rest_e - rest_s) : 0;
 
     if (kw_l == 6 && dev_streq_cstr(data + kw_s, 6, "define")) {
+        // glibc's <sys/cdefs.h> and other headers do `#define __attribute__(x)` unless __GNUC__ is defined.
+        // That would drop packed, aligned, section and constructor in the user's code, so ignore it.
+        uint32_t k = rest_s;
+        while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
+        uint32_t ns = k;
+        while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
+        if (k - ns == 13 && dev_streq_cstr(data + ns, 13, "__attribute__")) { d.kind = DIR_OTHER; return; }
         d.kind = DIR_DEFINE;
         uint32_t did_m = vfs_parse_define_shared(
             data + rest_s, rlen,
