@@ -101,7 +101,7 @@ bool start_record(uint32_t type, uint32_t slot, uint32_t delta = 0) {
     if (p.top == ARM_OPERATORS || !p.take(TK_LBRACE) || !arm_record(type)) return false;
     if (slot == no_site) {
         slot = live;
-        if (staged || !bind(no_site, type, 0)) return false;
+        if (!bind(no_site, type, 0)) return false;
     }
     uint32_t off = locals[slot].offset+delta;
     for (uint32_t k = 0; !locals[slot].count && k < size_of(type); k += 8)
@@ -129,24 +129,51 @@ __attribute__((noinline)) bool record_element(bool last) {
     return designator(n);
 }
 
-// Darwin uses a homogeneous aggregate's FP register bank for up to four
-// like elements. Other small records travel in one or two 64-bit words.
-// A larger non-homogeneous value is copied via a caller-owned address.
-__attribute__((noinline)) bool register_record(uint32_t t, uint32_t addr,
-                                               ARM_THREAD Placement& loc, bool incoming) {
+// A register bank that cannot hold the whole value is exhausted. Darwin
+// passes ordinary small aggregates as one or two 8-byte words. Homogeneous
+// FP aggregates keep their element alignment, including on the stack.
+uint32_t record_location(uint32_t t, ARM_THREAD Placement& loc, bool unnamed = false) const {
+    if (by_address(t)) return loc.next(ARM_LONG,unnamed);
     ARM_DEVICE const auto& rec = records[t-ARM_RECORD];
+    uint32_t align = rec.hfa && !unnamed ? arm_size(rec.hfa) : 8u;
+    uint32_t count = (rec.size+align-1)/align;
+    if (!unnamed) {
+        uint32_t first = rec.hfa ? loc.floating : loc.integer;
+        bool fits = first+count <= 8;
+        if (rec.hfa) loc.floating = fits ? first+count : 8u;
+        else loc.integer = fits ? first+count : 8u;
+        if (fits) return first;
+    }
+    uint32_t offset = (loc.bytes+align-1) & ~(align-1);
+    loc.bytes = offset+count*align;
+    return offset+8;
+}
+
+// Incoming stack arguments start at FP+16. Outgoing ones start at SP.
+// A large non-homogeneous aggregate travels via a caller-owned copy.
+__attribute__((noinline)) bool transfer_record(uint32_t t, uint32_t addr, ARM_THREAD Placement& loc,
+                                                bool incoming, bool unnamed = false) {
+    ARM_DEVICE const auto& rec = records[t-ARM_RECORD];
+    if (!rec.size) return false;
+    uint32_t first = record_location(t,loc,unnamed);
     if (by_address(t)) {
-        uint32_t reg = loc.next(ARM_LONG);
-        if (reg >= 8) return false;
-        if (incoming) return copy_value(t, addr, reg);
-        return p.emit(0xaa0003e0u | (addr << 16) | reg);
+        if (first >= 8) {
+            if (!incoming) return memory(true,ARM_LONG,addr,31,first-8);
+            return memory(false,ARM_LONG,15,29,first+8) && copy_value(t,addr,15);
+        }
+        if (incoming) return copy_value(t,addr,first);
+        return p.emit(0xaa0003e0u | (addr << 16) | first);
+    }
+    if (first >= 8) {
+        if (incoming)
+            return p.emit(0x910003afu | ((first+8) << 10)) && copy_value(t,addr,15);
+        return p.emit(0x910003f1u | ((first-8) << 10)) && copy_value(t,17,addr);
     }
     uint32_t u = rec.hfa ? rec.hfa : uint32_t(ARM_LONG);
-    uint32_t count = rec.hfa ? rec.count : (rec.size+7)/8;
+    uint32_t count = rec.hfa ? rec.size/arm_size(u) : (rec.size+7)/8;
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t reg = loc.next(u);
+        uint32_t reg = first+i;
         uint32_t off = i*arm_size(u);
-        if (reg >= 8) return false;
         uint32_t data = rec.hfa ? 16u : reg;
         if (incoming) {
             if (rec.hfa && !p.from_fp(u, reg, data)) return false;
@@ -174,5 +201,5 @@ bool return_value() {
     if (!arm_record(type)) return p.result_to_w0();
     if (by_address(type)) return memory(false, ARM_LONG, 17, 19) && copy_value(type, 17, 8);
     Placement loc{};
-    return register_record(type, 8, loc, false);
+    return transfer_record(type, 8, loc, false);
 }

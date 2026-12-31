@@ -214,6 +214,8 @@ uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type) {
         row.size = uint32_t(columns)*size;
         row.align = arm_record(type) ? records.at(type-ARM_RECORD).align : size;
         row.fields[0] = {0,type,0,bits};
+        uint32_t scalar = arm_record(type) ? records[type-ARM_RECORD].hfa : type;
+        if (arm_fp(scalar) && row.size <= 4*arm_size(scalar)) row.hfa = scalar;
         records.push_back(row);
     }
     return ARM_RECORD+uint32_t(i);
@@ -239,7 +241,8 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     uint32_t pending[ARM_FIELDS] = {};
     rec.align = 1;
     uint32_t cursor = 0, extent = 0;
-    bool homogeneous = !overlay;
+    bool homogeneous = true;
+    uint32_t scalar = ARM_INVALID;
     while (p.peek() != TK_RBRACE) {
         uint32_t base = ARM_INVALID;
         while (p.peek() == TK_ATTRIBUTE) {
@@ -296,7 +299,6 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
                 auto field = records[type-ARM_RECORD].fields[0];
                 bits = field.bits;
                 type = field.type;
-                homogeneous = false;
             }
             if (p.take(TK_LBRACK)) {
                 uint64_t elements;
@@ -312,7 +314,6 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
                 offset = cursor/8;
                 cursor += uint32_t(elements)*size*8;
                 bits = ARM_ARRAY_FIELD | uint32_t(elements);
-                homogeneous = false;
             } else if (p.take(TK_COLON)) {
                 if (size != align || type >= ARM_PTR || arm_fp(type) ||
                     (p.peek() != TK_INT && p.peek() != PENDING_LITERAL)) return ARM_INVALID;
@@ -339,7 +340,11 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             for (uint32_t i = 0; i < rec.count; ++i)
                 if (p.same(name, rec.fields[i].name)) return ARM_INVALID;
             rec.align = std::max(rec.align, align);
-            if (!arm_fp(type) || (rec.count && type != rec.fields[0].type)) homogeneous = false;
+            // The ABI flattens nested homogeneous records and arrays and
+            // uses the largest member for an all-FP union.
+            uint32_t element = arm_record(type) ? records[type-ARM_RECORD].hfa : type;
+            if (!rec.count) scalar = element;
+            if (!arm_fp(element) || element != scalar) homogeneous = false;
             if (!callback && base == ARM_VOID && (tagged || p.kind[spec] == TK_IDENT))
                 pending[rec.count] = spec + uint32_t(tagged);
             rec.fields[rec.count++] = {name, type, offset, bits};
@@ -349,7 +354,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     if (!rec.count || !p.take(TK_RBRACE) || p.pos != range.end) return ARM_INVALID;
     rec.size = ((extent+7)/8+rec.align-1) & ~(rec.align-1);
     if (rec.size > (1u<<20)) return ARM_INVALID;
-    if (homogeneous && rec.count <= 4) rec.hfa = rec.fields[0].type;
+    if (homogeneous && rec.size <= 4*arm_size(scalar)) rec.hfa = scalar;
     uint32_t index;
     if (prior == opaque.end()) {
         if (records.size() >= ARM_RECORD_LIMIT) return ARM_INVALID;

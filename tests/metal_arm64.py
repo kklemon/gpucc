@@ -1410,6 +1410,113 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "access_main.c", "access.o", "-o", "access"], cwd=work, check=True)
         subprocess.run([work / "access"], cwd=work, check=True, timeout=10)
 
+    (work / "implicit.i").write_text("int main(int n,char** v){ if(n<1) return 9; }")
+    run("--check", "implicit.i")
+    if metal and platform.machine() == "arm64":
+        subprocess.run(["clang","implicit.o","-o","implicit"], cwd=work, check=True)
+        subprocess.run([work / "implicit"], cwd=work, check=True, timeout=10)
+
+    # Exhaust the two register banks separately. Compare both directions
+    # against Clang, including variadic aggregates and indirect returns.
+    abi_types = """
+        typedef struct { int a,b,c; } Triple;
+        typedef struct { float a,b,c; } Floats;
+        typedef struct { double a,b,c; } Doubles;
+        typedef struct { long a,b,c,d,e; } Big;
+        typedef struct { char a,b,c; } Tiny;
+        typedef Big (*Factory)(long);
+        typedef struct { float a[2]; float b; } Inner;
+        typedef struct { Inner in; float c; } Outer;
+        typedef union { double a; double v[3]; } Choice;
+    """
+    abi_funcs = """
+        long PREFIX_words(long a,long b,long c,long d,long e,long f,long g,Triple x,int y) {
+            return a+b+c+d+e+f+g + x.a*3+x.b*5+x.c*7+y*11;
+        }
+        long PREFIX_packed(long a,long b,long c,long d,long e,long f,long g,long h,
+                           char z,Tiny t,Triple u,Big v,short w) {
+            long old=v.a;
+            v.a=77;
+            return a+b+c+d+e+f+g+h+z+t.a+3*t.b+t.c+u.a+u.b+u.c+old+v.e+w;
+        }
+        double PREFIX_floats(float a,float b,float c,float d,float e,float f,float g,
+                             Floats x,float y,Doubles z,double k,int n) {
+            return a+b+c+d+e+f+g+x.a+2*x.b+x.c+y+z.a+z.b+z.c+k+n;
+        }
+        long PREFIX_var(long a,long b,long c,long d,long e,long f,long g,Triple x,int n,...) {
+            __builtin_va_list ap;
+            __builtin_va_start(ap,n);
+            Triple t=__builtin_va_arg(ap,Triple);
+            Floats u=__builtin_va_arg(ap,Floats);
+            Doubles v=__builtin_va_arg(ap,Doubles);
+            Big w=__builtin_va_arg(ap,Big);
+            int k=__builtin_va_arg(ap,int);
+            __builtin_va_end(ap);
+            return (long)(x.a+x.c+n+t.b+t.c+u.a+u.c+v.b+v.c+w.a+w.e+k);
+        }
+        Outer PREFIX_flat(Outer x,Choice y) {
+            x.in.a[1]+=y.v[2];
+            x.c+=x.in.b;
+            return x;
+        }
+        Big PREFIX_make(long n) { Big b={n,n+1,n+2,n+3,n+4}; return b; }
+        long PREFIX_sum(Big a,Big b) { return a.a+a.c+b.b+b.e; }
+    """
+    abi_decls = """
+        long PREFIX_words(long,long,long,long,long,long,long,Triple,int);
+        long PREFIX_packed(long,long,long,long,long,long,long,long,char,Tiny,Triple,Big,short);
+        double PREFIX_floats(float,float,float,float,float,float,float,Floats,float,Doubles,double,int);
+        long PREFIX_var(long,long,long,long,long,long,long,Triple,int,...);
+        Outer PREFIX_flat(Outer,Choice);
+        Big PREFIX_make(long);
+        long PREFIX_sum(Big,Big);
+    """
+    abi_calls = """
+        long CALLER(int n,Factory create) {
+            Triple t={n+1,n+2,n+3};
+            Floats f={n+0.25f,13.0f,17.75f};
+            Doubles d={14.0,52.5,n+9.5};
+            Big b=create(n);
+            Tiny z={1,-4,7};
+            long s=PREFIX_words(1,2,3,4,5,6,7,t,n);
+            s+=PREFIX_packed(1,2,3,4,5,6,7,8,-9,z,t,b,-300);
+            s+=(long)PREFIX_floats(1,2,3,4,5,6,7,f,11,d,19,n);
+            s+=PREFIX_var(1,2,3,4,5,6,7,t,n,t,f,d,b,100);
+            s+=PREFIX_sum(PREFIX_make(n),create(n+7));
+            Outer x;
+            x.in.a[0]=1; x.in.a[1]=n; x.in.b=12; x.c=17;
+            Choice y;
+            y.v[0]=2; y.v[1]=3; y.v[2]=n+6;
+            Outer result=PREFIX_flat(x,y);
+            return s+b.a+result.c+result.in.a[1];
+        }
+    """
+    (work / "stack.i").write_text(abi_types + abi_funcs.replace("PREFIX", "native") +
+        abi_decls.replace("PREFIX", "ref") +
+        abi_calls.replace("PREFIX", "ref").replace("CALLER", "from_native"))
+    run("--cpu", "stack.i")
+    stack = (work / "stack.o").read_bytes()
+    stats = run("--check", "stack.i")
+    assert int(stats["gpu_parsed"]) == (8 if metal else 0)
+    assert (work / "stack.o").read_bytes() == stack
+    if metal and platform.machine() == "arm64":
+        (work / "stack_main.c").write_text(abi_types + abi_funcs.replace("PREFIX", "ref") +
+            abi_decls.replace("PREFIX", "native") +
+            abi_calls.replace("PREFIX", "native").replace("CALLER", "to_native") +
+            abi_calls.replace("PREFIX", "ref").replace("CALLER", "reference") + """
+            long from_native(int,Factory);
+            int main(void) {
+                for(int n=-512;n<=512;n++) {
+                    long expected=reference(n,ref_make);
+                    if (to_native(n,native_make)!=expected) return 1;
+                    if (from_native(n,ref_make)!=expected) return 2;
+                    if (from_native(n,native_make)!=expected) return 3;
+                }
+            }
+        """)
+        subprocess.run(["clang","-O2","stack_main.c","stack.o","-o","stack"], cwd=work, check=True)
+        subprocess.run([work / "stack"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", "int f(int *x){return __atomic_load_n(x,3);}",
