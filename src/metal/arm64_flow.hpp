@@ -11,6 +11,7 @@ struct ArmFlowJob {
     uint32_t first_target, first_ref, first_word, capacity;
     uint32_t first_callback, callbacks;
     uint32_t first_record, records, plain_char, extra_sites;
+    uint32_t first_block = 0, blocks = 0;
 };
 struct ArmCall { uint32_t word, token; };
 struct ArmFlowCode {
@@ -18,6 +19,19 @@ struct ArmFlowCode {
     uint32_t name, count, calls;
 };
 
+// A speculative lane parses one closed compound statement. Its owner
+// still parses the labels, verifies the entire source and owns every
+// cross-block branch. The output is private until the next dispatch.
+struct ArmBlock {
+    uint32_t owner, anchor, first, end, target, binding;
+    uint32_t word, site, capacity;
+    ArmFlowCode output;
+    uint32_t frame, alignment, flags, events, consumed, locals;
+};
+
+#ifdef GPUCC_METAL_SHADER
+template<bool arm_parallel>
+#endif
 struct ArmFlowParser {
     ArmEmitter<ArmFlowCode> p;
     ARM_DEVICE const ArmFlowJob* job;
@@ -50,6 +64,12 @@ struct ArmFlowParser {
     uint64_t cases[ARM_CASES];
     uint32_t nlabels, ncases, ranges;
     bool falls, has_vla, has_label_values, indirect_jump;
+#ifdef GPUCC_METAL_SHADER
+    device ArmBlock* block_job = nullptr;
+    device ArmBlock* next_block = nullptr;
+    uint32_t remaining = 0;
+    bool recording = false;
+#endif
 
     ArmFlowParser(ARM_DEVICE const char* src, ARM_DEVICE const uint8_t* kind,
                   ARM_DEVICE const uint32_t* off, ARM_DEVICE const uint32_t* len,
@@ -1856,6 +1876,12 @@ struct ArmFlowParser {
     // Reserve space for a large frame offset, load, SP restore and branch
     // when a forward jump originates inside a VLA scope.
     __attribute__((noinline)) bool label_edge(uint32_t id, bool jump) {
+#ifdef GPUCC_METAL_SHADER
+        if (arm_parallel && recording) {
+            if (!jump) { ++entries; falls = true; }
+            return block_edge(id,jump ? TK_GOTO : TK_IDENT);
+        }
+#endif
         uint32_t i = label_index(id);
         if (i == no_site) return false;
         uint32_t scope = array_scope();
@@ -2063,7 +2089,9 @@ struct ArmFlowParser {
         return true;
     }
     bool transfer(bool stop) {
-        if (!p.take(TK_SEMI)) return false;
+        return p.take(TK_SEMI) && transfer_edge(stop);
+    }
+    bool transfer_edge(bool stop) {
         for (uint32_t i = level; i; --i) {
             auto c = stack[i-1];
             if (c.kind != TK_FOR && c.kind != TK_WHILE && c.kind != TK_DO &&
@@ -2075,6 +2103,12 @@ struct ArmFlowParser {
             falls = false;
             return true;
         }
+#ifdef GPUCC_METAL_SHADER
+        if (arm_parallel && recording) {
+            falls = false;
+            return block_edge(0,stop ? TK_BREAK : TK_CONTINUE);
+        }
+#endif
         return false;
     }
     void patch_chain(uint32_t head, uint32_t to) {
@@ -2155,8 +2189,15 @@ struct ArmFlowParser {
         return p.emit(0xd10043bfu) && p.emit(0xf84107f3u) &&
                p.emit(0xa8c17bfdu) && p.emit(0xd65f03c0u);
     }
+#ifdef GPUCC_METAL_SHADER
+    #include "arm64_blocks.hpp"
+#endif
     bool parse() {
-        if (!p.signature(job->range, ARM_BODY_TOKENS)) return false;
+        bool verify_gaps = true;
+#ifdef GPUCC_METAL_SHADER
+        verify_gaps = !arm_parallel || !block_job;
+#endif
+        if (!p.signature(job->range, ARM_BODY_TOKENS, verify_gaps)) return false;
         frame_align = 16;
         level = high = target = staged = binding = join = entries = 0;
         live = ncases = nlabels = 0;
@@ -2184,6 +2225,20 @@ struct ArmFlowParser {
         if (!push(TK_LBRACE)) return false;
         stack[0].scope = 0; // parameters share the outermost scope
         while (level && p.pos < p.end) {
+#ifdef GPUCC_METAL_SHADER
+            if (arm_parallel && block_job && p.pos == block_job->anchor) {
+                if (!begin_block()) return false;
+            } else if (arm_parallel && remaining && p.pos >= next_block->first) {
+                bool used = p.pos == next_block->first && can_merge();
+                if (used && !merge_block()) return false;
+                ++next_block;
+                --remaining;
+                if (used) {
+                    if (!complete()) return false;
+                    continue;
+                }
+            }
+#endif
             uint8_t k = p.peek();
             if (k == TK_IDENT && p.pos+1 < p.end && p.kind[p.pos+1] == TK_COLON) {
                 if (!label(false)) return false;
@@ -2263,6 +2318,9 @@ struct ArmFlowParser {
             } else if (!p.take(TK_SEMI) && (!update() || !p.take(TK_SEMI))) return false;
             if (!complete()) return false;
         }
+#ifdef GPUCC_METAL_SHADER
+        if (arm_parallel && block_job) return end_block();
+#endif
         // Keep SP 16-byte aligned at every call.
         for (uint32_t i = 0; i < nlabels; ++i) if (labels[i].addr == no_site) return false;
         if (has_label_values && !label_values()) return false;
@@ -2321,7 +2379,40 @@ kernel void arm_flow(device const char* src [[buffer(0)]],
                      device const ArmRecord* records [[buffer(10)]],
                      device const ArmField* fields [[buffer(11)]],
                      uint i [[thread_position_in_grid]]) {
-    ArmFlowParser parser{src, kind, off, len, jobs+i, output+i, signatures, refs, sites, words, records, fields};
+    ArmFlowParser<false> parser{src, kind, off, len, jobs+i, output+i, signatures, refs, sites, words, records, fields};
+    parser.compile();
+}
+
+kernel void arm_block_flow(device const char* src [[buffer(0)]],
+                     device const uchar* kind [[buffer(1)]],
+                     device const uint* off [[buffer(2)]],
+                     device const uint* len [[buffer(3)]],
+                     device const ArmFlowJob* jobs [[buffer(4)]],
+                     device ArmFlowCode* output [[buffer(5)]],
+                     device const ArmPrototype* signatures [[buffer(6)]],
+                     device const ArmBinding* refs [[buffer(7)]],
+                     device ArmCall* sites [[buffer(8)]],
+                     device uint* words [[buffer(9)]],
+                     device const ArmRecord* records [[buffer(10)]],
+                     device const ArmField* fields [[buffer(11)]],
+                     device ArmBlock* blocks [[buffer(12)]],
+                     constant uint& phase [[buffer(13)]],
+                     uint i [[thread_position_in_grid]]) {
+    bool worker = phase;
+    device ArmBlock* part = worker ? blocks+i : nullptr;
+    uint owner = worker ? part->owner : i;
+    device const ArmFlowJob* job = jobs+owner;
+    device ArmFlowCode* dest = worker ? &part->output : output+i;
+    ArmFlowParser<true> parser{src, kind, off, len, job, dest, signatures, refs, sites, words, records, fields};
+    if (worker) {
+        parser.block_job = part;
+        parser.p.words += part->word;
+        parser.p.capacity = part->capacity;
+        parser.sites += part->site;
+    } else if (job->blocks) {
+        parser.next_block = blocks+job->first_block;
+        parser.remaining = job->blocks;
+    }
     parser.compile();
 }
 #endif

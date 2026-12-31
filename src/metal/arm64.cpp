@@ -1868,6 +1868,81 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
     }
 }
 
+// The delimiter index identifies runs of consecutive braced labels
+// without scanning their statements. Keep ordinary functions on a
+// single lane and bound how much prefix work each lane repeats.
+void ArmUnit::find_blocks(const TokenStreamSoA& ts, const Definition& def, uint32_t first_call) {
+    const auto* kind = ts.d_kind;
+    auto label_end = [&](uint32_t start) {
+        uint32_t i = start;
+        bool label = false;
+        while (i+2 < def.range.end) {
+            if (kind[i] == TK_SEMI) { ++i; continue; }
+            if ((kind[i] == TK_BREAK || kind[i] == TK_CONTINUE) && kind[i+1] == TK_SEMI) {
+                i += 2;
+                continue;
+            }
+            if ((kind[i] == TK_IDENT || kind[i] == TK_DEFAULT) && kind[i+1] == TK_COLON) i += 2;
+            else if (kind[i] == TK_CASE && kind[i+2] == TK_COLON) i += 3;
+            else break;
+            label = true;
+        }
+        return label && i < def.range.end && kind[i] == TK_LBRACE ? i : 0u;
+    };
+    auto if_body = [&](uint32_t start) {
+        if (start+2 >= def.range.end || kind[start] != TK_IF || kind[start+1] != TK_LPAREN) return 0u;
+        uint32_t i = ts.d_match[start+1]+1;
+        return i < def.range.end && kind[i] == TK_LBRACE ? i : 0u;
+    };
+    uint32_t limit = def.range.first+2048;
+    for (uint32_t i = def.body+1; i < limit; ++i) {
+        bool chain = kind[i] == TK_IF;
+        if (!chain && kind[i-1] != TK_LBRACE && kind[i-1] != TK_SEMI) continue;
+        uint32_t anchor = chain ? if_body(i) : label_end(i);
+        if (!anchor) continue;
+        uint32_t call = 0, binding = 0, end = anchor;
+        auto saved = blocks.size();
+        for (uint32_t open = anchor; open;) {
+            end = ts.d_match[open]+1;
+            while (call < def.calls && call_tokens[first_call+call] < open) ++call;
+            while (binding < def.bindings && refs[def.refs+binding].token < open) ++binding;
+            blocks.push_back({def.index,anchor,open,end,call,binding});
+            open = chain ? (kind[end] == TK_ELSE ? if_body(end+1) : 0u) : label_end(end);
+        }
+        if (blocks.size()-saved >= 8 && end-anchor >= def.tokens()/2) return;
+        blocks.resize(saved);
+    }
+}
+
+// A second dispatch is useful when one long function sets the cost
+// of the batch. Avoid paying for it if another long, indivisible job
+// will still dominate that dispatch. Only count blocks actually consumed.
+void ArmBatch::schedule_blocks(const std::vector<ArmUnit>& units) {
+    blocks.clear();
+    block_words = block_sites = parallel_blocks = parallel_tokens = 0;
+    if (!gpu_flow || word_count < 8192) return;
+    uint32_t longest = 0;
+    for (const auto& unit : units) longest = std::max(longest,unit.unsplit);
+    for (const auto& unit : units) for (auto part : unit.blocks) {
+        auto& job = flow[part.owner];
+        if (job.range.end-job.range.first < 2*longest) continue;
+        // A failed speculative parse leaves the block for its owner.
+        // Bound scratch to 64 MiB of words and 32 MiB of relocations.
+        uint32_t tokens = std::max(part.anchor-job.range.first,part.end-part.first);
+        uint32_t capacity = 64+tokens*6;
+        uint32_t sites = job.targets+job.bindings+job.extra_sites;
+        if (block_words+capacity > (1u<<24) || block_sites+sites > (1u<<22)) continue;
+        part.word = word_count+block_words-job.first_word;
+        part.site = site_count+block_sites-job.first_target-job.first_ref;
+        part.capacity = capacity;
+        block_words += capacity;
+        block_sites += sites;
+        if (!job.blocks) job.first_block = blocks.size();
+        ++job.blocks;
+        blocks.push_back(part);
+    }
+}
+
 void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
     size_t simple = first, wide = flow_first, host = batch.gpu_flow+host_first;
     ArmPlan cursor = base;
@@ -1891,6 +1966,11 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
                uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity(),
                uint32_t(base.targets), uint32_t(callbacks.size()), uint32_t(base.records), uint32_t(records.size()), plain_char, def.extra_sites()};
+        if (def.index < batch.gpu_flow) {
+            auto prior = blocks.size();
+            if (def.tokens() >= 8192) find_blocks(ts,def,first_call);
+            if (blocks.size() == prior) unsplit = std::max(unsplit,def.tokens());
+        }
         cursor.append({def.calls, def.bindings+def.extra_sites(), def.capacity()});
         for (uint32_t i = 0; i < def.bindings; ++i) {
             auto ref = refs[def.refs+i];

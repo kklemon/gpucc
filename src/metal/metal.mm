@@ -35,8 +35,8 @@ struct MetalBackend::Impl {
     std::vector<uint32_t> ends;
     Pipeline prefixPair, addPair;
     id<MTLLibrary> library;
-    Pipeline armLeaf, armFlow, armDeclarations;
-    Buffer armJobs, armOutput, armFlowJobs, armFlowOutput;
+    Pipeline armLeaf, armFlow[2]{}, armDeclarations;
+    Buffer armJobs, armOutput, armFlowJobs, armFlowOutput, armBlocks;
     Buffer armSignatures, armRefs, armSites, armWords, armRecords, armFields;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
@@ -572,7 +572,8 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
     @autoreleasepool {
         auto& p = *impl;
         if (batch.leaf_count && !p.armLeaf) p.armLeaf = p.pipeline(@"arm_leaf");
-        if (batch.gpu_flow && !p.armFlow) p.armFlow = p.pipeline(@"arm_flow");
+        bool split = !batch.blocks.empty();
+        if (batch.gpu_flow && !p.armFlow[split]) p.armFlow[split] = p.pipeline(split ? @"arm_block_flow" : @"arm_flow");
         size_t before = p.allocations;
         auto cmd = [p.queue commandBuffer];
         auto enc = [cmd computeCommandEncoder];
@@ -583,11 +584,25 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
         }
         if (batch.gpu_flow) {
             p.reserve(p.armFlowOutput, batch.gpu_flow*sizeof(ArmFlowCode));
-            p.reserve(p.armSites, batch.site_count*sizeof(ArmCall));
-            p.reserve(p.armWords, batch.word_count*sizeof(uint32_t));
-            p.dispatch(enc, p.armFlow, batch.gpu_flow, {p.src, p.kind, p.off, p.len,
-                       p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords,
-                       p.armRecords, p.armFields});
+            p.reserve(p.armSites, (batch.site_count+batch.block_sites)*sizeof(ArmCall));
+            p.reserve(p.armWords, (batch.word_count+batch.block_words)*sizeof(uint32_t));
+            if (!split) {
+                p.dispatch(enc, p.armFlow[0], batch.gpu_flow, {p.src, p.kind, p.off, p.len,
+                           p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords,
+                           p.armRecords, p.armFields});
+            } else {
+                p.reserve(p.armBlocks, batch.blocks.size()*sizeof(ArmBlock));
+                memcpy(p.armBlocks.contents,batch.blocks.data(),batch.blocks.size()*sizeof(ArmBlock));
+                // Both dispatches use the same compiled statement kernel.
+                // The second consumes completed blocks in original source order.
+                for (uint32_t phase : {1u,0u}) {
+                    [enc setBytes:&phase length:4 atIndex:13];
+                    p.dispatch(enc, p.armFlow[1], phase ? batch.blocks.size() : batch.gpu_flow,
+                               {p.src, p.kind, p.off, p.len, p.armFlowJobs, p.armFlowOutput,
+                                p.armSignatures, p.armRefs, p.armSites, p.armWords,
+                                p.armRecords, p.armFields, p.armBlocks});
+                }
+            }
             batch.extended = static_cast<const ArmFlowCode*>(p.armFlowOutput.contents);
             batch.sites = static_cast<const ArmCall*>(p.armSites.contents);
             batch.words = static_cast<const uint32_t*>(p.armWords.contents);
@@ -595,6 +610,13 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
         [enc endEncoding];
         stats.allocations += p.allocations-before;
         p.submit(cmd, stats, work);
+        if (!batch.blocks.empty()) {
+            auto* data = static_cast<const ArmBlock*>(p.armBlocks.contents);
+            for (size_t i = 0; i < batch.blocks.size(); ++i) if (data[i].consumed) {
+                ++batch.parallel_blocks;
+                batch.parallel_tokens += data[i].end-data[i].first;
+            }
+        }
         return (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
     }
 }

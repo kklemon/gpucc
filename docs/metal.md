@@ -332,6 +332,24 @@ python3 scripts/bench_metal.py /path/to/sqlite-amalgamation-3470200 \
     --objects --sources --target=arm64-darwin --native-pp --jobs 32 --requests 7 --steady
 ```
 
+### Parallel parsing within a function
+
+A long switch, computed goto interpreter or `else if` chain can keep one GPU lane busy after the others finish. The host uses the delimiter index to find groups of at least eight braced arms covering half or more of a definition of at least 8,192 tokens. The group must begin near the start of the function. The scheduler skips a candidate if it is less than twice the length of the largest GPU function without a candidate group.
+
+For selected groups a first Metal dispatch assigns one lane to each arm. Each lane parses the common prefix to recover the in-scope locals and emits private instructions, relocation sites and a log of jumps and labels. A second dispatch in the same command buffer parses the enclosing function, merges the arms in source order, updates stack requirements and resolves jumps, breaks and continues. If an arm uses a VLA, contains a case label belonging to the enclosing switch or runs out of private scratch, the enclosing lane parses it directly. Extra scratch is bounded to 64 MiB for instructions and 32 MiB for sites per batch.
+
+`gpu_parallel_blocks` counts only the arms consumed in the second dispatch. `gpu_parallel_tokens` counts their tokens once, including braces. They are already included in `gpu_parse_tokens`. The ordinary GPU parser and the host verification parser use one lane or worker per function. `--check` compares final instructions and relocation sites to the serial host result. A generated test splits 223 of 224 arms, reparses one VLA arm on Metal and compares 30,720 input pairs against Clang for each of two functions.
+
+The table gives median daemon `wall_ms` across 11 warm requests per version on the M3 Ultra with `--native-pp -j 32`, alternating version order each round. Each timing includes object writes and excludes client startup. All three workloads matched CPU objects. The baseline was `a122415`.
+
+| Workload | One lane per function | Automatic splitting | GPU functions | Parallel arms | Parallel tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| zlib 1.3.1 | 58.508 ms | 58.450 ms | 194/194 | 0 | 0 |
+| Lua 5.4.7 | 211.931 ms | 78.594 ms | 1,171/1,171 | 83 | 42,671 |
+| SQLite 3.47.2 | 196.133 ms | 195.371 ms | 3,120/3,120 | 0 | 0 |
+
+The Lua GPU lowering median fell from 197.099 to 63.737 ms. SQLite has several long functions. Splitting 288 arms across the batch increased its median to 228.843 ms in a separate seven-run trial, which motivated the scheduling rule. The ordinary and parallel Metal kernels are compiled separately. On first use after a shader change, pipeline preparation and emission took 6.7–6.9 seconds per variant. Repeating the standalone Lua VM file compile after pipeline caching took 195 ms end to end.
+
 ### Concurrent CPU and GPU parsing
 
 By default, Metal parses every emitted function definition. `--arm-gpu-limit N` (48 through 131,072 tokens) lets CPU workers parse definitions longer than N while the GPU runs the compact and remaining statement jobs. Each side writes to separate storage. The object writer consumes both in source order. The threshold counts signature and body tokens, excluding other file-scope declarations. `gpu_parse_tokens` and `definition_tokens` report that coverage alongside `gpu_parsed` and `functions`. The CPU and host-codegen modes always report zero GPU parsing. `--check` independently repeats the GPU jobs on the host.
@@ -344,7 +362,7 @@ The table shows median compiler `wall_ms` for seven warm requests on the M3 Ultr
 | Lua | 156.381 ms | 20.704 ms | 16.396 ms | 993/1,171 | 94,185/217,226 |
 | SQLite | 155.171 ms | 46.493 ms | 46.109 ms | 2,528/3,120 | 223,446/704,568 |
 
-Lua illustrates the effect of a single long job. At a limit of 4,096 tokens Metal parsed 1,170 of 1,171 functions (173,845 of 217,226 tokens) and the median fell to 36.855 ms. Each GPU lane works through a whole definition, so the 43,381-token function accounts for a disproportionate share of full-GPU runtime. To see per-request coverage, add `--arm-gpu-limit 256` to the benchmark command above.
+These earlier measurements predate parallel parsing within a function. Lua illustrates the effect of a single long job. At a limit of 4,096 tokens Metal parsed 1,170 of 1,171 functions (173,845 of 217,226 tokens) and the median fell to 36.855 ms. With one GPU lane per definition, the 43,381-token function accounts for a disproportionate share of full-GPU runtime. To see per-request coverage, add `--arm-gpu-limit 256` to the benchmark command above.
 
 ### ARM64 measurements
 

@@ -482,14 +482,14 @@ struct ArmEmitter {
         return take(TK_RPAREN);
     }
 
-    bool signature(ArmJob job, uint32_t limit) {
+    bool signature(ArmJob job, uint32_t limit, bool validate = true) {
         pos = job.first;
         end = job.end;
         used = nargs = depth = top = 0;
         if (end - pos > limit) return false;
         // The shared lexer can skip unknown bytes. This fast path must
         // verify whitespace and recognized diagnostic pragmas in every gap.
-        for (uint32_t j = job.first+1; j < end; ++j)
+        if (validate) for (uint32_t j = job.first+1; j < end; ++j)
             if (!arm_space(src, off[j-1] + len[j-1], off[j])) return false;
         if (!function_type(false) || !take(TK_LBRACE)) return false;
         out->name = name;
@@ -612,7 +612,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 #else
 static_assert(sizeof(ArmRecord) == 28 && sizeof(ArmField) == 20);
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 56 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 64 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 ArmNumber arm_imaginary(std::string_view spelling);
 struct ArmSignature {
@@ -643,9 +643,13 @@ struct ArmInput {
     }
     T& operator[](size_t i) const { return ptr[i]; }
 };
+struct ArmUnit;
 struct ArmBatch {
     ArmInput<ArmJob> leaves;
     ArmInput<ArmFlowJob> flow;
+    std::vector<ArmBlock> blocks;
+    void schedule_blocks(const std::vector<ArmUnit>& units);
+    size_t block_words = 0, block_sites = 0, parallel_blocks = 0, parallel_tokens = 0;
     ArmInput<ArmPrototype> signatures;
     ArmInput<ArmRecord> records;
     ArmInput<ArmField> fields;
@@ -708,6 +712,9 @@ struct ArmUnit {
         bool block_import = false;
     };
     std::vector<Definition> definitions;
+    std::vector<ArmBlock> blocks;
+    uint32_t unsplit = 0;
+    void find_blocks(const TokenStreamSoA&, const Definition&, uint32_t first_call);
     std::string assembly;
     std::vector<ArmAttributes> attributes;
     struct AliasSymbol { std::string_view name, target; uint16_t descriptor; bool hidden; };

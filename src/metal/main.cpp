@@ -230,7 +230,7 @@ struct BuildRequest {
         size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
         size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
-        size_t arm_record_bytes = 0, arm_fields = 0;
+        size_t arm_record_bytes = 0, arm_fields = 0, parallel_blocks = 0, parallel_tokens = 0;
         size_t arm_declarations = 0, gpu_declarations = 0, gpu_declaration_tokens = 0;
         bool has_raw = false;
     } times;
@@ -644,6 +644,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
             arm.compact = nullptr;
             arm.extended = nullptr;
             per_unit([&](size_t i){ units[i].stage(b.ts, arm); });
+            arm.schedule_blocks(units);
             if (host || (wide && check && !pass)) {
                 arm.scalar_sites.resize(arm.site_count);
                 arm.scalar_words.resize(arm.word_count);
@@ -681,6 +682,8 @@ void BuildRequest::build(Input& in, bool prefetched) {
             if (!pass) {
                 times.arm_record_bytes += plan.records*sizeof(ArmRecord)+plan.fields*sizeof(ArmField);
                 times.arm_fields += plan.fields;
+                times.parallel_blocks += arm.parallel_blocks;
+                times.parallel_tokens += arm.parallel_tokens;
             }
         } else if (codegen) workers.run(n, [&](size_t k){
             auto i = schedule ? order[k] : k;
@@ -1194,8 +1197,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
              times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);
     if (arm64 && codegen) {
-        snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu",
-                 times.record, times.staging, times.lower_wall, times.assembly, times.arm_record_bytes, times.arm_fields);
+        snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu gpu_parallel_blocks=%zu gpu_parallel_tokens=%zu",
+                 times.record, times.staging, times.lower_wall, times.assembly, times.arm_record_bytes, times.arm_fields, times.parallel_blocks, times.parallel_tokens);
         result.insert(result.size()-1, line);
     }
     if (lower) {

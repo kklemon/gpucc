@@ -4326,6 +4326,91 @@ with tempfile.TemporaryDirectory() as d:
         print("GNU switch ranges",stats["gpu_parsed"],"GPU functions,",
               stats["gpu_parse_tokens"],"tokens, 114688 inputs passed")
 
+    # Large switches and else-if chains split at compound statement
+    # boundaries. Compare every branch, call and data site to the ordinary
+    # parser, then execute against independently compiled Clang functions.
+    switch_body, chain_body = [], []
+    for i in range(112):
+        body = """
+            unsigned a[3] = {x, x+%dU, global};
+            unsigned v = helper(a[1]);
+            for (unsigned j=0; j<3; ++j) {
+                if (j==1 && x==0) continue;
+                v = (v+a[j])*33u;
+                if (v==9) break;
+            }
+            if (v&1) v ^= global;
+            else v += helper(x);
+            x = v;
+        """ % i
+        edge = "break;"
+        if i == 2:
+            edge = "if (x&1) goto next_label; break;"
+        if i == 3:
+            edge = "next_label: x++; break;"
+        if i == 8:
+            edge = "if (x&1) goto next_label; continue;"
+        if i == 9:
+            edge = "if (x&4) goto done;"
+        if i == 13:
+            edge = "goto done;"
+        if i == 99:
+            edge = "_Alignas(64) unsigned scratch[9]; scratch[5]=x; x=scratch[5]+3; break;"
+        if i == 111:
+            # The lane detects the VLA. Only this arm should be reparsed.
+            edge = "unsigned n=(x&15)+2; unsigned t[n]; t[1]=x; x=t[1]+7; break;"
+        switch_body.append("case %d: { %s %s }%s" % (i,body,edge,";" if i==50 else ""))
+        chain_body.append("if (key == %d) { %s }" % (i,body))
+    arms = """
+        static unsigned global = 0x7343;
+        static unsigned helper(unsigned x) { return x*13u+3u; }
+        unsigned cases(unsigned key, unsigned x) {
+            for (unsigned iter=0;iter<2;++iter) {
+                switch(key) {
+                    %s
+                    default: x += 42;
+                }
+                x ^= 123;
+            }
+            done: return x;
+        }
+        unsigned chain(unsigned key, unsigned x) {
+            %s
+            else x = 55;
+            return x+3;
+        }
+    """ % ("\n".join(switch_body)," else ".join(chain_body))
+    (work / "arms.i").write_text(arms)
+    run("--cpu","arms.i")
+    arms_cpu = (work / "arms.o").read_bytes()
+    for flags in (["--arm-gpu-limit", "256"], ["--host-codegen"], []) if metal else ([],):
+        stats = run("--check",*flags,"arms.i")
+        assert arms_cpu == (work / "arms.o").read_bytes()
+        split = metal and not flags
+        assert int(stats["gpu_parallel_blocks"]) == (223 if split else 0), stats
+        assert int(stats["gpu_parallel_tokens"]) <= int(stats["gpu_parse_tokens"])
+        if split:
+            assert int(stats["gpu_parallel_tokens"]) >= 18000
+            assert stats["gpu_parse_tokens"] == stats["definition_tokens"]
+            print("Parallel parser",stats["gpu_parallel_blocks"],"blocks,",
+                  stats["gpu_parallel_tokens"],"of",stats["definition_tokens"],"tokens")
+    if metal and platform.machine() == "arm64":
+        (work / "arms_ref.c").write_text("#define cases ref_cases\n#define chain ref_chain\n"+arms+"""
+            #undef cases
+            #undef chain
+            unsigned cases(unsigned,unsigned),chain(unsigned,unsigned);
+            int main(void) {
+                for(unsigned i=0;i<120;i++) for(unsigned j=0;j<256;j++) {
+                    unsigned x=j*1234567u;
+                    if (cases(i,x)!=ref_cases(i,x)) return 1;
+                    if (chain(i,x)!=ref_chain(i,x)) return 2;
+                }
+                return 0;
+            }
+        """)
+        subprocess.run(["clang","-O2","arms_ref.c","arms.o","-o","arms"], cwd=work, check=True)
+        subprocess.run(["./arms"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
