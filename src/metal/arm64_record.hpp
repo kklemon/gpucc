@@ -97,14 +97,14 @@ bool designator(uint32_t n) {
     marks[n].first = index;
     return true;
 }
-bool start_record(uint32_t type, uint32_t slot) {
+bool start_record(uint32_t type, uint32_t slot, uint32_t delta = 0) {
     if (p.top == ARM_OPERATORS || !p.take(TK_LBRACE) || !arm_record(type)) return false;
     if (slot == no_site) {
         slot = live;
         if (staged || !bind(no_site, type, 0)) return false;
     }
-    uint32_t off = locals[slot].offset;
-    for (uint32_t k = 0; k < size_of(type); k += 8)
+    uint32_t off = locals[slot].offset+delta;
+    for (uint32_t k = 0; !locals[slot].count && k < size_of(type); k += 8)
         if (!memory(true, ARM_LONG, 31, 19, off+k)) return false;
     marks[p.top] = Mark{off, p.depth, type, 0};
     p.ops[p.top++] = TK_LBRACE;

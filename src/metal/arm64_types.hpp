@@ -9,10 +9,13 @@ enum : uint32_t {
     ARM_TYPE_MASK = 16383, ARM_LVALUE = 16384, ARM_ARRAY = 32768,
     ARM_SUBARRAY = 65536, ARM_TRAILING = 131072
 };
-enum : uint32_t { ARM_BODY_TOKENS = 65536, ARM_OPERATORS = 48, ARM_CASES = 128, ARM_LABELS = 128 };
+enum : uint32_t { ARM_BODY_TOKENS = 65536, ARM_OPERATORS = 48, ARM_CASES = 512, ARM_LABELS = 128 };
 struct ArmBinding { uint32_t token, index, type, upper; };
 enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128,
                   ARM_CALLBACK_LIMIT = 512, ARM_RECORD = 4096, ARM_RECORD_LIMIT = 1024, ARM_FIELDS = 320 };
+// These result codes identify operations with a polymorphic pointer
+// parameter. The lane determines the access width from the operand.
+enum : uint32_t { ARM_ATOMIC_LOAD = ARM_INVALID+1, ARM_ATOMIC_STORE, ARM_FENCE };
 struct ArmPrototype {
     uint16_t arity, result, variadic, args[32];
 };
@@ -217,10 +220,19 @@ __attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
 
 template<class Parser>
 inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
-    while (p.take(TK_STAR)) {
-        if (!arm_deeper(base)) return ARM_INVALID;
-        base = arm_pointer_to(base);
-        while (arm_qualifier(p.peek())) ++p.pos;
+    for (;;) {
+        if (p.take(TK_STAR)) {
+            if (!arm_deeper(base)) return ARM_INVALID;
+            base = arm_pointer_to(base);
+        } else if (arm_qualifier(p.peek())) ++p.pos;
+#ifndef GPUCC_METAL_SHADER
+        else if (p.host_aliases && p.peek() == TK_IDENT && p.len[p.pos] >= 8 && p.src[p.off[p.pos]] == '_') {
+            std::string_view name(p.src+p.off[p.pos],p.len[p.pos]);
+            if (name != "_Nullable" && name != "_Nonnull" && name != "_Null_unspecified") break;
+            ++p.pos;
+        }
+#endif
+        else break;
     }
     return base;
 }

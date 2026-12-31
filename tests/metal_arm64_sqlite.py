@@ -1,4 +1,4 @@
-"""Compare the SQLite 3.47.2 shell on Apple Silicon with an independent Clang build."""
+"""Compare the SQLite 3.47.2 engine and shell on Apple Silicon with an independent Clang build."""
 from pathlib import Path
 import os
 import platform
@@ -46,6 +46,48 @@ pragma integrity_check;
 """
 
 
+database = r"""
+.bail on
+pragma journal_mode=wal;
+pragma page_size;
+pragma foreign_keys=ON;
+create table parent(id integer primary key, code text unique);
+create table child(id integer primary key, pid references parent(id), weight real,
+                   label text generated always as (printf('%05d-%03d',id,pid)) stored);
+with recursive nums(n) as (values(1) union all select n+1 from nums where n<127)
+insert into parent select n, 'key-'||n from nums;
+begin;
+with recursive n(i) as (values(1) union all select i+1 from n where i<30000)
+insert into child(id,pid,weight) select i,(i*13)%127+1,i*0.0625-99.125 from n;
+savepoint keep;
+delete from child where id%2=0;
+select count(*),sum(id),sum(weight) from child;
+rollback to keep;
+release keep;
+commit;
+create index by_parent on child(pid,weight desc);
+begin immediate;
+delete from child where id%19=0;
+update child set weight=weight+1.25 where pid%11=0;
+commit;
+select count(*),min(label),max(label),sum(weight) from child;
+select code, round(sum(weight),3),max(label)
+from parent join child on pid=parent.id group by pid order by 2 desc,code limit 20;
+with top as (select id,pid,label,dense_rank() over(partition by pid order by weight desc) r
+             from child where pid<4)
+select id,pid,label from top where r<=5 order by pid,r;
+select json_extract('{"v":[3,1,4]}','$.v[2]'),json_group_array(value)
+from json_each('[true,false,null,123.5,"foo"]');
+select strftime('%Y-%m-%d','2024-02-28','+1 day'), julianday('1999-12-31 12:00:00');
+select printf('%!.17g',1.0/10), printf('%!.17g',1e-199),cast(9.223372036854775808e18 as integer);
+select hex(zeroblob(8)), replace('abcd','bc','π'), unicode('π'), length('βeta');
+pragma foreign_key_check;
+pragma integrity_check;
+pragma wal_checkpoint(truncate);
+vacuum;
+pragma integrity_check;
+"""
+
 def run(*argv, data=None):
     return subprocess.check_output(argv, cwd=work, env=env, input=data, timeout=120)
 
@@ -53,30 +95,40 @@ def run(*argv, data=None):
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     env = dict(os.environ, HOME=tmp, LC_ALL="C")
-    source = root / "shell.c"
-    run(cc, target, "--cpu", source)
-    expected = (work / "shell.o").read_bytes()
-    report = run(cc, target, "--check", source).decode()
+    sources = [root / "sqlite3.c", root / "shell.c"]
+    objects = [work / "sqlite3.o", work / "shell.o"]
+    run(cc, target, "--cpu", *sources)
+    expected = [obj.read_bytes() for obj in objects]
+    report = run(cc, target, "--check", *sources).decode()
     print(report, end="", flush=True)
     stats = dict(x.split("=", 1) for x in report.split() if "=" in x)
     assert int(stats["functions"]) > 0 and stats["functions"] == stats["gpu_parsed"]
-    assert (work / "shell.o").read_bytes() == expected
-    # Both shells use the same engine. The system library on macOS lacks
-    # the extension entry points used by the unmodified shell.
-    run("clang", "-O1", "-c", root / "sqlite3.c", "-o", "engine.o")
-    run("clang", "-O1", source, "engine.o", "-o", "reference")
-    run("clang", "shell.o", "engine.o", "-o", "native")
+    assert int(stats["units"]) == 2 and [obj.read_bytes() for obj in objects] == expected
+    # Cross-link the translation units to check both sides of their ABI.
+    for src in sources:
+        run("clang", "-O1", "-c", src, "-o", "ref_"+src.stem+".o")
+    run("clang", "ref_shell.o", "ref_sqlite3.o", "-o", "reference")
+    run("clang", "ref_shell.o", "sqlite3.o", "-o", "engine")
+    run("clang", "shell.o", "ref_sqlite3.o", "-o", "shell")
+    run("clang", "shell.o", "sqlite3.o", "-o", "native")
 
     def query(name, sql, db=":memory:"):
         return run(work / name, "-batch", "-bail", "-init", os.devnull, db, data=sql.encode())
 
     ref = query("reference", fixture)
     assert b"500500" in ref and b"10000" in ref and b"ok" in ref
-    assert query("native", fixture) == ref
+    for name in ("engine", "shell", "native"):
+        assert query(name, fixture) == ref, name
+    baseline = query("reference", database, "reference.db")
+    assert baseline.endswith(b"ok\n0|0|0\nok\n"), baseline[-200:]
+    assert query("native", database, "gpucc.db") == baseline
+    assert (work / "reference.db").read_bytes() == (work / "gpucc.db").read_bytes()
+    check = "pragma integrity_check; select sum(id),sum(weight) from child;\n"
+    assert query("native", check, "reference.db") == query("reference", check, "gpucc.db")
     (work / "input.csv").write_text('name,code\n"A,B",11\nquote,12\nsnow,13\n')
     import_sql = ".mode csv\n.import input.csv data\nselect * from data order by code;\n"
     dump_sql = "pragma integrity_check;\n.dump\n"
     assert query("native", import_sql, "native.db") == query("reference", import_sql, "ref.db")
     assert query("reference", dump_sql, "native.db") == query("native", dump_sql, "ref.db")
     assert (work / "native.db").read_bytes() == (work / "ref.db").read_bytes()
-    print("SQLite shell output, CSV import, database files and cross-read dumps matched Clang")
+    print("SQLite engine and shell matched Clang, including WAL, CSV and database files")

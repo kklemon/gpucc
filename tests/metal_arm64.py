@@ -1339,9 +1339,84 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "complex_main.c", "complex.o", "-o", "complex"], cwd=work, check=True)
         subprocess.run([work / "complex"], cwd=work, check=True, timeout=10)
 
+    # Check the exact value at the boundary where a double has 0xffffffff
+    # in its low word. This used to collide with a typedef binding.
+    (work / "access.i").write_text("""
+        int boundary(double x) { return x > 9.223372036854774784e18; }
+        double limit(void) { return -9223372036854774784.0; }
+        int invoke_pointer(int (*fn)(int),int v) {
+            typedef int (*Callback)(int);
+            Callback cb=fn;
+            return cb(v);
+        }
+        int arrays(int x) {
+            struct Row { int id; const char *key; } items[]={{5,"red"},{8,"green"}};
+            int a[3+2];
+            char bytes[sizeof(items[0].id)];
+            if (!x) goto finish;
+            if (sizeof(*&a)!=20 || (char*)(&a+1)-(char*)&a!=20) return -1;
+            if ((*&items)[1].id!=8 || items[0].key[2]!='d' || sizeof(bytes)!=4) return -2;
+        finish:
+            return x? (x+=2,x+1) : 7;
+        }
+        int switcher(int x) {
+            switch(x) {
+            case 0: x=1; __attribute__((fallthrough));
+            case 1: return x+41;
+            default: return -1;
+            }
+        }
+        int repeat(int x) { do { if (x>4) return x; ++x; } while(1); }
+        long exchange_values(signed char *a,short *b,int *c,long *d,long v) {
+            __atomic_store_n(a,v,3);
+            __atomic_store_n(b,v,5);
+            __atomic_store_n(c,v,0);
+            __atomic_store_n(d,v,5);
+            __sync_synchronize();
+            return (long)__atomic_load_n(a,2)+__atomic_load_n(b,5)
+                  +__atomic_load_n(c,0)+__atomic_load_n(d,5);
+        }
+        void *load_ptr(void **p) { return __atomic_load_n(p,2); }
+        void store_ptr(void **p,void *v) { __atomic_store_n(p,v,3); }
+    """)
+    run("--cpu", "access.i")
+    access = (work / "access.o").read_bytes()
+    stats = run("--check", "access.i")
+    assert stats["gpu_parsed"] == stats["functions"] if metal else not int(stats["gpu_parsed"])
+    assert (work / "access.o").read_bytes() == access
+    if metal and platform.machine() == "arm64":
+        (work / "access_main.c").write_text("""
+            double limit(void);
+            int boundary(double),arrays(int),switcher(int),repeat(int);
+            int invoke_pointer(int (*)(int),int);
+            long exchange_values(signed char*,short*,int*,long*,long);
+            void *load_ptr(void **);
+            void store_ptr(void **,void *);
+            int main(void) {
+                if (limit()!=-9223372036854774784.0 || boundary(-limit()) || !boundary(0x1p63)) return 1;
+                if (arrays(0)!=7 || arrays(5)!=8 || switcher(0)!=42 || switcher(3)!=-1) return 2;
+                if (repeat(-100)!=5 || invoke_pointer(repeat,24)!=24) return 3;
+                for(long i=-5000;i<=5000;i++) {
+                    long v=i*5147483647L;
+                    signed char a=0; short b=0; int c=0; long d=0;
+                    long z=exchange_values(&a,&b,&c,&d,v);
+                    if(a!=(signed char)v || b!=(short)v || c!=(int)v || d!=v || z!=a+b+(long)c+d) return 4;
+                    void *ptr=0;
+                    store_ptr(&ptr,&c);
+                    if (ptr!=&c || load_ptr(&ptr)!=&c) return 5;
+                }
+            }
+        """)
+        subprocess.run(["clang", "access_main.c", "access.o", "-o", "access"], cwd=work, check=True)
+        subprocess.run([work / "access"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", 'int a __attribute__((section("abcdefghijklmnopq")));',
+    for bad in ["", "int f(int *x){return __atomic_load_n(x,3);}",
+                "void f(int *x){__atomic_store_n(x,42,2);}",
+                "int f(int *x,int k){return __atomic_load_n(x,k);}",
+                "int f(void){ int a[3+1]; return a[0] + ; }",
+                'int a __attribute__((section("abcdefghijklmnopq")));',
                 'int b __attribute__((section("__TEXT,__text")));',
                 'int c __attribute__((aligned(3)));',
                 'int alias(void) __attribute__((alias("missing")));',
@@ -1391,7 +1466,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(int x){return x;} int g(int a){return 1+f(a,2);}",
                 "int f(){return 0;} int g(){int f=1; return f()+2;}",
                 "int f(){" + "{ "*24 + "return 0;" + "}"*25,
-                "int f(){" + "".join(f"int a{i}=0;" for i in range(33)) + "return 0;}",
+                "int f(){" + "".join(f"int a{i}=0;" for i in range(97)) + "return 0;}",
                 "extern int f(int); int g(void){return f();}",
                 "extern int f(int); int g(void){return f(1,2);}",
                 "extern int f(int); int g(int f){return f(1);}",

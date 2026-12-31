@@ -262,30 +262,34 @@ struct ArmEmitter {
         uint32_t elem = arm_pointee(a.type);
         uint32_t size = arm_record(elem) ? layouts[elem-ARM_RECORD].size : arm_size(elem);
         if (!size) return false;
-        if (arm_record(elem)) {
+        if (a.bits) {
+            if (a.bits == ARM_UNKNOWN_COUNT || uint64_t(a.bits)*size > 0xffffffffu) return false;
+            size *= a.bits;
+        }
+        if (arm_record(elem) || a.bits) {
             if (!emit(0xd2800010u | ((size & 65535) << 5)) ||
                 (size > 65535 && !emit(0xf2a00010u | ((size >> 16) << 5)))) return false;
             if (b.type >= ARM_PTR) {
-                if (a.type != b.type || op != TK_MINUS) return false;
+                if (a.type != b.type || a.bits != b.bits || op != TK_MINUS) return false;
                 values[depth-1] = Value{dst, ARM_LONG};
                 return emit(0xcb000000u | (b.reg << 16) | (a.reg << 5) | dst) &&
                        emit(0x9ad00c00u | (dst << 5) | dst);
             }
             if (!convert(b.reg-8, ARM_LONG)) return false;
-            values[depth-1] = Value{dst, a.type};
+            values[depth-1] = Value{dst, a.type, a.bits};
             return emit((op == TK_PLUS ? 0x9b100000u : 0x9b108000u) |
                         (a.reg << 10) | (b.reg << 5) | dst);
         }
         uint32_t shift = size == 8 ? 3 : size == 4 ? 2 : size == 2 ? 1 : 0;
         uint32_t regs = (b.reg << 16) | (a.reg << 5) | dst;
         if (b.type >= ARM_PTR) {
-            if (a.type != b.type || op != TK_MINUS) return false;
+            if (a.type != b.type || a.bits != b.bits || op != TK_MINUS) return false;
             values[depth-1] = Value{dst, ARM_LONG};
             return emit(0xcb000000u | regs) &&
                    (!shift || emit(0x9340fc00u | (shift << 16) | (dst << 5) | dst));
         }
         if (!convert(b.reg-8, ARM_LONG)) return false;
-        values[depth-1] = Value{dst, a.type};
+        values[depth-1] = Value{dst, a.type, a.bits};
         return emit((op == TK_PLUS ? 0x8b000000u : 0xcb000000u) | (shift << 10) | regs);
     }
 
@@ -579,6 +583,7 @@ struct ArmUnit {
     std::unordered_map<std::string_view, ArmSignature> symbols;
     std::vector<Global> globals;
     std::vector<ArmBinding> refs;
+    std::vector<uint32_t> call_tokens;
     std::unordered_map<std::string_view, uint32_t> global_names;
     void collect(const TokenStreamSoA&, const TuDesc&);
     void stage(const TokenStreamSoA&, ArmBatch&);
