@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import platform
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -172,6 +173,14 @@ def sweep(options, root, temp):
                 if obj.parent != base:
                     obj.rename(base / name)
                 members.append(name)
+            if lib == "fftools":
+                # ffmpeg and ffprobe each define main. Keep the checked
+                # program objects separate for independent linking.
+                target = options.archive_dir.resolve() / lib
+                target.mkdir()
+                for member in members:
+                    shutil.move(base / member, target / member)
+                continue
             archive = options.archive_dir.resolve() / (lib + ".a")
             subprocess.run(["ar", "rcs", archive, *members], cwd=base, check=True)
             listing = subprocess.check_output(["ar", "t", archive], text=True)
@@ -189,7 +198,7 @@ def main():
     parser.add_argument("--arm-asm", action="store_true",
                         help="use the gpucc NEON header for C and assemble separate .S sources with Clang")
     parser.add_argument("--report", type=Path, help="save counts and per-file diagnostics as JSON")
-    parser.add_argument("--archive-dir", type=Path, help="create a new directory of libraries on full success")
+    parser.add_argument("--archive-dir", type=Path, help="create a new directory of libraries and optional program objects on full success")
     parser.add_argument("--preprocess-only", type=Path, metavar="DIR",
                         help="only generate Clang .i inputs for bench_metal.py in a new directory")
     parser.add_argument("-j", "--jobs", type=int, default=12)

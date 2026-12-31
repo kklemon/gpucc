@@ -77,7 +77,7 @@ bool member(bool arrow) {
         // A final [1] member can be the start of variable-sized storage.
         // sizeof retains the declared size, object_size needs provenance.
         uint32_t count = f.bits & ~ARM_ARRAY_FIELD;
-        uint32_t flags = count == 1 && index+1 == layout.count ? ARM_TRAILING : ARM_SUBARRAY;
+        uint32_t flags = count == 1 && index+1 == layout.count ? ARM_UNKNOWN_EXTENT : ARM_SUBARRAY;
         p.values[i] = {reg, f.type | ARM_ARRAY | flags, count};
     } else p.values[i] = {reg, f.type | ARM_LVALUE, f.bits};
     return adjust_address(reg,f.offset,false);

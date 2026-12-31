@@ -3847,6 +3847,91 @@ with tempfile.TemporaryDirectory() as d:
         run("--link", "link.c", "-o", "unavailable", fail=True)
         assert not (work / "unavailable").exists()
 
+    # Braces around strings, adjacent literals, embedded zeros, exact fits
+    # and zero-filled rows use the size of the destination array.
+    (work / "wrapped.i").write_text(r"""
+        int check_rows(void) {
+            char config[] = { "first " "second", };
+            unsigned char a[3] = { "abc" };
+            signed char b[7] = { "a\0z", };
+            char rows[][4] = { "one", {"two"}, "1234", "y" };
+            char table[2][2][4] = { {"A", "xyz"}, {"12","ab" "cd"} };
+            char *pointers[] = {"x","y"};
+            return sizeof(config)!=13 || config[6]!='s' || config[12]!=0 ||
+                   a[2]!='c' || b[1]!=0 || b[2]!='z' || b[6]!=0 || sizeof(rows)!=16 ||
+                   rows[1][2]!='o' || rows[2][3]!='4' || rows[3][3]!=0 ||
+                   table[0][1][2]!='z' || table[1][1][3]!='d' || pointers[1][0]!='y';
+        }
+    """)
+    run("--cpu", "wrapped.i")
+    string_blob = (work / "wrapped.o").read_bytes()
+    stats = run("--check", "wrapped.i")
+    assert (work / "wrapped.o").read_bytes() == string_blob
+    assert int(stats["gpu_parsed"]) == int(metal)
+    if metal and platform.machine() == "arm64":
+        (work / "wrapped_main.c").write_text("int check_rows(void);int main(void){return check_rows();}")
+        run("wrapped_main.c", "wrapped.o", "-o", "wrapped_test")
+        subprocess.run(["./wrapped_test"], cwd=work, check=True)
+
+    # A row's sizeof is distinct from the allocation size behind an
+    # arbitrary pointer. Query all modes and preserve unevaluated operands.
+    query_rows = """
+        struct Image { short (*plane[3])[16]; };
+        unsigned long row_size(struct Image *s, int y, int mode) {
+            switch (mode) {
+            case 0: return __builtin_object_size(s->plane[0][y],0);
+            case 1: return __builtin_object_size(s->plane[0][y],1);
+            case 2: return __builtin_object_size(s->plane[0][y],2);
+            case 3: return __builtin_object_size(s->plane[0][y],3);
+            default: return sizeof(s->plane[0][y]);
+            }
+        }
+        unsigned long unused_row(short (*p)[16], int *i) {
+            return __builtin_object_size(p[(*i)++],0);
+        }
+    """
+    (work / "row_size.i").write_text(query_rows)
+    run("--cpu", "row_size.i")
+    row_blob = (work / "row_size.o").read_bytes()
+    stats = run("--check", "row_size.i")
+    assert row_blob == (work / "row_size.o").read_bytes()
+    assert int(stats["gpu_parsed"]) == (2 if metal else 0)
+    if metal and platform.machine() == "arm64":
+        (work / "row_ref.c").write_text("#define row_size ref_size\n#define unused_row ref_unused\n"+query_rows)
+        (work / "row_copy.c").write_text("""
+            #include <string.h>
+            struct Image { short (*plane[3])[16]; };
+            void clear_pair(struct Image *s,int y) {
+                memset(s->plane[0][y],0,32*sizeof(short));
+            }
+        """)
+        (work / "row_main.c").write_text("""
+            struct Image { short (*plane[3])[16]; };
+            unsigned long row_size(struct Image *,int,int),ref_size(struct Image *,int,int);
+            unsigned long unused_row(short (*)[16],int *),ref_unused(short (*)[16],int *);
+            void clear_pair(struct Image *,int);
+            int main(void) {
+                short rows[8][16];
+                struct Image s={{rows}};
+                int i=1;
+                if(unused_row(rows,&i)!=ref_unused(rows,&i) || i!=1) return 1;
+                for(int y=0;y<7;y++) {
+                    for(int mode=0;mode<5;mode++)
+                        if(row_size(&s,y,mode)!=ref_size(&s,y,mode)) return 2;
+                    for(int j=0;j<8;j++) for(int k=0;k<16;k++) rows[j][k]=27;
+                    clear_pair(&s,y);
+                    for(int j=0;j<8;j++) for(int k=0;k<16;k++)
+                        if(rows[j][k]!=(j==y || j==y+1 ? 0 : 27)) return 3;
+                }
+                return 0;
+            }
+        """)
+        for mode in ([], ["--native-pp"]):
+            run("--check", *mode, "row_copy.c")
+            subprocess.run(["clang", "-O1", "row_main.c", "row_ref.c", "row_copy.o", "row_size.o",
+                            "-o", "row_test"], cwd=work, check=True)
+            subprocess.run(["./row_test"], cwd=work, check=True)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -3948,6 +4033,9 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(_Atomic(int *) *p){return (*p+=1.5)!=0;}",
                 "int f(_Atomic(int *) *p){return (*p+=*p)!=0;}",
                 "int f(_Atomic(void *) *p){return (*p)++!=0;}",
+                'int f(void){char a[2]={"abc"};return a[0];}',
+                'int f(void){char a[]={"a","b"};return a[0];}',
+                'int f(void){char a[2][2]={"abc"};return a[0][0];}',
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

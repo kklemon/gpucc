@@ -251,6 +251,26 @@ Repeat without `--native-pp` in a new output directory for Clang preprocessing. 
 
 The same video round trip matched on all four caller and library combinations with each preprocessor. The ARM-specific test compiles FFmpeg's original inline CABAC and H.263 NEON routines twice, once with gpucc and once with Clang. It compares 262,144 decoded bits and their complete decoder state transitions, 1,984 coefficient blocks and timer reads. It also checks 20 forward and inverse FFTs against the analytic result for a unit impulse. All checks passed with each library and preprocessor.
 
+#### FFmpeg and ffprobe executables
+
+In a fresh FFmpeg 7.1 tree use the same ARM-enabled configuration above, omitting `--disable-programs`. Keep networking and automatic dependency detection disabled. The sweep saves the command-line programs' objects separately from the seven archives because each program defines its own `main`.
+
+```sh
+python3 scripts/check_metal_ffmpeg.py build/metal/gpucc "$ff" --arm-asm --native-pp --archive-dir build/ffmpeg-cli
+python3 tests/metal_arm64_fftools.py build/metal/gpucc "$ff" build/ffmpeg-cli
+```
+
+The M3 Ultra compiled all 1,935 C files including 16 in `fftools`. Metal parsed all 151,822 emitted functions with each preprocessor. All C objects matched the CPU parser in both full and hybrid modes. Another 51 standalone assembly objects matched direct Clang assembly. These are excluded from parser counts.
+
+| Preprocessing | GPU declarations | GPU definition tokens | GPU functions at 256 tokens | GPU definition tokens at 256 |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 2,278,879 | 14,319,475 | 142,546 | 7,310,797 |
+| Clang | 2,278,870 | 14,357,643 | 142,487 | 7,290,639 |
+
+For each preprocessor, the test ran the Clang reference and all three other combinations of Clang and gpucc program objects and libraries. It compared `ffmpeg -buildconf`, `ffprobe` JSON, seven Matroska outputs and their decoded bytes. Each video contains 24 frames of 160×96 YUV420P. Horizontal and vertical flips followed by FFV1 encoding produced 324,463 bytes in every run. The 552,960 decoded bytes matched a separate calculation of the transformed pixels. Ut Video, MPEG-2 and MPEG-4 matched the Clang encode and decode results. FLAC, ALAC and WavPack each reproduced the full 192,000 bytes of original stereo audio.
+
+The MPEG-4 test caught an incorrect `__builtin_object_size` result for pointers to fixed-width rows. A row supplies the stride for `sizeof` and indexing but does not establish the allocation size. A separate test checks all four modes against Clang, including an unevaluated increment and the SDK's checked `memset` across two consecutive rows. Braced local string initializers are tested with a deduced size, adjacent tokens, embedded zeros, exact fits and nested arrays.
+
 To compare the Lua 5.4.7 interpreter and bytecode compiler against Clang on Apple Silicon, use a local release tree.
 
 ```sh

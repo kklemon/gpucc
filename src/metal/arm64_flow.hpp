@@ -200,14 +200,17 @@ struct ArmFlowParser {
         if (arm_callback(t)) return true;
         if (t < ARM_PTR || t == ARM_VOID + ARM_PTR) return false;
         uint32_t base = arm_pointee(t);
+        // A pointer to a row provides the stride for indexing and sizeof.
+        // It does not describe the allocation behind the pointer, which
+        // can span several rows. Keep the bound separate from provenance.
         if (p.values[p.depth-1].bits) {
-            p.values[p.depth-1].type = base | ARM_ARRAY;
+            p.values[p.depth-1].type = base | ARM_ARRAY | ARM_UNKNOWN_EXTENT;
             return true;
         }
         if (arm_record(base) && !records[base-ARM_RECORD].count) {
             auto f = fields[records[base-ARM_RECORD].first_field];
             if (!(f.bits & ARM_ARRAY_FIELD)) return false;
-            p.values[p.depth-1].type = f.type | ARM_ARRAY;
+            p.values[p.depth-1].type = f.type | ARM_ARRAY | ARM_UNKNOWN_EXTENT;
             p.values[p.depth-1].bits = f.bits & ~ARM_ARRAY_FIELD;
         } else p.values[p.depth-1].type = base | ARM_LVALUE;
         return true;
@@ -706,7 +709,7 @@ struct ArmFlowParser {
         if (!close) {
             uint32_t t = p.values[i].type;
             uint32_t count = p.values[i].bits;
-            uint32_t bytes = ((t & (ARM_LVALUE | ARM_TRAILING)) || !(t & ARM_ARRAY) || count == ARM_UNKNOWN_COUNT)
+            uint32_t bytes = ((t & (ARM_LVALUE | ARM_UNKNOWN_EXTENT)) || !(t & ARM_ARRAY) || count == ARM_UNKNOWN_COUNT)
                            ? 0 : count * size_of(t & ARM_TYPE_MASK);
             marks[n].first = bytes | (t & ARM_SUBARRAY ? uint32_t(ARM_ARRAY_FIELD) : 0u);
             p.used = mark.site;
@@ -1375,6 +1378,19 @@ struct ArmFlowParser {
                 return memory(false, ARM_LONG, 16, 19, locals[i].offset+8) && p.emit(0x9100021fu);
         return true;
     }
+    // Copy into the already zeroed local array. An exact fit may omit
+    // the terminator. The binding includes all adjacent string tokens.
+    __attribute__((noinline)) bool string_initializer(uint32_t off, uint32_t count) {
+        if (!global_value(p.pos++)) return false;
+        while (p.take(TK_STR)) {}
+        uint32_t n = p.values[0].bits;
+        if (!n || n > count+1) return false;
+        if (n > count) --n;
+        p.depth = 0;
+        return frame_address(9,off) && frame_count(10,n) &&
+               p.emit(0x3840150bu) && p.emit(0x3800152bu) &&
+               p.emit(0xf100054au) && p.emit(0x54ffffa1u);
+    }
     // Each row layout encodes one inner dimension. Keep the end index
     // of every open initializer so closing a short row skips its zero tail.
     // The caller has already cleared the whole array.
@@ -1407,10 +1423,17 @@ struct ArmFlowParser {
                     ++depth;
                     continue;
                 }
-                if (!expression() || !coerce(0,t) ||
-                    !memory(true,t,8,19,v.offset+next*arm_size(t))) return false;
-                ++next;
-                p.depth = 0;
+                if (p.peek() == TK_STR && t >= ARM_SCHAR && t <= ARM_CHAR) {
+                    uint32_t width = widths[dimensions-2];
+                    if (next % width || next+width > ends[depth] ||
+                        !string_initializer(v.offset+next,width)) return false;
+                    next += width;
+                } else {
+                    if (!expression() || !coerce(0,t) ||
+                        !memory(true,t,8,19,v.offset+next*arm_size(t))) return false;
+                    ++next;
+                    p.depth = 0;
+                }
                 if (p.take(TK_COMMA)) continue;
             }
             do {
@@ -1585,9 +1608,12 @@ struct ArmFlowParser {
                     count = bound.type;
                     p.pos = bound.upper;
                 } else if (p.pos+2 < p.end && p.peek() == TK_RBRACK && p.kind[p.pos+1] == TK_ASSIGN &&
-                    p.kind[p.pos+2] == TK_STR) {
-                    while (binding < job->bindings && refs[binding].token < p.pos+2) ++binding;
-                    if (binding == job->bindings || refs[binding].token != p.pos+2) return false;
+                    type >= ARM_SCHAR && type <= ARM_CHAR &&
+                    (p.kind[p.pos+2] == TK_STR || (p.kind[p.pos+2] == TK_LBRACE &&
+                     p.pos+3 < p.end && p.kind[p.pos+3] == TK_STR))) {
+                    uint32_t literal = p.pos+2+uint32_t(p.kind[p.pos+2] == TK_LBRACE);
+                    while (binding < job->bindings && refs[binding].token < literal) ++binding;
+                    if (binding == job->bindings || refs[binding].token != literal) return false;
                     count = refs[binding].upper;
                 } else if (p.peek() == TK_RBRACK) {
                     // Count top-level elements of an unsized initializer.
@@ -1692,24 +1718,19 @@ struct ArmFlowParser {
                     p.depth = 0;
                     continue;
                 }
-                if (count) {
-                    if (p.peek() != TK_STR && !p.take(TK_LBRACE)) return false;
-                    if (!zero_frame(off,(extent()-off)/8)) return false;
-                }
+                bool wrapped = count && p.take(TK_LBRACE);
+                if (count && ((!wrapped && p.peek() != TK_STR) ||
+                              !zero_frame(off,(extent()-off)/8))) return false;
                 if (rows) {
-                    if (!row_initializer(slot)) return false;
+                    if (!wrapped || !row_initializer(slot)) return false;
                     continue;
                 }
                 if (count && type >= ARM_SCHAR && type <= ARM_CHAR && p.peek() == TK_STR) {
-                    if (!global_value(p.pos++)) return false;
-                    while (p.take(TK_STR)) {}
-                    uint32_t n = p.values[0].bits;
-                    if (!n || n > count+1) return false;
-                    if (n > count) --n; // Exact fit omits the terminator.
-                    if (!frame_address(9,off) || !frame_count(10,n) ||
-                        !p.emit(0x3840150bu) || !p.emit(0x3800152bu) ||
-                        !p.emit(0xf100054au) || !p.emit(0x54ffffa1u)) return false;
-                    p.depth = 0;
+                    if (!string_initializer(off,count)) return false;
+                    if (wrapped) {
+                        p.take(TK_COMMA);
+                        if (!p.take(TK_RBRACE)) return false;
+                    }
                     continue;
                 }
                 uint32_t i = 0;
