@@ -364,6 +364,10 @@ struct ArmEmitter {
             }
             bool known = arm_word(a,n,"cold") || arm_word(a,n,"hot") || arm_word(a,n,"unused") ||
                          arm_word(a,n,"noreturn") || arm_word(a,n,"noinline") || arm_word(a,n,"always_inline");
+            if (arm_word(a,n,"constructor") || arm_word(a,n,"destructor")) {
+                if (take(TK_LPAREN) && (!(take(TK_INT) || take(PENDING_LITERAL)) || !take(TK_RPAREN))) return false;
+                known = true;
+            }
             if (arm_word(a,n,"format")) {
                 if (!take(TK_LPAREN) || !take(TK_IDENT) || !take(TK_COMMA) ||
                     !(take(TK_INT) || take(PENDING_LITERAL)) || !take(TK_COMMA) ||
@@ -677,7 +681,13 @@ struct ArmBatch {
         return (i < gpu_flow ? sites : scalar_sites.data()) + flow[i].first_target + flow[i].first_ref;
     }
 };
+struct ArmLifetime {
+    uint32_t init = UINT32_MAX, fini = UINT32_MAX;
+    bool active() const { return init != UINT32_MAX || fini != UINT32_MAX; }
+    void merge(ArmLifetime);
+};
 struct ArmAttributes {
+    ArmLifetime lifetime;
     std::string_view section, alias;
     uint32_t align = 0;
     uint16_t descriptor = 0;

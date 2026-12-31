@@ -4411,6 +4411,74 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","-O2","arms_ref.c","arms.o","-o","arms"], cwd=work, check=True)
         subprocess.run(["./arms"], cwd=work, check=True, timeout=10)
 
+    # Darwin initializers and destructor registration, including matching
+    # priorities, inherited attributes, archive extraction and dylib unload.
+    (work / "lifetime.c").write_text("""
+        int printf(const char *, ...);
+        int atexit(void (*fn)(void));
+        static void emit(unsigned v) { printf("%u ",v); }
+        static void after(void) { emit(99); }
+        __attribute__((constructor(210))) static void c1(void) { emit(21); }
+        __attribute__((destructor(210))) static void d1(void) { emit(71); }
+        static void c2(void) __attribute__((__constructor__(105)));
+        static void c2(void) { emit(10); }
+        static void __attribute__((__destructor__(105))) d2(void) { emit(60); }
+        static __attribute__((constructor(210))) void c3(void) { emit(22); atexit(after); }
+        static __attribute__((destructor(210))) void d3(void) { emit(72); }
+        __attribute__((constructor)) static void begin(void) { emit(30); }
+        __attribute__((destructor)) static void finish(void) { emit(80); }
+        void entry(void) { emit(40); }
+    """)
+    if metal and platform.machine() == "arm64":
+        (work / "driver.c").write_text("""
+            void entry(void);
+            int main(void) { entry(); return 0; }
+        """)
+        (work / "loader.c").write_text("""
+            #include <dlfcn.h>
+            #include <stdio.h>
+            int main(int argc, char **argv) {
+                void *h=dlopen(argv[1], RTLD_NOW|RTLD_LOCAL);
+                if(!h) return 1;
+                void (*f)(void) = dlsym(h,"entry");
+                if(!f) return 2;
+                f();
+                if(dlclose(h)) return 3;
+                printf("50 ");
+                return 0;
+            }
+        """)
+        for name in ("driver","loader"):
+            subprocess.run(["clang","-c",name+".c"],cwd=work,check=True)
+        subprocess.run(["clang","loader.o","-o","loader"],cwd=work,check=True)
+        subprocess.run(["clang","-O2","-c","lifetime.c","-o","life_ref.o"],cwd=work,check=True)
+        def lifetime_trace(obj):
+            subprocess.run(["clang","-Wl,-dead_strip","driver.o",obj,"-o","life"],cwd=work,check=True)
+            return subprocess.check_output(["./life"],cwd=work,timeout=10)
+        def loader_trace(obj):
+            subprocess.run(["clang","-dynamiclib","-Wl,-dead_strip",obj,"-o","liblife.dylib"],cwd=work,check=True)
+            return subprocess.check_output(["./loader","./liblife.dylib"],cwd=work,timeout=10)
+        trace = lifetime_trace("life_ref.o")
+        dylib_trace = loader_trace("life_ref.o")
+        assert trace == b"10 21 22 30 40 80 72 71 99 60 ", trace
+    for mode in ([],["--native-pp"]):
+        run("--cpu",*mode,"lifetime.c")
+        life_cpu = (work / "lifetime.o").read_bytes()
+        stats = run("--check",*mode,"lifetime.c")
+        assert (work / "lifetime.o").read_bytes() == life_cpu
+        assert int(stats["functions"]) == 11 and int(stats["gpu_parsed"]) == (11 if metal else 0)
+        assert b"__mod_init_func\0" in life_cpu and b"___cxa_atexit\0" in life_cpu
+        at = life_cpu.index(b"__mod_init_func\0")
+        assert struct.unpack_from("<Q",life_cpu,at+40)[0] == 8*8
+        assert struct.unpack_from("<II",life_cpu,at+60) == (8,9)
+        if metal and platform.machine() == "arm64":
+            assert lifetime_trace("lifetime.o") == trace
+            assert loader_trace("lifetime.o") == dylib_trace
+            run("--check",*mode,"lifetime.c","--emit-archive","liblife.a")
+            assert lifetime_trace("liblife.a") == trace
+            print("Darwin initializers",stats["pp"],stats["gpu_parsed"],"GPU functions,",
+                  stats["gpu_parse_tokens"],"tokens, executable, archive and dylib matched Clang")
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4540,6 +4608,11 @@ with tempfile.TemporaryDirectory() as d:
                 "void f(int x){switch(x){case -4 ... 6:case -2 ... 1:break;}}",
                 "void f(int x){switch(x){case 1 ... 2:case -4 ... 5:break;}}",
                 "void f(unsigned x){switch(x){case 0xffffffffU:case -2 ... -1:break;}}",
+                "__attribute__((constructor(65536))) void f(void){}",
+                "__attribute__((constructor)) int f(void){return 1;}",
+                "__attribute__((destructor)) void f(int n){}",
+                "__attribute__((constructor(105),constructor(112))) void f(void){}",
+                "__attribute__((constructor)) int a=7;",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

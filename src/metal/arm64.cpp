@@ -12,6 +12,17 @@ static std::string_view spelling(const TokenStreamSoA& ts, uint32_t token) {
     return {ts.d_src + ts.d_off[token], ts.d_len[token]};
 }
 
+void ArmLifetime::merge(ArmLifetime other) {
+    auto update = [](uint32_t& field, uint32_t priority) {
+        if (priority == UINT32_MAX) return;
+        if (field != UINT32_MAX && field != priority)
+            throw runtime_error("conflicting ARM64 initializer priorities");
+        field = priority;
+    };
+    update(init,other.init);
+    update(fini,other.fini);
+}
+
 // The caller distinguishes imports with SDK metadata from definitions
 // whose section, visibility and alignment must survive object emission.
 uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t end) {
@@ -29,7 +40,19 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
         if (!arg && key == "noreturn") terminal = true;
         else if (!arg && key == "weak") descriptor |= 0x80; // N_WEAK_DEF
         else if (!arg && (key == "used" || key == "retain")) descriptor |= 0x20; // N_NO_DEAD_STRIP
-        else if (key == "aligned") {
+        else if (key == "constructor" || key == "destructor") {
+            uint32_t priority = 65535;
+            if (arg) {
+                if (past != pos+3) throw runtime_error("expected ARM64 initializer priority");
+                auto num = arm_number(ts.d_src+ts.d_off[pos+1],ts.d_len[pos+1]);
+                if (num.type == ARM_INVALID || num.value > 65535)
+                    throw runtime_error("invalid ARM64 initializer priority");
+                priority = uint32_t(num.value);
+            }
+            ArmLifetime hook;
+            (key == "constructor" ? hook.init : hook.fini) = priority;
+            lifetime.merge(hook);
+        } else if (key == "aligned") {
             uint64_t n = 16;
             if (arg) {
                 if (past != pos+3) throw runtime_error("expected constant ARM64 alignment");
@@ -699,6 +722,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
         }
     };
     bool need_types = false;
+    std::unordered_map<std::string_view,ArmLifetime> hooks;
     uint32_t declared = 0;
     auto declare_pending = [&] {
         while (declared < definitions.size()) {
@@ -909,6 +933,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
         bool pointer_object = shape & ARM_DECL_PTR;
         uint32_t spec = start;
         while (spec < j && arm_qualifier(ts.d_kind[spec])) ++spec;
+        if (attrs.lifetime.active() && ts.d_kind[j] == TK_SEMI && (alias || !function || initializer || pointer_object))
+            throw runtime_error("initializer attribute requires an ARM64 function");
         if (attrs.tls && (alias || (function && !initializer)))
             throw runtime_error("invalid thread-local declaration");
         if (ts.d_kind[j] == TK_SEMI) {
@@ -1012,6 +1038,11 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                         k = ts.d_match[k];
                     }
                 }
+                if (attrs.lifetime.active()) {
+                    if (name == UINT32_MAX || !attrs.alias.empty()) throw runtime_error("invalid ARM64 initializer declaration");
+                    hooks[spelling(ts,name)].merge(attrs.lifetime);
+                    need_types = true;
+                }
                 if (!attrs.alias.empty()) {
                     if (name == UINT32_MAX || attrs.unsupported || local || !attrs.section.empty())
                         throw runtime_error("unsupported ARM64 function alias");
@@ -1051,7 +1082,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             j = ts.d_match[j];
             if (j <= body || j >= end) throw runtime_error("unmatched ARM64 function body");
             prev = ts.d_off[j] + ts.d_len[j];
-            if (inlined && attributed && !local && !ext && !(attrs.descriptor & 0x20)) {
+            if (inlined && attributed && !local && !ext && !attrs.lifetime.active() && !(attrs.descriptor & 0x20)) {
                 if (!checked_inlines) {
                     unused = unused_inlines(ts,td.tok_start,end);
                     checked_inlines = true;
@@ -1105,6 +1136,15 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             bool nested_signature = false;
             uint32_t function_id = UINT32_MAX;
             for (uint32_t k = start; k < body; ++k) {
+                if (function_id == UINT32_MAX && ts.d_kind[k] == TK_ATTRIBUTE && k+3 < body) {
+                    auto key = spelling(ts,k+3);
+                    if (key == "constructor" || key == "__constructor__" ||
+                        key == "destructor" || key == "__destructor__") {
+                        k = attrs.parse(ts,k,body)-1;
+                        attributed = true;
+                        continue;
+                    }
+                }
                 if (function_id == UINT32_MAX && ts.d_kind[k] == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN)
                     function_id = k;
                 if ((!aliases.empty() || !sources.empty()) && type_ref(k)) flow = true;
@@ -1115,6 +1155,11 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     op == TK_LBRACK || op == TK_STAR || arm_qualifier(op) ||
                     (arm_type_start(op) && op != TK_INT_KW && op != TK_SIGNED &&
                      op != TK_UNSIGNED && (op != TK_VOID || k == start))) flow = true;
+            }
+            if (attrs.lifetime.active()) {
+                if (function_id == UINT32_MAX) throw runtime_error("invalid ARM64 initializer definition");
+                hooks[spelling(ts,function_id)].merge(attrs.lifetime);
+                need_types = true;
             }
             if (nested_signature) {
                 declare_pending();
@@ -1807,12 +1852,19 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             if (sig.symbol == UINT32_MAX) continue;
             auto& def = definitions[sig.symbol];
             def.local = sig.local;
-            if (sig.hidden) {
+            auto hook = hooks.empty() ? hooks.end() : hooks.find(pair.first);
+            if (sig.hidden || hook != hooks.end()) {
                 if (!def.attributes) {
                     attributes.emplace_back();
                     def.attributes = uint32_t(attributes.size());
                 }
-                attributes[def.attributes-1].hidden = true;
+                auto& attr = attributes[def.attributes-1];
+                attr.hidden |= sig.hidden;
+                if (hook != hooks.end()) {
+                    if (sig.type.result != ARM_VOID || sig.type.arity || sig.type.variadic)
+                        throw runtime_error("ARM64 initializer must have type void (void)");
+                    attr.lifetime = hook->second;
+                }
             }
         }
         // A tail call can reuse the caller's frame only if no conversion
@@ -2011,8 +2063,70 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
     }
 }
 
+// Darwin runs module initializers in table order. Register destructors
+// after constructors of equal priority, so __cxa_atexit runs the
+// destructors in reverse priority and source order, including at dlclose.
+struct ArmInitializers {
+    struct Entry { uint32_t priority, symbol; bool destructor; };
+    std::vector<Entry> entries;
+    std::vector<std::string> names;
+    uint32_t section = 0, start = 0;
+
+    void add(ArmLifetime hook, uint32_t symbol) {
+        if (hook.init != UINT32_MAX) entries.push_back({hook.init,symbol,false});
+        if (hook.fini != UINT32_MAX) entries.push_back({hook.fini,symbol,true});
+    }
+
+    // x0 = destructor, x1 = NULL, x2 = &__dso_handle. Tail-branch to
+    // __cxa_atexit so the runtime returns directly to the loader.
+    static constexpr uint32_t thunk[] = {
+        0x90000000u, 0x91000000u, 0xaa1f03e1u,
+        0x90000002u, 0x91000042u, 0x14000000u
+    };
+    void prepare(MachImage& image) {
+        if (entries.empty()) return;
+        std::stable_sort(entries.begin(),entries.end(),[](Entry a, Entry b) {
+            return a.priority == b.priority ? a.destructor < b.destructor : a.priority < b.priority;
+        });
+        auto imported = [&](std::string_view name) {
+            for (uint32_t i = 0; i < image.symbols.size(); ++i)
+                if (image.symbols[i].name == name) return i;
+            return image.add(name);
+        };
+        uint32_t handle = 0, registration = 0;
+        for (auto e : entries) {
+            if (e.destructor) {
+                if (names.empty()) {
+                    section = image.custom("__TEXT,__StaticInit",true,MachImage::text);
+                    handle = imported("__dso_handle");
+                    registration = imported("__cxa_atexit");
+                    names.reserve(entries.size());
+                }
+                auto at = image.allocate(section,sizeof(thunk),4);
+                if (names.empty()) start = at;
+                auto& refs = image.sections[section].fixups;
+                refs.push_back({at,MachImage::page,e.symbol});
+                refs.push_back({at+4,MachImage::pageoff,e.symbol});
+                refs.push_back({at+12,MachImage::page,handle});
+                refs.push_back({at+16,MachImage::pageoff,handle});
+                refs.push_back({at+20,MachImage::branch,registration});
+                names.push_back(".register."+std::to_string(e.symbol));
+                e.symbol = image.add(names.back(),section,at,true);
+            }
+            auto slot = image.allocate(MachImage::module_init,8,8);
+            image.sections[MachImage::module_init].fixups.push_back({slot,MachImage::address,e.symbol});
+        }
+    }
+    void write(const MachImage& image, Bytes& out) const {
+        if (names.empty()) return;
+        auto* data = out.data()+image.content+image.sections[section].addr+start;
+        for (size_t i = 0; i < names.size(); ++i) memcpy(data+i*sizeof(thunk),thunk,sizeof(thunk));
+    }
+};
+
 Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch& batch) {
     MachImage image;
+    ArmInitializers initializers;
     const ArmAttributes defaults{};
     image.symbols.reserve(definitions.size()+globals.size());
     std::unordered_set<std::string_view> names;
@@ -2039,7 +2153,8 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
         auto section = image.custom(attrs.section,true,MachImage::text);
         auto size = (wide ? wide->count : f->count)*4;
         uint32_t at = image.allocate(section,size,std::max(4u,attrs.align));
-        image.add(name,section,at,def.local,attrs.descriptor,attrs.hidden);
+        auto id_function = image.add(name,section,at,def.local,attrs.descriptor,attrs.hidden);
+        if (attrs.lifetime.active()) initializers.add(attrs.lifetime,id_function);
     }
     for (const auto& a : alias_symbols) {
         auto target = image.symbols.at(symbols.at(a.target).symbol);
@@ -2169,9 +2284,11 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             image.sections[g.section].fixups.push_back({g.offset+addr.offset, MachImage::address, symbol});
         }
     }
+    initializers.prepare(image);
     Bytes extra;
     if (!assembly.empty()) extra = assemble_text(assembly,"arm64-apple-macos11");
     Bytes out = extra.empty() ? image.layout() : image.merge_assembly(extra);
+    initializers.write(image,out);
     for (const auto& def : definitions) {
         auto sym = image.symbols[&def-definitions.data()];
         uint32_t pos = image.content+image.sections[sym.section].addr+sym.offset;

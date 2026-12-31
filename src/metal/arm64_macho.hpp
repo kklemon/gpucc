@@ -35,7 +35,7 @@ struct MachReader {
 // Darwin SDK. Section and symbol indices are remapped after all inputs
 // have contributed their definitions, imports and relocation records.
 struct MachImage {
-    enum : uint32_t { text, constants, data, bss, thread_vars, thread_data, thread_bss, undefined = UINT32_MAX };
+    enum : uint32_t { text, constants, data, bss, thread_vars, thread_data, thread_bss, module_init, undefined = UINT32_MAX };
     enum : uint32_t {
         address = 0x0e000000, branch = 0x2d000000,
         page = 0x3d000000, pageoff = 0x4c000000,
@@ -62,7 +62,8 @@ struct MachImage {
         {"__bss", "__DATA", 1, 3},
         {"__thread_vars", "__DATA", 0x13, 3},
         {"__thread_data", "__DATA", 0x11, 0},
-        {"__thread_bss", "__DATA", 0x12, 0}
+        {"__thread_bss", "__DATA", 0x12, 0},
+        {"__mod_init_func", "__DATA", 0x09, 3}
     };
     std::vector<Symbol> symbols;
     uint32_t content = 0;

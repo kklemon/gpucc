@@ -1010,7 +1010,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         if (grouped && !p.take(TK_RPAREN)) throw runtime_error("invalid ARM64 grouped declarator");
         if (!past && !g.attrs.align) g.attrs.align = p.specified_align(start,g.type);
         while (p.peek() == TK_ATTRIBUTE) p.pos = g.attrs.parse(ts,p.pos,p.end);
-        if (g.attrs.unsupported || !g.attrs.alias.empty() || (g.attrs.tls && !g.attrs.section.empty()))
+        if (g.attrs.unsupported || g.attrs.lifetime.active() || !g.attrs.alias.empty() || (g.attrs.tls && !g.attrs.section.empty()))
             throw runtime_error("unsupported ARM64 object attribute on " + g.name);
         bool record = arm_record(g.type);
         uint32_t stride = record ? records.at(g.type-ARM_RECORD).size : arm_size(g.type);
