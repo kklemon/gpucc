@@ -122,4 +122,69 @@ __attribute__((noinline)) bool selection(bool generic, uint32_t selector) {
     return chosen != no_site && skip_to(chosen);
 }
 
+bool constant_argument(ARM_THREAD uint32_t& value, uint32_t limit = 5) {
+    if (p.peek() != TK_INT && p.peek() != PENDING_LITERAL) return false;
+    auto c = arm_number(p.src+p.off[p.pos],p.len[p.pos]);
+    ++p.pos;
+    if (c.type == ARM_INVALID || c.value > limit) return false;
+    value = uint32_t(c.value);
+    return true;
+}
+
 #include "arm64_atomic.hpp"
+
+
+// Stack and cache builtins use the same expression stack as other unary
+// operators. Only frame zero is guaranteed to have a frame record.
+bool frame_builtin(uint8_t op) {
+    if (!p.take(TK_LPAREN) || p.depth == 8) return false;
+    uint32_t level;
+    if (!constant_argument(level,0) || !p.take(TK_RPAREN)) return false;
+    uint32_t r = 8+p.depth;
+    p.values[p.depth++] = {r,ARM_PTR+ARM_VOID};
+    return op == TK_BUILTIN_RET_ADDR ? memory(false,ARM_LONG,r,29,8) : p.emit(0xaa1d03e0u | r);
+}
+
+__attribute__((noinline)) bool stack_builtin(uint32_t i, uint8_t op) {
+    if (p.depth != i+1 || !read(i)) return false;
+    uint32_t r = 8+i;
+    if (op == TK_BUILTIN_PREFETCH) {
+        uint32_t write = 0, locality = 3;
+        if (p.take(TK_COMMA)) {
+            if (!constant_argument(write,1)) return false;
+            if (p.take(TK_COMMA) && !constant_argument(locality,3)) return false;
+        }
+        if (!p.take(TK_RPAREN) || p.values[i].type < ARM_PTR || arm_record(p.values[i].type)) return false;
+        p.values[i].type = ARM_VOID;
+        uint32_t hint = locality ? 2*(3-locality) : 1u;
+        return p.emit(0xf9800000u | (r << 5) | (write << 4) | hint);
+    }
+    if (!p.take(TK_RPAREN)) return false;
+    if (op == TK_BUILTIN_EXTRACT_RET) return p.convert(i,ARM_PTR+ARM_VOID);
+    if (p.values[i].type >= ARM_VOID || !p.convert(i,ARM_ULONG)) return false;
+
+    // Reserve 16-byte-aligned space for the rest of the function. Deep
+    // expressions have a few live words just above SP. Move those down
+    // with SP so their pops cannot consume the allocated buffer.
+    uint32_t spills = 0;
+    for (uint32_t k = 0; k < p.top; ++k) {
+        uint8_t prior = p.ops[k];
+        if ((prior == TK_LBRACK || (p.precedence(prior) && p.precedence(prior) < 9)) &&
+            marks[k].site == no_site) ++spills;
+    }
+    uint32_t pair = (r << 5) | r;
+    if ((spills && !p.emit(0x910003f0u)) ||
+        !p.emit(0x91003c00u | pair) || !p.emit(0x927cec00u | pair) ||
+        !p.emit(0xcb2063ffu | (r << 16))) return false;
+    for (uint32_t k = 0; k < spills; ++k)
+        if (!memory(false,ARM_LONG,17,16,k*16) || !memory(true,ARM_LONG,17,31,k*16)) return false;
+    if (!p.emit(0x910003e0u | (spills << 14) | r)) return false;
+    // An enclosing VLA scope cannot reclaim the new allocation on exit.
+    if (has_vla) {
+        for (uint32_t k = 0; k < live; ++k)
+            if ((locals[k].type & dynamic_array) &&
+                !memory(true,ARM_LONG,r,19,locals[k].offset+8)) return false;
+    }
+    p.values[i] = {r,ARM_PTR+ARM_VOID};
+    return true;
+}

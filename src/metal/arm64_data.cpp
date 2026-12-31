@@ -75,13 +75,46 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
                            unsigned depth, uint32_t* result) const {
     if (depth > 32) return false;
     uint32_t t = ARM_INT;
-    if (p.take(TK_SIZEOF)) {
+    if (p.take(TK_SIZEOF) || p.take(TK_ALIGNOF)) {
+        bool alignment = p.kind[p.pos-1] == TK_ALIGNOF;
         if (!p.take(TK_LPAREN)) return false;
         uint32_t arg = arm_pointer(p,arm_specifier(p));
-        if (arg == ARM_INVALID || arg == ARM_VOID || !p.take(TK_RPAREN)) return false;
-        value = arm_record(arg) ? records.at(arg-ARM_RECORD).size : arm_size(arg);
+        if (arg == ARM_INVALID || arg == ARM_VOID) return false;
+        value = arm_record(arg) ? (alignment ? records.at(arg-ARM_RECORD).align : records.at(arg-ARM_RECORD).size)
+                                : arm_size(arg);
+        while (p.take(TK_LBRACK)) {
+            uint64_t count;
+            if (!integer_expr(p,count,1,depth+1) || !count || !p.take(TK_RBRACK) ||
+                value > UINT64_MAX/count) return false;
+            if (!alignment) value *= count;
+        }
         t = ARM_ULONG;
-        if (!value) return false;
+        if (!value || !p.take(TK_RPAREN)) return false;
+    } else if (p.take(TK_BUILTIN_OFFSETOF)) {
+        if (!p.take(TK_LPAREN)) return false;
+        uint32_t type = arm_specifier(p);
+        if (!p.take(TK_COMMA)) return false;
+        value = 0;
+        do {
+            if (!arm_record(type) || p.peek() != TK_IDENT) return false;
+            const auto& rec = records.at(type-ARM_RECORD);
+            uint32_t field = 0;
+            while (field < rec.count && !p.same(rec.fields[field].name,p.pos)) ++field;
+            if (field == rec.count) return false;
+            ++p.pos;
+            auto f = rec.fields[field];
+            if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) return false;
+            value += f.offset;
+            type = f.type;
+            if (p.take(TK_LBRACK)) {
+                uint64_t index;
+                if (!f.bits || !integer_expr(p,index,1,depth+1) || index > (f.bits & ~ARM_ARRAY_FIELD) ||
+                    !p.take(TK_RBRACK)) return false;
+                value += index*(arm_record(type) ? records.at(type-ARM_RECORD).size : arm_size(type));
+            } else if (f.bits && p.peek() == TK_DOT) return false;
+        } while (p.take(TK_DOT));
+        if (!p.take(TK_RPAREN)) return false;
+        t = ARM_ULONG;
     } else if (p.take(TK_LPAREN)) {
         if (p.type_at(p.pos)) {
             t = arm_pointer(p,arm_specifier(p));
@@ -271,6 +304,32 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             base = arm_specifier(p);
         }
         if (base == ARM_INVALID) return ARM_INVALID;
+        if (tagged && open == spec+1 && p.peek() == TK_SEMI && arm_record(base)) {
+            // An unnamed struct or union introduces its fields into this
+            // scope, while occupying its own complete, aligned storage.
+            const auto& nested = records[base-ARM_RECORD];
+            if (!nested.count || nested.count > ARM_FIELDS-rec.count) return ARM_INVALID;
+            auto alignment = nested.align;
+            if (range.pack) alignment = std::min(alignment,range.pack);
+            uint32_t unit = alignment*8;
+            cursor = overlay ? 0 : (cursor+unit-1) & ~(unit-1);
+            for (uint32_t n = 0; n < nested.count; ++n) {
+                auto f = nested.fields[n];
+                for (uint32_t i = 0; i < rec.count; ++i)
+                    if (p.same(f.name,rec.fields[i].name)) return ARM_INVALID;
+                f.offset += cursor/8;
+                if (p.kind[spec] == TK_UNION) f.alternatives = nested.count-n-1;
+                rec.fields[rec.count++] = f;
+            }
+            if (rec.count == nested.count) scalar = nested.hfa;
+            if (!nested.hfa || scalar != nested.hfa) homogeneous = false;
+            rec.align = std::max(rec.align,alignment);
+            cursor += nested.size*8;
+            if (cursor > (8u << 20)) return ARM_INVALID;
+            extent = std::max(extent,cursor);
+            ++p.pos;
+            continue;
+        }
         do {
             uint32_t type = arm_pointer(p,base);
             if (type == ARM_INVALID) return ARM_INVALID;
@@ -300,7 +359,15 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
                 bits = field.bits;
                 type = field.type;
             }
-            if (p.take(TK_LBRACK)) {
+            if (p.peek() == TK_LBRACK && p.pos+1 < p.end && p.kind[p.pos+1] == TK_RBRACK) {
+                p.pos += 2;
+                if (overlay || !rec.count || name == UINT32_MAX || p.pos+2 != range.end ||
+                    p.peek() != TK_SEMI) return ARM_INVALID;
+                cursor = (cursor+unit-1) & ~(unit-1);
+                offset = cursor/8;
+                bits = ARM_ARRAY_FIELD | ARM_UNKNOWN_COUNT;
+                homogeneous = false;
+            } else if (p.take(TK_LBRACK)) {
                 uint64_t elements;
                 if (!integer_expr(p, elements) || !p.take(TK_RBRACK) || !elements ||
                     elements > (1u<<20)/size || name == UINT32_MAX) return ARM_INVALID;
@@ -634,6 +701,9 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                             }
                             if (i >= rec.count) throw runtime_error("invalid ARM64 record initializer");
                             auto f = rec.fields[i];
+                            i += f.alternatives;
+                            if (f.bits == (ARM_ARRAY_FIELD | ARM_UNKNOWN_COUNT))
+                                throw runtime_error("initializer for flexible array member");
                             if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) bitfield = f.bits;
                             type = f.type;
                             base += f.offset;

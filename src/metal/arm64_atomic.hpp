@@ -1,18 +1,9 @@
 // Inside ArmFlowParser. Apple Silicon implements the AArch64 Large System
 // Extensions. Operate on naturally aligned integer and pointer objects.
 // Memory orders 0..5 are relaxed, consume, acquire, release, acq_rel, seq_cst.
-bool atomic_constant(ARM_THREAD uint32_t& value, uint32_t limit = 5) {
-    if (p.peek() != TK_INT && p.peek() != PENDING_LITERAL) return false;
-    auto c = arm_number(p.src+p.off[p.pos],p.len[p.pos]);
-    ++p.pos;
-    if (c.type == ARM_INVALID || c.value > limit) return false;
-    value = uint32_t(c.value);
-    return true;
-}
-
 bool atomic_fence(uint32_t code) {
     uint32_t order = 5;
-    if (!(code & ARM_SYNC) && !atomic_constant(order)) return false;
+    if (!(code & ARM_SYNC) && !constant_argument(order)) return false;
     if (!p.take(TK_RPAREN)) return false;
     // No instruction scheduling across builtin calls. A signal fence
     // only orders compiler operations, a thread fence also orders the CPU.
@@ -97,10 +88,10 @@ __attribute__((noinline)) bool atomic_access(uint32_t code, uint32_t i) {
     uint32_t order = kind == ARM_CLEAR ? 3u : 5u;
     if (!sync) {
         uint32_t weak, failure;
-        if (kind == ARM_CAS && (!p.take(TK_COMMA) || !atomic_constant(weak,1))) return false;
-        if (!p.take(TK_COMMA) || !atomic_constant(order)) return false;
+        if (kind == ARM_CAS && (!p.take(TK_COMMA) || !constant_argument(weak,1))) return false;
+        if (!p.take(TK_COMMA) || !constant_argument(order)) return false;
         if (kind == ARM_CAS) {
-            if (!p.take(TK_COMMA) || !atomic_constant(failure) || failure == 3 || failure == 4 ||
+            if (!p.take(TK_COMMA) || !constant_argument(failure) || failure == 3 || failure == 4 ||
                 failure > order || (order == 3 && failure)) return false;
         }
     }

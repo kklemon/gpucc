@@ -29,6 +29,8 @@ enum : uint32_t { ARM_ENUM = 0xfffffffeu, ARM_CASE = 0xfffffffdu,
                   ARM_LABEL = 0xfffffffcu, ARM_EVAL = 0xfffffffbu, ARM_LABEL_VALUE = 0x80000000u, ARM_ARRAY_FIELD = 0x80000000u, ARM_UNKNOWN_COUNT = (1u<<23)-1 };
 struct ArmField {
     uint32_t name, type, offset, bits;
+    // Sibling alternatives of an anonymous union occupy one initializer slot.
+    uint32_t alternatives;
 };
 struct ArmRecord {
     uint32_t size, align, count, hfa;

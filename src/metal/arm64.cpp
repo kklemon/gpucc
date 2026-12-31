@@ -424,6 +424,41 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 (last_use[spelling(ts,k)] >= past || symbols.count(spelling(ts,k)))) return true;
         return false;
     };
+    // Type names in constant declarations may refer to a lazily materialized
+    // record. Resolve those layouts before evaluating the expression.
+    auto requirement = [&](uint32_t at, uint32_t limit, uint32_t& alignment) {
+        if (at+2 >= limit || ts.d_kind[at+1] != TK_LPAREN ||
+            ts.d_match[at+1] <= at+2 || ts.d_match[at+1] >= limit)
+            throw runtime_error("invalid ARM64 declaration argument");
+        ArmParser q{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+        q.host_aliases = &aliases;
+        q.host_tags = &tags;
+        q.plain_char = plain_char;
+        q.pos = at+2;
+        q.end = ts.d_match[at+1];
+        for (uint32_t h = q.pos; h < q.end; ++h)
+            if (ts.d_kind[h] == TK_IDENT && ts.d_kind[h-1] != TK_DOT)
+                record_type(ts,h);
+        uint64_t value = 0;
+        bool test = ts.d_kind[at] == TK_STATIC_ASSERT;
+        if (!test && q.type_at(q.pos)) {
+            uint32_t t = arm_pointer(q,arm_specifier(q));
+            if (t == ARM_INVALID || t == ARM_VOID) throw runtime_error("invalid ARM64 alignment type");
+            value = arm_record(t) ? records.at(t-ARM_RECORD).align : arm_size(t);
+        } else if (!integer_expr(q,value)) throw runtime_error("expected ARM64 constant expression");
+        if (test) {
+            if (q.take(TK_COMMA)) {
+                if (!q.take(TK_STR)) throw runtime_error("expected static assertion message");
+                while (q.take(TK_STR)) {}
+            }
+            if (!value) throw runtime_error("static assertion failed at byte " + std::to_string(ts.d_off[at]-td.pp_off));
+        } else {
+            if (value > (1u<<20) || (value & (value-1))) throw runtime_error("invalid ARM64 alignment");
+            alignment = std::max(alignment,uint32_t(value));
+        }
+        if (q.pos != q.end) throw runtime_error("invalid ARM64 constant declaration");
+        return q.end+1;
+    };
     uint32_t pack = 0;
     std::vector<uint32_t> packs;
     while (start < end) {
@@ -452,6 +487,16 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             prev = ts.d_off[close]+ts.d_len[close];
             continue;
         }
+        if (ts.d_kind[start] == TK_STATIC_ASSERT) {
+            uint32_t unused = 0;
+            auto past = requirement(start,end,unused);
+            if (past >= end || ts.d_kind[past] != TK_SEMI) throw runtime_error("expected semicolon after assertion");
+            for (; start <= past; ++start) {
+                gap(ts.d_off[start]);
+                prev = ts.d_off[start]+ts.d_len[start];
+            }
+            continue;
+        }
         if (ts.d_kind[start] == TK_ASM) {
             uint32_t last = file_assembly(ts,start,end);
             for (; start <= last; ++start) {
@@ -478,9 +523,17 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 prev = ts.d_off[close] + ts.d_len[close];
                 continue;
             }
+            if (op == TK_ALIGNAS) {
+                gap(ts.d_off[start]);
+                start = requirement(start,end,attrs.align);
+                prev = ts.d_off[start-1]+ts.d_len[start-1];
+                attributed = true;
+                continue;
+            }
             if (op == TK_STATIC && !ext && !local) local = true;
             else if (op == TK_EXTERN && !local && !ext) ext = true;
             else if (op == TK_INLINE && !inlined) inlined = true;
+            else if (op == TK_NORETURN || op == TK_EXTENSION) {}
             else break;
             gap(ts.d_off[start]);
             prev = ts.d_off[start] + ts.d_len[start];
@@ -648,6 +701,19 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             for (uint32_t k = body+1; k < j; ++k) {
                 auto op = ts.d_kind[k];
                 if (!saved.empty()) restore_enums(k);
+                if (op == TK_ALIGNOF && k+3 < j && ts.d_kind[k+1] == TK_LPAREN &&
+                    ts.d_kind[k+2] == TK_IDENT && ts.d_kind[k+3] == TK_RPAREN) {
+                    auto found = global_names.find(spelling(ts,k+2));
+                    if (found != global_names.end() && globals[found->second].attrs.align)
+                        refs.push_back({k,ARM_EVAL,globals[found->second].attrs.align,0});
+                }
+                if (op == TK_STATIC_ASSERT || op == TK_ALIGNAS) {
+                    uint32_t alignment = 0, past = requirement(k,j,alignment);
+                    refs.push_back({k,ARM_EVAL,alignment,past});
+                    flow = true;
+                    k = past-1;
+                    continue;
+                }
                 if (op == TK_TYPEDEF) {
                     ArmEmitter<ArmFlowCode> decl{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
                     decl.host_aliases = &aliases;
@@ -903,6 +969,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     op == TK_INC || op == TK_DEC || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE || op == TK_BUILTIN_EXPECT ||
                     (op >= TK_ASSIGN && op <= TK_OR_ASSIGN) ||
                     (op >= TK_BUILTIN_BSWAP16 && op <= TK_BUILTIN_BSWAP64) ||
+                    op == TK_BUILTIN_RET_ADDR || op == TK_BUILTIN_FRAME_ADDR || op == TK_BUILTIN_ALLOCA ||
+                    op == TK_BUILTIN_EXTRACT_RET || op == TK_BUILTIN_PREFETCH || op == TK_ALIGNOF ||
                     op == TK_LAND || op == TK_LOR || op == TK_LBRACK || op == TK_SIZEOF ||
                     arm_type_start(op) || (op == TK_SEMI && k+1 != j)) flow = true;
                 if (!flow && (op == TK_INT || op == PENDING_LITERAL)) {

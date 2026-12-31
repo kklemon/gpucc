@@ -1715,6 +1715,137 @@ with tempfile.TemporaryDirectory() as d:
                         "-o","atomic_main"],cwd=work, check=True)
         subprocess.run([work / "atomic_main"], cwd=work, check=True, timeout=15)
 
+    # Live expression operands and VLAs must survive dynamic stack allocation.
+    builtins = r"""
+        int fill(unsigned char *p, unsigned n) {
+            if ((unsigned long)p & 15) return -1;
+            for (unsigned i=0;i<n;i++) p[i]=(unsigned char)(i*11+n);
+            __builtin_prefetch(p);
+            __builtin_prefetch(p+n-1,0,0);
+            __builtin_prefetch(p,1,2);
+            return p[n-1];
+        }
+        int stack_test(unsigned n) {
+            unsigned char *a = __builtin_alloca(n);
+            unsigned char *b;
+            int x = fill(a,n);
+            {
+                int vla[n];
+                vla[0] = 100;
+                b = __builtin_alloca(n+1);
+                x += fill(b,n+1) + vla[0];
+            }
+            unsigned char *c = __builtin_alloca(n+2);
+            x += fill(c,n+2);
+            return x + a[n-1] + b[0] + c[n+1];
+        }
+        int deep(int a) {
+            return a+(a+(a+(a+(a+(a+(a+fill(__builtin_alloca(a),a)))))));
+        }
+        int frame(void) {
+            void **p=__builtin_frame_address(0);
+            void *r=__builtin_extract_return_addr(__builtin_return_address(0));
+            return p != 0 && r != 0 && p[1] == r && !((unsigned long)p & 15);
+        }
+        _Noreturn void stop(void) { __builtin_trap(); }
+        int exact(int x) { if (x>0) return x+1; __builtin_unreachable(); }
+    """
+    (work / "builtins.i").write_text(builtins)
+    run("--cpu", "builtins.i")
+    before = (work / "builtins.o").read_bytes()
+    stats = run("--check", "builtins.i")
+    assert stats["functions"] == "6" and int(stats["gpu_parsed"]) == (6 if metal else 0)
+    assert (work / "builtins.o").read_bytes() == before
+    assert struct.pack("<I",0xd4200020) in before and struct.pack("<I",0xf9800100) in before
+    if metal and platform.machine() == "arm64":
+        (work / "stack_main.c").write_text("""
+            int stack_test(unsigned), deep(int), frame(void), exact(int);
+            int main(void) {
+                if (!frame() || exact(41)!=42) return 1;
+                for (unsigned n=1;n<=8192;n+=7) {
+                    int a=(12*n-11)&255,b=(12*n+1)&255,c=(12*n+13)&255;
+                    if (stack_test(n)!=100+2*a+b+2*c+((n+1)&255)) return 2;
+                    if (deep(n)!=7*n+a) return 3;
+                }
+            }
+        """)
+        subprocess.run(["clang","-O2","stack_main.c","builtins.o","-o","stack_main"],cwd=work,check=True)
+        subprocess.run([work / "stack_main"],cwd=work,check=True,timeout=10)
+
+    # Clang supplies the caller's layout for a nested anonymous union,
+    # a by-value aggregate and a flexible trailing array.
+    shared_types = r"""
+        typedef struct Pair {
+            int first;
+            union { unsigned low; int high; };
+            struct { short left; short right; };
+        } Pair;
+        typedef struct Block { unsigned n; double values[]; } Block;
+        _Static_assert(sizeof(Pair)==12, "anonymous aggregate layout");
+        _Static_assert(_Alignof(Pair)==4, "aggregate alignment");
+        _Static_assert(__builtin_offsetof(Pair, right)==10, "anonymous member");
+        _Static_assert(__builtin_offsetof(Block,values)==8, "flexible member");
+        _Static_assert(sizeof(int[3][4])==48, "matrix");
+    """
+    (work / "layout.i").write_text(shared_types + r"""
+        _Alignas(64) unsigned char cache[33];
+        Pair global_pair = { .first=2, .low=3, 5, 8 };
+        Pair alter(Pair x) {
+            _Static_assert(sizeof(Block)==8, "flexible header");
+            Pair a = { .first=x.first+1, .high=x.high-1, x.right, x.left };
+            return a;
+        }
+        double total(Block *p) {
+            double sum=0;
+            for(unsigned i=0;i<p->n;i++) sum+=p->values[i];
+            return sum;
+        }
+        int layout(int n) {
+            _Alignas(16) char buf[27];
+            _Alignas(long) unsigned char small[3];
+            unsigned short dyn[n];
+            if ((unsigned long)buf%16 || (unsigned long)small%8) return 0;
+            if (_Alignof(unsigned short[5])!=2 || __alignof__(dyn)!=2) return 0;
+            if (sizeof(int[3][4])!=48 || __alignof__(global_pair)!=4) return 0;
+            if (sizeof(long[65536][65537])!=34360262656UL) return 0;
+            if (__alignof__(buf)!=16 || __alignof__(small)!=8 || __alignof__(cache)!=64) return 0;
+            if (sizeof(Block)!=8 || _Alignof(Block)!=8) return 0;
+            if (__alignof__(n++)!=4 || n!=17) return 0;
+            return __builtin_offsetof(Pair,left)+__builtin_offsetof(Block,values[2]);
+        }
+    """)
+    run("--cpu","layout.i")
+    layout_obj = (work / "layout.o").read_bytes()
+    stats = run("--check","layout.i")
+    assert int(stats["gpu_parsed"]) == (3 if metal else 0)
+    assert layout_obj == (work / "layout.o").read_bytes()
+    if metal and platform.machine() == "arm64":
+        (work / "layout_main.c").write_text(shared_types + """
+            #include <stdlib.h>
+            extern unsigned char cache[33];
+            extern Pair global_pair;
+            Pair alter(Pair);
+            double total(Block *);
+            int layout(int);
+            int main(void) {
+                if ((unsigned long)cache%64 || layout(17)!=32) return 1;
+                Pair p=alter(global_pair);
+                if (p.first!=3 || p.low!=2 || p.left!=8 || p.right!=5) return 2;
+                Block *b=malloc(sizeof(*b)+1024*sizeof(double));
+                if(!b) return 3;
+                double s=0;
+                for(int i=0;i<1024;i++) {
+                    b->n=i;
+                    if(total(b)!=s) return 4;
+                    b->values[i]=i*0.25;
+                    s+=b->values[i];
+                }
+                free(b);
+            }
+        """)
+        subprocess.run(["clang","-O2","layout_main.c","layout.o","-o","layout_main"],cwd=work,check=True)
+        subprocess.run([work / "layout_main"],cwd=work,check=True,timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -1730,6 +1861,17 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(int *x){return __atomic_compare_exchange_n(x,1,2,0,5,2);}",
                 "int f(float *x){return __atomic_fetch_or(x,1,0);}",
                 "int f(int *x){return __sync_fetch_and_xor(x);}",
+                "void f(int *p){__builtin_prefetch(p,2);}",
+                "void f(int *p){__builtin_prefetch(p,0,4);}",
+                "void *f(){return __builtin_frame_address(1);}",
+                "void *f(){return __builtin_return_address(3);}",
+                "int f(){__builtin_trap(1);}",
+                '_Static_assert(0,"failure"); int x;',
+                'int f(void){ _Static_assert(sizeof(long)==4,"failure"); return 0; }',
+                'int f(){_Alignas(32) int x; return x;}',
+                '_Alignas(3) int x;',
+                'long f(){return sizeof(long[2147483648][2147483648]);}',
+                'struct X { int len; char v[]; }; long f(struct X *p){return sizeof(p->v);}',
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",
