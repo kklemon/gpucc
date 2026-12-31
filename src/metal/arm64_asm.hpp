@@ -16,11 +16,14 @@ static constexpr uint64_t mnemonic(ARM_STRING const char* s) {
 struct AsmOperand {
     uint32_t name, slot, reg, type, member;
     bool output, ready, mem, immediate;
+    uint32_t condition = no_site;
 };
 struct AsmText {
     AsmOperand operands[24];
     uint32_t registers, labels[10], pending[10];
     uint32_t count, outputs, at, size, written, clobbers, ready;
+    uint32_t first_label, destinations, readwrite;
+    bool flags;
     char data[384];
     char peek() const { return at < size ? data[at] : 0; }
     bool take(char c) {
@@ -65,8 +68,13 @@ __attribute__((noinline)) bool asm_constraint(ARM_THREAD AsmText& s, bool output
         ++k;
         if (c[k] == '&') ++k;
     }
-    if (k+2 != n) return false;
-    char constraint = c[k];
+    uint32_t condition = no_site;
+    if (output && !read && k == 2 && n == 8 && c[2] == '@' && c[3] == 'c' && c[4] == 'c') {
+        condition = asm_condition((uint32_t(uint8_t(c[5])) << 8) | uint8_t(c[6]));
+        if (condition == no_site) return false;
+    } else if (k+2 != n) return false;
+    char constraint = condition == no_site ? c[k] : 'r';
+    if (read && output) ++s.readwrite;
     uint32_t reg = 0, slot = live, type = ARM_INT, member = no_site;
     bool mem = constraint == 'm', imm = constraint == 'i' || constraint == 'I';
     if (imm) {
@@ -78,8 +86,11 @@ __attribute__((noinline)) bool asm_constraint(ARM_THREAD AsmText& s, bool output
         reg = ref.type;
         if (constraint == 'I' && reg > 4095 && (reg & 4095)) return false;
     } else {
-        if (s.registers == 16) return false;
-        reg = (8+s.registers++) & 15;
+        if (condition != no_site) reg = 17; // materialized at writeback only
+        else {
+            if (s.registers == 16) return false;
+            reg = (8+s.registers++) & 15;
+        }
         bool indirect_mem = mem && p.take(TK_STAR);
         uint32_t cast = ARM_INVALID;
         if (indirect_mem && p.take(TK_LPAREN)) {
@@ -114,6 +125,7 @@ __attribute__((noinline)) bool asm_constraint(ARM_THREAD AsmText& s, bool output
         if (constraint >= '0' && constraint <= '7') {
             uint32_t match = uint32_t(constraint-'0');
             if (output || match >= s.outputs || s.operands[match].mem || s.operands[match].ready ||
+                s.operands[match].condition != no_site ||
                 arm_wide(s.operands[match].type) != arm_wide(type)) return false;
             --s.registers;
             reg = s.operands[match].reg;
@@ -140,7 +152,8 @@ __attribute__((noinline)) bool asm_constraint(ARM_THREAD AsmText& s, bool output
         } else if (read && !memory(false,type,reg,19,v.offset)) return false;
     }
     if (!p.take(TK_RPAREN)) return false;
-    s.operands[s.count++] = AsmOperand{name,slot,reg,type,member,output,read,mem,imm};
+    if (condition != no_site && type >= ARM_VOID) return false;
+    s.operands[s.count++] = AsmOperand{name,slot,reg,type,member,output,read,mem,imm,condition};
     if (output) ++s.outputs;
     return true;
 }
@@ -214,6 +227,7 @@ __attribute__((noinline)) bool asm_arg(ARM_THREAD AsmText& s, ARM_THREAD AsmArg&
     }
     if (index >= s.count) return false;
     ARM_THREAD auto& v = s.operands[index];
+    if (v.condition != no_site) return false;
     if (v.immediate) {
         arg = AsmArg{v.reg,false,true};
         return !mem && !write && !w && !x;
@@ -252,10 +266,64 @@ __attribute__((noinline)) uint32_t asm_condition(uint64_t name) const {
     }
 }
 
+__attribute__((noinline)) bool asm_writeback(ARM_THREAD AsmText& s) {
+    for (uint32_t i = 0; i < s.outputs; ++i) {
+        auto v = s.operands[i];
+        if (v.condition != no_site) {
+            // CSET leaves NZCV intact for subsequent flag outputs.
+            if (!s.flags || !p.emit(0x1a9f07e0u | ((v.condition^1u) << 12) | v.reg)) return false;
+        } else if (!v.ready) return false;
+        if (v.member != no_site) {
+            if (!memory(false,ARM_LONG,16,19,locals[v.slot].offset) ||
+                !memory(true,v.type,v.reg,16,v.member)) return false;
+        } else if (!v.mem && !memory(true,v.type,v.reg,19,locals[v.slot].offset)) return false;
+    }
+    return true;
+}
+
+// %l[name] and %lN refer to C labels. A '+' output contributes a
+// second (implicit input) operand when numbering the destinations.
+__attribute__((noinline)) bool asm_goto(ARM_THREAD AsmText& s, uint32_t word) {
+    if (!s.take('l') || !s.destinations) return false;
+    uint32_t index = 0;
+    if (s.take('[')) {
+        uint32_t start = s.at;
+        while (s.at < s.size && s.peek() != ']') ++s.at;
+        uint32_t n = s.at-start;
+        if (!n || !s.take(']')) return false;
+        for (; index < s.destinations; ++index) {
+            uint32_t token = s.first_label+index*2;
+            if (p.len[token] != n) continue;
+            uint32_t k = 0;
+            while (k < n && s.data[start+k] == p.src[p.off[token]+k]) ++k;
+            if (k == n) break;
+        }
+    } else {
+        if (s.peek() < '0' || s.peek() > '9') return false;
+        while (s.peek() >= '0' && s.peek() <= '9') {
+            index = index*10+uint32_t(s.data[s.at++]-'0');
+            if (index > ARM_LABELS+48) return false;
+        }
+        if (index < s.count+s.readwrite) return false;
+        index -= s.count+s.readwrite;
+    }
+    if (index >= s.destinations) return false;
+    // Guard the taken path with the inverse condition. That path saves
+    // outputs before a C jump, even when the jump must restore SP.
+    uint32_t skip = p.used;
+    bool conditional = word != 0x14000000u;
+    if (conditional && !p.emit(0)) return false;
+    if (!asm_writeback(s) || !label_edge(s.first_label+index*2,true)) return false;
+    if (conditional)
+        p.words[skip] = (word ^ ((word >> 24) == 0x54 ? 1u : 0x01000000u)) | ((p.used-skip) << 5);
+    return true;
+}
+
 // B.cond and CBZ/CBNZ share a signed 19-bit word displacement.
 // Store forward chains in that field until the next numbered label.
 __attribute__((noinline)) bool asm_branch(ARM_THREAD AsmText& s, uint32_t word) {
     s.space();
+    if (s.take('%')) return asm_goto(s,word);
     if (s.peek() < '0' || s.peek() > '9') return false;
     uint32_t digit = uint32_t(s.data[s.at++]-'0');
     if (s.take('f')) {
@@ -263,8 +331,9 @@ __attribute__((noinline)) bool asm_branch(ARM_THREAD AsmText& s, uint32_t word) 
         s.pending[digit] = p.used+1;
         return p.emit(word | (next << 5));
     }
-    return s.take('b') && s.labels[digit] != no_site &&
-           p.emit(word | (((s.labels[digit]-p.used) & 0x7ffffu) << 5));
+    if (!s.take('b') || s.labels[digit] == no_site) return false;
+    if (word == 0x14000000u) return p.emit(branch(p.used,s.labels[digit]));
+    return p.emit(word | (((s.labels[digit]-p.used) & 0x7ffffu) << 5));
 }
 
 __attribute__((noinline)) bool asm_label(ARM_THREAD AsmText& s) {
@@ -274,12 +343,24 @@ __attribute__((noinline)) bool asm_label(ARM_THREAD AsmText& s) {
     while (next) {
         uint32_t site = next-1, word = p.words[site];
         next = (word >> 5) & 0x7ffffu;
-        p.words[site] = (word & 0xff00001fu) | ((p.used-site) << 5);
+        p.words[site] = (word >> 24) == 0x14 ? branch(site,p.used) :
+                        (word & 0xff00001fu) | ((p.used-site) << 5);
     }
     s.labels[digit] = p.used;
     s.pending[digit] = 0;
     s.space();
     return true;
+}
+
+// The low 16 bits can contain a single contiguous run of ones.
+// Encode AND/ANDS (and the TST alias) as a rotated bitmask.
+bool asm_mask(bool wide, bool flags, uint32_t regs, uint32_t mask) {
+    if (!mask) return false;
+    uint32_t lo = 0, ones = 0, bits = wide ? 64u : 32u;
+    while (!(mask & 1)) { ++lo; mask >>= 1; }
+    while (mask & 1) { ++ones; mask >>= 1; }
+    return !mask && p.emit((wide ? 0x92400000u : 0x12000000u) | (flags ? 0x60000000u : 0) |
+                           (((bits-lo)%bits) << 16) | ((ones-1) << 10) | regs);
 }
 
 __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
@@ -295,7 +376,8 @@ __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
         return false;
     }
     AsmArg d, a, b;
-    if (op == mnemonic("b") && s.take('.')) {
+    if (op == mnemonic("b")) {
+        if (!s.take('.')) return asm_branch(s,0x14000000u);
         auto cond = asm_condition(s.word());
         return cond != no_site && asm_branch(s,0x54000000u | cond);
     }
@@ -305,16 +387,42 @@ __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
         return s.take(',') && asm_branch(s,(op == mnemonic("cbnz") ? 0x35000000u : 0x34000000u) |
                                           (a.wide ? 0x80000000u : 0u) | a.value);
     }
-    if (op == mnemonic("cmp")) {
+    if (op == mnemonic("tbz") || op == mnemonic("tbnz")) {
+        if (!asm_arg(s,a,false,false) || a.imm || !asm_arg(s,b,true,false) || !b.imm ||
+            b.value >= (a.wide ? 64u : 32u)) return false;
+        s.space();
+        // Invert the short-range test and let B reach the target.
+        uint32_t site = p.used;
+        if (!s.take(',') || !p.emit(0) || !asm_branch(s,0x14000000u)) return false;
+        p.words[site] = (op == mnemonic("tbz") ? 0x37000000u : 0x36000000u) |
+                        ((b.value & 32) << 26) | ((b.value & 31) << 19) | ((p.used-site) << 5) | a.value;
+        return true;
+    }
+    if (op == mnemonic("adds") || op == mnemonic("subs") || op == mnemonic("ands") ||
+        op == mnemonic("adcs") || op == mnemonic("sbcs")) s.flags = true;
+    if (op == mnemonic("cmp") || op == mnemonic("cmn") || op == mnemonic("tst")) {
         if (!asm_arg(s,a,false,false) || a.imm || !asm_arg(s,b,true,false)) return false;
-        uint32_t flags = (a.wide ? 0x80000000u : 0u) | (a.value << 5) | 31;
-        if (b.imm) return b.value < 4096 && p.emit(0x71000000u | (b.value << 10) | flags);
-        return a.wide == b.wide && p.emit(0x6b000000u | (b.value << 16) | flags);
+        s.flags = true;
+        uint32_t pair = (a.value << 5) | 31;
+        bool test = op == mnemonic("tst"), minus = op == mnemonic("cmp");
+        uint32_t flags = (a.wide ? 0x80000000u : 0u) | pair;
+        if (b.imm) {
+            if (test) return asm_mask(a.wide,true,pair,b.value);
+            return b.value < 4096 && p.emit((minus ? 0x71000000u : 0x31000000u) | (b.value << 10) | flags);
+        }
+        uint32_t opcode = test ? 0x6a000000u : minus ? 0x6b000000u : 0x2b000000u;
+        return a.wide == b.wide && p.emit(opcode | (b.value << 16) | flags);
     }
     bool store = op == mnemonic("str") || op == mnemonic("stlr") ||
                  op == mnemonic("strb") || op == mnemonic("strh");
     if (!asm_arg(s,d,false,!store) || d.imm) return false;
     uint32_t sf = d.wide ? 0x80000000u : 0, dst = d.value;
+    if (op == mnemonic("cset")) {
+        s.space();
+        if (!s.take(',')) return false;
+        uint32_t cond = asm_condition(s.word());
+        return cond != no_site && p.emit(sf | 0x1a9f07e0u | ((cond^1u) << 12) | dst);
+    }
     if (op == mnemonic("mrs")) {
         s.space();
         if (!d.wide || !s.take(',')) return false;
@@ -389,14 +497,8 @@ __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
             return b.value <= 4095 && p.emit(sf | flags | (sub ? 0x51000000u : 0x11000000u) |
                                             (b.value << 10) | pair);
         uint32_t bits = d.wide ? 64u : 32u;
-        if (op == mnemonic("and") && b.value) {
-            // Contiguous run of ones, rotated from the low bits.
-            uint32_t lo = 0, ones = 0, mask = b.value;
-            while (!(mask & 1)) { ++lo; mask >>= 1; }
-            while (mask & 1) { ++ones; mask >>= 1; }
-            return !mask && p.emit((d.wide ? 0x92400000u : 0x12000000u) |
-                (((bits-lo)%bits) << 16) | ((ones-1) << 10) | pair);
-        }
+        if (op == mnemonic("and") || op == mnemonic("ands"))
+            return asm_mask(d.wide,op == mnemonic("ands"),pair,b.value);
         if (b.value >= bits) return false;
         uint32_t width = d.wide ? 0x80400000u : 0;
         if (op == mnemonic("ror"))
@@ -434,6 +536,7 @@ __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
     else if (op == mnemonic("umulh")) return d.wide && p.emit(0x9bc07c00u | regs);
     else if (op == mnemonic("smulh")) return d.wide && p.emit(0x9b407c00u | regs);
     else if (op == mnemonic("and")) word = 0x0a000000u;
+    else if (op == mnemonic("ands")) word = 0x6a000000u;
     else if (op == mnemonic("orr")) word = 0x2a000000u;
     else if (op == mnemonic("eor")) word = 0x4a000000u;
     else if (op == mnemonic("mul")) word = 0x1b007c00u;
@@ -461,10 +564,17 @@ __attribute__((noinline)) bool asm_line(ARM_THREAD AsmText& s) {
 }
 
 __attribute__((noinline)) bool assembly() {
-    p.take(TK_VOLATILE);
+    uint32_t qualifiers = 0;
+    while (p.take(TK_VOLATILE) || p.take(TK_GOTO) || p.take(TK_INLINE)) {
+        uint32_t mask = p.kind[p.pos-1] == TK_GOTO ? 1u : p.kind[p.pos-1] == TK_VOLATILE ? 2u : 4u;
+        if (qualifiers & mask) return false;
+        qualifiers |= mask;
+    }
     if (!p.take(TK_LPAREN) || p.peek() != TK_STR) return false;
     AsmText s;
     s.registers = s.count = s.outputs = s.at = s.size = s.clobbers = s.ready = 0;
+    s.first_label = s.destinations = s.readwrite = 0;
+    s.flags = false;
     uint32_t first = p.pos;
     while (p.take(TK_STR)) {}
     uint32_t last = p.pos;
@@ -484,6 +594,18 @@ __attribute__((noinline)) bool assembly() {
                     s.clobbers |= 1u << (c[2]-'0');
                 else if (clobber != mnemonic("memory") && clobber != mnemonic("cc")) return false;
             }
+        } while (p.take(TK_COMMA));
+    }
+    if (qualifiers & 1) {
+        if (!p.take(TK_COLON)) return false;
+        s.first_label = p.pos;
+        do {
+            if (p.peek() != TK_IDENT || s.destinations == ARM_LABELS || label_index(p.pos) == no_site)
+                return false;
+            for (uint32_t i = 0; i < s.destinations; ++i)
+                if (p.same(s.first_label+i*2,p.pos)) return false;
+            ++p.pos;
+            ++s.destinations;
         } while (p.take(TK_COMMA));
     }
     if (!p.take(TK_RPAREN)) return false;
@@ -509,13 +631,5 @@ __attribute__((noinline)) bool assembly() {
     }
     if (!asm_line(s)) return false;
     for (uint32_t i = 0; i < 10; ++i) if (s.pending[i]) return false;
-    for (uint32_t i = 0; i < s.outputs; ++i) {
-        auto v = s.operands[i];
-        if (!v.ready) return false;
-        if (v.member != no_site) {
-            if (!memory(false,ARM_LONG,16,19,locals[v.slot].offset) ||
-                !memory(true,v.type,v.reg,16,v.member)) return false;
-        } else if (!v.mem && !memory(true,v.type,v.reg,19,locals[v.slot].offset)) return false;
-    }
-    return true;
+    return asm_writeback(s);
 }

@@ -4094,6 +4094,55 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "grouped_ref.c", "grouped.o", "-o", "grouped"], cwd=work, check=True)
         subprocess.run(["./grouped"], cwd=work, check=True, timeout=10)
 
+    # Cross-check ARM64 flag outputs and jumps to C labels.
+    arm_asm = Path(sys.argv[0]).resolve().with_name("arm64_asm_torture.c")
+    (work / "arm_asm.c").write_text(arm_asm.read_text())
+    if metal and platform.machine() == "arm64":
+        (work / "arm_asm_ref.c").write_text(arm_asm.read_text().replace("arm_", "ref_arm_") + r"""
+            unsigned arm_flags(unsigned long, unsigned long);
+            unsigned long arm_sum(unsigned long, unsigned long);
+            unsigned arm_bits(unsigned, unsigned);
+            unsigned arm_choose(unsigned);
+            unsigned long arm_edges(unsigned long);
+            int arm_gate(unsigned);
+            unsigned arm_repeat(unsigned);
+            unsigned arm_vla(unsigned, unsigned);
+
+            int main(void) {
+                unsigned long edges[] = {0,1,2,3,255,256,~0U,~0UL,1UL<<63,(1UL<<63)-1};
+                unsigned long seed = 22971;
+                for (unsigned i=0; i<65536; ++i) {
+                    unsigned long a = i < 100 ? edges[i/10] : seed;
+                    seed = seed*6364136223846793005UL+1442695040888963407UL;
+                    unsigned long b = i < 100 ? edges[i%10] : seed;
+                    if (arm_flags(a,b) != ref_arm_flags(a,b)) return 1;
+                    if (arm_sum(a,b) != ref_arm_sum(a,b)) return 2;
+                    if (arm_bits(a,b) != ref_arm_bits(a,b)) return 3;
+                    if (arm_choose(a) != ref_arm_choose(a)) return 4;
+                    if (arm_edges(a) != ref_arm_edges(a)) return 5;
+                    if (arm_gate(a) != ref_arm_gate(a)) return 6;
+                }
+                for (unsigned i=1; i<=128; ++i) {
+                    if (arm_repeat(i) != ref_arm_repeat(i) || arm_repeat(i) != i*3) return 7;
+                    if (arm_vla(i,i*3) != ref_arm_vla(i,i*3)) return 8;
+                }
+                return arm_vla(4096,4096) != 4096*4097/2;
+            }
+        """)
+        subprocess.run(["clang", "-O2", "-c", "arm_asm_ref.c"], cwd=work, check=True)
+    for mode in ([[], ["--native-pp"]] if metal else [[]]):
+        run("--cpu", *mode, "arm_asm.c")
+        asm_cpu = (work / "arm_asm.o").read_bytes()
+        stats = run("--check", *mode, "arm_asm.c")
+        assert stats["asm_external_tus"] == "0" and stats["functions"] == "8"
+        assert int(stats["gpu_parsed"]) == (8 if metal else 0)
+        assert asm_cpu == (work / "arm_asm.o").read_bytes()
+        if metal and platform.machine() == "arm64":
+            subprocess.run(["clang", "arm_asm_ref.o", "arm_asm.o", "-o", "arm_asm"], cwd=work, check=True)
+            subprocess.run(["./arm_asm"], cwd=work, check=True, timeout=20)
+            print("ARM64 inline assembly", stats["pp"], stats["gpu_parsed"], "GPU functions,",
+                  stats["gpu_parse_tokens"], "tokens, 65536 comparisons passed")
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4202,6 +4251,16 @@ with tempfile.TemporaryDirectory() as d:
                 "void f(void); int g(void){return (int)f();}",
                 "int f(void){do {} while (1,(void)1); return 0;}",
                 "typedef struct {int x;} T,*T; int f(){return 1;}",
+                'void f(void){asm goto("b %l[x]"::::missing);x:;}',
+                'void f(void){asm goto("b %l0"::::missing);}',
+                'void f(void){asm goto("b %l1"::::x);x:;}',
+                'void f(void){asm("b %l[x]");x:;}',
+                'void f(void){asm goto("b %l[x]"::::x,x);x:;}',
+                'void f(int n){asm goto("b %l[x]"::::x);int a[n];x:a[0]=2;}',
+                'void f(int a){asm goto("tbnz %w0,#32,%l[x]"::"r"(a)::x);x:;}',
+                'void f(int a){asm("cmp %w1,#0":"=@cczz"(a):"r"(a));}',
+                'void f(int a){asm("nop":"=@cceq"(a));}',
+                'void f(int a){asm("cmp %w0,#0":"=@ccne"(a));}',
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

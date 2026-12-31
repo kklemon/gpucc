@@ -1444,7 +1444,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 }
                 if (op == TK_ASM) {
                     uint32_t open = k+1;
-                    if (open < j && ts.d_kind[open] == TK_VOLATILE) ++open;
+                    while (open < j && (ts.d_kind[open] == TK_VOLATILE || ts.d_kind[open] == TK_GOTO ||
+                                        ts.d_kind[open] == TK_INLINE)) ++open;
                     if (open >= j || ts.d_kind[open] != TK_LPAREN || ts.d_match[open] <= open ||
                         ts.d_match[open] >= j) throw runtime_error("invalid ARM64 inline assembly");
                     for (uint32_t h = open+1; h < ts.d_match[open]; ++h) {

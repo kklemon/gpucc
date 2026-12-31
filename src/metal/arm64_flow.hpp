@@ -1834,22 +1834,31 @@ struct ArmFlowParser {
         }
         return p.emit(branch(p.used, addr));
     }
-    // When a forward jump originates inside a VLA scope, reserve space
-    // for a large frame offset, a load, a stack restore and the branch.
-    // A resolved label reuses its pending chain field for its scope.
-    __attribute__((noinline)) bool label(bool jump) {
-        if (p.peek() != TK_IDENT) return false;
-        uint32_t id = p.pos++, i = 0;
-        if (!p.take(jump ? TK_SEMI : TK_COLON)) return false;
-        while (i < nlabels && !p.same(labels[i].name, id)) ++i;
+    __attribute__((noinline)) uint32_t label_index(uint32_t id) {
+        uint32_t i = 0;
+        while (i < nlabels && !p.same(labels[i].name,id)) ++i;
         if (i == nlabels) {
-            if (nlabels == ARM_LABELS) return false;
-            labels[nlabels++] = Label{id, no_site, 0};
+            if (nlabels == ARM_LABELS) return no_site;
+            labels[nlabels++] = Label{id,no_site,0};
         }
+        return i;
+    }
+    bool label(bool jump) {
+        if (p.peek() != TK_IDENT) return false;
+        uint32_t id = p.pos++;
+        if (!p.take(jump ? TK_SEMI : TK_COLON)) return false;
+        if (jump) falls = false;
+        return label_edge(id,jump);
+    }
+    // Direct goto and asm goto share VLA scope checks and forward chains.
+    // Reserve space for a large frame offset, load, SP restore and branch
+    // when a forward jump originates inside a VLA scope.
+    __attribute__((noinline)) bool label_edge(uint32_t id, bool jump) {
+        uint32_t i = label_index(id);
+        if (i == no_site) return false;
         uint32_t scope = array_scope();
         constexpr uint32_t extended = 0x80000000u;
         if (jump) {
-            falls = false;
             if (labels[i].addr != no_site) return jump_to(scope,labels[i].chain,labels[i].addr);
             if (!p.emit(labels[i].chain)) return false;
             labels[i].chain = p.used;
