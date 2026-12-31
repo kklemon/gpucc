@@ -289,22 +289,43 @@ struct ArmEmitter {
         return emit((op == TK_PLUS ? 0x8b000000u : 0xcb000000u) | (shift << 10) | regs);
     }
 
+    // A nested function declarator has its own interned parameter list.
+    // The device parses the outer signature and binds each parameter name.
+    uint32_t nested_type(uint32_t id, ARM_THREAD uint32_t& after) const {
+        for (uint32_t i = 0; i < binding_count && bindings[i].token <= id; ++i) {
+            auto b = bindings[i];
+            if (b.token == id && b.index == ARM_ALIAS && b.upper > id && b.upper < end) {
+                after = b.upper;
+                return b.type;
+            }
+        }
+        return ARM_INVALID;
+    }
+
     bool function_type(bool prototype, uint32_t base = ARM_INVALID) {
         if (base == ARM_INVALID) base = arm_specifier(*this);
         if (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN) || peek() != TK_IDENT ||
                 len[pos] != 8) return false;
             ARM_DEVICE const char* a = src+off[pos++];
-            if (a[0]!='n' || a[1]!='o' || a[2]!='r' || a[3]!='e' || a[4]!='t' ||
-                a[5]!='u' || a[6]!='r' || a[7]!='n' || !take(TK_RPAREN) || !take(TK_RPAREN))
-                return false;
+            bool known = (a[2]=='r' && a[3]=='e' && a[4]=='t' && a[5]=='u' && a[6]=='r' && a[7]=='n') ||
+                         (a[2]=='i' && a[3]=='n' && a[4]=='l' && a[5]=='i' && a[6]=='n' && a[7]=='e');
+            if (a[0]!='n' || a[1]!='o' || !known || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
         }
         uint32_t result = arm_pointer(*this, base);
         bool grouped = take(TK_LPAREN);
+        uint32_t after = 0;
+        if (grouped && Output::typed && !prototype && take(TK_STAR))
+            result = nested_type(pos-2,after);
         if (result == ARM_INVALID || peek() != TK_IDENT) return false;
         proto.result = uint16_t(result);
         name = pos++;
-        return (!grouped || take(TK_RPAREN)) && parameters(prototype);
+        if ((grouped && !after && !take(TK_RPAREN)) || !parameters(prototype)) return false;
+        if (after) {
+            if (pos >= after || !take(TK_RPAREN)) return false;
+            pos = after;
+        }
+        return true;
     }
     bool parameters(bool prototype) {
         if (!take(TK_LPAREN)) return false;
@@ -319,6 +340,12 @@ struct ArmEmitter {
                 }
                 if (nargs == (Output::typed ? 32u : 8u)) return false;
                 uint32_t t = arm_pointer(*this, arm_specifier(*this));
+                uint32_t after = 0;
+                if (Output::typed && !prototype && peek() == TK_LPAREN) {
+                    t = nested_type(pos,after);
+                    if (!take(TK_LPAREN) || !take(TK_STAR)) return false;
+                    while (peek() == TK_STAR || arm_qualifier(peek())) ++pos;
+                }
                 if (t == ARM_INVALID || t == ARM_VOID) return false;
                 if (layouts && arm_record(t) && !layouts[t-ARM_RECORD].count) {
                     auto row = layouts[t-ARM_RECORD].fields[0];
@@ -329,7 +356,10 @@ struct ArmEmitter {
                     if (len[pos] > 128 || (!prototype && lookup(pos) != nargs)) return false;
                     args[nargs] = pos++;
                 } else if (!prototype) return false;
-                if (take(TK_LBRACK)) {
+                if (after) {
+                    if (pos >= after || !take(TK_RPAREN)) return false;
+                    pos = after;
+                } else if (take(TK_LBRACK)) {
                     if (peek() == TK_INT || peek() == PENDING_LITERAL) ++pos;
                     if (!take(TK_RBRACK) || !arm_deeper(t)) return false;
                     t = arm_pointer_to(t);
@@ -543,7 +573,9 @@ struct ArmUnit {
     std::vector<ArmPrototype> callbacks;
     uint32_t callback_type(const ArmPrototype&) const;
     uint32_t intern_callback(const ArmPrototype&);
-    bool callback_prototype(ArmEmitter<ArmFlowCode>&, uint32_t);
+    bool callback_parameters(ArmEmitter<ArmFlowCode>&, ArmPrototype&, unsigned, bool = false);
+    uint32_t callback_object(ArmEmitter<ArmFlowCode>&, uint32_t, uint32_t&, unsigned, bool* = nullptr);
+    bool callback_prototype(ArmEmitter<ArmFlowCode>&, uint32_t, bool);
     std::unordered_map<std::string_view, ArmSignature> symbols;
     std::vector<Global> globals;
     std::vector<ArmBinding> refs;

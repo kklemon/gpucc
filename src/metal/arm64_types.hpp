@@ -5,14 +5,14 @@
 enum : uint32_t {
     ARM_INT = 0, ARM_UINT, ARM_LONG, ARM_ULONG, ARM_LLONG, ARM_ULLONG,
     ARM_SHORT, ARM_USHORT, ARM_SCHAR, ARM_UCHAR, ARM_CHAR, ARM_BOOL,
-    ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 4095,
-    ARM_TYPE_MASK = 4095, ARM_LVALUE = 4096, ARM_ARRAY = 8192,
-    ARM_SUBARRAY = 16384, ARM_TRAILING = 32768
+    ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 16383,
+    ARM_TYPE_MASK = 16383, ARM_LVALUE = 16384, ARM_ARRAY = 32768,
+    ARM_SUBARRAY = 65536, ARM_TRAILING = 131072
 };
 enum : uint32_t { ARM_BODY_TOKENS = 65536, ARM_OPERATORS = 48, ARM_CASES = 128, ARM_LABELS = 128 };
 struct ArmBinding { uint32_t token, index, type, upper; };
 enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128,
-                  ARM_CALLBACK_LIMIT = 64, ARM_RECORD = 512, ARM_RECORD_LIMIT = 256 };
+                  ARM_CALLBACK_LIMIT = 512, ARM_RECORD = 4096, ARM_RECORD_LIMIT = 1024, ARM_FIELDS = 320 };
 struct ArmPrototype {
     uint16_t arity, result, variadic, args[32];
 };
@@ -25,7 +25,7 @@ struct ArmField {
 };
 struct ArmRecord {
     uint32_t size, align, count, hfa;
-    ArmField fields[64];
+    ArmField fields[ARM_FIELDS];
 };
 inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_RECORD_LIMIT; }
 inline uint32_t arm_step(uint32_t t) {

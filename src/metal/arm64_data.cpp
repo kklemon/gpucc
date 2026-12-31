@@ -183,7 +183,11 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
     bool tagged = id && (ts.d_kind[id-1] == TK_STRUCT || ts.d_kind[id-1] == TK_UNION);
     auto& lookup = tagged ? layouts : alias_records;
     auto decl = lookup.find(key);
-    if (decl == lookup.end()) return ARM_INVALID;
+    if (decl == lookup.end()) {
+        auto it = tags.find(key);
+        if (tagged && it != tags.end() && it->second.declared < id) return it->second.type;
+        return ARM_INVALID;
+    }
     auto& range = sources.at(decl->second);
     if (id < range.end || (tagged && ts.d_kind[id-1] != ts.d_kind[range.first])) return ARM_INVALID;
     auto type = build_layout(ts,range);
@@ -232,12 +236,18 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     p.pos = range.open+1;
     p.end = range.end;
     ArmRecord rec{};
-    uint32_t pending[64] = {};
+    uint32_t pending[ARM_FIELDS] = {};
     rec.align = 1;
     uint32_t cursor = 0, extent = 0;
     bool homogeneous = !overlay;
     while (p.peek() != TK_RBRACE) {
         uint32_t base = ARM_INVALID;
+        while (p.peek() == TK_ATTRIBUTE) {
+            ArmAttributes attrs;
+            p.pos = attrs.parse(ts,p.pos,p.end);
+            if (attrs.unsupported || attrs.align || attrs.descriptor || !attrs.section.empty() ||
+                !attrs.alias.empty()) return ARM_INVALID;
+        }
         while (arm_qualifier(p.peek())) ++p.pos;
         uint32_t spec = p.pos;
         bool tagged = p.peek() == TK_STRUCT || p.peek() == TK_UNION;
@@ -261,28 +271,19 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
         do {
             uint32_t type = arm_pointer(p,base);
             if (type == ARM_INVALID) return ARM_INVALID;
-            bool callback = p.take(TK_LPAREN);
+            bool callback = p.peek() == TK_LPAREN;
+            uint32_t name;
             if (callback) {
-                if (!p.take(TK_STAR)) return ARM_INVALID;
-                if (p.peek() == TK_IDENT) {
-                    std::string_view word(p.src+p.off[p.pos], p.len[p.pos]);
-                    if (word == "_Nullable" || word == "_Nonnull") ++p.pos;
-                }
-            }
-            auto name = p.peek() == TK_IDENT ? p.pos++ : UINT32_MAX;
-            if (callback) {
-                if (name == UINT32_MAX || !p.take(TK_RPAREN)) return ARM_INVALID;
                 ArmEmitter<ArmFlowCode> signature{p.src,p.kind,p.off,p.len,nullptr};
                 signature.plain_char = plain_char;
                 signature.host_aliases = &aliases;
                 signature.host_tags = &tags;
                 signature.pos = p.pos;
                 signature.end = p.end;
-                signature.proto.result = uint16_t(type);
-                if (!signature.parameters(true)) return ARM_INVALID;
+                type = callback_object(signature,type,name,0);
+                if (type == ARM_INVALID || name == UINT32_MAX) return ARM_INVALID;
                 p.pos = signature.pos;
-                type = intern_callback(signature.proto);
-            }
+            } else name = p.peek() == TK_IDENT ? p.pos++ : UINT32_MAX;
             if (type == ARM_VOID) return ARM_INVALID;
             uint32_t size = arm_record(type) ? records[type-ARM_RECORD].size : arm_size(type);
             uint32_t align = arm_record(type) ? records[type-ARM_RECORD].align : size;
@@ -334,7 +335,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             if (cursor > (8u << 20)) return ARM_INVALID;
             extent = std::max(extent, cursor);
             if (name == UINT32_MAX) continue;
-            if (rec.count == 64) return ARM_INVALID;
+            if (rec.count == ARM_FIELDS) return ARM_INVALID;
             for (uint32_t i = 0; i < rec.count; ++i)
                 if (p.same(name, rec.fields[i].name)) return ARM_INVALID;
             rec.align = std::max(rec.align, align);
@@ -435,16 +436,32 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         Global g{};
         g.local = local;
         g.type = arm_pointer(p, base);
-        if (g.type == ARM_INVALID || g.type == ARM_VOID || p.peek() != TK_IDENT)
+        bool grouped = p.peek() == TK_LPAREN, callbacks_array = false;
+        uint32_t id = UINT32_MAX;
+        if (grouped && p.pos+1 < p.end && p.kind[p.pos+1] == TK_STAR && g.type != ARM_INVALID) {
+            ArmEmitter<ArmFlowCode> decl{p.src,p.kind,p.off,p.len,nullptr};
+            decl.plain_char = plain_char;
+            decl.host_aliases = &aliases;
+            decl.host_tags = &tags;
+            decl.pos = p.pos;
+            decl.end = p.end;
+            g.type = callback_object(decl,g.type,id,0,&callbacks_array);
+            p.pos = decl.pos;
+            grouped = false;
+        } else {
+            if (grouped) ++p.pos;
+            if (p.peek() == TK_IDENT) id = p.pos++;
+        }
+        if (g.type == ARM_INVALID || g.type == ARM_VOID || id == UINT32_MAX)
             throw runtime_error("unsupported ARM64 object declaration at byte " + std::to_string(p.off[start]));
         auto spelling = [&](uint32_t id) { return std::string_view(p.src+p.off[id], p.len[id]); };
-        uint32_t id = p.pos++;
         auto key = spelling(id);
         g.name = key;
         if (!block && (symbols.count(key) || aliases.count(key))) throw runtime_error("conflicting declarations of " + g.name);
-        if (ext && p.take(TK_ATTRIBUTE)) {
+        while (ext && p.take(TK_ATTRIBUTE)) {
             if (p.pos+2 >= end || p.peek() != TK_LPAREN || p.kind[p.pos+1] != TK_LPAREN ||
-                spelling(p.pos+2) != "__swift_attr__" || ts.d_match[p.pos] >= end)
+                (spelling(p.pos+2) != "__swift_attr__" && spelling(p.pos+2) != "availability") ||
+                ts.d_match[p.pos] >= end)
                 throw runtime_error("unsupported ARM64 import attribute");
             p.pos = ts.d_match[p.pos]+1;
         }
@@ -463,10 +480,12 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             }
             if (!p.take(TK_RBRACK)) throw runtime_error("expected ] after ARM64 array bound");
         }
+        if (callbacks_array) array = true;
         if (array && p.take(TK_LBRACK)) {
             g.type = row_type(p,g.type);
             if (g.type == ARM_INVALID) throw runtime_error("invalid ARM64 array row");
         }
+        if (grouped && !p.take(TK_RPAREN)) throw runtime_error("invalid ARM64 grouped declarator");
         g.attrs = attrs;
         while (p.peek() == TK_ATTRIBUTE) p.pos = g.attrs.parse(ts,p.pos,p.end);
         if (g.attrs.unsupported || !g.attrs.alias.empty())
@@ -482,11 +501,25 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             };
             auto scalar = [&](uint32_t type, uint32_t at) {
                 uint64_t value = 0;
+                bool explicit_callback = false;
                 if (type >= ARM_PTR && p.peek() == TK_LPAREN && p.type_at(p.pos+1)) {
                     ++p.pos;
                     uint32_t cast = arm_pointer(p, arm_specifier(p));
+                    if (cast != ARM_INVALID && p.peek() == TK_LPAREN) {
+                        ArmEmitter<ArmFlowCode> sig{p.src,p.kind,p.off,p.len,nullptr};
+                        sig.plain_char = plain_char;
+                        sig.host_aliases = &aliases;
+                        sig.host_tags = &tags;
+                        sig.pos = p.pos;
+                        sig.end = p.end;
+                        uint32_t id;
+                        cast = callback_object(sig,cast,id,0);
+                        if (id != UINT32_MAX) throw runtime_error("named ARM64 callback cast");
+                        p.pos = sig.pos;
+                    }
+                    explicit_callback = cast == type && arm_callback(type);
                     if (cast == ARM_INVALID || cast < ARM_PTR || !p.take(TK_RPAREN))
-                        throw runtime_error("invalid pointer initializer cast");
+                        throw runtime_error("invalid pointer initializer cast for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
                 }
                 if (block && type == ARM_VOID+ARM_PTR && p.take(TK_LAND)) {
                     if (p.peek() != TK_IDENT) throw runtime_error("expected ARM64 label name");
@@ -495,8 +528,8 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     value = real_constant(p, type);
                 } else if (arm_callback(type) && (p.peek() == TK_IDENT || p.peek() == TK_AMP)) {
                     p.take(TK_AMP);
-                    if (p.peek() != TK_IDENT || callback_type(resolve(ts, p.pos).type) != type)
-                        throw runtime_error("incompatible ARM64 callback initializer");
+                    if (p.peek() != TK_IDENT || (!explicit_callback && callback_type(resolve(ts, p.pos).type) != type))
+                        throw runtime_error("incompatible ARM64 callback initializer for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
                     g.addresses.push_back({at, ARM_FUNCTION | p.pos++});
                 } else if (type >= ARM_PTR && (p.peek() == TK_STR || p.peek() == TK_AMP || p.peek() == TK_IDENT)) {
                     uint32_t target;
@@ -506,18 +539,22 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         bool address = p.take(TK_AMP);
                         if (p.peek() != TK_IDENT) throw runtime_error("invalid address initializer");
                         auto it = global_names.find(spelling(p.pos++));
-                        if (it == global_names.end()) throw runtime_error("unknown ARM64 object initializer");
+                        if (it == global_names.end()) throw runtime_error("unknown ARM64 object initializer at byte " + std::to_string(p.off[p.pos-1]));
                         target = it->second;
                         if (address && p.take(TK_LBRACK)) {
                             if (!globals[target].count) throw runtime_error("subscript of scalar object");
-                            value = constant(p) * element_size(globals[target].type);
+                            if (!integer_expr(p,value)) throw runtime_error("invalid ARM64 address index");
+                            value *= element_size(globals[target].type);
                             if (!p.take(TK_RBRACK)) throw runtime_error("missing ] in address initializer");
                         } else if (address == bool(globals[target].count)) {
                             throw runtime_error("expected a scalar address or array name");
                         }
                     }
-                    if (p.peek() == TK_PLUS || p.peek() == TK_MINUS)
-                        value += constant(p) * element_size(globals[target].type);
+                    if (p.peek() == TK_PLUS || p.peek() == TK_MINUS) {
+                        uint64_t delta;
+                        if (!integer_expr(p,delta)) throw runtime_error("invalid ARM64 address offset");
+                        value += delta * element_size(globals[target].type);
+                    }
                     g.addresses.push_back({at, target});
                 } else {
                     if (!integer_expr(p,value)) throw runtime_error("invalid ARM64 constant initializer at byte " + std::to_string(p.off[p.pos]));
@@ -526,16 +563,23 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 return value;
             };
             auto init = [&](auto& self, uint32_t t, uint32_t at, uint32_t count) -> void {
+                if (count && t >= ARM_SCHAR && t <= ARM_CHAR && p.peek() == TK_STR) {
+                    auto data = string_bytes(ts,p.pos,p.end);
+                    if (data.size() == count+1) data.pop_back();
+                    if (data.size() > count) throw runtime_error("excess ARM64 character array initializer");
+                    memcpy(g.bytes.data()+at,data.data(),data.size());
+                    return;
+                }
                 if (!count && !arm_record(t)) {
                     auto v = scalar(t,at);
                     memcpy(g.bytes.data()+at,&v,arm_size(t));
                     return;
                 }
-                if (!p.take(TK_LBRACE)) throw runtime_error("expected aggregate initializer for " + g.name);
+                if (!p.take(TK_LBRACE)) throw runtime_error("expected aggregate initializer for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
                 uint32_t next = 0;
                 while (p.peek() != TK_RBRACE) {
                     uint32_t type = t, base = at, length = count;
-                    uint32_t span = 0, repeat = 0;
+                    uint32_t span = 0, repeat = 0, bitfield = 0;
                     bool designated = p.peek() == TK_DOT || p.peek() == TK_LBRACK;
                     bool outer = true;
                     do {
@@ -573,11 +617,10 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                             }
                             if (i >= rec.count) throw runtime_error("invalid ARM64 record initializer");
                             auto f = rec.fields[i];
-                            if (f.bits && !(f.bits & ARM_ARRAY_FIELD))
-                                throw runtime_error("unsupported static bitfield initializer");
+                            if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) bitfield = f.bits;
                             type = f.type;
                             base += f.offset;
-                            length = f.bits & ~ARM_ARRAY_FIELD;
+                            length = bitfield ? 0 : f.bits & ~ARM_ARRAY_FIELD;
                         }
                         if (outer) next = i+repeat+1;
                         outer = false;
@@ -593,10 +636,17 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                             a.erase(std::remove_if(a.begin(),a.end(),[&](Global::Address addr) {
                                 return addr.offset >= dest && addr.offset-dest < width;
                             }),a.end());
-                            memset(g.bytes.data()+dest,0,width);
+                            if (!bitfield) memset(g.bytes.data()+dest,0,width);
                         }
                         p.pos = start;
-                        self(self,type,dest,length);
+                        if (bitfield) {
+                            uint32_t shift = bitfield & 255, bits = bitfield >> 8;
+                            uint64_t mask = (~uint64_t(0) >> (64-bits)) << shift;
+                            uint64_t old = 0, value = scalar(type,dest);
+                            memcpy(&old,g.bytes.data()+dest,width);
+                            value = (old & ~mask) | ((value << shift) & mask);
+                            memcpy(g.bytes.data()+dest,&value,width);
+                        } else self(self,type,dest,length);
                     }
                     if (!p.take(TK_COMMA)) break;
                 }
@@ -628,7 +678,8 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 uint32_t at = 0;
                 bool designated = false;
                 do {
-                    if (array && p.take(TK_LBRACK)) {
+                    if (callbacks_array) array = true;
+        if (array && p.take(TK_LBRACK)) {
                         auto index = constant(p);
                         if (index >= (1u<<23)-1 || (g.count && index >= g.count) ||
                             !p.take(TK_RBRACK) || !p.take(TK_ASSIGN))
@@ -687,6 +738,6 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             }
         }
     } while (p.take(TK_COMMA));
-    if (!p.take(TK_SEMI) || p.pos != end) throw runtime_error("unsupported ARM64 global initializer");
+    if (!p.take(TK_SEMI) || p.pos != end) throw runtime_error("unsupported ARM64 global initializer at byte " + std::to_string(p.off[p.pos]));
 }
 } // namespace gpucc

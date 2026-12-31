@@ -1266,6 +1266,79 @@ with tempfile.TemporaryDirectory() as d:
         assert "KERNEL FEATURES TEST: ALL PASSED" in output, output
         print("Darwin", output.strip(), "GPU functions", stats["gpu_parsed"])
 
+    # Exercise signatures and casts past the first 64 interned types.
+    more = "".join(f"typedef int (*F{i})(" + ",".join(
+        "int" if i & (1 << j) else "unsigned" for j in range(7)) + ");\n" for i in range(80))
+    (work / "complex.i").write_text(more + r"""
+        typedef int (*Operation)(int);
+        struct Ops {
+            int (*(*factory)(int))(int);
+            int (*install)(int (**out)(int));
+        };
+        static int plus(int x) { return x+1; }
+        static int minus(int x) { return x-1; }
+        int (*pick(int k))(int) { if (k) return plus; return minus; }
+        static int set(int (**out)(int)) { *out = plus; return 0; }
+        static struct Ops ops = {pick,set};
+        int invoke(int (*fn)(int),int x) { return fn(x); }
+        static int (*const list[])(int) = {plus,minus};
+        static const char *(names[]) = {"one","two"};
+        static const struct Item { char code[5]; unsigned a:3,b:4; } item = {"abc",5,10};
+        static int table[8]={11,12,13,14,15,16,17,18};
+        static int *entry=&table[3*2-1];
+        static int __attribute__((noinline)) step(int x) { return x*3; }
+        int deep(int n) {
+            return n+(n+(n+(n+(n+(n+(n+(n+(n+(n+step(n))))))))));
+        }
+        int large(int x) {
+            long pad[1024];
+            char exact[3]="one";
+            char extra[9]="two";
+            char inferred[]="a" "bc";
+            enum Outer { K=3, M=K+1 };
+            if (x) {
+                enum Inner { K=9 };
+                if (K!=9) return 1;
+            }
+            if (K!=3 || M!=4 || sizeof(inferred)!=4) return 2;
+            inferred[0]='!';
+            pad[1023]=x;
+            if (pad[1023]!=x || extra[8] || exact[2]!='e' || inferred[0]!='!') return 3;
+            if (*entry!=16 || item.a!=5 || item.b!=10 || item.code[3] || names[1][1]!='w') return 4;
+            int (*local)(int)=ops.factory(0);
+            if (local(8)!=7 || ops.install(&local) || local(8)!=9 || list[0](2)!=3) return 5;
+            static const struct {int v; char text[3];} values[]={{7,"abc"},{9,"de"}};
+            if (values[1].v!=9 || values[0].text[2]!='c') return 6;
+            return 0;
+        }
+        int cast_high(F79 f) {
+            return ((int(*)(int,int,int,int,unsigned,unsigned,int))f)(1,2,3,4,5,6,7);
+        }
+    """)
+    run("--cpu", "complex.i")
+    image = (work / "complex.o").read_bytes()
+    stats = run("--check", "complex.i")
+    assert stats["gpu_parsed"] == stats["functions"] if metal else not int(stats["gpu_parsed"])
+    assert (work / "complex.o").read_bytes() == image
+    if metal and platform.machine() == "arm64":
+        (work / "complex_main.c").write_text("""
+            int deep(int),large(int),invoke(int (*)(int),int);
+            int (*pick(int))(int);
+            int cast_high(int(*)(int,int,int,int,unsigned,unsigned,int));
+            int callback(int n) { return n*17; }
+            int sum(int a,int b,int c,int d,unsigned e,unsigned f,int g) { return a+b+c+d+e+f+g; }
+            int main(void) {
+                if (cast_high(sum)!=28) return 7;
+                for (int n=-30;n<30;n++) {
+                    int r=large(n);
+                    if (r) return r;
+                    if (deep(n)!=13*n || invoke(callback,n)!=17*n || pick(n)(n)!=n+(n?1:-1)) return 8;
+                }
+            }
+        """)
+        subprocess.run(["clang", "complex_main.c", "complex.o", "-o", "complex"], cwd=work, check=True)
+        subprocess.run([work / "complex"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'int a __attribute__((section("abcdefghijklmnopq")));',
@@ -1303,7 +1376,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int a[2]={1,2,3};", 'char a[2]="abc";', "int a=foo();",
                 "int x; int x(){return 0;}", "long x[];", "long f(int *p){return p+p;}",
                 "int f(void){int a[3]={1,2,3,4};return a[0];}",
-                "int f(){int a[0];return 0;}", "int f(){long a[1000];return a[0];}",
+                "int f(){int a[0];return 0;}", "int f(){long a[2049];return a[0];}",
                 "long f(){return (long)&3;}", "long f(int *p){return p*3;}",
                 "long f(unsigned long); long f(int a){return a;}", "int f(int a, int a){return a;}",
                 "int f(){return 1;} int f(){return 2;}", "int f(){return 1;} int g",

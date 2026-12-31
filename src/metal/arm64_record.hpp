@@ -4,7 +4,8 @@ uint32_t size_of(uint32_t t) const {
     return arm_record(t) ? records[t-ARM_RECORD].size : arm_size(t);
 }
 bool frame_address(uint32_t reg, uint32_t offset) {
-    return offset < 4096 && p.emit(0x91000260u | (offset << 10) | reg);
+    if (!p.emit(0x91000260u | ((offset & 4095) << 10) | reg)) return false;
+    return offset < 4096 || p.emit(0x91400000u | ((offset >> 12) << 10) | (reg << 5) | reg);
 }
 bool by_address(uint32_t t) const {
     if (!arm_record(t)) return false;
