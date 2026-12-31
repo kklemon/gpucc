@@ -1,6 +1,7 @@
 #include "arm64.hpp"
 #include "arm64_macho.hpp"
 #include <cmath>
+#include <complex>
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
@@ -33,6 +34,18 @@ ArmNumber arm_real(std::string_view spelling) {
     return {value, single ? ARM_FLOAT : ARM_DOUBLE};
 }
 
+// GNU imaginary suffixes can be placed on either side of the precision
+// suffix. Darwin's <complex.h> spells the imaginary unit as 1.0iF.
+ArmNumber arm_imaginary(std::string_view text) {
+    auto at = text.find_first_of("iIjJ");
+    if (at == std::string_view::npos || at+2 < text.size()) return {0,ARM_INVALID};
+    std::string real(text);
+    real.erase(at,1);
+    auto v = arm_real(real);
+    if (v.type != ARM_INVALID) v.type = v.type == ARM_FLOAT ? ARM_CF32 : ARM_CF64;
+    return v;
+}
+
 // Keep the target representation in the low bits between operators.
 // In particular a float subexpression rounds before promotion to double.
 using ScalarBits = unsigned __int128;
@@ -55,8 +68,45 @@ template<class F> static F as_real(ScalarBits v, uint32_t type) {
     if constexpr (sizeof(F) == 2) return F((type & 1) ? double(v) : double(__int128(v)));
     else return (type & 1) ? F(v) : F(__int128(v));
 }
+// Host constant expressions store the components in their Darwin memory
+// order. These type codes refer to complex values only in scalar contexts.
+static bool complex_number(uint32_t t) { return t == ARM_CF32 || t == ARM_CF64; }
+template<class F> static std::complex<F> as_complex(ScalarBits v, uint32_t t) {
+    if (t == ARM_CF64) return {F(fp_value<double>(v)), F(fp_value<double>(v >> 64))};
+    if (t == ARM_CF32) return {F(fp_value<float>(v)), F(fp_value<float>(v >> 32))};
+    return {as_real<F>(v,t), F(0)};
+}
+template<class F> static ScalarBits complex_bits(std::complex<F> v) {
+    return fp_bits(v.real()) | (fp_bits(v.imag()) << (8*sizeof(F)));
+}
+template<class F> static bool complex_binary(uint8_t op, ScalarBits& lhs, uint32_t& type,
+                                              ScalarBits rhs, uint32_t other) {
+    auto a = as_complex<F>(lhs,type), b = as_complex<F>(rhs,other);
+    bool left = complex_number(type), right = complex_number(other);
+    type = sizeof(F) == 8 ? ARM_CF64 : ARM_CF32;
+    switch (op) {
+        case TK_PLUS: lhs = complex_bits(!left ? a.real()+b : !right ? a+b.real() : a+b); break;
+        case TK_MINUS: lhs = complex_bits(!left ? a.real()-b : !right ? a-b.real() : a-b); break;
+        case TK_STAR: lhs = complex_bits(!left ? a.real()*b : !right ? a*b.real() : a*b); break;
+        case TK_SLASH: lhs = complex_bits(!right ? a/b.real() : a/b); break;
+        case TK_EQ: lhs = a == b; type = ARM_INT; break;
+        case TK_NE: lhs = a != b; type = ARM_INT; break;
+        default: return false;
+    }
+    return true;
+}
 static bool real_conversion(ScalarBits& v, uint32_t from, uint32_t to) {
-    if (to == from || (!arm_fp(from) && !arm_fp(to))) return true;
+    if (to == from) return true;
+    if (complex_number(to)) {
+        v = to == ARM_CF64 ? complex_bits(as_complex<double>(v,from)) : complex_bits(as_complex<float>(v,from));
+        return true;
+    }
+    if (complex_number(from)) {
+        if (to == ARM_BOOL) { v = as_complex<double>(v,from) != 0.0; return true; }
+        from = from == ARM_CF64 ? ARM_DOUBLE : ARM_FLOAT;
+        v &= (ScalarBits(1) << (arm_size(from)*8))-1;
+    }
+    if (!arm_fp(from) && !arm_fp(to)) return true;
     if (from >= ARM_PTR || to >= ARM_PTR) return false;
     if (to == ARM_DOUBLE) v = fp_bits(as_real<double>(v,from));
     else if (to == ARM_FLOAT) v = fp_bits(as_real<float>(v,from));
@@ -147,22 +197,31 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
                            unsigned depth, uint32_t* result, bool evaluate) const {
     if (depth > 32) return false;
     using Signed = __int128;
+    while (p.take(TK_EXTENSION)) {}
     auto wide = [&](uint32_t t) {
-        return (t == ARM_I128 || t == ARM_U128) && records.at(t-ARM_RECORD).integer128;
+        return (t == ARM_I128 || t == ARM_U128) && records.at(t-ARM_RECORD).numeric == ARM_INTEGER_PAIR;
     };
-    auto scalar = [&](uint32_t t) { return t < ARM_PTR || wide(t); };
+    auto cx = [&](uint32_t t) {
+        return complex_number(t) && records.at(t-ARM_RECORD).numeric == ARM_COMPLEX_PAIR;
+    };
+    auto scalar = [&](uint32_t t) { return t < ARM_PTR || wide(t) || cx(t); };
     auto common = [&](uint32_t a, uint32_t b) {
+        if (cx(a) || cx(b)) return uint32_t(a == ARM_DOUBLE || b == ARM_DOUBLE || a == ARM_CF64 ||
+                                             b == ARM_CF64 ? ARM_CF64 : ARM_CF32);
         if (wide(a) || wide(b)) return uint32_t(a == ARM_U128 || b == ARM_U128 ? ARM_U128 : ARM_I128);
         return arm_common(a,b);
     };
     auto normalize = [&](Constant v, uint32_t t) {
         if (t == ARM_BOOL) return Constant(v != 0);
-        if (wide(t) || arm_fp(t)) return v;
+        if (wide(t) || cx(t) || arm_fp(t)) return v;
         Constant sign = Constant(1) << (8*arm_size(t)-1);
         v &= 2*sign-1;
         return (t & 1) || t >= ARM_PTR ? v : (v ^ sign)-sign;
     };
-    auto truth = [](Constant v, uint32_t t) { return arm_fp(t) ? as_real<double>(v,t) != 0 : v != 0; };
+    auto truth = [&](Constant v, uint32_t t) {
+        if (cx(t)) return as_complex<double>(v,t) != 0.0;
+        return arm_fp(t) ? as_real<double>(v,t) != 0 : v != 0;
+    };
     uint32_t t = ARM_INT;
     if (p.take(TK_SIZEOF) || p.take(TK_ALIGNOF)) {
         bool alignment = p.kind[p.pos-1] == TK_ALIGNOF;
@@ -301,17 +360,32 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
         if (p.type_at(p.pos)) {
             t = arm_pointer(p,arm_specifier(p));
             uint32_t from;
-            if (t == ARM_INVALID || (arm_record(t) && !wide(t)) || t == ARM_VOID || !p.take(TK_RPAREN) ||
-                !integer_expr(p,value,11,depth+1,&from,evaluate) || (evaluate && !real_conversion(value,from,t)))
-                return false;
+            if (t == ARM_INVALID || (arm_record(t) && !wide(t) && !cx(t)) || t == ARM_VOID ||
+                !p.take(TK_RPAREN)) return false;
+            if (cx(t) && p.take(TK_LBRACE)) {
+                uint32_t fp = t == ARM_CF64 ? ARM_DOUBLE : ARM_FLOAT;
+                Constant imag = 0;
+                if (!integer_expr(p,value,1,depth+1,&from,evaluate) || !real_conversion(value,from,fp)) return false;
+                if (p.take(TK_COMMA) && p.peek() != TK_RBRACE) {
+                    if (!integer_expr(p,imag,1,depth+1,&from,evaluate) || !real_conversion(imag,from,fp)) return false;
+                    p.take(TK_COMMA);
+                }
+                if (!p.take(TK_RBRACE)) return false;
+                value |= imag << (8*arm_size(fp));
+            } else if (!integer_expr(p,value,11,depth+1,&from,evaluate) ||
+                       (evaluate && !real_conversion(value,from,t))) return false;
         } else if (!integer_expr(p,value,1,depth+1,&t,evaluate) || !p.take(TK_RPAREN)) return false;
     } else if (p.peek() == TK_TILDE || p.peek() == TK_MINUS || p.peek() == TK_PLUS || p.peek() == TK_BANG) {
         auto sign = p.kind[p.pos++];
         if (!integer_expr(p,value,11,depth+1,&t,evaluate) || !scalar(t)) return false;
         t = arm_promote(t);
         if (sign == TK_TILDE && arm_fp(t)) return false;
-        if (sign == TK_TILDE) value = ~value;
-        if (sign == TK_MINUS) {
+        if (cx(t)) {
+            uint32_t width = t == ARM_CF64 ? 64 : 32;
+            if (sign == TK_MINUS || sign == TK_TILDE) value ^= Constant(1) << (width*2-1);
+            if (sign == TK_MINUS) value ^= Constant(1) << (width-1);
+        } else if (sign == TK_TILDE) value = ~value;
+        else if (sign == TK_MINUS) {
             if (arm_fp(t)) value ^= Constant(1) << (8*arm_size(t)-1);
             else value = 0-value;
         }
@@ -328,9 +402,12 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
         uint32_t id = p.pos++;
         auto literal = arm_number(p.src+p.off[id], p.len[id],p.plain_char);
         if (literal.type == ARM_INVALID) literal = arm_real({p.src+p.off[id],p.len[id]});
+        if (literal.type == ARM_INVALID && records.size() >= 4 && records[2].numeric == ARM_COMPLEX_PAIR)
+            literal = arm_imaginary({p.src+p.off[id],p.len[id]});
         if (literal.type == ARM_INVALID) return false;
         value = literal.value;
         t = literal.type;
+        if (cx(t)) value <<= t == ARM_CF64 ? 64 : 32;
     }
     value = normalize(value,t);
     auto rank = [&](uint8_t op) {
@@ -354,6 +431,11 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
             continue;
         }
         bool shift = op == TK_SHL || op == TK_SHR;
+        if (cx(t) || cx(other)) {
+            if (!(common(t,other) == ARM_CF64 ? complex_binary<double>(op,value,t,rhs,other) :
+                                               complex_binary<float>(op,value,t,rhs,other))) return false;
+            continue;
+        }
         if (arm_fp(t) || arm_fp(other)) {
             uint32_t from = t;
             t = arm_common(t,other);
@@ -405,7 +487,7 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
         if (!real_conversion(value,select ? a : b,t)) return false;
         value = normalize(value,t);
     }
-    if (!result && arm_fp(t)) return false;
+    if (!result && (arm_fp(t) || cx(t))) return false;
     if (result) *result = t;
     return true;
 }
@@ -1092,7 +1174,16 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     memcpy(g.bytes.data()+at,data.data(),data.size());
                     return;
                 }
-                if (!count && arm_record(t) && records[t-ARM_RECORD].integer128) {
+                if (!count && arm_record(t) && records[t-ARM_RECORD].numeric == ARM_COMPLEX_PAIR &&
+                    p.peek() != TK_LBRACE) {
+                    Constant bits;
+                    uint32_t from;
+                    if (!integer_expr(p,bits,1,0,&from) || !real_conversion(bits,from,t))
+                        throw runtime_error("invalid ARM64 complex initializer");
+                    memcpy(g.bytes.data()+at,&bits,records[t-ARM_RECORD].size);
+                    return;
+                }
+                if (!count && arm_record(t) && records[t-ARM_RECORD].numeric == ARM_INTEGER_PAIR) {
                     Constant v;
                     bool braces = p.take(TK_LBRACE);
                     if (!integer_expr(p,v)) throw runtime_error("expected ARM64 128-bit initializer");

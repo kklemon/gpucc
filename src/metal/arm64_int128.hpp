@@ -2,7 +2,7 @@
 // the fixed frame. The arithmetic below runs only between ABI transfers.
 // x0:x1 and x2:x3 hold low:high halves, leaving x8..x15 live for parents.
 bool integer128(uint32_t t) const {
-    return (t == ARM_I128 || t == ARM_U128) && records[t-ARM_RECORD].integer128;
+    return (t == ARM_I128 || t == ARM_U128) && records[t-ARM_RECORD].numeric == ARM_INTEGER_PAIR;
 }
 bool pair_load(uint32_t i, uint32_t dst) {
     uint32_t t = p.values[i].type, reg = 8+i;
@@ -19,17 +19,9 @@ bool pair_result(uint32_t i, uint32_t t) {
            p.emit(0xa9000400u | (r << 5)); // stp x0,x1,[r]
 }
 
-// Compiler-rt performs the correctly rounded 128-bit FP conversions.
-// Save every live expression pair, including a right operand above i.
-__attribute__((noinline)) bool pair_float(uint32_t i, uint32_t to) {
-    uint32_t from = p.values[i].type, r = 8+i;
-    bool fix = arm_fp(from);
-    uint32_t fp = fix ? from : to;
-    uint32_t helper = (fix ? 4u : 0u) + ((fix ? to : from) == ARM_U128 ? 2u : 0u) +
-                      uint32_t(fp == ARM_DOUBLE);
+__attribute__((noinline)) bool numeric_call(uint32_t helper, uint32_t live_regs) {
     if (!job->extra_sites || p.out->calls >= job->targets+job->bindings+job->extra_sites) return false;
-    if (fix ? !p.to_fp(fp,r,0) : !pair_load(i,0)) return false;
-    uint32_t n = (p.depth+1) & ~1u;
+    uint32_t n = (live_regs+1) & ~1u;
     for (uint32_t j = 0; j < n; j += 2)
         if (!p.emit(0xa9bf03e0u | ((9+j) << 10) | (8+j))) return false;
     sites[p.out->calls++] = {p.used | ARM_RUNTIME_SITE,helper};
@@ -38,6 +30,19 @@ __attribute__((noinline)) bool pair_float(uint32_t i, uint32_t to) {
         n -= 2;
         if (!p.emit(0xa8c103e0u | ((9+n) << 10) | (8+n))) return false;
     }
+    return true;
+}
+
+// Compiler-rt performs the correctly rounded 128-bit FP conversions.
+// Save every live expression pair, including a right operand above i.
+__attribute__((noinline)) bool pair_float(uint32_t i, uint32_t to) {
+    uint32_t from = p.values[i].type, r = 8+i;
+    bool fix = arm_fp(from);
+    uint32_t fp = fix ? from : to;
+    uint32_t helper = (fix ? 4u : 0u) + ((fix ? to : from) == ARM_U128 ? 2u : 0u) +
+                      uint32_t(fp == ARM_DOUBLE);
+    if (fix ? !p.to_fp(fp,r,0) : !pair_load(i,0)) return false;
+    if (!numeric_call(helper,p.depth)) return false;
     if (fix) return pair_result(i,to);
     p.values[i] = {r,to};
     return p.from_fp(to,0,r);
@@ -66,6 +71,7 @@ __attribute__((noinline)) bool coerce(uint32_t i, uint32_t to) {
         p.values[i].type = to;
         return true;
     }
+    if (complex_type(from) || complex_type(to)) return complex_convert(i,to);
     if (integer128(to)) {
         if (from == ARM_HALF && !p.convert(i,ARM_FLOAT)) return false;
         if (arm_fp(from)) return pair_float(i,to);
@@ -143,6 +149,7 @@ __attribute__((noinline)) bool arithmetic() {
     if (!unary && !i) return false;
     uint32_t b = p.values[i].type, a = unary ? b : p.values[i-1].type;
     if (vector_type(a) || vector_type(b)) return vector_math(op,unary);
+    if (complex_type(a) || complex_type(b)) return complex_math(op,unary);
     if (!integer128(a) && !integer128(b)) return p.reduce();
     if (arm_fp(a) || arm_fp(b)) {
         if (!coerce(arm_fp(a) ? i : i-1,arm_fp(a) ? a : b)) return false;

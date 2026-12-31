@@ -156,8 +156,11 @@ struct ArmFlowParser {
             auto ref = refs[binding++];
             if (ref.token != token) continue;
             // The low word of a literal can equal any binding sentinel.
-            if ((p.kind[token] == TK_FLOAT || p.kind[token] == PENDING_LITERAL) && arm_fp(ref.type))
-                return p.immediate((uint64_t(ref.upper) << 32) | ref.index, ref.type);
+            if (p.kind[token] == TK_FLOAT || p.kind[token] == PENDING_LITERAL) {
+                uint64_t bits = (uint64_t(ref.upper) << 32) | ref.index;
+                if (arm_fp(ref.type)) return p.immediate(bits,ref.type);
+                if (complex_type(ref.type)) return imaginary(bits,ref.type);
+            }
             if (ref.index == ARM_ALIAS) return false;
             if (ref.index == ARM_ENUM) return p.immediate(ref.upper,ref.type);
             if (p.out->calls >= job->targets+job->bindings+job->extra_sites || p.depth == 8) return false;
@@ -234,6 +237,7 @@ struct ArmFlowParser {
         }
     };
     #include "arm64_int128.hpp"
+    #include "arm64_complex.hpp"
     #include "arm64_record.hpp"
     #include "arm64_asm.hpp"
     #include "arm64_builtin.hpp"
@@ -559,7 +563,8 @@ struct ArmFlowParser {
             return true;
         }
         uint32_t t = arm_common(a, b);
-        if (integer128(a) || integer128(b)) {
+        if (complex_type(a) || complex_type(b)) t = complex_common(a,b);
+        else if (integer128(a) || integer128(b)) {
             if (arm_fp(a) || arm_fp(b)) t = arm_fp(a) ? a : b;
             else t = a == ARM_U128 || b == ARM_U128 ? ARM_U128 : ARM_I128;
         } else if (a >= ARM_PTR || b >= ARM_PTR) {
@@ -579,7 +584,7 @@ struct ArmFlowParser {
         p.words[skip] = branch(skip, p.used);
         return true;
     }
-    enum : uint8_t { stmt_test = 238, stmt_op, stmt_type, extent_op, builtin_op, atomic_op, address, indirect, cast, measure };
+    enum : uint8_t { stmt_test = 238, stmt_op, stmt_type, extent_op, builtin_op, atomic_op, address, indirect, cast, measure, real_part, imag_part };
     bool boundary() const {
         if (!p.top) return true;
         uint8_t op = p.ops[p.top-1];
@@ -600,6 +605,14 @@ struct ArmFlowParser {
         uint32_t i = p.depth-1;
         if (op == TK_INC || op == TK_DEC) { --p.top; return increment(op, false); }
         if (op == indirect) { --p.top; return dereference(); }
+        if (op == real_part || op == imag_part) {
+            --p.top;
+            uint32_t t = p.values[i].type & ARM_TYPE_MASK;
+            if (!complex_type(t) || (p.values[i].type & ARM_ARRAY)) return false;
+            uint32_t fp = component(t);
+            p.values[i].type = fp | ARM_LVALUE;
+            return op == real_part || adjust_address(8+i,arm_size(fp),false);
+        }
         if (op == address) {
             --p.top;
             uint32_t t = p.values[i].type;
@@ -959,6 +972,12 @@ struct ArmFlowParser {
                 continue;
             }
             uint32_t id = p.pos++;
+            if (operand && op == TK_IDENT && p.len[id] == 8 && p.src[p.off[id]] == '_' &&
+                (arm_word(p.src+p.off[id],8,"__real__") || arm_word(p.src+p.off[id],8,"__imag__"))) {
+                if (p.top == ARM_OPERATORS) return false;
+                p.ops[p.top++] = p.src[p.off[id]+2] == 'r' ? real_part : imag_part;
+                continue;
+            }
             if (operand && op == TK_BUILTIN_TYPES_COMPAT) {
                 if (!p.take(TK_LPAREN)) return false;
                 uint32_t a = arm_pointer(p,arm_specifier(p));
@@ -1197,7 +1216,8 @@ struct ArmFlowParser {
                             if (!start_literal(t,length)) return false;
                             continue;
                         }
-                        if (arm_record(t) && !integer128(t) && (!vector_type(t) || p.peek() == TK_LBRACE)) {
+                        if (arm_record(t) && !integer128(t) &&
+                            (p.peek() == TK_LBRACE || (!complex_type(t) && !vector_type(t)))) {
                             if (!start_record(t, no_site)) return false;
                             continue;
                         }
@@ -1250,7 +1270,7 @@ struct ArmFlowParser {
                 marks[p.top] = Mark{0, p.depth-1, t, bits};
                 if (op != TK_ASSIGN && !arm_atomic_object(t)) {
                     uint32_t reg = 8+p.depth;
-                    if (integer128(t) || vector_type(t)) {
+                    if (integer128(t) || complex_type(t) || vector_type(t)) {
                         if (!p.emit(0xaa0003e0u | ((reg-1) << 16) | reg)) return false;
                     } else if (arm_record(t) || !memory(false, t, reg, reg-1) || !extract(t, reg, bits)) return false;
                     p.values[p.depth++] = {reg, t};
@@ -1770,7 +1790,7 @@ struct ArmFlowParser {
         return true;
     }
     bool truth(uint32_t i) {
-        if (integer128(p.values[i].type)) return coerce(i,ARM_BOOL);
+        if (integer128(p.values[i].type) || complex_type(p.values[i].type)) return coerce(i,ARM_BOOL);
         return !arm_record(p.values[i].type) && (!arm_fp(p.values[i].type) || coerce(i, ARM_BOOL));
     }
     // File-private objects for block-scope statics are initialized once

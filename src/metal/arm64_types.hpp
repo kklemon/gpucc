@@ -42,7 +42,7 @@ struct ArmField {
 // marker outside the type namespace. Their width determines ABI placement.
 enum : uint32_t { ARM_DREG = 65536, ARM_QREG = 65537 };
 struct ArmRecord {
-    uint32_t size, align, count, hfa, integer128;
+    uint32_t size, align, count, hfa, numeric;
     // Nonzero only for a vector itself. An HVA containing a single
     // vector has the same ABI but does not support vector operators.
     uint32_t vector_mask;
@@ -52,7 +52,9 @@ struct ArmRecord {
 };
 // Reserve these two layouts only in units that spell a 128-bit type.
 // They use the regular two-word aggregate ABI with scalar arithmetic.
-enum : uint32_t { ARM_I128 = ARM_RECORD, ARM_U128 = ARM_RECORD+1 };
+enum : uint32_t { ARM_I128 = ARM_RECORD, ARM_U128 = ARM_RECORD+1,
+                  ARM_CF32 = ARM_RECORD+2, ARM_CF64 = ARM_RECORD+3 };
+enum : uint32_t { ARM_INTEGER_PAIR = 1, ARM_COMPLEX_PAIR = 2 };
 inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_RECORD_LIMIT; }
 // Keep _Atomic through address formation and remove it on lvalue conversion.
 // Distinguish a pointer to an atomic integer from an atomic pointer. Scalar
@@ -242,7 +244,7 @@ inline bool arm_qualifier(uint8_t k) {
     return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
 }
 inline bool arm_type_start(uint8_t k) {
-    return k == TK_INT128 || k == TK_STRUCT || k == TK_UNION || k == TK_ENUM || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
+    return k == TK_INT128 || k == TK_COMPLEX || k == TK_STRUCT || k == TK_UNION || k == TK_ENUM || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
            k == TK_SHORT || k == TK_LONG || k == TK_CHAR_KW || k == TK_BOOL || arm_qualifier(k);
 }
 
@@ -337,7 +339,15 @@ inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
 
 template<class Parser>
 inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
+    while (arm_qualifier(p.peek())) ++p.pos;
+    bool prefix = p.take(TK_COMPLEX);
     uint32_t t = arm_base_specifier(p);
+    if (prefix || p.take(TK_COMPLEX)) {
+        while (arm_qualifier(p.peek())) ++p.pos;
+        if (t == ARM_FLOAT) return ARM_CF32;
+        if (t == ARM_DOUBLE) return ARM_CF64;
+        return ARM_INVALID;
+    }
     if (t != ARM_ATOMIC_SPEC) return t;
     bool grouped = p.take(TK_LPAREN);
     t = arm_base_specifier(p);

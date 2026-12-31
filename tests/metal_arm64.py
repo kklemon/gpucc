@@ -3932,6 +3932,134 @@ with tempfile.TemporaryDirectory() as d:
                             "-o", "row_test"], cwd=work, check=True)
             subprocess.run(["./row_test"], cwd=work, check=True)
 
+    # Complex numbers travel as a homogeneous pair in the Darwin ABI.
+    complex_code = """
+        typedef float _Complex F;
+        typedef _Complex double D;
+        typedef long double _Complex L;
+        static const D cx_table[4] = {2.0+3.0i,4.0iF,-(1.0+2.0i)*0.5,(D){4.0, 5.0}};
+        D selected(int i) { return cx_table[i&3]; }
+        D compose_pair(double x,double y) {D z; __real__ z=x; __imag__ z=y; return z;}
+        double parts(D z) {return __real__(z)*3.0 - __imag__(z);}
+        D add(D x,D y){return x+y;}
+        F mul(F x,F y){return x*y;}
+        D divs(D x,D y){return x/y;}
+        D convert(F x){return x;}
+        F narrow(D x){return x;}
+        double realpart(D x){return x;}
+        int equal(D x,D y){return (x==y)+2*(x!=y)+4*(!x)+8*(_Bool)y;}
+        D times(D x,double n){ return x*n+2.0; }
+        D imaginary_unit(double x){ return x+2.0*(__extension__ 1.0iF); }
+        D mix(D x, F y){D z=x; z*=y; z/=2.0; return z;}
+        D stack(D a,D b,D c,D d,D e){return a+b+c+d+e;}
+        D calc(D x,D y){return x+y*x+(y/x)+x*y;}
+        D conjx(D x){return ~x;}
+        L choose(int n,L x){return n?x:3;}
+        F divf_pair(F x,F y){return x/y;}
+        D pairs(D a,D b,D c,D d,D e);
+        D invoke_pair(D a,D b) { return pairs(a,b,a+b,a-b,a*b); }
+        D varpair(int n,...) {
+            __builtin_va_list ap;
+            __builtin_va_start(ap,n);
+            D z=__builtin_va_arg(ap,D);
+            F w=__builtin_va_arg(ap,F);
+            __builtin_va_end(ap);
+            return z+w;
+        }
+        D conj_cb(D x,D (*cb)(D)) { return x+cb(-x); }
+        int cxtruth(D z) { return z ? 7 : 11; }
+        D real_mixed(D z, double x) {return x*z + (x-z) + (z/2.0) + (x/z);}
+    """
+    (work / "cx.i").write_text(complex_code)
+    run("--cpu","cx.i")
+    cx_blob = (work / "cx.o").read_bytes()
+    stats = run("--check","cx.i")
+    assert cx_blob == (work / "cx.o").read_bytes()
+    assert int(stats["gpu_parsed"]) == (23 if metal else 0)
+    if metal and platform.machine() == "arm64":
+        (work / "cx_sdk.c").write_text("""
+            #include <complex.h>
+            static const double complex origin = 1.0 + I*2.0;
+            static const float complex offset = CMPLXF(2.0f,-3.0f);
+            double complex use_constants(void){return origin+offset;}
+            double complex builtin_pair(double x,double y){return CMPLX(x,y);}
+            double complex from_parts(double x,double y){return x+y*I;}
+            double complex rotate_complex(double complex z){return conj(z)*I;}
+            double norm_complex(double complex z){return creal(z)*creal(z)+cimag(z)*cimag(z);}
+        """)
+        (work / "cx_main.c").write_text(r"""
+            #include <complex.h>
+            #include <math.h>
+            #include <stdio.h>
+            typedef double complex D;
+            typedef float complex F;
+            D selected(int),compose_pair(double,double),builtin_pair(double,double),use_constants(void);
+            double parts(D);
+            D add(D,D),divs(D,D),convert(F),times(D,double),imaginary_unit(double),mix(D,F);
+            D stack(D,D,D,D,D),calc(D,D),conjx(D),choose(int,D),invoke_pair(D,D),varpair(int,...);
+            D conj_cb(D,D (*)(D)),real_mixed(D,double),from_parts(double,double),rotate_complex(D);
+            F mul(F,F),narrow(D),divf_pair(F,F);
+            double realpart(D),norm_complex(D);
+            int equal(D,D),cxtruth(D);
+            D pairs(D a,D b,D c,D d,D e) {return a+b+c-d+e;}
+            static int same(double x, double y) {
+                if(isnan(x) || isnan(y)) return isnan(x) && isnan(y);
+                if(x==y) return x!=0 || signbit(x)==signbit(y);
+                return 0;
+            }
+            static int pair(D x,D y) {
+                return same(creal(x),creal(y)) && same(cimag(x),cimag(y));
+            }
+            #define CHECK(exp) do { if(!(exp)) {fprintf(stderr,"line %d input %d\n",__LINE__,i);return 1;} } while(0)
+            int main(void) {
+                for(int i=-2048;i<=2048;i++) {
+                    double a=i/64.0,b=(i*3+11)/32.0;
+                    D x=a+b*I,y=(i+2)*0.5-I*9.25;
+                    F f=x,g=y;
+                    static const D expected[4]={2.0+3.0*I,4.0*I,-(1.0+2.0*I)*0.5,CMPLX(4,5)};
+                    CHECK(pair(selected(i),expected[i&3]));
+                    CHECK(pair(compose_pair(a,b),CMPLX(a,b)) && same(parts(x),3.0*a-b));
+                    CHECK(pair(builtin_pair(a,b),CMPLX(a,b)) && pair(use_constants(),3.0-I));
+                    CHECK(pair(add(x,y),x+y));
+                    CHECK(pair(mul(f,g),f*g));
+                    CHECK(pair(divs(x,y),x/y));
+                    CHECK(pair(divf_pair(f,g),f/g));
+                    CHECK(pair(convert(f),f) && pair(narrow(y),g));
+                    CHECK(same(realpart(y),creal(y)));
+                    CHECK(equal(x,y)==2+4*(!x)+8*(_Bool)y && equal(x,x)==9);
+                    CHECK(pair(times(x,a),x*a+2.0));
+                    CHECK(pair(imaginary_unit(a),a+2.0*I));
+                    CHECK(pair(mix(x,g),(x*g)/2.0));
+                    CHECK(pair(stack(x,y,x,y,x),x+y+x+y+x));
+                    CHECK(pair(calc(x,y),x+y*x+y/x+x*y));
+                    CHECK(pair(conjx(x),conj(x)));
+                    CHECK(pair(choose(i,y),i?y:3));
+                    CHECK(pair(invoke_pair(x,y),pairs(x,y,x+y,x-y,x*y)));
+                    CHECK(pair(varpair(2,x,g),x+g));
+                    CHECK(pair(conj_cb(y,conj),y+conj(-y)));
+                    CHECK(pair(real_mixed(y,a),a*y+(a-y)+y/2.0+a/y));
+                    CHECK(pair(from_parts(a,b),x) && pair(rotate_complex(x),conj(x)*I));
+                    CHECK(norm_complex(x)==a*a+b*b);
+                    CHECK(cxtruth(x)==7 && cxtruth(0)==11 && cxtruth(I)==7);
+                }
+                static const double special[] = {0.0,-0.0,1.0,-3.0,INFINITY,-INFINITY,NAN};
+                for(int i=0;i<49;i++) {
+                    D z=CMPLX(special[i/7],special[i%7]);
+                    CHECK(pair(compose_pair(special[i/7],special[i%7]),z));
+                    CHECK(pair(conjx(z),conj(z)));
+                    CHECK(cxtruth(z)==(z?7:11));
+                    CHECK(equal(z,z)==(z==z)+2*(z!=z)+4*(!z)+8*(_Bool)z);
+                }
+                return 0;
+            }
+        """)
+        for mode in ([], ["--native-pp"]):
+            stats = run("--check", *mode, "-std=gnu17", "cx_sdk.c")
+            assert stats["functions"] == stats["gpu_parsed"] and int(stats["functions"]) >= 5
+            subprocess.run(["clang", "-std=gnu17", "-O1", "-ffp-contract=off", "cx_main.c",
+                            "cx.o", "cx_sdk.o", "-o", "cx_test"], cwd=work, check=True)
+            subprocess.run(["./cx_test"], cwd=work, check=True, timeout=20)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4037,6 +4165,10 @@ with tempfile.TemporaryDirectory() as d:
                 'int f(void){char a[]={"a","b"};return a[0];}',
                 'int f(void){char a[2][2]={"abc"};return a[0][0];}',
                 "int f(int *x){return __atomic_load_n(x,3);}",
+                "int f(double _Complex z){return z<0;}",
+                "int f(double _Complex z){return z&1;}",
+                "int f(double _Complex z){return z%2;}",
+                "int f(double _Complex z){return z<<1;}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",
                 "int f(void){ int a[3+1]; return a[0] + ; }",

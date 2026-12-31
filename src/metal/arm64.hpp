@@ -605,6 +605,7 @@ static_assert(sizeof(ArmRecord) == 28 && sizeof(ArmField) == 20);
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
 static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 56 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
+ArmNumber arm_imaginary(std::string_view spelling);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local, hidden = false; };
 struct ArmPlan {
     size_t targets = 0, bindings = 0, words = 0, records = 0, fields = 0;
@@ -674,11 +675,11 @@ struct ArmUnit {
         uint32_t calls, refs, bindings;
         uint32_t attributes = 0, tls_uses = 0;
         uint32_t tokens() const { return range.end-range.first; }
-        bool integer128 = false;
-        uint32_t extra_sites() const { return integer128 ? 2+tokens()/4 : 0; }
+        bool extended_math = false;
+        uint32_t extra_sites() const { return extended_math ? 2+tokens()/2 : 0; }
         uint32_t capacity() const {
             // Two-word arithmetic can include a signed division loop.
-            uint32_t words = (integer128 ? 64 + 10*tokens() : 32 + 3*tokens()) + 3*tls_uses;
+            uint32_t words = (extended_math ? 64 + 10*tokens() : 32 + 3*tokens()) + 3*tls_uses;
             return words < 262144u ? words : 262143u;
         }
     };

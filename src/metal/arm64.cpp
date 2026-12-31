@@ -743,9 +743,25 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
         records.resize(2);
         for (auto& layout : records) {
             layout.size = layout.align = 16;
-            layout.integer128 = layout.count = 1;
+            layout.numeric = ARM_INTEGER_PAIR;
+            layout.count = 1;
             layout.first_field = fields.size();
             fields.push_back({uint32_t(wide-ts.d_kind),ARM_ULONG,0,0});
+        }
+    }
+    auto cx = static_cast<const uint8_t*>(memchr(ts.d_kind+start,TK_COMPLEX,end-start));
+    if (cx) {
+        records.resize(4);
+        for (uint32_t t : {ARM_CF32,ARM_CF64}) {
+            auto& layout = records[t-ARM_RECORD];
+            layout.hfa = t == ARM_CF32 ? ARM_FLOAT : ARM_DOUBLE;
+            layout.align = arm_size(layout.hfa);
+            layout.size = 2*layout.align;
+            layout.count = 2;
+            layout.numeric = ARM_COMPLEX_PAIR;
+            layout.first_field = fields.size();
+            for (uint32_t i = 0; i < 2; ++i)
+                fields.push_back({uint32_t(cx-ts.d_kind),layout.hfa,i*layout.align,0});
         }
     }
     // Avoid consuming layout slots on SDK prototypes that are never
@@ -1625,6 +1641,11 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     char c = ts.d_src[ts.d_off[k]+ts.d_len[k]-1];
                     if (ts.d_len[k] >= 10 || c == 'l' || c == 'L') flow = true;
                 }
+                if (op == TK_IDENT && ts.d_len[k] == 8 &&
+                    (spelling(ts,k) == "__real__" || spelling(ts,k) == "__imag__")) {
+                    flow = true;
+                    continue;
+                }
                 if (op == TK_IDENT && !enumerators.empty()) {
                     auto e = enumerators.find(spelling(ts,k));
                     if (e != enumerators.end()) {
@@ -1642,7 +1663,9 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     if (ts.d_kind[k+1] == TK_LPAREN && k+2 < j && ts.d_kind[k+2] == TK_STAR) continue;
                 }
                 if (op == TK_FLOAT || op == PENDING_LITERAL) {
-                    auto v = arm_real(spelling(ts, k));
+                    auto text = spelling(ts,k);
+                    auto v = arm_real(text);
+                    if (cx && v.type == ARM_INVALID) v = arm_imaginary(text);
                     if (v.type != ARM_INVALID) {
                         refs.push_back({k, uint32_t(v.value), v.type, uint32_t(v.value >> 32)});
                         flow = true;
@@ -1746,7 +1769,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             definitions.push_back({{start, j+1}, body, 0, flow, local, calls,
                                    ref_start, uint32_t(refs.size()-ref_start)});
             definitions.back().tls_uses = tls_uses;
-            definitions.back().integer128 = wide && memchr(ts.d_kind+start,TK_INT128,j-start);
+            definitions.back().extended_math = cx || (wide && memchr(ts.d_kind+start,TK_INT128,j-start));
             if (attributed || attrs.hidden || attrs.terminal) {
                 attributes.push_back(attrs);
                 definitions.back().attributes = uint32_t(attributes.size());
@@ -1843,7 +1866,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 for (uint32_t i = 0; i < layout.count; ++i) active |= pair(fields[layout.first_field+i].type);
         }
         for (auto& def : definitions) {
-            def.integer128 |= active;
+            def.extended_math |= active;
             if (def.flow) plan.append({def.calls, def.bindings+def.extra_sites(), def.capacity()});
         }
     }
@@ -1876,7 +1899,8 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         for (uint32_t i = 0; i < def.bindings; ++i) {
             auto ref = refs[def.refs+i];
             if (ref.index != ARM_ALIAS && ref.index != ARM_ENUM && ref.index != ARM_CASE &&
-                ref.index != ARM_LABEL && ref.index != ARM_EVAL && !arm_fp(ref.type)) {
+                ref.index != ARM_LABEL && ref.index != ARM_EVAL &&
+                ts.d_kind[ref.token] != TK_FLOAT && ts.d_kind[ref.token] != PENDING_LITERAL) {
                 bool ext = ref.index & ARM_FUNCTION ? resolve(ts, ref.token).symbol == UINT32_MAX
                                                     : globals[ref.index].section == MachImage::undefined;
                 if (!(ref.index & ARM_FUNCTION) && globals[ref.index].attrs.tls) ref.type |= ARM_TLS;
@@ -1999,9 +2023,10 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
     };
     constexpr std::string_view helpers[] = {
         "__floattisf","__floattidf","__floatuntisf","__floatuntidf",
-        "__fixsfti","__fixdfti","__fixunssfti","__fixunsdfti"
+        "__fixsfti","__fixdfti","__fixunssfti","__fixunsdfti",
+        "__mulsc3","__muldc3","__divsc3","__divdc3"
     };
-    uint32_t runtime[8] = {};
+    uint32_t runtime[std::size(helpers)] = {};
     for (const auto& def : definitions) {
         auto symbol = image.symbols[&def-definitions.data()];
         auto& text = image.sections[symbol.section];
@@ -2026,8 +2051,8 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             }
             if (site.word & ARM_RUNTIME_SITE) {
                 uint32_t at = site.word & ~ARM_RUNTIME_SITE;
-                if (site.token >= 8 || at >= f.count || words[at] != 0x94000000u)
-                    throw runtime_error("invalid ARM64 conversion helper");
+                if (site.token >= std::size(helpers) || at >= f.count || words[at] != 0x94000000u)
+                    throw runtime_error("invalid ARM64 arithmetic helper");
                 auto& index = runtime[site.token];
                 if (!index) index = 1+image.add(helpers[site.token]);
                 text.fixups.push_back({offset+4*at,MachImage::branch,index-1});
