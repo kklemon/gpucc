@@ -51,6 +51,7 @@ struct LabelRec {
     uint32_t len;
     uint32_t code_pos;
     uint32_t inline_id;
+    uint32_t num_locals;  // in scope at the label
 };
 
 struct GotoPatch {
@@ -472,6 +473,7 @@ struct FuncCompilerT {
     __device__ inline bool has_cleanup_in(uint32_t target) const {
         if (!has_any_cleanup) return false;
         for (int32_t i = (int32_t)num_locals - 1; i >= (int32_t)target; i--) {
+            if (sc->locals[i].kind == 4) return true;
             if (sc->locals[i].kind == 0 && sc->locals[i].known_kind == 4 && sc->locals[i].known_sym_id >= 0) return true;
         }
         return false;
@@ -480,6 +482,7 @@ struct FuncCompilerT {
     __device__ __noinline__ void emit_cleanups_down_to(uint32_t target) {
         for (int32_t i = (int32_t)num_locals - 1; i >= (int32_t)target; i--) {
             const LocalVar& lv = sc->locals[i];
+            if (lv.kind == 4) a.mov_rm64(RSP, RBP, lv.rbp_off + 8); // free the VLA
             if (lv.kind == 0 && lv.known_kind == 4 && lv.known_sym_id >= 0) {
                 uint32_t lsz = env->types[lv.type_id].size ? env->types[lv.type_id].size : 8;
                 a.lea(RAX, RBP, lv.rbp_off, lsz);
@@ -2968,7 +2971,7 @@ struct FuncCompilerT {
                         dup_lbl = true; break;
                     }
                 }
-                if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
+                if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id, num_locals};
                 if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
                 cur.pos += 2;
             }
@@ -6099,9 +6102,11 @@ struct FuncCompilerT {
                 if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
                 a.add_ri64(RAX, 15);
                 a.and_ri64(RAX, -16);
+                int32_t ptr_slot = alloc_stack(16, 8); // the array, and the stack pointer to restore at the end of its scope
+                a.mov_mr64(RBP, ptr_slot + 8, RSP);
                 a.sub_rr64(RSP, RAX);
-                int32_t ptr_slot = alloc_stack(8, 8);
                 a.mov_mr64(RBP, ptr_slot, RSP);
+                has_any_cleanup = true;
                 add_local(cur.ts->d_val[name_tok], cur.ts->d_off[name_tok], cur.ts->d_len[name_tok],
                           tu_make_ptr(*env, base_tid), ptr_slot, 4);
                 if (!cur.match(TK_COMMA)) break;
@@ -7814,7 +7819,7 @@ struct FuncCompilerT {
                         }
                     }
                     if (num_labels < FC_MAX_LABELS) {
-                        sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
+                        sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id, num_locals};
                     }
                     if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
                     // A label may be a backward goto target: invalidate ONLY locals mutated after this label!
@@ -8185,6 +8190,13 @@ struct FuncCompilerT {
         if (k == TK_GOTO) {
             cur.pos++;
             if (cur.kind() == TK_IDENT) {
+                // Backwards out of the scope of a VLA or of a variable with a cleanup
+                for (uint32_t l = 0; has_any_cleanup && l < num_labels; l++) {
+                    const LabelRec& lr = sc->labels[l];
+                    if (lr.inline_id != cur_inline_id || lr.hash != cur.tok_val() || lr.len != cur.tok_len()) continue;
+                    if (has_cleanup_in(lr.num_locals)) emit_cleanups_down_to(lr.num_locals);
+                    break;
+                }
                 uint32_t jp = a.jmp_rel32();
                 if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, cur_inline_id};
                 cur.pos++;
