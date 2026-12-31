@@ -1136,9 +1136,148 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work, check=True)
         subprocess.run([work / "dispatch"], cwd=work, check=True, timeout=10)
 
+    (work / "sections.i").write_text("""
+        __attribute__((section(".init.text")))
+        int init_fn(int x) { return x*3+1; }
+        __attribute__((section(".init.data")))
+        int init_var=42;
+        typedef int (*initcall_t)(int);
+        static const initcall_t __used_initcall __attribute__((used, section(".initcall6.init"))) = init_fn;
+        __attribute__((weak))
+        int weak_func(void) { return 111; }
+        int real_target(int a) { return a+77; }
+        int alias_target(int a) __attribute__((alias("real_target")));
+        __attribute__((section("__DATA,__special"),aligned(64))) int counter;
+        __attribute__((section("__TEXT,__custom,regular,pure_instructions"),aligned(32)))
+        int custom_fn(int x) {counter++;return init_fn(x)+real_target(x);}
+        long bss[8];
+        int main(void) {
+         if (init_var!=42||init_fn(10)!=31||__used_initcall(7)!=22) return 1;
+         if (alias_target(23)!=100||custom_fn(10)!=118||counter!=1) return 2;
+         if (bss[0]!=0||((unsigned long)&counter&63)) return 3;
+         if (weak_func()!=111) return 4;
+         return 0;
+        }
+    """)
+    # The external assertion has no definition. A reference in the
+    # controlling expression of _Generic or any unchosen arm must vanish.
+    (work / "pick.i").write_text(r"""
+        int dead(void);
+        int triple(int n) { return n*3; }
+        int choose(int n) {
+            if (0) dead();
+            if (__builtin_constant_p(4*9)) n++; else dead();
+            int x = _Generic(dead(), long: dead(), int: triple(n), default: dead());
+            int y = __builtin_choose_expr(0, dead(), _Generic(x, default: dead(), int: triple(x)));
+            if (!__builtin_types_compatible_p(signed int*,int*)) return -1;
+            if (__builtin_constant_p(n) || !__builtin_constant_p(sizeof(long))) return -2;
+            if (0 && dead()) return -3;
+            if (1 || dead()) x++;
+            __auto_type z = n + x + y;
+            return __builtin_constant_p(9) ? triple(z) : dead();
+        }
+        int count(unsigned long x) {
+            return __builtin_ffsll(x)+__builtin_popcountll(x)+__builtin_clzll(x)+__builtin_ctzll(x)
+                   +__builtin_ffs(x)+__builtin_popcount(x)+__builtin_clz(x)+__builtin_ctz(x);
+        }
+        int char_test(void) { return (char)200 + '\xff' + (signed char)200; }
+        int entry(int n) {
+            if (n) goto inside;
+            if (0) { inside: return triple(n); }
+            return 7;
+        }
+    """)
+    funcs, checks, prototypes = [], [], []
+    for a in ("long", "unsigned long"):
+        for b in ("long", "unsigned long"):
+            for t in ("signed char", "unsigned char", "short", "unsigned short",
+                      "int", "unsigned", "long", "unsigned long"):
+                for op in ("add", "sub", "mul"):
+                    name = f"over{len(funcs)}"
+                    sig = f"_Bool {name}({a} x,{b} y,{t} *out)"
+                    expr = f"__builtin_{op}_overflow(x,y,out)"
+                    funcs.append(f"{sig} {{return {expr};}}\n")
+                    prototypes.append(sig + ";\n")
+                    checks.append(f"""{{ {t} actual,expect;
+                        int flag={name}(x,y,&actual);
+                        if (flag!=__builtin_{op}_overflow(({a})x,({b})y,&expect) || actual!=expect)
+                            return {len(funcs)};
+                    }}""")
+    (work / "arithmetic.i").write_text("".join(funcs))
+    extra = ["-funsigned-char", "sections.i", "pick.i", "arithmetic.i"]
+    run("--cpu", *extra)
+    objects = [work / name for name in ("sections.o", "pick.o", "arithmetic.o")]
+    images = [path.read_bytes() for path in objects]
+    assert b"_dead\0" not in images[1] and b"_alias_target\0" in images[0]
+    for name in (b".init.text", b".init.data", b".initcall6.init", b"__custom", b"__special"):
+        assert name+b"\0" in images[0]
+    stats = run("--check", *extra)
+    assert int(stats["gpu_parsed"]) == (10+len(funcs) if metal else 0)
+    assert [obj.read_bytes() for obj in objects] == images
+    if metal and platform.machine() == "arm64":
+        info = subprocess.check_output(["nm", "-m", "sections.o"], cwd=work, text=True)
+        assert "weak external _weak_func" in info and "[no dead strip] ___used_initcall" in info
+        subprocess.run(["clang", "sections.o", "-o", "sections"], cwd=work, check=True)
+        subprocess.run([work / "sections"], cwd=work, check=True, timeout=10)
+        (work / "replace.c").write_text("int weak_func(void){return 40;}")
+        subprocess.run(["clang", "sections.o", "replace.c", "-o", "override"], cwd=work, check=True)
+        assert subprocess.run([work / "override"], cwd=work, timeout=10).returncode == 4
+
+        (work / "overflow_main.c").write_text("".join(prototypes) + """
+            int choose(int), count(unsigned long), char_test(void), entry(int);
+            int check(unsigned long x,unsigned long y) {
+            """ + "\n".join(checks) + """
+                return 0;
+            }
+            int main(void) {
+                if (char_test() != (char)200 + '\\xff' + (signed char)200) return 101;
+                if (entry(9)!=27 || entry(0)!=7 || choose(6)!=276) return 102;
+                unsigned long v[]={0,1,-1,127,128,255,32768,65535,1UL<<31,0xffffffff,
+                                   1UL<<32,1UL<<63,(1UL<<63)-1};
+                for(int i=0;i<13;i++) for(int j=0;j<13;j++) {
+                    int r=check(v[i],v[j]);
+                    if(r) return r;
+                }
+                unsigned long x=5;
+                for(int k=1;k<=2048;k++) {
+                    unsigned long y=x*6364136223846793005UL+1442695040888963407UL;
+                    int r=check(x,y);
+                    if(r) return r;
+                    x=y;
+                    if ((unsigned)x && count(x)!=__builtin_ffsll(x)+__builtin_popcountll(x)
+                        +__builtin_clzll(x)+__builtin_ctzll(x)+__builtin_ffs(x)
+                        +__builtin_popcount(x)+__builtin_clz(x)+__builtin_ctz(x)) return 103;
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O2", "-funsigned-char", "overflow_main.c", "pick.o",
+                        "arithmetic.o", "-o", "overflow"], cwd=work, check=True)
+        subprocess.run([work / "overflow"], cwd=work, check=True, timeout=10)
+
+        suite = Path(__file__).resolve().with_name("kernel_features_test.c")
+        run("--cpu", "-funsigned-char", suite)
+        obj_path = work / "kernel_features_test.o"
+        ref = obj_path.read_bytes()
+        stats = run("--check", "-funsigned-char", suite)
+        assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) >= 6
+        assert obj_path.read_bytes() == ref and b"__compiletime_assert_999" not in ref
+        subprocess.run(["clang", obj_path, "-o", "features"], cwd=work, check=True)
+        output = subprocess.check_output([work / "features"], cwd=work, text=True, timeout=10)
+        assert "KERNEL FEATURES TEST: ALL PASSED" in output, output
+        print("Darwin", output.strip(), "GPU functions", stats["gpu_parsed"])
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int f(){static void *p=&&missing;goto *p;}",
+    for bad in ["", 'int a __attribute__((section("abcdefghijklmnopq")));',
+                'int b __attribute__((section("__TEXT,__text")));',
+                'int c __attribute__((aligned(3)));',
+                'int alias(void) __attribute__((alias("missing")));',
+                'int a(){return 1;} long b() __attribute__((alias("a")));',
+                "int f(){return _Generic(1, long: 2);}", "int f(){return _Generic(1,int:2,int:3);}",
+                "int f(int x){return __builtin_choose_expr(x,3,4);}",
+                "int f(){return __builtin_add_overflow(1,2,3);}",
+                "int f(){return __builtin_mul_overflow(1,2);}",
+                "int f(){static void *p=&&missing;goto *p;}",
                 "void f(int x){goto *x;}", "int f(){return __builtin_expect(1);}",
                 "int f(int x){switch(x){case (1<<1): case 2: return x;}return 0;}",
                 "int v[1<<32];", "int v[4/0];", "int a[][2]={{1,2,3}};", "int a[][0]={{}};", "extern int a[]; int f(){return sizeof(a);}",

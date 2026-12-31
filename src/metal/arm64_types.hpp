@@ -19,7 +19,7 @@ struct ArmPrototype {
 // Reserve separate ranges for scalars, callbacks and records. Each
 // translation unit interns its own signatures and layout indices.
 enum : uint32_t { ARM_ENUM = 0xfffffffeu, ARM_CASE = 0xfffffffdu,
-                  ARM_LABEL = 0xfffffffcu, ARM_LABEL_VALUE = 0x80000000u, ARM_ARRAY_FIELD = 0x80000000u, ARM_UNKNOWN_COUNT = (1u<<23)-1 };
+                  ARM_LABEL = 0xfffffffcu, ARM_EVAL = 0xfffffffbu, ARM_LABEL_VALUE = 0x80000000u, ARM_ARRAY_FIELD = 0x80000000u, ARM_UNKNOWN_COUNT = (1u<<23)-1 };
 struct ArmField {
     uint32_t name, type, offset, bits;
 };
@@ -100,13 +100,13 @@ inline uint32_t arm_byte(ARM_DEVICE const char* s, uint32_t n, ARM_THREAD uint32
 
 // Integer suffixes can be in either order, but the two Ls must match.
 // Accumulate in 64 bits, rejecting overflow before the multiply.
-inline ArmNumber arm_number(ARM_DEVICE const char* s, uint32_t n) {
+inline ArmNumber arm_number(ARM_DEVICE const char* s, uint32_t n, uint32_t plain_char = ARM_CHAR) {
     ArmNumber bad{0, ARM_INVALID};
     if (!n || n > 70) return bad;
     if (s[0] == '\'') {
         uint32_t i = 1, v = arm_byte(s, n-1, i);
         if (i != n-1 || v > 255 || s[n-1] != '\'') return bad;
-        return {v > 127 ? uint64_t(v)-256 : uint64_t(v), ARM_INT};
+        return {plain_char != ARM_UCHAR && v > 127 ? uint64_t(v)-256 : uint64_t(v), ARM_INT};
     }
     uint32_t i = 0, base = 10;
     if (n > 1 && s[0] == '0') {
@@ -144,6 +144,16 @@ inline ArmNumber arm_number(ARM_DEVICE const char* s, uint32_t n) {
     return {v, (longs == 2 ? ARM_LLONG : ARM_LONG) + uint32_t(uns || v > 0x7fffffffffffffffull)};
 }
 
+inline bool arm_overflow_builtin(uint8_t op) {
+    return op >= TK_BUILTIN_ADD_OVF && op <= TK_BUILTIN_MUL_OVF;
+}
+inline bool arm_memory_builtin(uint8_t op) {
+    return op >= TK_BUILTIN_MEMCPY && op <= TK_BUILTIN_STRLEN;
+}
+inline bool arm_bits_builtin(uint8_t op) {
+    return (op >= TK_BUILTIN_CLZ && op <= TK_BUILTIN_POPCOUNTLL) ||
+            op == TK_BUILTIN_FFS || op == TK_BUILTIN_FFSLL;
+}
 inline bool arm_qualifier(uint8_t k) {
     return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
 }
@@ -199,7 +209,7 @@ __attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
         while (arm_qualifier(p.peek())) ++p.pos;
         return ARM_DOUBLE;
     }
-    if (is_char) return uns ? ARM_UCHAR : sign ? ARM_SCHAR : ARM_CHAR;
+    if (is_char) return uns ? uint32_t(ARM_UCHAR) : sign ? uint32_t(ARM_SCHAR) : p.plain_char;
     if (small) return ARM_SHORT + uint32_t(uns);
     if (longs || sign || uns || is_int) return 2*longs + uint32_t(uns);
     return ARM_INVALID;

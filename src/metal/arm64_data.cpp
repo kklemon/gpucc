@@ -41,7 +41,7 @@ static uint64_t real_constant(ArmParser& p, uint32_t type) {
     auto v = arm_real({p.src+p.off[id], p.len[id]});
     double d;
     if (v.type == ARM_INVALID) {
-        auto n = arm_number(p.src+p.off[id], p.len[id]);
+        auto n = arm_number(p.src+p.off[id], p.len[id],p.plain_char);
         if (n.type == ARM_INVALID) throw runtime_error("invalid floating initializer");
         d = static_cast<double>(n.value);
     } else if (v.type == ARM_DOUBLE) memcpy(&d, &v.value, sizeof(d));
@@ -103,7 +103,7 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
     } else {
         if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != PENDING_LITERAL) return false;
         uint32_t id = p.pos++;
-        auto literal = arm_number(p.src+p.off[id], p.len[id]);
+        auto literal = arm_number(p.src+p.off[id], p.len[id],p.plain_char);
         if (literal.type == ARM_INVALID) return false;
         value = literal.value;
         t = literal.type;
@@ -151,6 +151,7 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
 
 void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end, bool alias) {
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.plain_char = plain_char;
     p.host_aliases = &aliases;
     p.host_tags = &tags;
     p.pos = first+1;
@@ -225,6 +226,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     if (records.size() >= ARM_RECORD_LIMIT && prior == opaque.end()) return ARM_INVALID;
     bool overlay = ts.d_kind[range.first] == TK_UNION;
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.plain_char = plain_char;
     p.host_aliases = &aliases;
     p.host_tags = &tags;
     p.pos = range.open+1;
@@ -271,6 +273,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             if (callback) {
                 if (name == UINT32_MAX || !p.take(TK_RPAREN)) return ARM_INVALID;
                 ArmEmitter<ArmFlowCode> signature{p.src,p.kind,p.off,p.len,nullptr};
+                signature.plain_char = plain_char;
                 signature.host_aliases = &aliases;
                 signature.host_tags = &tags;
                 signature.pos = p.pos;
@@ -391,7 +394,7 @@ uint32_t ArmUnit::string_literal(const TokenStreamSoA& ts, uint32_t& pos, uint32
     Global g{};
     g.name = ".str." + std::to_string(index);
     g.bytes = string_bytes(ts, pos, end);
-    g.type = ARM_CHAR;
+    g.type = plain_char;
     g.count = g.bytes.size();
     g.section = MachImage::constants;
     g.local = g.initialized = true;
@@ -406,7 +409,7 @@ static uint64_t constant(ArmParser& p) {
     if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != PENDING_LITERAL)
         throw runtime_error("expected an integer constant in ARM64 initializer");
     uint32_t id = p.pos++;
-    auto v = arm_number(p.src+p.off[id], p.len[id]);
+    auto v = arm_number(p.src+p.off[id], p.len[id],p.plain_char);
     if (v.type == ARM_INVALID) throw runtime_error("invalid integer constant in ARM64 initializer");
     uint64_t value = negative ? 0-v.value : invert ? ~v.value : v.value;
     return v.type == ARM_UINT ? uint32_t(value) : value;
@@ -415,8 +418,9 @@ static uint64_t constant(ArmParser& p) {
 // File-scope objects are laid out once per translation unit. Keep references
 // as object indices until tentative definitions and imports have been resolved.
 void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, bool local, bool ext, bool block,
-                       uint32_t type, uint32_t past) {
+                       uint32_t type, uint32_t past, ArmAttributes attrs) {
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.plain_char = plain_char;
     p.host_aliases = &aliases;
     p.host_tags = &tags;
     for (uint32_t k = start; k < end && ts.d_kind[k] != TK_ASSIGN; ++k) {
@@ -463,6 +467,10 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             g.type = row_type(p,g.type);
             if (g.type == ARM_INVALID) throw runtime_error("invalid ARM64 array row");
         }
+        g.attrs = attrs;
+        while (p.peek() == TK_ATTRIBUTE) p.pos = g.attrs.parse(ts,p.pos,p.end);
+        if (g.attrs.unsupported || !g.attrs.alias.empty())
+            throw runtime_error("unsupported ARM64 object attribute on " + g.name);
         bool record = arm_record(g.type);
         uint32_t stride = record ? records.at(g.type-ARM_RECORD).size : arm_size(g.type);
         g.initialized = p.take(TK_ASSIGN);
@@ -524,28 +532,72 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     return;
                 }
                 if (!p.take(TK_LBRACE)) throw runtime_error("expected aggregate initializer for " + g.name);
-                uint32_t i = 0;
+                uint32_t next = 0;
                 while (p.peek() != TK_RBRACE) {
-                    if (count) {
-                        if (i >= count) throw runtime_error("excess ARM64 array initializer");
-                        self(self,t,at+i*element_size(t),0);
-                    } else {
-                        auto& rec = records.at(t-ARM_RECORD);
-                        if (!rec.count) {
-                            auto f = rec.fields[0];
-                            if (i >= (f.bits & ~ARM_ARRAY_FIELD)) throw runtime_error("excess ARM64 row initializer");
-                            self(self,f.type,at+i*element_size(f.type),0);
-                            ++i;
-                            if (!p.take(TK_COMMA)) break;
-                            continue;
+                    uint32_t type = t, base = at, length = count;
+                    uint32_t span = 0, repeat = 0;
+                    bool designated = p.peek() == TK_DOT || p.peek() == TK_LBRACK;
+                    bool outer = true;
+                    do {
+                        uint32_t i = next;
+                        if (!length && arm_record(type) && !records[type-ARM_RECORD].count) {
+                            auto row = records[type-ARM_RECORD].fields[0];
+                            type = row.type;
+                            length = row.bits & ~ARM_ARRAY_FIELD;
                         }
-                        if (i >= rec.count) throw runtime_error("excess ARM64 record initializer");
-                        auto f = rec.fields[i];
-                        if (f.bits && !(f.bits & ARM_ARRAY_FIELD))
-                            throw runtime_error("unsupported static bitfield initializer");
-                        self(self,f.type,at+f.offset,f.bits & ~ARM_ARRAY_FIELD);
+                        if (length) {
+                            if (designated) {
+                                uint64_t first, last;
+                                if (!p.take(TK_LBRACK) || !integer_expr(p,first) || first >= length)
+                                    throw runtime_error("invalid ARM64 aggregate index");
+                                i = uint32_t(first);
+                                if (p.take(TK_ELLIPSIS)) {
+                                    if (span || !integer_expr(p,last) || last < first || last >= length)
+                                        throw runtime_error("invalid ARM64 range initializer");
+                                    repeat = last-i;
+                                    span = element_size(type);
+                                }
+                                if (!p.take(TK_RBRACK)) throw runtime_error("missing ] in aggregate initializer");
+                            }
+                            if (i >= length) throw runtime_error("excess ARM64 array initializer");
+                            base += i*element_size(type);
+                            length = 0;
+                        } else {
+                            if (!arm_record(type)) throw runtime_error("designator on scalar");
+                            auto& rec = records.at(type-ARM_RECORD);
+                            if (designated) {
+                                if (!p.take(TK_DOT) || p.peek() != TK_IDENT)
+                                    throw runtime_error("expected ARM64 member designator");
+                                for (i = 0; i < rec.count && !p.same(p.pos,rec.fields[i].name); ++i) {}
+                                ++p.pos;
+                            }
+                            if (i >= rec.count) throw runtime_error("invalid ARM64 record initializer");
+                            auto f = rec.fields[i];
+                            if (f.bits && !(f.bits & ARM_ARRAY_FIELD))
+                                throw runtime_error("unsupported static bitfield initializer");
+                            type = f.type;
+                            base += f.offset;
+                            length = f.bits & ~ARM_ARRAY_FIELD;
+                        }
+                        if (outer) next = i+repeat+1;
+                        outer = false;
+                    } while (designated && (p.peek() == TK_DOT || p.peek() == TK_LBRACK));
+                    if (designated && !p.take(TK_ASSIGN)) throw runtime_error("expected = after ARM64 designator");
+                    auto start = p.pos;
+                    uint32_t width = element_size(type)*(length ? length : 1);
+                    for (uint32_t j = 0; j <= repeat; ++j) {
+                        uint32_t dest = base + j*span;
+                        if (uint64_t(dest)+width > g.bytes.size()) throw runtime_error("initializer exceeds ARM64 object");
+                        if (designated) {
+                            auto& a = g.addresses;
+                            a.erase(std::remove_if(a.begin(),a.end(),[&](Global::Address addr) {
+                                return addr.offset >= dest && addr.offset-dest < width;
+                            }),a.end());
+                            memset(g.bytes.data()+dest,0,width);
+                        }
+                        p.pos = start;
+                        self(self,type,dest,length);
                     }
-                    ++i;
                     if (!p.take(TK_COMMA)) break;
                 }
                 if (!p.take(TK_RBRACE)) throw runtime_error("unterminated aggregate initializer");
@@ -562,7 +614,11 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     if (rec.count) init(init,g.type,uint32_t(at),0);
                     else init(init,rec.fields[0].type,uint32_t(at),rec.fields[0].bits & ~ARM_ARRAY_FIELD);
                 } while (array && p.take(TK_COMMA) && p.peek() != TK_RBRACE);
-                if (!g.addresses.empty()) g.section = MachImage::data;
+                if (!g.addresses.empty()) {
+                    g.section = MachImage::data;
+                    std::sort(g.addresses.begin(),g.addresses.end(),
+                              [](Global::Address a, Global::Address b){ return a.offset < b.offset; });
+                }
             } else if (array && p.peek() == TK_STR && g.type >= ARM_SCHAR && g.type <= ARM_CHAR) {
                 g.bytes = string_bytes(ts, p.pos, p.end);
                 if (g.count && g.count+1 == g.bytes.size()) g.bytes.pop_back();

@@ -44,7 +44,7 @@ struct ArmEmitter {
     uint32_t capacity;
     ARM_DEVICE const ArmRecord* layouts = nullptr;
     ARM_DEVICE const ArmBinding* bindings = nullptr;
-    uint32_t binding_count = 0;
+    uint32_t binding_count = 0, plain_char = ARM_CHAR;
 #ifndef GPUCC_METAL_SHADER
     const ArmAliases* host_aliases = nullptr;
     const ArmAliases* host_tags = nullptr;
@@ -126,7 +126,7 @@ struct ArmEmitter {
         return true;
     }
     bool literal(uint32_t id) {
-        auto v = arm_number(src + off[id], len[id]);
+        auto v = arm_number(src + off[id], len[id],plain_char);
         if (!Output::typed && v.type > ARM_UINT) return false;
         return immediate(v.value, v.type);
     }
@@ -469,7 +469,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 48 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 52 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
 struct ArmPlan {
@@ -495,23 +495,36 @@ struct ArmBatch {
     const ArmCode* compact = nullptr;
     const ArmFlowCode* extended = nullptr;
 };
+struct ArmAttributes {
+    std::string_view section, alias;
+    uint32_t align = 0;
+    uint16_t descriptor = 0;
+    bool unsupported = false;
+    uint32_t parse(const TokenStreamSoA&, uint32_t, uint32_t);
+};
 struct ArmUnit {
+    uint32_t plain_char = ARM_CHAR;
     struct Definition {
         ArmJob range;
         uint32_t body, index;
         bool flow, local;
         uint32_t calls, refs, bindings;
+        uint32_t attributes = 0;
         uint32_t capacity() const { return 32 + 3*(range.end-range.first); }
     };
     struct Global {
         std::string name;
         uint32_t type, count, section, offset = 0, symbol = UINT32_MAX;
         bool local, initialized;
+        ArmAttributes attrs;
         Bytes bytes;
         struct Address { uint32_t offset, target; };
         std::vector<Address> addresses;
     };
     std::vector<Definition> definitions;
+    std::vector<ArmAttributes> attributes;
+    struct AliasSymbol { std::string_view name, target; uint16_t descriptor; };
+    std::vector<AliasSymbol> alias_symbols;
     ArmPlan plan, base;
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0;
@@ -544,7 +557,7 @@ private:
     void enumeration(const TokenStreamSoA&, uint32_t, uint32_t, bool);
     void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
     void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false,
-                  uint32_t type = ARM_INVALID, uint32_t past = 0);
+                  uint32_t type = ARM_INVALID, uint32_t past = 0, ArmAttributes attrs = {});
     uint32_t string_literal(const TokenStreamSoA&, uint32_t&, uint32_t);
     ArmSignature& resolve(const TokenStreamSoA&, uint32_t token);
 };

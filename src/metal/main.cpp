@@ -588,7 +588,10 @@ void BuildRequest::build(Input& in, bool prefetched) {
                     for (size_t i = 0; i < n; ++i) process(i);
                 } else workers.run(n, process);
             };
-            per_unit([&](size_t i){ units[i].collect(b.ts, b.units[i]); });
+            per_unit([&](size_t i){
+                if (flags & CF_UNSIGNED_CHAR) units[i].plain_char = ARM_UCHAR;
+                units[i].collect(b.ts, b.units[i]);
+            });
             size_t simple = 0, wide = 0;
             ArmPlan plan;
             for (size_t i = 0; i < n; ++i) {

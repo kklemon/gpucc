@@ -10,7 +10,7 @@ namespace gpucc {
 // Darwin SDK. Section and symbol indices are remapped after all inputs
 // have contributed their definitions, imports and relocation records.
 struct MachImage {
-    enum : uint32_t { text, constants, data, bss, undefined };
+    enum : uint32_t { text, constants, data, bss, undefined = UINT32_MAX };
     enum : uint32_t {
         address = 0x0e000000, branch = 0x2d000000,
         page = 0x3d000000, pageoff = 0x4c000000,
@@ -18,8 +18,7 @@ struct MachImage {
     };
     struct Fixup { uint32_t offset, kind, symbol; };
     struct Section {
-        const char* section;
-        const char* segment;
+        std::string_view section, segment;
         uint32_t flags, align;
         uint32_t size = 0, number = 0, addr = 0, reloc = 0;
         std::vector<Fixup> fixups{};
@@ -28,8 +27,9 @@ struct MachImage {
         std::string_view name;
         uint32_t section, offset;
         bool local;
+        uint16_t descriptor;
     };
-    Section sections[4] = {
+    std::vector<Section> sections = {
         {"__text", "__TEXT", 0x80000400, 2},
         {"__const", "__TEXT", 0, 3},
         {"__data", "__DATA", 0, 3},
@@ -43,25 +43,67 @@ struct MachImage {
         return uint32_t(n);
     }
 
+    // Darwin uses "segment,section". A single section name inherits the
+    // segment of the ordinary code or data it replaces.
+    uint32_t custom(std::string_view spec, bool code, uint32_t base) {
+        if (spec.empty()) return base;
+        auto comma = spec.find(',');
+        auto segment = comma == spec.npos ? sections[base].segment : spec.substr(0,comma);
+        auto name = comma == spec.npos ? spec : spec.substr(comma+1);
+        auto suffix = name.find(',');
+        if (suffix != spec.npos) {
+            auto options = name.substr(suffix+1);
+            if (options != "regular" && !(code && options == "regular,pure_instructions"))
+                throw std::runtime_error("unsupported Mach-O section options");
+            name = name.substr(0,suffix);
+        }
+        auto valid = [](std::string_view s) {
+            return !s.empty() && s.size() <= 16 && std::all_of(s.begin(),s.end(),[](unsigned char c) {
+                return c > 32 && c < 127 && c != '\\' && c != ',';
+            });
+        };
+        if (!valid(segment) || !valid(name))
+            throw std::runtime_error("invalid Mach-O segment or section name");
+        uint32_t flags = code ? 0x80000400u : 0u;
+        for (uint32_t i = 0; i < sections.size(); ++i) {
+            const auto& s = sections[i];
+            if (s.segment != segment || s.section != name) continue;
+            if (s.flags != flags) throw std::runtime_error("incompatible Mach-O section attributes");
+            return i;
+        }
+        if (sections.size() == 255) throw std::runtime_error("too many Mach-O sections");
+        sections.push_back({name,segment,flags,code ? 2u : 3u});
+        return uint32_t(sections.size()-1);
+    }
+
     uint32_t allocate(uint32_t section, uint32_t bytes, uint32_t alignment) {
         auto& sec = sections[section];
+        if (!alignment || (alignment & (alignment-1)) || alignment > (1u << 20))
+            throw std::runtime_error("invalid Mach-O alignment");
+        while ((1u << sec.align) < alignment) ++sec.align;
         uint64_t offset = (uint64_t(sec.size) + alignment-1) & ~uint64_t(alignment-1);
         sec.size = checked(offset+bytes);
         return uint32_t(offset);
     }
 
     uint32_t add(std::string_view name, uint32_t section = undefined, uint32_t offset = 0,
-                 bool local = false) {
+                 bool local = false, uint16_t descriptor = 0) {
         if (symbols.size() >= (1u << 24)) throw std::runtime_error("Mach-O symbol index overflow");
-        symbols.push_back({name, section, offset, local});
+        if (local && (descriptor & 0x80)) throw std::runtime_error("weak definition must be public");
+        symbols.push_back({name, section, offset, local, descriptor});
         return uint32_t(symbols.size()-1);
     }
 
     Bytes layout() {
         uint32_t nsects = 0;
         uint64_t memory = 0, file = 0;
-        for (auto& s : sections) {
-            if (!s.size && &s != &sections[text]) continue;
+        // All zero-fill sections follow file-backed sections.
+        std::vector<uint32_t> order;
+        for (uint32_t i = 0; i < sections.size(); ++i)
+            if (i != bss && (i == text || sections[i].size)) order.push_back(i);
+        if (sections[bss].size) order.push_back(bss);
+        for (auto i : order) {
+            auto& s = sections[i];
             s.number = ++nsects;
             uint64_t mask = (1u << s.align)-1;
             memory = (memory + mask) & ~mask;
@@ -90,7 +132,7 @@ struct MachImage {
         size_t cursor = 0;
         auto put = [&](uint32_t v) { memcpy(out.data()+cursor, &v, 4); cursor += 4; };
         auto wide = [&](uint64_t v) { put(uint32_t(v)); put(uint32_t(v >> 32)); };
-        auto label = [&](const char* s) { memcpy(out.data()+cursor, s, strlen(s)); cursor += 16; };
+        auto label = [&](std::string_view s) { memcpy(out.data()+cursor, s.data(), s.size()); cursor += 16; };
 
         // mach_header_64, LC_SEGMENT_64 and the nonempty section_64 records.
         put(0xfeedfacf); put(0x0100000c); put(0); put(1);
@@ -98,8 +140,8 @@ struct MachImage {
         put(0x19); put(72+80*nsects); cursor += 16;
         wide(0); wide(memory); wide(content); wide(file);
         put(7); put(7); put(nsects); put(0);
-        for (auto& s : sections) {
-            if (!s.number) continue;
+        for (auto i : order) {
+            auto& s = sections[i];
             label(s.section); label(s.segment);
             wide(s.addr); wide(s.size);
             put(&s == &sections[bss] ? 0 : content+s.addr);
@@ -122,7 +164,8 @@ struct MachImage {
             indices.push_back(index);
             cursor = sym + 16*index;
             put(offset);
-            put(missing ? 1 : (sections[s.section].number << 8) | (s.local ? 0x0e : 0x0f));
+            put(missing ? 1 : (uint32_t(s.descriptor) << 16) | (sections[s.section].number << 8) |
+                              (s.local ? 0x0e : 0x0f));
             wide(missing ? 0 : uint64_t(sections[s.section].addr) + s.offset);
             out[str+offset] = '_';
             memcpy(out.data()+str+offset+1, s.name.data(), s.name.size());
