@@ -751,9 +751,83 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work, check=True)
         subprocess.run([work / "callbacks"], cwd=work, check=True, timeout=10)
 
+    (work / "control.c").write_text("""
+        int tick(void) {
+            static int n=10;
+            n+=5;
+            { int n=13; n++; }
+            { static int n=77; n+=10; }
+            return n;
+        }
+        int tick_other(void) { static int n=1,m; return n++ + (m+=3); }
+        const char *name(void) { return __func__; }
+        int select_case(long n) {
+            int v=0;
+            switch (n) {
+                case -1: v+=10;
+                case 1: v+=20; break;
+                default: v=-1; break;
+                case 0x100000001L: return 44;
+                case 3: case 4: v=99; break;
+            }
+            return v;
+        }
+        int nested_switch(int a) {
+            int n=0;
+            for(int i=0; i<a; i++) {
+                switch(i%3) {
+                    case 0: continue;
+                    case 1: switch(i%4) { case 1: n+=3; break; default: n++; } break;
+                    default: n+=2;
+                }
+                n+=10;
+            }
+            return n;
+        }
+        int steps(int n) {
+            int result=0;
+            goto test;
+        repeat:
+            result+=n;
+            if(n==1) goto done;
+            n--;
+        test:
+            if (n>0) goto repeat;
+        done:
+            return result;
+        }
+    """)
+    run("--cpu", "control.c")
+    control = (work / "control.o").read_bytes()
+    stats = run("--check", "control.c")
+    assert int(stats["gpu_parsed"]) == (6 if metal else 0)
+    assert (work / "control.o").read_bytes() == control
+    if metal and platform.machine() == "arm64":
+        (work / "control_main.c").write_text("""
+            #include <string.h>
+            int tick(void),tick_other(void),select_case(long),nested_switch(int),steps(int);
+            const char *name(void);
+            int main(void) {
+                if (strcmp(name(),"name") || tick()!=15 || tick()!=20 ||
+                    tick_other()!=4 || tick_other()!=8) return 1;
+                if (select_case(-1)!=30 || select_case(1)!=20 || select_case(2)!=-1 ||
+                    select_case(3)!=99 || select_case(4)!=99 || select_case(0x100000001L)!=44) return 2;
+                int sum=0;
+                for (int i=0;i<1000;i++) {
+                    if (steps(i)!=i*(i+1)/2 || nested_switch(i)!=sum) return 3;
+                    if (i%3) sum+=10+(i%3==2?2:(i%4==1?3:1));
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O2", "control_main.c", "control.o", "-o", "control"],
+                       cwd=work, check=True)
+        subprocess.run([work / "control"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "typedef int (*F)(int); int f(F g){return g(1,2);}",
+    for bad in ["", "int f(void){goto unknown;}", "int f(){start: start: return 1;}",
+                "int f(){case 1:return 2;}", "int f(){switch(1){case 0:case 0:break;}return 0;}",
+                "int f(){switch(1){default:default:break;}return 0;}", "typedef int (*F)(int); int f(F g){return g(1,2);}",
                 "typedef int (*F)(int); int f(F g){return missing(1);}",
                 "typedef int (*F)(int); int f(double x){return x;} F g=f;", "typedef int X; typedef unsigned X; X f(){return 1;}",
                 "int x[3]={[3]=2};", "int x[] = {[-1]=2};", "int f(){return 1 ? 2;}", "int f(){return 1 : 2;}",

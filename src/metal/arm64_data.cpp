@@ -104,7 +104,7 @@ static uint64_t constant(ArmParser& p) {
 
 // File-scope objects are laid out once per translation unit. Keep references
 // as object indices until tentative definitions and imports have been resolved.
-void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, bool local, bool ext) {
+void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, bool local, bool ext, bool block) {
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.host_aliases = &aliases;
     p.pos = start;
@@ -119,9 +119,10 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         if (g.type == ARM_INVALID || g.type == ARM_VOID || p.peek() != TK_IDENT)
             throw runtime_error("unsupported ARM64 object declaration at " + std::string(p.src+p.off[start], p.len[start]));
         auto spelling = [&](uint32_t id) { return std::string_view(p.src+p.off[id], p.len[id]); };
-        auto key = spelling(p.pos++);
+        uint32_t id = p.pos++;
+        auto key = spelling(id);
         g.name = key;
-        if (symbols.count(key) || aliases.count(key)) throw runtime_error("conflicting declarations of " + g.name);
+        if (!block && (symbols.count(key) || aliases.count(key))) throw runtime_error("conflicting declarations of " + g.name);
         bool array = p.take(TK_LBRACK);
         if (array) {
             if (p.peek() != TK_RBRACK) {
@@ -207,6 +208,13 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         }
         if (array && !g.count) throw runtime_error("unsized ARM64 object " + g.name);
 
+        if (block) {
+            g.name += ".static." + std::to_string(id);
+            uint32_t t = g.type | (g.count ? g.count << 9 : uint32_t(ARM_LVALUE));
+            refs.push_back({id, uint32_t(globals.size()), t, end});
+            globals.push_back(std::move(g));
+            continue;
+        }
         auto entry = global_names.emplace(key, uint32_t(globals.size()));
         if (entry.second) globals.push_back(std::move(g));
         else {

@@ -91,12 +91,15 @@ struct ArmEmitter {
         return id < end && (arm_type_start(kind[id]) ||
                (kind[id] == TK_IDENT && alias_type(id) != ARM_INVALID));
     }
+    bool same(uint32_t a, uint32_t b) const {
+        if (len[a] != len[b]) return false;
+        for (uint32_t n = 0; n < len[a]; ++n)
+            if (src[off[a]+n] != src[off[b]+n]) return false;
+        return true;
+    }
     uint32_t lookup(uint32_t id) const {
         for (uint32_t i = 0; i < nargs; ++i) {
-            if (len[id] != len[args[i]]) continue;
-            uint32_t n = 0;
-            while (n < len[id] && src[off[id]+n] == src[off[args[i]]+n]) ++n;
-            if (n == len[id]) return i;
+            if (same(id, args[i])) return i;
         }
         return nargs;
     }
@@ -488,7 +491,7 @@ struct ArmUnit {
 private:
     void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local);
     void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
-    void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool);
+    void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false);
     uint32_t string_literal(const TokenStreamSoA&, uint32_t&, uint32_t);
     ArmSignature& resolve(const TokenStreamSoA&, uint32_t token);
 };

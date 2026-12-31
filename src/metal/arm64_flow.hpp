@@ -23,7 +23,7 @@ struct ArmFlowParser {
     ARM_DEVICE const ArmPrototype* signatures;
     ARM_DEVICE const ArmBinding* refs;
     ARM_DEVICE ArmCall* sites;
-    enum : uint32_t { slots = 32, no_site = 0xffffffffu };
+    enum : uint32_t { slots = 32, static_storage = 0x10000u, no_site = 0xffffffffu };
     struct Local { uint32_t name, type, offset, count; };
     Local locals[slots];
     uint32_t live, high, target, staged, binding;
@@ -34,9 +34,14 @@ struct ArmFlowParser {
     struct Control {
         uint32_t kind, scope, start, exit, breaks, continues;
         bool entry;
+        uint32_t first_case;
     };
     Control stack[24];
     uint32_t level;
+    struct Label { uint32_t name, addr, chain; };
+    Label labels[32];
+    uint64_t cases[64];
+    uint32_t nlabels, ncases;
     bool falls;
 
     ArmFlowParser(ARM_DEVICE const char* src, ARM_DEVICE const uint8_t* kind,
@@ -55,10 +60,7 @@ struct ArmFlowParser {
     uint32_t lookup(uint32_t id) const {
         for (uint32_t i = live; i; --i) {
             uint32_t key = locals[i-1].name;
-            if (p.len[id] != p.len[key]) continue;
-            uint32_t j = 0;
-            while (j < p.len[id] && p.src[p.off[id]+j] == p.src[p.off[key]+j]) ++j;
-            if (j == p.len[id]) return i-1;
+            if (p.same(id, key)) return i-1;
         }
         return live;
     }
@@ -68,6 +70,7 @@ struct ArmFlowParser {
     uint32_t extent() const {
         if (!live) return 0;
         auto v = locals[live-1];
+        if (v.type == static_storage) return v.offset;
         return v.offset + (v.count ? (arm_size(v.type)*v.count+7) & ~7u : 8u);
     }
     bool bind(uint32_t name, uint32_t type, uint32_t count) {
@@ -87,9 +90,10 @@ struct ArmFlowParser {
         if (!write) insn |= (size < 4 && !(t & 1)) ? 0x00c00000u : 0x00400000u;
         return p.emit(insn | ((offset/size) << 10) | (addr << 5) | reg);
     }
-    bool value(uint32_t slot) {
+    bool value(uint32_t slot, uint32_t id) {
         if (p.depth == 8 || slot >= live) return false;
         auto v = locals[slot];
+        if (v.type == static_storage) return global_value(id);
         uint32_t r = 8+p.depth;
         // Delay lvalue-to-rvalue conversion until the consumer is known.
         uint32_t t = v.type | (v.count ? v.count << 9 : uint32_t(ARM_LVALUE));
@@ -529,13 +533,13 @@ struct ArmFlowParser {
                     uint32_t sig = job->first_target+target++;
                     auto slot = lookup(id);
                     if (slot != live || signatures[sig].result == ARM_INVALID) {
-                        if (!(slot == live ? global_value(id) : value(slot)) || !callback()) return false;
+                        if (!(slot == live ? global_value(id) : value(slot, id)) || !callback()) return false;
                     } else if (!begin_call(Mark{id, p.depth, sig, staged})) return false;
                     operand = p.kind[p.pos-1] == TK_LPAREN;
                     continue;
                 } else {
                     auto slot = lookup(id);
-                    if (!(slot == live ? global_value(id) : value(slot))) return false;
+                    if (!(slot == live ? global_value(id) : value(slot, id))) return false;
                 }
                 operand = false;
                 continue;
@@ -689,6 +693,101 @@ struct ArmFlowParser {
     bool truth(uint32_t i) {
         return !arm_fp(p.values[i].type) || p.convert(i, ARM_BOOL);
     }
+    // File-private objects for block-scope statics are initialized once
+    // by the object writer. Bind only their names in the current block.
+    bool local_statics(uint32_t scope) {
+        while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
+        if (binding == job->bindings) return false;
+        uint32_t past = refs[binding].upper;
+        if (past <= p.pos || past > p.end) return false;
+        while (binding < job->bindings && refs[binding].token < past) {
+            auto ref = refs[binding++];
+            auto old = lookup(ref.token);
+            if (ref.upper != past || (old < live && old >= scope) || live == slots) return false;
+            uint32_t next = extent();
+            locals[live++] = Local{ref.token, static_storage, next, 0};
+        }
+        p.pos = past;
+        return true;
+    }
+
+    // A forward goto uses a pending branch chain like break. Backward
+    // references have their final destination immediately.
+    __attribute__((noinline)) bool label(bool jump) {
+        if (p.peek() != TK_IDENT) return false;
+        uint32_t id = p.pos++, i = 0;
+        if (!p.take(jump ? TK_SEMI : TK_COLON)) return false;
+        while (i < nlabels && !p.same(labels[i].name, id)) ++i;
+        if (i == nlabels) {
+            if (nlabels == 32) return false;
+            labels[nlabels++] = Label{id, no_site, 0};
+        }
+        if (jump) {
+            falls = false;
+            if (labels[i].addr != no_site) return p.emit(branch(p.used, labels[i].addr));
+            if (!p.emit(labels[i].chain)) return false;
+            labels[i].chain = p.used;
+        } else {
+            if (labels[i].addr != no_site) return false;
+            labels[i].addr = p.used;
+            patch_chain(labels[i].chain, p.used);
+            falls = true;
+        }
+        return true;
+    }
+
+    __attribute__((noinline)) bool selection() {
+        if (!push(TK_SWITCH) || !p.take(TK_LPAREN) || !expression() ||
+            !p.take(TK_RPAREN) || p.peek() != TK_LBRACE) return false;
+        uint32_t t = arm_promote(p.values[0].type);
+        if (arm_fp(t) || t >= ARM_PTR) return false;
+        stack[level-1].start = p.used;
+        stack[level-1].continues = t;
+        stack[level-1].first_case = ncases;
+        p.depth = 0;
+        falls = false;
+        return p.emit(0);
+    }
+
+    // The dispatch chain runs with the selector in x8. Fallthrough takes
+    // an unconditional branch over the next comparison, so the case body
+    // may reuse that register. Default can appear anywhere in the block.
+    __attribute__((noinline)) bool case_label(bool other) {
+        uint32_t parent = level;
+        while (parent && stack[parent-1].kind != TK_SWITCH) --parent;
+        if (!parent) return false;
+        ARM_THREAD auto& c = stack[parent-1];
+        if (other) {
+            if (c.exit != no_site) return false;
+            c.exit = p.used;
+        } else {
+            bool negative = p.take(TK_MINUS);
+            if (!negative) p.take(TK_PLUS);
+            if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != PENDING_LITERAL) return false;
+            auto number = arm_number(p.src+p.off[p.pos], p.len[p.pos]);
+            if (number.type == ARM_INVALID || ncases == 64) return false;
+            ++p.pos;
+            uint64_t value = negative ? 0-number.value : number.value;
+            if (!arm_wide(c.continues) || number.type == ARM_UINT) value = uint32_t(value);
+            for (uint32_t i = c.first_case; i < ncases; ++i)
+                if (cases[i] == value) return false;
+            cases[ncases++] = value;
+            uint32_t skip = p.used;
+            if (!p.emit(0)) return false;
+            p.words[c.start] = branch(c.start, p.used);
+            p.depth = 1;
+            if (!p.immediate(value, c.continues) ||
+                !p.emit(arm_wide(c.continues) ? 0xeb09011fu : 0x6b09011fu) ||
+                !p.emit(0x54000040u)) return false;
+            p.depth = 0;
+            c.start = p.used;
+            if (!p.emit(0)) return false;
+            p.words[skip] = branch(skip, p.used);
+        }
+        falls = c.entry;
+        return p.take(TK_COLON);
+    }
+
     bool type_start() const {
         return p.type_at(p.pos) && (p.peek() != TK_IDENT || lookup(p.pos) == live);
     }
@@ -734,7 +833,8 @@ struct ArmFlowParser {
         if (!p.take(TK_SEMI)) return false;
         for (uint32_t i = level; i; --i) {
             auto c = stack[i-1];
-            if (c.kind != TK_FOR && c.kind != TK_WHILE && c.kind != TK_DO) continue;
+            if (c.kind != TK_FOR && c.kind != TK_WHILE && c.kind != TK_DO &&
+                !(stop && c.kind == TK_SWITCH)) continue;
             // Store an index+1 linked list in the as-yet unpatched words.
             if (!p.emit(stop ? c.breaks : c.continues)) return false;
             if (stop) stack[i-1].breaks = p.used;
@@ -773,6 +873,11 @@ struct ArmFlowParser {
             } else if (c.kind == TK_ELSE) {
                 if (c.exit != no_site) p.words[c.exit] = branch(c.exit, p.used);
                 falls = falls || c.entry;
+            } else if (c.kind == TK_SWITCH) {
+                p.words[c.start] = branch(c.start, c.exit == no_site ? p.used : c.exit);
+                patch_chain(c.breaks, p.used);
+                falls = c.entry && (falls || c.exit == no_site || c.breaks);
+                ncases = c.first_case;
             } else {
                 if (c.kind == TK_DO) {
                     patch_chain(c.continues, p.used);
@@ -799,7 +904,7 @@ struct ArmFlowParser {
     bool parse() {
         if (!p.signature(job->range, 16384)) return false;
         level = high = target = staged = binding = 0;
-        live = 0;
+        live = ncases = nlabels = 0;
         falls = true;
         if (!p.emit(0xa9bf7bfdu) || !p.emit(0x910003fdu) || !p.emit(0xd10003ffu)) return false;
         Placement incoming{};
@@ -816,6 +921,18 @@ struct ArmFlowParser {
         stack[0].scope = 0; // parameters share the outermost scope
         while (level && p.pos < p.end) {
             uint8_t k = p.peek();
+            if (k == TK_IDENT && p.pos+1 < p.end && p.kind[p.pos+1] == TK_COLON) {
+                if (!label(false)) return false;
+                continue;
+            }
+            if (p.take(TK_SWITCH)) {
+                if (!selection()) return false;
+                continue;
+            }
+            if (p.take(TK_CASE) || p.take(TK_DEFAULT)) {
+                if (!case_label(k == TK_DEFAULT)) return false;
+                continue;
+            }
             if (p.take(TK_LBRACE) || p.take(TK_DO)) {
                 if (!push(k)) return false;
                 continue;
@@ -837,6 +954,10 @@ struct ArmFlowParser {
                 if (!p.take(TK_SEMI) || !epilogue()) return false;
                 p.depth = 0;
                 falls = false;
+            } else if (p.take(TK_GOTO)) {
+                if (!label(true)) return false;
+            } else if (p.take(TK_STATIC)) {
+                if (stack[level-1].kind != TK_LBRACE || !local_statics(stack[level-1].scope)) return false;
             } else if (p.take(TK_BREAK) || p.take(TK_CONTINUE)) {
                 if (!transfer(k == TK_BREAK)) return false;
             } else if (type_start()) {
@@ -846,6 +967,7 @@ struct ArmFlowParser {
             if (!complete()) return false;
         }
         // Keep SP 16-byte aligned at every call.
+        for (uint32_t i = 0; i < nlabels; ++i) if (labels[i].addr == no_site) return false;
         if (high > 4080 || staged) return false;
         p.words[2] |= ((high+15) & ~15u) << 10;
         if (falls && (p.proto.result != ARM_VOID || !epilogue())) return false;

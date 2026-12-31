@@ -244,8 +244,60 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     (arm_type_start(op) && op != TK_INT_KW && op != TK_SIGNED &&
                      op != TK_UNSIGNED && (op != TK_VOID || k == start))) flow = true;
             }
+            struct Static { std::string_view name; ArmBinding ref; uint32_t end; };
+            std::vector<Static> statics;
+            uint32_t func_string = UINT32_MAX;
             for (uint32_t k = body+1; k < j; ++k) {
                 auto op = ts.d_kind[k];
+                if (op == TK_STATIC) {
+                    // The device manages lexical scopes. Record each use of
+                    // static storage here so it has a relocation slot, even
+                    // when a nested automatic variable shadows the name.
+                    uint32_t scope = k;
+                    while (scope > body && (ts.d_kind[scope] != TK_LBRACE || ts.d_match[scope] < k)) --scope;
+                    uint32_t past = ts.d_match[scope];
+                    auto first = refs.size();
+                    auto begin = k+1;
+                    while (k < past && ts.d_kind[k] != TK_SEMI) ++k;
+                    if (k == past) throw runtime_error("unterminated ARM64 static declaration");
+                    variable(ts, begin, k+1, true, false, true);
+                    for (size_t n = first; n < refs.size(); ++n)
+                        statics.push_back({spelling(ts, refs[n].token), refs[n], past});
+                    flow = true;
+                    continue;
+                }
+                if (op == TK_IDENT && !statics.empty()) {
+                    while (!statics.empty() && k >= statics.back().end) statics.pop_back();
+                    auto it = std::find_if(statics.rbegin(), statics.rend(), [&](const Static& v) {
+                        return v.name == spelling(ts, k);
+                    });
+                    if (it != statics.rend()) {
+                        refs.push_back({k, it->ref.index, it->ref.type, 0});
+                        if (ts.d_kind[k+1] == TK_LPAREN) ++calls;
+                        continue;
+                    }
+                }
+                if (op == TK_IDENT && ts.d_len[k] == 8 && spelling(ts, k) == "__func__") {
+                    if (func_string == UINT32_MAX) {
+                        uint32_t paren = start;
+                        while (paren < body && ts.d_kind[paren] != TK_LPAREN) ++paren;
+                        if (paren == start || paren == body) throw runtime_error("missing function name");
+                        auto name = spelling(ts, paren-1);
+                        Global g{};
+                        g.name = ".func." + std::to_string(definitions.size());
+                        g.type = ARM_CHAR;
+                        g.section = MachImage::constants;
+                        g.local = g.initialized = true;
+                        g.bytes.assign(name.begin(), name.end());
+                        g.bytes.push_back(0);
+                        g.count = g.bytes.size();
+                        func_string = globals.size();
+                        globals.push_back(std::move(g));
+                    }
+                    refs.push_back({k, func_string, ARM_CHAR | (globals[func_string].count << 9), 0});
+                    flow = true;
+                    continue;
+                }
                 if (op == TK_INC || op == TK_DEC || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE ||
                     (op >= TK_ASSIGN && op <= TK_OR_ASSIGN) ||
                     (op >= TK_BUILTIN_BSWAP16 && op <= TK_BUILTIN_BSWAP64) ||
