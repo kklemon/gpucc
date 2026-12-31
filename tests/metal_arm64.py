@@ -4479,6 +4479,33 @@ with tempfile.TemporaryDirectory() as d:
             print("Darwin initializers",stats["pp"],stats["gpu_parsed"],"GPU functions,",
                   stats["gpu_parse_tokens"],"tokens, executable, archive and dylib matched Clang")
 
+    # Register parameters and pointers to rows in typedef declarators.
+    (work / "rows.c").write_text("""
+        typedef int (*Row)[5], RowArray[3][5], (*Reader)(register Row, register int);
+        struct Table { Row pointers[2]; };
+        static Row select_row(register struct Table *t, register int i) { return t->pointers[i]; }
+        static int read_row(register Row r, register int j) { return r[1][j]; }
+        int main(void) {
+            RowArray a = {{0},{1,2,3,4,5},{6,7,8,9,10}};
+            struct Table table;
+            table.pointers[0] = a;
+            table.pointers[1] = a + 1;
+            Reader reader = read_row;
+            char s[16] = "x";
+            __builtin___strcat_chk(s, "y", sizeof s);
+            char *p = __builtin___strncat_chk(s, "z12", 2, sizeof s);
+            return sizeof(Row) != 8 || sizeof(*table.pointers[0]) != 20 || sizeof a != 60 ||
+                   reader(select_row(&table,1),3) != 9 || p != s || s[1] != 'y' ||
+                   s[2] != 'z' || s[3] != '1' || s[4];
+        }
+    """)
+    for mode in ([[], ["--native-pp"]] if metal else [[]]):
+        stats = run("--check", *mode, "rows.c")
+        assert int(stats["gpu_parsed"]) == (3 if metal else 0)
+        if metal and platform.machine() == "arm64":
+            subprocess.run(["clang", "rows.o", "-o", "rows"], cwd=work, check=True)
+            subprocess.run(["./rows"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',

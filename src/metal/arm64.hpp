@@ -446,6 +446,7 @@ struct ArmEmitter {
                     proto.variadic = 1;
                     break;
                 }
+                take(TK_REGISTER);
                 if (nargs == (Output::typed ? 32u : 8u) || !parameter_attributes()) return false;
                 uint32_t t = arm_pointer(*this, arm_specifier(*this));
                 uint32_t after = 0;

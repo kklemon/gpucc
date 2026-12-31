@@ -121,6 +121,7 @@ bool ArmUnit::callback_parameters(ArmEmitter<ArmFlowCode>& p, ArmPrototype& sig,
     if (p.peek() == TK_VOID && p.pos+1 < p.end && p.kind[p.pos+1] == TK_RPAREN) ++p.pos;
     else if (p.peek() != TK_RPAREN) do {
         if (sig.arity && p.take(TK_ELLIPSIS)) { sig.variadic = 1; break; }
+        p.take(TK_REGISTER);
         if (!p.parameter_attributes()) return false;
         auto t = arm_pointer(p,arm_specifier(p));
         if (sig.arity == 32 || t == ARM_INVALID) return false;
@@ -420,13 +421,17 @@ void ArmUnit::alias_declarators(const TokenStreamSoA& ts, ArmEmitter<ArmFlowCode
             p.pos = ts.d_match[p.pos+1]+1;
             if (p.peek() != TK_SEMI) return;
         }
-        if (grouped && !pointer && !p.take(TK_RPAREN)) return;
-        if (pointer || p.peek() == TK_LPAREN) {
+        if (grouped && !p.take(TK_RPAREN)) return;
+        bool row_pointer = pointer && p.peek() == TK_LBRACK;
+        if (p.peek() == TK_LPAREN) {
             ArmPrototype sig{};
             sig.result = uint16_t(t);
-            if ((pointer && !p.take(TK_RPAREN)) || !callback_parameters(p,sig,0)) return;
+            if (!callback_parameters(p,sig,0)) return;
             t = intern_callback(sig);
             if (!pointer) t |= ARM_FN_TYPE;
+        } else if (pointer && !row_pointer) {
+            if (!arm_deeper(t)) return;
+            t = arm_pointer_to(t);
         }
         if (p.take(TK_LBRACK)) {
             ArmParser bounds{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
@@ -435,8 +440,9 @@ void ArmUnit::alias_declarators(const TokenStreamSoA& ts, ArmEmitter<ArmFlowCode
             bounds.host_tags = &tags;
             bounds.pos = p.pos;
             bounds.end = p.end;
-            t = row_type(bounds,t);
+            t = row_type(bounds,t,0,row_pointer);
             if (t == ARM_INVALID) return;
+            if (row_pointer) t = arm_pointer_to(t);
             p.pos = bounds.pos;
         }
         if (mode_ti(ts,p.pos,p.end)) {
@@ -1786,14 +1792,17 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                             ArmPrototype type{4,ARM_ULONG,0,{ptr,ptr,ARM_ULONG,ARM_ULONG}};
                             symbols.emplace(key, ArmSignature{type,k-1,UINT32_MAX,false});
                         }
-                        if ((key == "__memcpy_chk" || key == "__memset_chk" || key == "__memmove_chk" || key == "__strcpy_chk" || key == "__strncpy_chk") &&
+                        bool string = key == "__strcpy_chk" || key == "__strncpy_chk" ||
+                                      key == "__strcat_chk" || key == "__strncat_chk";
+                        if ((key == "__memcpy_chk" || key == "__memset_chk" || key == "__memmove_chk" || string) &&
                             key.size() != ts.d_len[k] && !symbols.count(key)) {
                             constexpr uint8_t ptr = ARM_VOID + ARM_PTR;
                             uint8_t second = key == "__memset_chk" ? uint8_t(ARM_INT) : ptr;
                             ArmPrototype type{4, ptr, 0, {ptr,second,ARM_ULONG,ARM_ULONG}};
-                            if (key == "__strcpy_chk" || key == "__strncpy_chk") {
+                            if (string) {
                                 uint16_t str = uint16_t(plain_char + ARM_PTR);
-                                type = ArmPrototype{uint16_t(key == "__strcpy_chk" ? 3 : 4),str,0,
+                                bool bounded = key == "__strncpy_chk" || key == "__strncat_chk";
+                                type = ArmPrototype{uint16_t(bounded ? 4 : 3),str,0,
                                                     {str,str,ARM_ULONG,ARM_ULONG}};
                             }
                             symbols.emplace(key, ArmSignature{type,k-1,UINT32_MAX,false});
