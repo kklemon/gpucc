@@ -823,9 +823,54 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work, check=True)
         subprocess.run([work / "control"], cwd=work, check=True, timeout=10)
 
+    (work / "vla.c").write_text("""
+        extern long inspect(long *,int,int,int,int,int,int,int,int,int);
+        long arrays(int n) {
+            long sum=0;
+            long values[n];
+            for(int i=0;i<n;i++) {values[i]=i+1;sum+=values[i];}
+            {
+                unsigned char bytes[n+1];
+                bytes[n]=7;
+                sum+=bytes[n]+sizeof(bytes)+sizeof(values);
+            }
+            return sum+inspect(values,n,1,2,3,4,5,6,7,8);
+        }
+        long many_arrays(int n) {
+            long sum=0;
+            for(int i=0;i<15000;++i) {
+                char tmp[n];
+                tmp[n-1]=3;
+                if (i%2==0) continue;
+                sum+=tmp[n-1];
+            }
+            return sum;
+        }
+    """)
+    run("--cpu", "vla.c")
+    vla = (work / "vla.o").read_bytes()
+    stats = run("--check", "vla.c")
+    assert int(stats["gpu_parsed"]) == (2 if metal else 0)
+    assert (work / "vla.o").read_bytes() == vla
+    if metal and platform.machine() == "arm64":
+        (work / "vla_main.c").write_text("""
+            long arrays(int), many_arrays(int);
+            long inspect(long *p,int n,int a,int b,int c,int d,int e,int f,int g,int h) {
+                return p[n-1]+a+b+c+d+e+f+g+h;
+            }
+            int main(void) {
+                for(int n=1;n<=1000;n++)
+                    if (arrays(n)!=n*(n+1)/2+10*n+44) return 1;
+                if (many_arrays(4096)!=22500) return 2;
+            }
+        """)
+        subprocess.run(["clang", "-O2", "vla_main.c", "vla.o", "-o", "vla"], cwd=work, check=True)
+        subprocess.run([work / "vla"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int f(void){goto unknown;}", "int f(){start: start: return 1;}",
+    for bad in ["", "int f(int n){int a[n]={1};return a[0];}",
+                "int f(int n){goto x;int a[n];x:return a[0];}", "int f(void){goto unknown;}", "int f(){start: start: return 1;}",
                 "int f(){case 1:return 2;}", "int f(){switch(1){case 0:case 0:break;}return 0;}",
                 "int f(){switch(1){default:default:break;}return 0;}", "typedef int (*F)(int); int f(F g){return g(1,2);}",
                 "typedef int (*F)(int); int f(F g){return missing(1);}",
