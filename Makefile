@@ -80,7 +80,7 @@ build/arch_abc.o: src/arch_abc.cu $(BACKEND_HDRS) src/gpu_cub.cuh src/gpu_x86_en
 build/arch_d.o: src/arch_d.cu $(BACKEND_HDRS) src/gpu_cub.cuh src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_ir.cuh src/gpu_parse_lean.cuh src/gpu_elf.cuh src/host_asm_emit.hpp src/host_mini_x86_asm.hpp src/host_elf_merge.hpp | build
 	$(GPUCXX) $(GPU_CXXFLAGS) $(call gpu_flags,3,2,y) -c $< -o $@
 
-build/main.o: src/main.cu $(BACKEND_HDRS) src/host_vfs.hpp | build
+build/main.o: src/main.cu $(BACKEND_HDRS) src/host_vfs.hpp src/host_elf_merge.hpp | build
 	$(GPUCXX) $(GPU_CXXFLAGS) $(call gpu_flags,3,1,y) -c $< -o $@
 
 build/gpucc: $(OBJS)

@@ -1,5 +1,6 @@
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
+#include "host_elf_merge.hpp"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -271,7 +272,7 @@ struct DaemonState {
 };
 
 struct WriteJob {
-    const uint8_t* base_ptr = nullptr;
+    uint8_t* base_ptr = nullptr;
     std::vector<uint8_t> fallback_buf;
     std::vector<uint32_t> tu_off;
     std::vector<uint32_t> tu_size;
@@ -285,10 +286,11 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
         size_t n = j.tu_off.size();
         std::vector<const uint8_t*> ptrs(n);
         std::vector<size_t> sizes(n);
-        for (size_t i = 0; i < n; i++) {
+        global_vfs_pool().parallel_for(n, [&](size_t i) {
+            host_elf::prune_unreferenced_undef_syms(j.base_ptr + j.tu_off[i], j.tu_size[i]);
             ptrs[i] = j.base_ptr + j.tu_off[i];
             sizes[i] = j.tu_size[i];
-        }
+        }, 2);
         if (!write_gnu_ar_archive(j.sink.archive_path, j.sink.rel_names, ptrs, sizes, j.append_archive)) {
             err = true;
         }
@@ -307,8 +309,9 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
                      : ::open(j.sink.paths[i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         }
         if (fd < 0) { fprintf(stderr, "gpucc: failed to write %s\n", j.sink.paths[i].c_str()); return false; }
-        const uint8_t* p = j.base_ptr + j.tu_off[i];
+        uint8_t* p = j.base_ptr + j.tu_off[i];
         size_t sz = j.tu_size[i], done = 0;
+        host_elf::prune_unreferenced_undef_syms(p, sz);
         while (done < sz) {
             ssize_t w = ::write(fd, p + done, sz - done);
             if (w <= 0) { ::close(fd); return false; }

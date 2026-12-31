@@ -718,4 +718,59 @@ static inline bool merge_elf64_objs(
     return true;
 }
 
+// ------------------------------------------------------------
+// Drop undefined global/weak symbols that no relocation references.
+// The GPU frontend declares every prototype from included headers as an
+// undefined symbol; left in, they pull in libc .gnu.warning sections
+// (tmpnam/gets/...) and can cause spurious undefined references when
+// linking against libraries that lack them. Done IN PLACE: the symtab is
+// compacted (global undefined entries preserve local-before-global order),
+// relocation symbol indices are remapped, sh_size shrinks and the freed tail
+// stays as an unused gap, so no buffer is reallocated or copied.
+// Objects with SHT_GROUP sections (sh_info = symbol index) are left alone.
+// ------------------------------------------------------------
+static inline void prune_unreferenced_undef_syms(uint8_t* buf, size_t len) {
+    ParsedElf E;
+    if (!E.parse(buf, len)) return;
+    for (uint32_t i = 0; i < E.nsh; i++)
+        if (E.sh[i].sh_type == 17u /* SHT_GROUP */) return;
+    const uint32_t n = E.nsyms;
+    std::vector<uint8_t> used(n, 0);
+    for (uint32_t i = 0; i < E.nsh; i++) {
+        if (E.sh[i].sh_type != M_SHT_RELA || (int)E.sh[i].sh_link != E.symtab_idx) continue;
+        if (E.sh[i].sh_offset + E.sh[i].sh_size > len) return;
+        const Elf64_Rela* r = reinterpret_cast<const Elf64_Rela*>(buf + E.sh[i].sh_offset);
+        size_t cnt = (size_t)(E.sh[i].sh_size / sizeof(Elf64_Rela));
+        for (size_t k = 0; k < cnt; k++) {
+            uint64_t si = r[k].r_info >> 32;
+            if (si >= n) return;
+            used[si] = 1;
+        }
+    }
+    std::vector<uint32_t> remap(n, 0);
+    uint32_t w = 0;
+    bool any_drop = false;
+    for (uint32_t i = 0; i < n; i++) {
+        const Elf64_Sym& sy = E.syms[i];
+        uint8_t bind = sy.st_info >> 4;
+        bool drop = i != 0 && !used[i] && sy.st_shndx == M_SHN_UNDEF &&
+                    (bind == M_STB_GLOBAL || bind == M_STB_WEAK);
+        if (drop) { any_drop = true; continue; }
+        remap[i] = w++;
+    }
+    if (!any_drop) return;
+    Elf64_Sym* dst = const_cast<Elf64_Sym*>(E.syms);
+    for (uint32_t i = 0; i < n; i++)
+        if (i == 0 || remap[i] != 0) dst[remap[i]] = E.syms[i];
+    for (uint32_t i = 0; i < E.nsh; i++) {
+        if (E.sh[i].sh_type != M_SHT_RELA || (int)E.sh[i].sh_link != E.symtab_idx) continue;
+        Elf64_Rela* r = reinterpret_cast<Elf64_Rela*>(buf + E.sh[i].sh_offset);
+        size_t cnt = (size_t)(E.sh[i].sh_size / sizeof(Elf64_Rela));
+        for (size_t k = 0; k < cnt; k++)
+            r[k].r_info = ((uint64_t)remap[r[k].r_info >> 32] << 32) | (r[k].r_info & 0xffffffffULL);
+    }
+    Elf64_Shdr* sh = const_cast<Elf64_Shdr*>(E.sh);
+    sh[E.symtab_idx].sh_size = (uint64_t)w * sizeof(Elf64_Sym);
+}
+
 } // namespace host_elf
