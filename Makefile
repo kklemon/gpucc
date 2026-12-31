@@ -99,6 +99,8 @@ test: all
 	./build/gpucc tests/atomics_test.c -lpthread -o build/test_atomics && ./build/test_atomics
 	@echo "==> Running library builtins test suite..."
 	./build/gpucc tests/builtins_test.c -lm -o build/test_builtins && ./build/test_builtins
+	@echo "==> Running conformance test suite..."
+	./build/gpucc tests/conformance_test.c -o build/test_conformance && ./build/test_conformance
 	@echo "==> All test suites passed!"
 
 clean:
