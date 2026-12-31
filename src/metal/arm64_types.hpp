@@ -1,0 +1,120 @@
+#pragma once
+
+// Darwin LP64. The low bit selects unsigned integers, the low nibble is
+// the scalar type, and each pointer indirection adds one to the high nibble.
+enum : uint32_t {
+    ARM_INT = 0, ARM_UINT, ARM_LONG, ARM_ULONG, ARM_LLONG, ARM_ULLONG,
+    ARM_SHORT, ARM_USHORT, ARM_SCHAR, ARM_UCHAR, ARM_CHAR, ARM_BOOL,
+    ARM_VOID, ARM_PTR = 16, ARM_INVALID = 255, ARM_LVALUE = 256
+};
+struct ArmPrototype {
+    uint8_t arity, result, args[8];
+};
+inline bool arm_wide(uint32_t t) {
+    return t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
+}
+inline uint32_t arm_size(uint32_t t) {
+    if (t == ARM_VOID) return 0;
+    if (arm_wide(t)) return 8;
+    return t <= ARM_UINT ? 4 : (t <= ARM_USHORT ? 2 : 1);
+}
+inline uint32_t arm_promote(uint32_t t) {
+    return t >= ARM_SHORT && t < ARM_VOID ? uint32_t(ARM_INT) : t;
+}
+inline uint32_t arm_common(uint32_t a, uint32_t b) {
+    a = arm_promote(a);
+    b = arm_promote(b);
+    if (arm_wide(a) != arm_wide(b)) return arm_wide(a) ? a : b;
+    return (a > b ? a : b) | ((a | b) & 1);
+}
+
+struct ArmNumber {
+    uint64_t value;
+    uint32_t type;
+};
+
+// Integer suffixes can be in either order, but the two Ls must match.
+// Accumulate in 64 bits, rejecting overflow before the multiply.
+inline ArmNumber arm_number(ARM_DEVICE const char* s, uint32_t n) {
+    ArmNumber bad{0, ARM_INVALID};
+    if (!n || n > 70) return bad;
+    uint32_t i = 0, base = 10;
+    if (n > 1 && s[0] == '0') {
+        if (s[1] == 'x' || s[1] == 'X') { base = 16; i = 2; }
+        else if (s[1] == 'b' || s[1] == 'B') { base = 2; i = 2; }
+        else base = 8;
+    }
+    uint32_t start = i;
+    uint64_t v = 0;
+    for (; i < n; ++i) {
+        char c = s[i];
+        uint32_t d = c >= '0' && c <= '9' ? c-'0' :
+                     c >= 'a' && c <= 'f' ? c-'a'+10 :
+                     c >= 'A' && c <= 'F' ? c-'A'+10 : 16;
+        if (d >= base) break;
+        uint64_t max_div = base == 10 ? 1844674407370955161ull :
+                           (~uint64_t(0) >> (base == 16 ? 4 : base == 8 ? 3 : 1));
+        if (v > max_div || (base == 10 && v == max_div && d > 5)) return bad;
+        v = v*base+d;
+    }
+    if (i == start) return bad;
+    bool uns = false;
+    uint32_t longs = 0;
+    while (i < n) {
+        char c = s[i++];
+        if (!uns && (c == 'u' || c == 'U')) uns = true;
+        else if (!longs && (c == 'l' || c == 'L')) {
+            longs = 1;
+            if (i < n && s[i] == c) { ++longs; ++i; }
+        } else return bad;
+    }
+    if (!longs && v <= 0xffffffffu && (uns || base != 10 || v <= 0x7fffffffu))
+        return {v, (uns || v > 0x7fffffffu) ? uint32_t(ARM_UINT) : uint32_t(ARM_INT)};
+    if (!uns && base == 10 && v > 0x7fffffffffffffffull) return bad;
+    return {v, (longs == 2 ? ARM_LLONG : ARM_LONG) + uint32_t(uns || v > 0x7fffffffffffffffull)};
+}
+
+inline bool arm_qualifier(uint8_t k) {
+    return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
+}
+inline bool arm_type_start(uint8_t k) {
+    return k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
+           k == TK_SHORT || k == TK_LONG || k == TK_CHAR_KW || k == TK_BOOL || arm_qualifier(k);
+}
+
+// Shared by host prototype resolution and both Metal parsers.
+template<class Parser>
+inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
+    bool uns = false, sign = false, is_int = false, is_char = false, small = false;
+    uint32_t longs = 0;
+    while (arm_qualifier(p.peek())) ++p.pos;
+    if (p.take(TK_VOID) || p.take(TK_BOOL)) {
+        uint32_t t = p.kind[p.pos-1] == TK_VOID ? ARM_VOID : ARM_BOOL;
+        while (arm_qualifier(p.peek())) ++p.pos;
+        return t;
+    }
+    for (;;) {
+        if (arm_qualifier(p.peek())) ++p.pos;
+        else if (!sign && !uns && p.take(TK_UNSIGNED)) uns = true;
+        else if (!sign && !uns && p.take(TK_SIGNED)) sign = true;
+        else if (!is_int && !is_char && p.take(TK_INT_KW)) is_int = true;
+        else if (!small && !is_char && longs < 2 && p.take(TK_LONG)) ++longs;
+        else if (!small && !is_char && !longs && p.take(TK_SHORT)) small = true;
+        else if (!small && !is_char && !longs && !is_int && p.take(TK_CHAR_KW)) is_char = true;
+        else break;
+    }
+    if (is_char) return uns ? ARM_UCHAR : sign ? ARM_SCHAR : ARM_CHAR;
+    if (small) return ARM_SHORT + uint32_t(uns);
+    if (longs || sign || uns || is_int) return 2*longs + uint32_t(uns);
+    return ARM_INVALID;
+}
+
+template<class Parser>
+inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
+    while (p.take(TK_STAR)) {
+        if (base >= 240) return ARM_INVALID;
+        base += ARM_PTR;
+        while (arm_qualifier(p.peek())) ++p.pos;
+    }
+    return base;
+}

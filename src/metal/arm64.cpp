@@ -11,38 +11,23 @@ static std::string_view spelling(const TokenStreamSoA& ts, uint32_t token) {
     return {ts.d_src + ts.d_off[token], ts.d_len[token]};
 }
 
-// The low byte holds the arity. Bits 8..16 record signedness of the
-// result and each argument so incompatible redeclarations cannot slip in.
+// Parse prototype types with the same rules that lanes use for definitions.
 void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, uint32_t symbol) {
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.pos = start;
     p.end = end;
-    auto expect = [](bool ok) {
-        if (!ok) throw runtime_error("expected integer function signature for arm64-darwin");
-    };
     bool prototype = symbol == UINT32_MAX;
     if (prototype) p.take(TK_EXTERN);
-    uint32_t type = p.peek() == TK_UNSIGNED ? 256 : 0;
-    expect(p.int_type() && p.peek() == TK_IDENT);
-    auto name = p.pos++;
-    expect(p.take(TK_LPAREN));
-    uint32_t arity = 0;
-    if (!p.take(TK_VOID) && (prototype || p.peek() != TK_RPAREN)) {
-        do {
-            if (p.peek() == TK_UNSIGNED) type |= 512u << arity;
-            expect(arity < 8 && p.int_type());
-            if (!p.take(TK_IDENT)) expect(prototype);
-            ++arity;
-        } while (p.take(TK_COMMA));
-    }
-    expect(p.take(TK_RPAREN) && p.take(prototype ? TK_SEMI : TK_LBRACE));
-    if (prototype) expect(p.pos == end);
+    if (!p.function_type(prototype) || !p.take(prototype ? TK_SEMI : TK_LBRACE) ||
+        (prototype && p.pos != end))
+        throw runtime_error("unsupported ARM64 function signature");
+    auto name = p.name;
     auto key = spelling(ts, name);
-    type |= arity;
-    auto entry = symbols.emplace(key, ArmSignature{type, name, symbol});
+    auto entry = symbols.emplace(key, ArmSignature{p.proto, name, symbol});
     if (!entry.second) {
         auto& old = entry.first->second;
-        if (type != old.type || (!prototype && old.symbol != UINT32_MAX))
+        if (p.proto.result != old.type.result || p.proto.arity != old.type.arity ||
+            memcmp(p.proto.args, old.type.args, p.proto.arity) || (!prototype && old.symbol != UINT32_MAX))
             throw runtime_error("conflicting ARM64 declaration or definition of " + std::string(key));
         old.declared = std::min(old.declared, name);
         if (!prototype) old.symbol = symbol;
@@ -84,9 +69,20 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             // Up to two words per token, with room for return/argument moves.
             bool flow = ts.d_kind[body+1] != TK_RETURN || j+1-start > 48;
             bool calls = false;
+            for (uint32_t k = start; k < body && !flow; ++k) {
+                auto op = ts.d_kind[k];
+                if (op == TK_LBRACK || op == TK_STAR || arm_qualifier(op) ||
+                    (arm_type_start(op) && op != TK_INT_KW && op != TK_SIGNED &&
+                     op != TK_UNSIGNED && (op != TK_VOID || k == start))) flow = true;
+            }
             for (uint32_t k = body+1; k < j; ++k) {
                 auto op = ts.d_kind[k];
-                if (op == TK_LAND || op == TK_LOR || (op == TK_SEMI && k+1 != j)) flow = true;
+                if (op == TK_LAND || op == TK_LOR || op == TK_LBRACK || op == TK_SIZEOF ||
+                    arm_type_start(op) || (op == TK_SEMI && k+1 != j)) flow = true;
+                if (!flow && (op == TK_INT || op == PENDING_LITERAL)) {
+                    char c = ts.d_src[ts.d_off[k]+ts.d_len[k]-1];
+                    if (ts.d_len[k] >= 10 || c == 'l' || c == 'L') flow = true;
+                }
                 if (op == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN) {
                     calls = true;
                     if (k != body+2 || ts.d_match[k+1]+2 != j) flow = true;
@@ -109,6 +105,18 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         for (size_t i = 0; i < definitions.size(); ++i) {
             auto range = definitions[i].range;
             declare(ts, range.first, range.end, i);
+        }
+        // A tail call can reuse the caller's frame only if no conversion
+        // is required across the narrow/wide register boundary.
+        for (auto& def : definitions) {
+            if (def.flow || !def.calls) continue;
+            auto& type = resolve(ts, def.body+2).type;
+            if (type.result > ARM_UINT ||
+                std::any_of(type.args, type.args+type.arity, [](uint8_t t){ return t > ARM_UINT; })) {
+                def.flow = true;
+                --leaves;
+                ++statements;
+            }
         }
     }
 }
@@ -154,7 +162,7 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
     auto site = [&](uint32_t offset, uint32_t token, uint32_t arity) {
         check_token(token);
         auto& sig = resolve(ts, token);
-        if (arity != UINT32_MAX && (sig.type & 255) != arity)
+        if (arity != UINT32_MAX && sig.type.arity != arity)
             throw runtime_error("wrong number of arguments for " + std::string(spelling(ts, token)));
         if (sig.symbol == UINT32_MAX) {
             sig.symbol = count + undefined.size();

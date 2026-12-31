@@ -231,11 +231,104 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "compare.c", "ref.o", "flow.o", "-o", "compare"], cwd=work, check=True)
         subprocess.run([work / "compare"], check=True, timeout=10)
 
+    # Darwin LP64, narrow parameter extensions, indirect memory accesses,
+    # aliasing, pointer arithmetic, and values that must survive nested bl.
+    memory = """
+        extern unsigned long probe(long x, unsigned n);
+        long promote(int a, unsigned b) { return (long)a + b; }
+        unsigned long long roll(unsigned long long a, long b) {
+            return (a << 17) ^ (a >> 37) ^ b ^ 0x8a001234fe67abcdULL;
+        }
+        long total(const short *p, unsigned n) {
+            long s = 0;
+            for (unsigned i = 0; i<n; ++i) s += p[i];
+            return s;
+        }
+        void bump(short *p, unsigned n) {
+            for (unsigned i=0; i<n; ++i) p[i] += i;
+        }
+        long local(int x) {
+            short a[] = {x,2,-7,9};
+            bump(a, 4);
+            long r = total(a, sizeof a / sizeof *a);
+            long *q = &r;
+            *q += 3;
+            return *q;
+        }
+        long span(long a[], int n) {
+            long *p = a+n, *q = p-1;
+            *q = p[-2] - a[0];
+            q--;
+            return (p-a)*1000 + *(1+q) - *q;
+        }
+        int nested_ptr(int **p, int x) {
+            **p = x+7;
+            int a[5] = {5, -3, x};
+            a[3] = **p;
+            return a[2] + a[3] + a[4] + sizeof(int *);
+        }
+        unsigned long via_call(int a, unsigned b) {
+            return 0x100000000ul + probe(a,b) + (long)a + probe(-a,b);
+        }
+        long compare(long a, unsigned b) {
+            if (a && b && a < b) return a % 31L;
+            if (!a) return 42;
+            return a / 7;
+        }
+        int narrow(signed char a, unsigned char b, short c, unsigned short d) {
+            return a+b+c+d;
+        }
+        long constants(void) { return 0x7fffffffffffffffLL - 2147483648; }
+        unsigned long high_bits(void) { return 18446744073709551615U; }
+        int sizes(int n) { return sizeof(probe(n,0)) + sizeof(char) + sizeof(unsigned long); }
+    """
+    (work / "memory.c").write_text(memory)
+    run("--cpu", "memory.c")
+    mem = (work / "memory.o").read_bytes()
+    for opts in (["--host-codegen"], []):
+        stats = run("--check", *opts, "memory.c")
+        assert (work / "memory.o").read_bytes() == mem
+        assert stats["arm_flow"] == stats["functions"]
+    if metal and platform.machine() == "arm64":
+        (work / "memory_main.c").write_text("""
+            long promote(int,unsigned), local(int), span(long *,int), compare(long,unsigned), constants(void);
+            unsigned long long roll(unsigned long long,long);
+            unsigned long via_call(int,unsigned), high_bits(void);
+            int nested_ptr(int **,int), sizes(int), narrow(signed char,unsigned char,short,unsigned short);
+            static int hits;
+            unsigned long probe(long x, unsigned n) { ++hits; return x*0x123456789ul + n; }
+            int main(void) {
+                if (sizes(123)!=17 || hits || high_bits()!=~0ul || constants()!=0x7fffffff7fffffffL) return 1;
+                for (int a=-10000; a<=10000; ++a) {
+                    unsigned b=0xffeeeeffu-a;
+                    unsigned long r=0xabcdef0123456789UL+a;
+                    if (promote(a,b)!=(long)a+b) return 2;
+                    if (roll(r,a)!=((r<<17) ^ (r>>37) ^ a ^ 0x8a001234fe67abcdULL)) return 3;
+                    if (local(a)!=a+13) return 4;
+                    long x[]={a,3,0x100000000L+a,5};
+                    if (span(x,4)!=4000-a || x[3]!=0x100000000L) return 5;
+                    int y=0, *p=&y;
+                    if (nested_ptr(&p,a)!=2*a+15 || y!=a+7) return 6;
+                    if (via_call(a,b)!=0x100000000ul+probe(a,b)+(long)a+probe(-a,b)) return 7;
+                    long wide=(long)a*0x100000000L;
+                    if (compare(wide,b)!=(wide<0 ? wide%31 : wide ? wide/7 : 42)) return 8;
+                    if (narrow(a,a,a,a)!=(signed char)a+(unsigned char)a+(short)a+(unsigned short)a) return 9;
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O2", "memory_main.c", "memory.o", "-o", "memory"],
+                       cwd=work, check=True)
+        subprocess.run([work / "memory"], check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int global;", "int f(int a, int a){return a;}",
+    for bad in ["", "int global;", "long f(int *p){return p+p;}",
+                "int f(void){int a[3]={1,2,3,4};return a[0];}",
+                "int f(){int a[0];return 0;}", "int f(){long a[1000];return a[0];}",
+                "long f(){return (long)&3;}", "long f(int *p){return p*3;}",
+                "long f(unsigned long); long f(int a){return a;}", "int f(int a, int a){return a;}",
                 "int f(){return 1;} int f(){return 2;}", "int f(){return 1;} int g;",
-                "int f(){return 2;} #pragma weak f", "int f(int *p){return *p;}",
+                "int f(){return 2;} #pragma weak f", "int f(int *p){return **p;}",
                 "int f(int a){if(a)return 1;}", "int f(){return foo();}",
                 "int f(int x){int x=3;return x;}", "int f(){break; return 1;}",
                 "int f(){continue; return 1;}", "int f(){if (0) int i=1;return 0;}",
@@ -252,11 +345,11 @@ with tempfile.TemporaryDirectory() as d:
                 "extern int f(int); int g(void){return f(1,2);}",
                 "extern int f(int); int g(int f){return f(1);}",
                 "extern int f(int); int g(void){return f(());}",
-                "long f(){return 0;}", "int f(){return 1 + ;}",
+                "long long long f(){return 0;}", "int f(){return 1 + ;}",
                 "int f(){return " + "(" * 26 + "1" + ")" * 26 + ";}",
                 "int f(){return " + "+".join(["1"]*300) + ";}",
                 *("int f(){return " + val + ";}" for val in
-                  ["x", "08", "42garbage", "0xfffffffffU", "1L", "2147483648", "$4", "1.0"])]:
+                  ["x", "08", "42garbage", "0x10000000000000000U", "1Ll", "1UU", "$4", "1.0"])]:
         (work / "bad.i").write_text(bad)
         run(*inputs, "bad.i", fail=True)
         assert not (work / "bad.o").exists()

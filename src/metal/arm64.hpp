@@ -4,17 +4,21 @@
 // are absolute in the batch. The compact pass handles single returns.
 #ifdef GPUCC_METAL_SHADER
 #define ARM_DEVICE device
+#define ARM_THREAD thread
 #else
 #include "compiler.hpp"
 #include "preprocess.hpp"
 #include <unordered_map>
 #define ARM_DEVICE
+#define ARM_THREAD
 namespace gpucc {
 #endif
 
+#include "arm64_types.hpp"
+
 struct ArmJob { uint32_t first, end; };
 struct ArmCode {
-    enum : uint32_t { capacity = 96 };
+    enum : uint32_t { capacity = 96, typed = 0 };
     uint32_t name, count, callee, arity, words[capacity];
 };
 
@@ -33,8 +37,9 @@ struct ArmEmitter {
     ARM_DEVICE Output* out;
     uint32_t pos, end, nargs, depth, top, used;
     uint32_t args[8];
-    bool arg_unsigned[8];
-    struct Value { uint32_t reg; bool uns; };
+    uint32_t name;
+    ArmPrototype proto{};
+    struct Value { uint32_t reg, type; };
     Value values[8];
     uint8_t ops[24];
     enum : uint8_t { neg = 253, plus = 254 };
@@ -49,13 +54,6 @@ struct ArmEmitter {
         if (peek() != k) return false;
         ++pos;
         return true;
-    }
-    bool int_type() {
-        if (take(TK_UNSIGNED) || take(TK_SIGNED)) {
-            take(TK_INT_KW);
-            return true;
-        }
-        return take(TK_INT_KW);
     }
     uint32_t lookup(uint32_t id) const {
         for (uint32_t i = 0; i < nargs; ++i) {
@@ -72,33 +70,43 @@ struct ArmEmitter {
         return true;
     }
 
-    // Validate the whole spelling. A decimal requiring long must decline
-    // even when its low 32 bits would fit in a register.
+    bool immediate(uint64_t v, uint32_t t) {
+        if (depth == 8 || t == ARM_INVALID) return false;
+        uint32_t r = 8 + depth, sf = arm_wide(t) ? 0x80000000u : 0u;
+        values[depth++] = Value{r, t};
+        if (!emit(sf | 0x52800000u | (uint32_t(v & 65535) << 5) | r)) return false;
+        for (uint32_t i = 1; i < (sf ? 4u : 2u); ++i) {
+            uint32_t part = (v >> (16*i)) & 65535;
+            if (part && !emit(sf | 0x72800000u | (i << 21) | (part << 5) | r)) return false;
+        }
+        return true;
+    }
     bool literal(uint32_t id) {
-        auto s = src + off[id];
-        uint32_t n = len[id], i = 0, base = 10, v = 0;
-        if (!n || n > 35) return false;
-        bool uns = s[n-1] == 'u' || s[n-1] == 'U';
-        if (uns) --n;
-        if (n > 1 && s[0] == '0') {
-            if (s[1] == 'x' || s[1] == 'X') { base = 16; i = 2; }
-            else if (s[1] == 'b' || s[1] == 'B') { base = 2; i = 2; }
-            else base = 8;
+        auto v = arm_number(src + off[id], len[id]);
+        if (!Output::typed && v.type > ARM_UINT) return false;
+        return immediate(v.value, v.type);
+    }
+
+    // Convert a promoted integer to the required register representation.
+    // A W write clears the high half. Narrow signed values stay extended
+    // to 32 bits until a 64-bit context needs a further extension.
+    bool convert(uint32_t i, uint32_t to) {
+        auto v = values[i];
+        if (v.type == ARM_VOID || to == ARM_INVALID) return false;
+        values[i].type = to;
+        if (v.type == to || to == ARM_VOID) return true;
+        uint32_t rr = (v.reg << 5) | v.reg;
+        if (to == ARM_BOOL)
+            return emit((arm_wide(v.type) ? 0xf100001fu : 0x7100001fu) | (v.reg << 5)) &&
+                   emit(0x1a9f07e0u | v.reg);
+        if (arm_size(to) < 4)
+            return emit(((to & 1) ? 0x53000000u : 0x13000000u) |
+                        ((arm_size(to)*8-1) << 10) | rr);
+        if (arm_wide(to) && !arm_wide(v.type)) {
+            if (v.type == ARM_UINT) return emit(0x2a0003e0u | (v.reg << 16) | v.reg);
+            return emit(0x93407c00u | rr); // sxtw
         }
-        if (i >= n) return false;
-        for (; i < n; ++i) {
-            char c = s[i];
-            uint32_t d = c >= '0' && c <= '9' ? c-'0' :
-                         c >= 'a' && c <= 'f' ? c-'a'+10 :
-                         c >= 'A' && c <= 'F' ? c-'A'+10 : 16;
-            if (d >= base || v > (0xffffffffu-d)/base) return false;
-            v = v*base+d;
-        }
-        if (!uns && v > 0x7fffffffu && base == 10) return false;
-        uint32_t r = 8 + depth;
-        values[depth++] = Value{r, uns || v > 0x7fffffffu};
-        return emit(0x52800000u | ((v & 65535) << 5) | r) &&
-               (!(v >> 16) || emit(0x72a00000u | ((v >> 16) << 5) | r));
+        return true;
     }
 
     uint32_t precedence(uint8_t op) const {
@@ -116,24 +124,39 @@ struct ArmEmitter {
         }
     }
 
-    // Arguments remain live in w0..w7. Each expression stack slot owns
-    // w8..w15 only after its first operation. w16 is the remainder scratch.
+    // The compact parser references arguments in w0..w7 directly. The
+    // typed parser owns x8..x15, so operand conversions can run in place.
     bool reduce() {
         uint8_t op = ops[--top];
         if (!depth) return false;
-        auto b = values[--depth];
+        auto b = values[depth-1];
+        if (b.type == ARM_VOID) return false;
         uint32_t m = b.reg << 16;
         if (precedence(op) == 9) {
-            uint32_t dst = 8 + depth;
-            values[depth++] = op == plus ? b : Value{dst, b.uns && op != TK_BANG};
+            if (b.type >= ARM_PTR && op != TK_BANG) return false;
+            uint32_t dst = 8 + depth-1;
+            uint32_t type = arm_promote(b.type);
+            values[depth-1] = Value{op == plus ? b.reg : dst, op == TK_BANG ? uint32_t(ARM_INT) : type};
             if (op == plus) return true;
+            uint32_t sf = arm_wide(type) ? 0x80000000u : 0;
             if (op == TK_BANG)
-                return emit(0x7100001fu | (b.reg << 5)) && emit(0x1a9f17e0u | dst);
-            return emit((op == neg ? 0x4b0003e0u : 0x2a2003e0u) | m | dst);
+                return emit(sf | 0x7100001fu | (b.reg << 5)) && emit(0x1a9f17e0u | dst);
+            return emit(sf | (op == neg ? 0x4b0003e0u : 0x2a2003e0u) | m | dst);
         }
-        if (!depth) return false;
+        if (depth < 2) return false;
+        --depth;
         auto a = values[depth-1];
-        bool uns = a.uns || b.uns;
+        if (a.type == ARM_VOID) return false;
+        bool shift = op == TK_SHL || op == TK_SHR;
+        uint32_t type = shift ? arm_promote(a.type) : arm_common(a.type, b.type);
+        bool pointer = a.type >= ARM_PTR || b.type >= ARM_PTR;
+        if (Output::typed && pointer && (op == TK_PLUS || op == TK_MINUS))
+            return pointer_math(op, a, b);
+        if (pointer && (op < TK_LT || op > TK_NE)) return false;
+        if (Output::typed && !shift && arm_wide(type) &&
+            (!convert(depth-1, type) || !convert(depth, type))) return false;
+        bool uns = pointer || (type & 1);
+        uint32_t sf = arm_wide(type) ? 0x80000000u : 0;
         uint32_t dst = 8 + depth-1, regs = m | (a.reg << 5);
         uint32_t insn = 0, cc = 16;
         switch (op) {
@@ -142,15 +165,15 @@ struct ArmEmitter {
             case TK_STAR: insn = 0x1b007c00u; break;
             case TK_SLASH: insn = uns ? 0x1ac00800u : 0x1ac00c00u; break;
             case TK_PERCENT:
-                if (!emit((uns ? 0x1ac00800u : 0x1ac00c00u) | regs | 16)) return false;
+                if (!emit(sf | (uns ? 0x1ac00800u : 0x1ac00c00u) | regs | 16)) return false;
                 insn = 0x1b008000u;
                 regs = m | (a.reg << 10) | (16u << 5);
                 break;
             case TK_AMP: insn = 0x0a000000u; break;
             case TK_PIPE: insn = 0x2a000000u; break;
             case TK_CARET: insn = 0x4a000000u; break;
-            case TK_SHL: insn = 0x1ac02000u; uns = a.uns; break;
-            case TK_SHR: insn = a.uns ? 0x1ac02400u : 0x1ac02800u; uns = a.uns; break;
+            case TK_SHL: insn = 0x1ac02000u; break;
+            case TK_SHR: insn = uns ? 0x1ac02400u : 0x1ac02800u; break;
             case TK_EQ: cc = 0; break;
             case TK_NE: cc = 1; break;
             case TK_LT: cc = uns ? 3 : 11; break;
@@ -160,36 +183,77 @@ struct ArmEmitter {
             default: return false;
         }
         if (cc != 16) {
-            if (!emit(0x6b00001fu | regs)) return false; // cmp
+            if (!emit(sf | 0x6b00001fu | regs)) return false; // cmp
             insn = 0x1a9f07e0u | ((cc ^ 1u) << 12); // cset
-            regs = 0;
-            uns = false;
+            regs = sf = 0;
+            type = ARM_INT;
         }
-        values[depth-1] = Value{dst, uns};
-        return emit(insn | regs | dst);
+        values[depth-1] = Value{dst, type};
+        return emit(sf | insn | regs | dst);
+    }
+
+    bool pointer_math(uint8_t op, Value a, Value b) {
+        uint32_t dst = 8 + depth-1;
+        if (a.type < ARM_PTR) {
+            if (op != TK_PLUS) return false;
+            auto tmp = a; a = b; b = tmp;
+        }
+        uint32_t size = arm_size(a.type - ARM_PTR);
+        if (!size) return false;
+        uint32_t shift = size == 8 ? 3 : size == 4 ? 2 : size == 2 ? 1 : 0;
+        uint32_t regs = (b.reg << 16) | (a.reg << 5) | dst;
+        if (b.type >= ARM_PTR) {
+            if (a.type != b.type || op != TK_MINUS) return false;
+            values[depth-1] = Value{dst, ARM_LONG};
+            return emit(0xcb000000u | regs) &&
+                   (!shift || emit(0x9340fc00u | (shift << 16) | (dst << 5) | dst));
+        }
+        if (!convert(b.reg-8, ARM_LONG)) return false;
+        values[depth-1] = Value{dst, a.type};
+        return emit((op == TK_PLUS ? 0x8b000000u : 0xcb000000u) | (shift << 10) | regs);
+    }
+
+    bool function_type(bool prototype) {
+        uint32_t result = arm_pointer(*this, arm_specifier(*this));
+        if (result == ARM_INVALID || peek() != TK_IDENT) return false;
+        proto.result = uint8_t(result);
+        name = pos++;
+        if (!take(TK_LPAREN)) return false;
+        nargs = 0;
+        if (peek() == TK_VOID && pos+1 < end && kind[pos+1] == TK_RPAREN) ++pos;
+        else if (prototype || peek() != TK_RPAREN) {
+            do {
+                if (nargs == 8) return false;
+                uint32_t t = arm_pointer(*this, arm_specifier(*this));
+                if (t == ARM_INVALID || t == ARM_VOID) return false;
+                if (peek() == TK_IDENT) {
+                    if (len[pos] > 128 || (!prototype && lookup(pos) != nargs)) return false;
+                    args[nargs] = pos++;
+                } else if (!prototype) return false;
+                if (take(TK_LBRACK)) {
+                    if (peek() == TK_INT || peek() == PENDING_LITERAL) ++pos;
+                    if (!take(TK_RBRACK) || t >= 240) return false;
+                    t += ARM_PTR;
+                }
+                proto.args[nargs++] = uint8_t(t);
+            } while (take(TK_COMMA));
+        }
+        proto.arity = uint8_t(nargs);
+        return take(TK_RPAREN);
     }
 
     bool signature(ArmJob job, uint32_t limit) {
         pos = job.first;
         end = job.end;
         used = nargs = depth = top = 0;
-        if (end - pos > limit || !int_type()) return false;
+        if (end - pos > limit) return false;
         // The shared lexer can skip unknown bytes. This fast path must
         // decline any gap other than whitespace, including directives.
         for (uint32_t j = job.first+1; j < end; ++j)
             if (!arm_space(src, off[j-1] + len[j-1], off[j])) return false;
-        out->name = pos;
-        if (!take(TK_IDENT) || !take(TK_LPAREN)) return false;
-        if (!take(TK_VOID) && peek() != TK_RPAREN) {
-            do {
-                if (nargs == 8) return false;
-                arg_unsigned[nargs] = peek() == TK_UNSIGNED;
-                if (!int_type() || peek() != TK_IDENT || len[pos] > 128 || lookup(pos) != nargs)
-                    return false;
-                args[nargs++] = pos++;
-            } while (take(TK_COMMA));
-        }
-        return take(TK_RPAREN) && take(TK_LBRACE);
+        if (!function_type(false) || !take(TK_LBRACE)) return false;
+        out->name = name;
+        return true;
     }
 
     bool parse(ArmJob job) {
@@ -220,7 +284,7 @@ struct ArmEmitter {
         return result_to_w0() && emit(0xd65f03c0u); // ret
     }
 
-    bool expression() {
+    __attribute__((noinline)) bool expression() {
         uint32_t base = depth;
         bool operand = true;
         while (pos < end && peek() != TK_SEMI && peek() != TK_COMMA) {
@@ -239,7 +303,7 @@ struct ArmEmitter {
                 if (op == TK_IDENT) {
                     auto r = lookup(pos-1);
                     if (r == nargs) return false;
-                    values[depth++] = Value{r, arg_unsigned[r]};
+                    values[depth++] = Value{r, proto.args[r]};
                 } else if (!literal(pos-1)) return false;
                 operand = false;
                 continue;
@@ -265,15 +329,13 @@ struct ArmEmitter {
 
     bool result_to_w0() {
         uint32_t r = values[0].reg;
+        if (arm_wide(values[0].type)) return emit(0xaa0003e0u | (r << 16));
         if (r >= 8) {
-            // Retarget the final result to w0. A two-part constant also
-            // needs the preceding movz to initialize the same register.
+            // Retarget the final result unless it depends on a preceding movz.
             if (!used) return false;
             auto last = out->words[used-1];
-            if ((last & 0xff800000u) == 0x72800000u) {
-                if (used < 2) return false;
-                out->words[used-2] &= ~31u;
-            }
+            if ((last & 0x7f800000u) == 0x72800000u)
+                return emit(0x2a0003e0u | (r << 16));
             out->words[used-1] = last & ~31u;
         } else if (r && !emit(0x2a0003e0u | (r << 16))) return false;
         return true;
@@ -289,6 +351,7 @@ struct ArmEmitter {
 using ArmParser = ArmEmitter<ArmCode>;
 #include "arm64_flow.hpp"
 #undef ARM_DEVICE
+#undef ARM_THREAD
 
 #ifdef GPUCC_METAL_SHADER
 kernel void arm_leaf(device const char* src [[buffer(0)]],
@@ -303,8 +366,8 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 140 && sizeof(ArmCall) == 8);
-struct ArmSignature { uint32_t type, declared, symbol; };
+static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 332 && sizeof(ArmCall) == 8);
+struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; };
 struct ArmBatch {
     std::vector<ArmJob> leaves;
     std::vector<ArmFlowJob> flow;
