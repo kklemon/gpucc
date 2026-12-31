@@ -1434,10 +1434,61 @@ struct FuncCompilerT {
 
     // Check if a dead-branch token range contains a C statement label (`ident:`) that a `goto` might target
     // (e.g. Linux 6.12 `scoped_guard`: `if (0) { __UNIQUE_ID_label: break; } else { ... }`)!
+    // First token behind the nested `switch (...) { ... }` at p
+    __device__ __noinline__ uint32_t skip_switch(uint32_t p, uint32_t e) const {
+        int pd = 0;
+        for (p++; p < e; p++) {
+            uint8_t k = cur.kinds[p];
+            if (k == TK_LPAREN) pd++;
+            else if (k == TK_RPAREN && --pd == 0) { p++; break; }
+        }
+        if (p >= e || cur.kinds[p] != TK_LBRACE) return p;
+        int bd = 0;
+        for (; p < e; p++) {
+            uint8_t k = cur.kinds[p];
+            if (k == TK_LBRACE) bd++;
+            else if (k == TK_RBRACE && --bd == 0) return p + 1u;
+        }
+        return e;
+    }
+    // Is there a case label of the enclosing switch inside of an inner statement, as in Duff's device?
+    __device__ __noinline__ bool range_has_nested_case(uint32_t s, uint32_t e) const {
+        int bd = 0;
+        for (uint32_t p = s; p < e; p++) {
+            uint8_t k = cur.kinds[p];
+            if (k == TK_SWITCH) p = skip_switch(p, e) - 1u;
+            else if (k == TK_LBRACE) bd++;
+            else if (k == TK_RBRACE) bd--;
+            else if (bd > 0 && (k == TK_CASE || (k == TK_DEFAULT && p + 1u < e && cur.kinds[p + 1u] == TK_COLON &&
+                                                 (cur.kinds[p - 1u] == TK_SEMI || cur.kinds[p - 1u] == TK_LBRACE ||
+                                                  cur.kinds[p - 1u] == TK_RBRACE || cur.kinds[p - 1u] == TK_COLON)))) return true;
+        }
+        return false;
+    }
+
+    __device__ __noinline__ bool range_has_goto_label(uint32_t s, uint32_t e) const {
+        for (uint32_t p = s + 1u; p + 1u < e; p++) {
+            uint8_t prev = cur.kinds[p - 1u];
+            if (cur.kinds[p] == TK_IDENT && cur.kinds[p + 1u] == TK_COLON &&
+                (prev == TK_LBRACE || prev == TK_SEMI || prev == TK_RBRACE || prev == TK_COLON)) return true;
+        }
+        return false;
+    }
+
+    // Is there a label, or a case of the enclosing switch, that control may jump to?
     __device__ __noinline__ bool range_has_label(uint32_t s, uint32_t e) const {
         int pd = 0;
         for (uint32_t p = s; p + 1 < e; p++) {
             uint8_t k = cur.kinds[p];
+            if (switch_depth > 0) {
+                if (k == TK_CASE) return true;
+                if (k == TK_SWITCH) {
+                    uint32_t q = skip_switch(p, e);
+                    if (range_has_goto_label(p, q)) return true;
+                    p = q - 1u;
+                    continue;
+                }
+            }
             if (k == TK_LPAREN) pd++;
             else if (k == TK_RPAREN) { if (pd > 0) pd--; }
             else if (pd == 0 && k == TK_IDENT && cur.kinds[p + 1] == TK_COLON) {
@@ -7456,6 +7507,7 @@ struct FuncCompilerT {
                 uint32_t match_pos = UINT32_MAX, def_pos = UINT32_MAX;
                 uint32_t p = body_lbrace + 1;
                 int bdep = 0;
+                bool nested_case = range_has_nested_case(p, body_rbrace);
                 while (p < body_rbrace) {
                     uint8_t tk = cur.kinds[p];
                     if (tk == TK_LBRACE) { bdep++; p++; continue; }
@@ -7479,6 +7531,7 @@ struct FuncCompilerT {
                     p++;
                 }
                 uint32_t pick = (match_pos != UINT32_MAX) ? match_pos : def_pos;
+                if (!nested_case) {
                 uint32_t b_start = num_breaks;
                 if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
                 if (pick != UINT32_MAX) {
@@ -7519,6 +7572,7 @@ struct FuncCompilerT {
                 cur.pos = (body_rbrace < cur.end) ? (body_rbrace + 1) : cur.end;
                 stmt_terminated = false;
                 return;
+                }
             }
             cur.pos = save_lp;
         }
