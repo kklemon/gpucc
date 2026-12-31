@@ -6462,6 +6462,11 @@ struct FuncCompilerT {
             char c = tpl[i];
             if (c != ' ' && c != '\t' && c != '\n' && c != '\r') { all_ws = false; break; }
         }
+        // Operands with side effects take the general path
+        for (uint32_t p = cur.pos; all_ws && p + 1 < cur.end; p++) {
+            uint8_t ok = cur.kinds[p];
+            if (ok == TK_INC || ok == TK_DEC || (ok == TK_IDENT && cur.kinds[p + 1] == TK_LPAREN)) all_ws = false;
+        }
         if (all_ws && !is_goto) {
             // Handle tied input->output empty-template asm such as Linux `RELOC_HIDE` / `SHIFT_PERCPU_PTR`:
             //   `asm("" : "=r"(__ptr) : "0"(__p))` -> pure GPU IR `__ptr = __p;` (ZERO GAS!)
