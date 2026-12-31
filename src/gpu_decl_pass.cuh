@@ -887,6 +887,23 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
 // ============================================================
 // Constant Integer Expression Evaluator (for enums, array sizes, bitfields, case labels)
 // ============================================================
+// Does the operand at `cur` contain a floating literal, so that only FpConstEval can fold it?
+__device__ __noinline__ static bool const_operand_has_float(const TokCursor& cur) {
+    uint32_t p = cur.pos;
+    while (p < cur.end && (cur.kinds[p] == TK_MINUS || cur.kinds[p] == TK_PLUS)) p++;
+    if (p >= cur.end) return false;
+    if (cur.kinds[p] != TK_LPAREN) return cur.kinds[p] == TK_FLOAT;
+    for (int pd = 0; p < cur.end; p++) {
+        uint8_t k = cur.kinds[p];
+        if (k == TK_FLOAT) return true;
+        if (k == TK_LPAREN) pd++;
+        else if ((k == TK_RPAREN && --pd == 0) || k == TK_SEMI) return false;
+    }
+    return false;
+}
+struct FpConst { double d; int64_t i; uint8_t rank; };  // rank: 0 = integer, 1 = float, 2 = double
+static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth, bool& failed);
+
 struct ConstEval {
     TokCursor& cur;
     TuEnv&     env;
@@ -1246,7 +1263,16 @@ struct ConstEval {
             if (is_type_start(cur, env)) {
                 uint32_t cast_tid = parse_type_name(cur, env, depth + 1);
                 cur.match(TK_RPAREN);
-                int64_t v = eval_unary();
+                int64_t v;
+                if (ty_is_int(env.types[cast_tid]) && const_operand_has_float(cur)) {
+                    uint32_t save_f = cur.pos;
+                    bool no_fp = false;
+                    FpConst fv = eval_fp_const_unary(cur, env, ltabs, depth + 1, no_fp);
+                    if (no_fp) { cur.pos = save_f; v = eval_unary(); }
+                    else v = (env.types[cast_tid].kind == TY_BOOL) ? (int64_t)(fv.d != 0.0) : fv.i;
+                } else {
+                    v = eval_unary();
+                }
                 const TypeRec& t = env.types[cast_tid];
                 if (t.kind == TY_BOOL)      { last_ct = 0; return v != 0 ? 1 : 0; }
                 if (t.kind == TY_I8)        { last_ct = 0; return (int8_t)v; }
@@ -2040,6 +2066,105 @@ static __device__ __noinline__ int64_t eval_const_expr_lt(
 static __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
     ConstEval ev{cur, env, depth + 1};
     return ev.eval_cond();
+}
+
+// ============================================================
+// Floating-point constant expressions
+// ============================================================
+static __device__ FpConst fp_const_of(double d, uint8_t rank) {
+    if (rank == 1) d = (double)(float)d;
+    return {d, (int64_t)d, rank};
+}
+static __device__ FpConst int_const_of(int64_t i) { return {(double)i, i, 0}; }
+
+static __device__ __noinline__ FpConst eval_fp_const(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int min_prec, int depth, bool& failed) {
+    FpConst l = eval_fp_const_unary(cur, env, ltabs, depth + 1, failed);
+    while (!failed) {
+        uint8_t op = cur.kind();
+        int prec = (op == TK_STAR || op == TK_SLASH || op == TK_PERCENT) ? 10 : (op == TK_PLUS || op == TK_MINUS) ? 9 :
+                   (op == TK_LT || op == TK_GT || op == TK_LE || op == TK_GE) ? 7 : (op == TK_EQ || op == TK_NE) ? 6 :
+                   (op == TK_QUEST) ? 1 : 0;
+        if (prec == 0 || prec < min_prec) break;
+        cur.pos++;
+        if (op == TK_QUEST) {
+            FpConst a = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
+            if (!cur.match(TK_COLON)) failed = true;
+            FpConst b = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
+            uint8_t rank = (a.rank > b.rank) ? a.rank : b.rank;
+            FpConst r = (l.d != 0.0) ? a : b;
+            l = rank ? fp_const_of(r.d, rank) : r;
+            continue;
+        }
+        FpConst r = eval_fp_const(cur, env, ltabs, prec + 1, depth + 1, failed);
+        uint8_t rank = (l.rank > r.rank) ? l.rank : r.rank;
+        switch (op) {
+            case TK_LT: l = int_const_of(l.d < r.d); break;
+            case TK_GT: l = int_const_of(l.d > r.d); break;
+            case TK_LE: l = int_const_of(l.d <= r.d); break;
+            case TK_GE: l = int_const_of(l.d >= r.d); break;
+            case TK_EQ: l = int_const_of(l.d == r.d); break;
+            case TK_NE: l = int_const_of(l.d != r.d); break;
+            case TK_PLUS:  l = rank ? fp_const_of(l.d + r.d, rank) : int_const_of(l.i + r.i); break;
+            case TK_MINUS: l = rank ? fp_const_of(l.d - r.d, rank) : int_const_of(l.i - r.i); break;
+            case TK_STAR:  l = rank ? fp_const_of(l.d * r.d, rank) : int_const_of(l.i * r.i); break;
+            case TK_SLASH:
+                if (rank) l = fp_const_of(l.d / r.d, rank);
+                else if (r.i == 0) failed = true;
+                else l = int_const_of(l.i / r.i);
+                break;
+            default:
+                if (rank || r.i == 0) failed = true;
+                else l = int_const_of(l.i % r.i);
+                break;
+        }
+    }
+    return l;
+}
+
+static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth, bool& failed) {
+    FpConst v{0.0, 0, 0};
+    if (failed || depth > 40) { failed = true; return v; }
+    uint8_t k = cur.kind();
+    if (k == TK_FLOAT) {
+        uint64_t bits = cur.tok_val();
+        double d; memcpy(&d, &bits, 8);
+        uint8_t rank = (cur.tok_flags() & TF_FLOAT32) ? 1 : 2;
+        cur.pos++;
+        return fp_const_of(d, rank);
+    }
+    if (k == TK_MINUS || k == TK_PLUS || k == TK_BANG) {
+        cur.pos++;
+        v = eval_fp_const_unary(cur, env, ltabs, depth + 1, failed);
+        if (k == TK_MINUS) { v.d = -v.d; v.i = -v.i; }
+        return (k == TK_BANG) ? int_const_of(v.d == 0.0) : v;
+    }
+    if (k == TK_LPAREN) {
+        cur.pos++;
+        if (is_type_start(cur, env, ltabs)) {
+            const TypeRec& t = env.types[parse_type_name(cur, env, depth + 1, ltabs)];
+            cur.match(TK_RPAREN);
+            v = eval_fp_const_unary(cur, env, ltabs, depth + 1, failed);
+            if (ty_is_float(t)) return fp_const_of(v.d, t.kind == TY_F32 ? 1 : 2);
+            if (t.kind == TY_BOOL) return int_const_of(v.d != 0.0);
+            if (!ty_is_int(t) || t.size == 0 || t.size > 8) { failed = true; return v; }
+            uint32_t sh = 64u - 8u * t.size;
+            return int_const_of(t.is_unsigned ? (int64_t)(((uint64_t)v.i << sh) >> sh) : ((int64_t)((uint64_t)v.i << sh) >> sh));
+        }
+        v = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
+        if (!cur.match(TK_RPAREN)) failed = true;
+        return v;
+    }
+    if (k == TK_INT || k == TK_CHAR || k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_IDENT) {
+        if (k == TK_IDENT) {
+            int32_t sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
+            if (sid < 0 || env.syms[sid].kind != SYM_ENUMVAL) { failed = true; return v; }
+        }
+        ConstEval ev{cur, env, depth + 1};
+        ev.ltabs = ltabs;
+        return int_const_of(ev.eval_unary());
+    }
+    failed = true;
+    return v;
 }
 
 // ============================================================
@@ -4041,6 +4166,28 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
 
     // Not a string or symbol-address reloc -> rewind outer parens/casts so parse_const_expr sees full expression!
     cur.pos = outer_save;
+
+    // Arithmetic with floating literals
+    bool has_fp = false;
+    for (uint32_t p = cur.pos, bd = 0; p < cur.end && p < cur.pos + 512u && !has_fp; p++) {
+        uint8_t k = cur.kinds[p];
+        if (k == TK_LPAREN) bd++;
+        else if (k == TK_RPAREN) { if (bd == 0) break; bd--; }
+        else if (k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE || (k == TK_COMMA && bd == 0)) break;
+        has_fp = (k == TK_FLOAT);
+    }
+    if (has_fp) {
+        bool failed = false;
+        FpConst v = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
+        uint8_t ak = cur.kind();
+        if (!failed && (ak == TK_COMMA || ak == TK_RBRACE || ak == TK_SEMI || ak == TK_EOF)) {
+            res.is_float = (v.rank > 0);
+            res.fval = v.d;
+            res.ival = v.i;
+            return res;
+        }
+        cur.pos = outer_save;
+    }
 
     // Float literal (possibly negated)
     if (cur.kind() == TK_FLOAT || ((cur.kind() == TK_MINUS || cur.kind() == TK_PLUS) && cur.kind(1) == TK_FLOAT)) {
