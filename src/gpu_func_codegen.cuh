@@ -2472,7 +2472,13 @@ struct FuncCompilerT {
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
                 int nq = (int)((at.size + 7) / 8);
-                for (int q = 0; q < nq; q++) {
+                if (nq > 8) {
+                    a.lea(RSI, RBP, args[i].rbp_off, at.size);
+                    a.mov_rr64(RDI, RSP);
+                    a.add_ri64(RDI, stk_off);
+                    a.mov_ri64(RCX, at.size);
+                    a.rep_movsb();
+                } else for (int q = 0; q < nq; q++) {
                     a.mov_rm64(RAX, RBP, args[i].rbp_off + q * 8);
                     a.mov_mr64(RSP, stk_off + q * 8, RAX);
                 }
@@ -8415,7 +8421,8 @@ struct FuncCompilerT {
                     }
                 } else {
                     int nq = (int)((pt.size + 7) / 8);
-                    for (int q = 0; q < nq; q++) {
+                    if (nq > 8) slot = caller_stk_off;  // use it where the caller put it
+                    else for (int q = 0; q < nq; q++) {
                         a.mov_rm64(R10, RBP, caller_stk_off + q * 8);
                         a.mov_mr64(RBP, slot + q * 8, R10);
                     }
