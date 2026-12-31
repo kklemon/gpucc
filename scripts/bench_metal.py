@@ -17,7 +17,8 @@ parser.add_argument("--mib", type=int, default=128, help="approximate input byte
 parser.add_argument("--pipeline", action="store_true",
                     help="submit all files together and split inside the compiler using --mib")
 stage = parser.add_mutually_exclusive_group()
-stage.add_argument("--objects", action="store_true", help="include codegen and ELF")
+stage.add_argument("--objects", action="store_true", help="include code generation and object assembly")
+parser.add_argument("--target", choices=["arm64-darwin", "x86_64-linux"], help="object target")
 stage.add_argument("--index", action="store_true", help="include structural indexing")
 parser.add_argument("--kernel", action="store_true", help="use kernel code model, no SSE and unsigned char")
 parser.add_argument("--kernel-manifest", action="store_true",
@@ -64,6 +65,10 @@ if args.request_gap_ms < 0 or (args.request_gap_ms and not args.requests):
 if args.pipeline and (not args.objects or not (args.requests or args.emit) or args.mib >= 1024):
     parser.error("--pipeline needs --objects, --requests or --emit, and --mib below 1024")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
+if args.target:
+    if args.target == "arm64-darwin" and (args.kernel or args.native_pp or args.archive):
+        parser.error("arm64-darwin requires user-space inputs without native preprocessing or GNU archives")
+    flags.append("--target=" + args.target)
 if args.archive:
     if not (args.kernel_manifest or args.pipeline):
         parser.error("--archive needs --kernel-manifest or --pipeline for one complete request")

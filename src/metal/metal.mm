@@ -6,6 +6,7 @@
 #include <chrono>
 #include <stdexcept>
 #include "compiler.hpp"
+#include "arm64.hpp"
 #include "preprocess.hpp"
 
 namespace gpucc {
@@ -33,6 +34,9 @@ struct MetalBackend::Impl {
     std::vector<uint32_t> replayUnits;
     std::vector<uint32_t> ends;
     Pipeline prefixPair, addPair;
+    id<MTLLibrary> library;
+    Pipeline armLeaf;
+    Buffer armJobs, armOutput;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
         std::vector<Buffer> levels;
@@ -65,16 +69,7 @@ struct MetalBackend::Impl {
         NSError* err = nil;
         id<MTLLibrary> lib = [device newLibraryWithData:data error:&err];
         if (!lib) throw runtime_error(err.localizedDescription.UTF8String);
-        auto pipeline = [&](NSString* name) {
-            id<MTLFunction> fn = [lib newFunctionWithName:name];
-            if (!fn) throw runtime_error("missing Metal kernel");
-            NSError* error = nil;
-            auto ps = [device newComputePipelineStateWithFunction:fn error:&error];
-            if (!ps) throw runtime_error(error.localizedDescription.UTF8String);
-            if (ps.threadExecutionWidth != 32 || ps.maxTotalThreadsPerThreadgroup < 256)
-                throw runtime_error("expected Apple GPU with 32-lane SIMD and 256-thread groups");
-            return ps;
-        };
+        library = lib;
         ppResolve = pipeline(@"pp_resolve");
         ppEmit = pipeline(@"pp_emit");
         checkPrefix = pipeline(@"check_prefix");
@@ -94,6 +89,17 @@ struct MetalBackend::Impl {
         mergeBlocks = pipeline(@"merge_blocks");
         encodeX86 = pipeline(@"encode_x86");
         lowerX86 = pipeline(@"lower_x86");
+    }
+
+    Pipeline pipeline(NSString* name) {
+        id<MTLFunction> fn = [library newFunctionWithName:name];
+        if (!fn) throw runtime_error("missing Metal kernel");
+        NSError* error = nil;
+        auto ps = [device newComputePipelineStateWithFunction:fn error:&error];
+        if (!ps) throw runtime_error(error.localizedDescription.UTF8String);
+        if (ps.threadExecutionWidth != 32 || ps.maxTotalThreadsPerThreadgroup < 256)
+            throw runtime_error("expected Apple GPU with 32-lane SIMD and 256-thread groups");
+        return ps;
     }
 
     void token_storage(size_t tokens, bool index) {
@@ -529,6 +535,25 @@ struct MetalBackend::Impl {
 
 MetalBackend::MetalBackend(Batch& b) { @autoreleasepool { impl = new Impl(b); } }
 MetalBackend::~MetalBackend() { delete impl; }
+const ArmCode* MetalBackend::arm_leaf(const std::vector<ArmJob>& jobs, MetalStats& stats, double& gpu_ms) {
+    @autoreleasepool {
+        auto& p = *impl;
+        if (!p.armLeaf) p.armLeaf = p.pipeline(@"arm_leaf");
+        size_t before = p.allocations;
+        p.reserve(p.armJobs, jobs.size()*sizeof(ArmJob));
+        p.reserve(p.armOutput, jobs.size()*sizeof(ArmCode));
+        stats.allocations += p.allocations-before;
+        memcpy(p.armJobs.contents, jobs.data(), jobs.size()*sizeof(ArmJob));
+        auto cmd = [p.queue commandBuffer];
+        auto enc = [cmd computeCommandEncoder];
+        p.dispatch(enc, p.armLeaf, jobs.size(), {p.src, p.kind, p.off, p.len, p.armJobs, p.armOutput});
+        [enc endEncoding];
+        p.submit(cmd, stats);
+        gpu_ms = (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
+        return static_cast<const ArmCode*>(p.armOutput.contents);
+    }
+}
+
 void MetalBackend::prefetch(MetalStats& stats) {
     // After an idle interval the first dispatch using large buffers can
     // stall before GPU execution. Request them during index initialization.

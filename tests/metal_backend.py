@@ -316,6 +316,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sections[".initcall6.init"][1:3] == (1, 2)
     assert sections[".rela.initcall6.init"][5] == 24
     assert "asm_external_tus=1" in driver(BACKEND, "--check", "scope.i").split()
+    driver(BACKEND, "--check", "--emit-archive", "sections.a", "sections.i", "inline.i", "scope.i")
+    data = (work / "sections.a").read_bytes()
+    count, = struct.unpack_from(">I", data, 68)
+    names = data[72+4*count:68+int(data[56:66])].split(b"\0")
+    assert {b"run", b"other", b"weak", b"forward", b"second", b"via_asm", b"zero"} <= set(names)
+    assert b"arithmetic" not in names  # undefined in this archive
 
     (work / "guards.i").write_text("""
         extern void unresolved(void);

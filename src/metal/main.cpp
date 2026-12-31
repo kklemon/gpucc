@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include "../gnu_ar.hpp"
 #include "compiler.hpp"
+#include "arm64.hpp"
 #include "daemon.hpp"
 #include "preprocess.hpp"
 extern char** environ;
@@ -37,16 +38,17 @@ namespace fs = std::filesystem;
 constexpr auto close_file = [](FILE* f){ fclose(f); };
 using File = std::unique_ptr<FILE, decltype(close_file)>;
 
-string preprocess(const string& name, const std::vector<string>& cpp, string& diagnostics) {
+string preprocess(const string& name, const std::vector<string>& cpp, string& diagnostics, bool arm64) {
     // Use clang -E here. Never pass filenames through a shell.
     // Match gpucc's user-space feature set. In particular, GCC/Clang feature
     // tests otherwise enable unsupported glibc binary128 declarations and
     // __atomic_* builtins in libraries such as SQLite. Clang also
     // advertises SIMD intrinsics that gpucc's scalar front end lacks.
-    std::vector<const char*> args{"clang", "-target", "x86_64-unknown-linux-gnu",
-        "-E", "-P", "-std=gnu99", "-x", "c", "-Wno-builtin-macro-redefined",
+    std::vector<const char*> args{"clang", "-target", arm64 ? "arm64-apple-macos11" : "x86_64-unknown-linux-gnu",
+        "-E", "-P", "-std=gnu99", "-x", "c"};
+    if (!arm64) args.insert(args.end(), {"-Wno-builtin-macro-redefined",
         "-U__GNUC__", "-U__clang__", "-U__clang_major__", "-U__has_extension",
-        "-U__has_builtin", "-U__SSE2__", "-U__SSE__", "-U__MMX__"};
+        "-U__has_builtin", "-U__SSE2__", "-U__SSE__", "-U__MMX__"});
     for (auto& s : cpp) args.push_back(s.c_str());
     args.insert(args.end(), {"--", name.c_str(), nullptr});
     int fd[2];
@@ -172,6 +174,7 @@ double median(std::vector<double> v) {
 struct Slot {
     Batch batch;
     std::vector<UnitIR> programs;
+    std::vector<ArmCode> scalar_leaves;
 #ifdef __APPLE__
     std::unique_ptr<MetalBackend> gpu;
 #endif
@@ -233,7 +236,7 @@ struct BuildRequest {
 #else
     bool metal = false;
 #endif
-    bool codegen = false, lower = false;
+    bool codegen = false, lower = false, arm64 = false;
     std::vector<string> cpp;
     std::vector<Bytes> objects;
     std::vector<CompileStats> counts;
@@ -371,7 +374,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
                         p.replay = prefix.get();
                         in.replay[i] = std::move(prefix);
                     }
-                } else sources[i] = preprocess(files[i], cpp, messages[k]);
+                } else sources[i] = preprocess(files[i], cpp, messages[k], arm64);
                 sizes[i] = sources[i].size();
             } catch (...) {
                 failures[k] = std::current_exception();
@@ -493,7 +496,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
     size_t ir_ops = 0, staged_ops = 0;
     // Start expensive TUs early, especially those needing an external
     // assembler. The history affects scheduling only, never input order.
-    const bool schedule = codegen && n > jobs && jobs > 1;
+    const bool schedule = codegen && !arm64 && n > jobs && jobs > 1;
     std::vector<size_t> order(schedule ? n : 0);
     std::vector<double> cost(order.size());
     for (unsigned pass = 0; pass <= repeat; ++pass) {
@@ -546,13 +549,53 @@ void BuildRequest::build(Input& in, bool prefetched) {
         };
         // The pipeline can convert literals just before compiling each
         // independent unit. Keep a separate pass for front-end benchmarks.
-        if (!prefetched) workers.run(n, finish);
+        // The ARM parser reads literal spellings directly, so even suffixes
+        // and hex constants need no host conversion on the Metal path.
+        const bool direct_literals = arm64 && codegen && metal;
+        if (!prefetched && !direct_literals) workers.run(n, finish);
         if (!metal && !lex_only) workers.run(n, [&](size_t i){
             b.index_tokens(i, !in.replay.empty() && in.replay[i] ? in.replay[i]->count : 0);
         });
         auto t1 = Clock::now();
         if (!metal) prepare_codegen();
-        if (codegen) workers.run(n, [&](size_t k){
+        std::vector<ArmJob> leaves;
+        auto& scalar = in.slot.scalar_leaves;
+        const ArmCode* encoded = nullptr;
+        auto parse_arm = [&](size_t j, ArmCode& code) {
+            ArmParser parser{b.ts.d_src, b.ts.d_kind, b.ts.d_off, b.ts.d_len, &code};
+            parser.compile(leaves[j]);
+        };
+        if (arm64 && codegen) {
+            std::vector<ArmUnit> units(n);
+            for (size_t i = 0; i < n; ++i) {
+                try {
+                    units[i].collect(b.ts, b.units[i], leaves);
+                    counts[in.first+i].functions = leaves.size() - units[i].first;
+                } catch (const std::exception& e) {
+                    throw runtime_error(files[i % files.size()] + ": " + e.what());
+                }
+            }
+#ifdef __APPLE__
+            if (metal && !host_codegen) encoded = in.slot.gpu->arm_leaf(leaves, gpu, lower_ms);
+#endif
+            if (!encoded) {
+                if (scalar.size() < leaves.size()) scalar.resize(leaves.size());
+                // Amortize the atomic work queue across several functions.
+                workers.run((leaves.size()+63)/64, [&](size_t block){
+                    size_t end = std::min(leaves.size(), (block+1)*64);
+                    for (size_t j = block*64; j < end; ++j) parse_arm(j, scalar[j]);
+                });
+                encoded = scalar.data();
+            }
+            workers.run(n, [&](size_t i) {
+                try {
+                    objects[in.first+i] = units[i].object(b.ts, b.units[i], encoded + units[i].first,
+                                                            counts[in.first+i].functions);
+                } catch (const std::exception& e) {
+                    throw runtime_error(files[i % files.size()] + ": " + e.what());
+                }
+            });
+        } else if (codegen) workers.run(n, [&](size_t k){
             auto i = schedule ? order[k] : k;
             auto start_unit = schedule ? Clock::now() : t1;
             try {
@@ -589,6 +632,18 @@ void BuildRequest::build(Input& in, bool prefetched) {
         }
 #endif
         auto t2 = Clock::now();
+        if (!pass && check && direct_literals) workers.run(n, finish);
+        if (!pass && check && arm64 && codegen && metal && !host_codegen) {
+            workers.run(leaves.size(), [&](size_t j) {
+                ArmCode ref;
+                parse_arm(j, ref);
+                auto& got = encoded[j];
+                if (got.name != ref.name || got.count != ref.count ||
+                    got.callee != ref.callee || got.arity != ref.arity ||
+                    memcmp(got.words, ref.words, ref.count * 4))
+                    throw runtime_error("ARM64 parser or instruction mismatch");
+            });
+        }
         if (!pass && check) workers.run(n, [&](size_t i){
             b.verify(i);
             if (lower) {
@@ -734,6 +789,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "-j") jobs = number();
         else if (arg == "--cpu") metal = false;
         else if (arg == "--metal") metal = true;
+        else if (arg == "--target=arm64-darwin") arm64 = true;
+        else if (arg == "--target=x86_64-linux") arm64 = false;
         else if (arg == "--native-pp") native = true;
         else if (arg == "--kernel-manifest") manifest = value();
         else if (arg == "--kernel-root") kernel_root = value();
@@ -759,11 +816,14 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
-                         "Target Linux x86-64 ELF. --bench skips object writes.\n";
+                         "Default --target=x86_64-linux (ELF). --target=arm64-darwin (Mach-O) supports integer expressions and direct tail calls.\n"
+                         "--bench skips object writes.\n";
             return;
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);
         else files.push_back(arg);
     }
+    if (arm64 && (native || !manifest.empty() || !archive.empty() || (flags & (CF_KERNEL_MODEL | CF_NO_SSE))))
+        throw runtime_error("arm64-darwin does not support --native-pp, kernel options, -mno-sse or GNU archives");
     if (!manifest.empty()) {
         if (!files.empty() || !out.empty() || repeat || lex_only || index_only || kernel_batch > 512)
             throw runtime_error("--kernel-manifest requires object build, no other inputs or -o, batch <= 512");
@@ -773,7 +833,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     if (files.empty()) throw runtime_error("no input files (see --help)");
     if (index_only && lex_only) throw runtime_error("choose one stopping stage");
     codegen = !lex_only && !index_only;
-    lower = metal && codegen && !host_codegen;
+    lower = metal && codegen && !host_codegen && !arm64;
     if (pipeline_mib && (!codegen || repeat || pipeline_mib >= 1024))
         throw runtime_error("--pipeline-mib requires object output and a target below 1024 MiB");
     if (!out.empty() && (files.size() != 1 || !codegen || repeat)) throw runtime_error("invalid -o");
@@ -934,8 +994,10 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
            "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu asm_functions=%zu asm_external_tus=%zu lower_ms=%.3f write_ms=%.3f%s\n",
            metal ? "metal" : "cpu", jobs, n, times.bytes, times.tokens, size_t(repeat ? repeat : 1),
            times.device, times.lex, 1000*mb/times.lex, times.totals, 1000*mb/times.totals,
-           times.setup, ms(start,Clock::now()), times.allocations, lower ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check ? " verified" : "");
+           times.setup, ms(start,Clock::now()), times.allocations, metal && !host_codegen ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check ? " verified" : "");
     result = line;
+    if (arm64) result.insert(result.size()-1, " target=arm64-darwin gpu_parsed=" +
+                             std::to_string(metal && !host_codegen ? functions : 0));
     snprintf(line, sizeof(line), " metal_submits=%zu metal_wait_ms=%.3f pp_fused=%zu batches=%zu",
              times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);

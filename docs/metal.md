@@ -1,6 +1,6 @@
 # Experimental Apple Silicon backend
 
-This is a cross compiler. It runs on macOS and emits **Linux x86-64 ELF relocatable objects**. Link and execute them on Linux x86-64. The CUDA build stays independent.
+The macOS driver defaults to **Linux x86-64 ELF relocatable objects**. Link and execute those on Linux x86-64. An optional [ARM64 Darwin target](#native-arm64-objects) emits native Mach-O for a subset of integer C functions. The CUDA build stays independent.
 
 ## Quick start
 
@@ -50,15 +50,57 @@ gcc -E -P -std=gnu99 -U__GNUC__ -U__has_extension -Iinclude tests/c99_torture.c 
 
 Compile on macOS with `build/metal/gpucc --check c99.i -o c99.o`. On Linux, run `cc -no-pie c99.o -lm -o c99 && ./c99`. The undefines keep glibc binary128 declarations and unsupported atomic builtins out of the preprocessed input.
 
+## Native ARM64 objects
+
+Use `--target=arm64-darwin` on Apple Silicon to build a small native executable. Clang preprocesses raw C and invokes the system linker. gpucc parses and encodes both functions.
+
+```sh
+mkdir -p build/arm
+cd build/arm
+echo 'int add(int a, int b) { return a + b; }' > add.c
+echo 'extern int add(int, int); int main(void) { return add(43, -43); }' > main.c
+../metal/gpucc --target=arm64-darwin --check add.c main.c
+otool -rtv main.o
+clang add.o main.o -o example
+./example
+cd ../..
+```
+
+This target accepts a limited subset of C.
+
+* Define externally visible functions returning a single integer expression. Use `int`, `signed int` or `unsigned int` with up to eight named parameters. The expression may use parentheses, arithmetic, bitwise operators, shifts, comparisons, logical negation and 32-bit integer literals. Validated literal spellings include decimal, octal, hexadecimal and binary with an optional unsigned suffix.
+* A direct call can be the entire returned expression. Put explicit `extern` prototypes first and define callees in other objects. Use `void` for a prototype with no arguments. The caller checks argument count and stages argument values before overwriting incoming registers. The linker resolves each branch via `ARM64_RELOC_BRANCH26`.
+* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. The native path rejects unsupported syntax such as pointers, globals, loops, local declarations and nested calls. There is no fallback to Clang code generation.
+* Limits per function are 256 tokens, 96 instructions, 24 pending operators and eight live expression values including staged arguments. The batch limit is 1,048,576 functions. Each function reserves 400 bytes for code and metadata.
+
+The host uses delimiter links to partition definitions. Each Metal thread parses a signature and return expression, validates literal spellings and emits instructions directly. The host packages code, symbol names and relocations in a Mach-O object using the [Darwin load command layout](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h). The ARM pipeline initializes on first use. `gpu_parsed` counts functions processed by that pipeline. `--host-codegen` runs the same parser on CPU workers after Metal tokenization. `--cpu` also moves tokenization to the CPU and works on Linux.
+
+`--check` compares Metal tokens, function names, instruction words and call targets with the scalar path. This catches backend differences but both use the same expression rules. On Apple Silicon, `make test-metal` also links and executes the objects, comparing results with expressions compiled independently by Clang.
+
+### ARM64 measurements
+
+On the M3 Ultra, 32 preprocessed files each defined equally many unsigned functions evaluating `((x * K + y) ^ (y >> 3)) + (x & 65535u)`, with a different unsigned constant K per function within each file. Each row reports milliseconds for resident tokenization through object assembly with 32 workers. These are medians of six alternating-order daemon requests per mode using `--bench 11`, after warmup. Input reads, pipeline startup, object writes and linking are excluded.
+
+| Functions | Metal | Metal lexer, host parser | CPU |
+| ---: | ---: | ---: | ---: |
+| 32 | 0.827 | 0.755 | 0.641 |
+| 1,024 | 0.883 | 0.768 | 0.683 |
+| 32,768 | 1.756 | 1.915 | 1.727 |
+| 131,072 | 4.737 | 4.905 | 5.244 |
+
+The CPU won the small cases. At the largest size Metal saved 9.7% against CPU and 3.4% against Metal tokenization with host parsing. GPU parsing and encoding alone took 0.577 ms in that row.
+
+A separate cold-build probe examined the 74,376 live function jobs in the 978-file Linux x86-64 corpus. It found 20,202 bodies starting with a return and containing a single semicolon. Only five complete definitions matched the integer grammar without a call. Six more matched the direct-call syntax before checking prototypes. Even ignoring declaration prefixes, just 179 call-free definitions matched. This probe estimates syntax coverage on Linux. The Linux compiler still uses the full host parser.
+
 ## What runs where
 
 The Metal kernels compute quote and line-marker state over 32-byte tiles. A hierarchical SIMD scan propagates state across long lines. Each tile tokenizes from its first safe boundary through the next occupied tile's boundary. The scanner and keyword classifier come from `gpu_lexer.cuh`. Each tile has 16 temporary records of four bytes each for relative offset, length, flags and kind. The scanner keeps counting after the records fill. A second prefix scan assigns output slots. Four lanes per tile compact tokens and compute identifier hashes. If the interval exceeds 255 bytes or contains more than 16 tokens, one lane re-lexes it directly into those slots.
 
 For large inputs the Metal backend estimates one token per four source bytes and retains grown buffers. Inputs up to 1 MiB have room for one token per byte. The scan supplies the exact count before compaction. If it exceeds capacity, the output kernels guard their writes and the host grows the arrays. One additional submission repeats only compaction, delimiter indexing if selected and any token restoration. The original input, macro expansion, token counts and concurrent host work are reused.
 
-Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Metal converts short decimal integers. Host workers handle the remaining literals, including double precision, as well as declarations, parsing and expression lowering.
+Metal matches delimiters in 64-token blocks. Each merge combines up to eight adjacent spans and pairs outstanding opens and closes without crossing translation unit boundaries. Metal converts short decimal integers. For Linux x86-64, host workers handle the remaining literals, including double precision, as well as declarations, parsing and expression lowering.
 
-The host records IR. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. The encoder computes local byte and relocation offsets together in each 32-lane SIMD group. One paired scan of the group totals supplies the global offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. During Metal lowering, host workers group symbols by linkage, estimate string table sizes and prepare the relocation maps. They defer the choice of referenced externs, final symbol addresses and alias values until the GPU supplies the code and relocation offsets. Data-only batches do the same preparation without submitting empty GPU work. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
+The Linux target records IR on the host. Metal selects scalar load and store instructions by C type, including signed extension, width and SSE moves. Metal also selects integer casts, addition, subtraction, multiplication, bitwise operations, variable shifts and comparisons from the C operator and promoted types. It expands conditional integer branches into a test and jump. Other operations arrive as x86 IR from the shared compiler. The GPU runs the shared x86-64 encoder over individual instructions. The encoder computes local byte and relocation offsets together in each 32-lane SIMD group. One paired scan of the group totals supplies the global offsets. A final kernel compacts the output, fixes jump displacements and adjusts relocations. During Metal lowering, host workers group symbols by linkage, estimate string table sizes and prepare the relocation maps. They defer the choice of referenced externs, final symbol addresses and alias values until the GPU supplies the code and relocation offsets. Data-only batches do the same preparation without submitting empty GPU work. The host lays out aligned code, initialized data, NOBITS sections, symbols, aliases and per-section relocation tables.
 
 The first build packs per-file IR into a shared Metal buffer. For subsequent builds the daemon remembers instruction counts, token counts and worker times for up to 4,096 file names. It uses those estimates to start expensive units early and assign disjoint slices of the existing buffer. Workers generate every function again. When a unit outgrows its slice or its token count changes, it uses host storage. Before submitting work, the driver checks the actual lengths and repacks the batch if any live slice moved or spilled. The same mechanism works when a project spans multiple batches.
 
@@ -75,7 +117,7 @@ python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-ba
 
 The archive contains the same bytes and names as the loose objects in input order across batches. The driver rejects duplicate names, offsets beyond the 32-bit archive index, symbolic link destinations, `-o`, stage-only modes and `--bench`. A same-directory temporary file replaces the destination after a successful close. A new archive is private (0600). Replacement retains the original read, write and execute bits.
 
-On the M3 Ultra, ten warm requests per mode in alternating order took a median **256.9 ms for 978 fresh objects** and **217.5 ms for a fresh archive** (15.3% less client time). The write stage fell from 43.4 to 5.6 ms including indexing. Each trial used the kernel configuration above and a fresh output directory. Two archives matched byte for byte. GNU `ar` extracted all 978 reference objects in manifest order and GNU `ld -r --whole-archive` gave the same output as linking the ordered objects. This measures the C object build through publication. It excludes linking and boot.
+On the M3 Ultra, ten warm requests per mode in alternating order took a median **256.9 ms for 978 fresh objects** and **217.5 ms for a fresh archive** (15.3% less client time). The write stage fell from 43.4 to 5.6 ms including indexing. Each trial used the kernel configuration above and a fresh output directory. Two archives matched byte for byte. GNU `ar` extracted all 978 reference objects in manifest order and GNU `ld -r --whole-archive` gave the same output as linking the ordered objects. A second ten-pair run after adding ARM64 measured 264.4 ms for objects and 219.5 ms for an archive (17.0% less). This measures the C object build through publication. It excludes linking and boot.
 
 ### Pipelined batches
 
