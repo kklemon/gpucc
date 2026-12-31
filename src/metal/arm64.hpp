@@ -47,8 +47,13 @@ __attribute__((noinline)) inline bool arm_word(ARM_DEVICE const char* s, uint32_
 inline bool arm_space(ARM_DEVICE const char* src, uint32_t start, uint32_t end) {
     for (; start < end; ++start) {
         if (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n') continue;
-        // Clang emits diagnostic scopes inside SDK inline functions.
-        if (src[start] != '#' || !start || src[start-1] != '\n' || end-start < 23) return false;
+        // Clang preserves loop hints and diagnostic scopes in function bodies.
+        if (src[start] != '#' || !start || src[start-1] != '\n' || end-start < 14) return false;
+        if (arm_word(src+start,14,"#pragma unroll") &&
+            (start+14 == end || src[start+14] == '\n' || src[start+14] == '\r')) {
+            start += 13;
+            continue;
+        }
         bool gcc = src[start+8] == 'G';
         uint32_t size = gcc ? 23u : 25u;
         if (end-start < size) return false;

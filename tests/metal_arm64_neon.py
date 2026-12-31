@@ -62,6 +62,75 @@ def intrinsic_test(kind, bits, q):
                 head, family = ("u", "uint") if op == "qmovun" else (kind, base)
                 body.append(f"vst1_{head}{half}(({family}{half}_t*)(out+{offset}),v{op}_{tag}(a));")
                 offset += lanes // 2
+    if bits < 64 or q:
+        for op in ("uzp", "trn", "zip"):
+            if bits < 64:
+                body.append(f"{vec}x2_t {op} = v{op}{suffix}(a,b);")
+                save(op + ".val[0]")
+                save(op + ".val[1]")
+            for part in (1, 2):
+                save(f"v{op}{part}{suffix}(a,b)")
+    if kind != "f":
+        save(f"vtst{suffix}(a,b)", True)
+        shifts = "b" if kind == "s" else f"vreinterpret{q}_s{bits}_{tag}(b)"
+        save(f"vshl{suffix}(a,{shifts})")
+        save(f"vqshl{q}_n_{tag}(a,1 + 2)")
+        if kind == "s":
+            save(f"vabs{suffix}(a)")
+            save(f"vcltz{suffix}(a)", True)
+            save(f"vqshlu{q}_n_{tag}(a,3)", True)
+        if bits < 64 or q:
+            save(f"vpadd{suffix}(a,b)")
+            body.append(f"out[{offset}]=vaddv{suffix}(a);")
+            offset += lanes
+        if bits == 8:
+            save(f"vcnt{suffix}(a)")
+            index = "b" if kind == "u" else f"vreinterpret{q}_u8_s8(b)"
+            for n in range(1, 5):
+                table = "vld1q_" + tag + (f"_x{n}" if n != 1 else "") + "(in)"
+                save(f"vqtbl{n}{suffix}({table},{index})")
+        if bits < 64:
+            save(f"vclz{suffix}(a)")
+            high = "_high" if q else ""
+            wide = f"vaddl{high}_{tag}(a,b)"
+
+            def save_long(expr, quad="q"):
+                nonlocal offset
+                body.append(f"vst1{quad}_{kind}{2*bits}(({base}{2*bits}_t*)(out+{offset}),{expr});")
+                offset += (128 if quad else 64) // bits
+
+            save_long(f"vpaddl{suffix}(a)", q)
+            save_long(f"vpadal{suffix}(vpaddl{suffix}(b),a)", q)
+            for op in ("addw", "subw", "mlal", "mlsl"):
+                rhs = "a,b" if op.endswith("l") else "a"
+                save_long(f"v{op}{high}_{tag}({wide},{rhs})")
+            for count in ("0", f"({bits} + 2) - 3", str(bits)):
+                save_long(f"vshll{high}_n_{tag}(a,{count})")
+            for op in ("mla", "mls"):
+                save(f"v{op}{suffix}(a,b,a)")
+            if bits != 8:
+                narrow = f"vget_low_{tag}(b)" if q else "b"
+                quad = "b" if q else f"vcombine_{tag}(b,a)"
+                for form, rhs in (("n", "in[3]"), ("lane", f"{narrow},{64//bits-1}"),
+                                  ("laneq", f"{quad},({128//bits}-1)")):
+                    for op in ["mul", "mla", "mls"] + (["qdmulh", "qrdmulh"] if kind == "s" else []):
+                        lhs = "a,b" if op in ("mla", "mls") else "a"
+                        save(f"v{op}{q}_{form}_{tag}({lhs},{rhs})")
+                    for op in ("mull", "mlal", "mlsl"):
+                        lhs = "a" if op == "mull" else wide + ",a"
+                        save_long(f"v{op}{high}_{form}_{tag}({lhs},{rhs})")
+                if kind == "s":
+                    save(f"vqdmulh{suffix}(a,b)")
+                    save(f"vqrdmulh{suffix}(a,b)")
+        if q and bits > 8:
+            for op in ("addhn", "subhn", "raddhn", "rsubhn"):
+                body.append(f"vst1_{kind}{half}(({base}{half}_t*)(out+{offset}),v{op}_{tag}(a,b));")
+                offset += lanes // 2
+            for op in ["qshrn", "qrshrn"] + (["qshrun", "qrshrun"] if kind == "s" else []):
+                head, family = ("u", "uint") if "un" in op else (kind, base)
+                expr = f"v{op}_n_{tag}(a,(3 + 4) - 2)"
+                body.append(f"vst1_{head}{half}(({family}{half}_t*)(out+{offset}),{expr});")
+                offset += lanes // 2
     save(f"vext{suffix}(a,b,{hi})")
     if kind != "u":
         save(f"vneg{suffix}(a)")
@@ -84,6 +153,10 @@ def intrinsic_test(kind, bits, q):
     for count in (2, 3, 4):
         var = f"g{count}"
         body.append(f"{vec}x{count}_t {var}=vld{count}{suffix}(in+1);")
+        body.append(f"vst1{suffix}_x{count}(out+{offset},{var});")
+        offset += count*lanes
+        body.append(f"vst{count}{suffix}(out+{offset},vld1{suffix}_x{count}(in+1));")
+        offset += count*lanes
         # Check each deinterleaved vector before changing the input to STn.
         for lane in range(count):
             save(f"{var}.val[{lane}]")
@@ -103,8 +176,8 @@ def intrinsic_test(kind, bits, q):
     signature = f"void {name}({typ} *out, const {typ} *in)"
     sample = rf"""
     {{
-        {typ} in[{4*lanes+1}], got[{offset+2}], want[{offset+2}];
-        for (unsigned j=0; j<{4*lanes+1}; ++j) {{
+        {typ} in[{max(4*lanes+1,64)}], got[{offset+2}], want[{offset+2}];
+        for (unsigned j=0; j<{max(4*lanes+1,64)}; ++j) {{
             in[j] = ({typ})({init});
             if (in[j] == 0) in[j] = 1;
         }}
@@ -166,11 +239,32 @@ with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["./neon"], cwd=work, check=True, timeout=20)
             print(stats["pp"], stats["gpu_parsed"], "GPU functions,", stats["gpu_parse_tokens"],
                   "definition tokens,", sum(case[3] for case in cases)*512, "bytes matched Apple ACLE")
+    # Each full expression can release temporary vectors. The compound
+    # literal behind keep still has block lifetime after 320 assignments.
+    (work / "long.c").write_text(header + """
+        int main(void) {
+            int16x8_t *keep = &(int16x8_t){1,2,3,4,5,6,7,8};
+            int16x8_t x = vdupq_n_s16(1);
+            int total = 0;
+    """ + "x = vaddq_s16(x,vdupq_n_s16(2));\n" * 320 + """
+#pragma unroll
+            for (int i=0;i<4;i++) total += vgetq_lane_s16(x,2+1);
+            return total != 2564 || vgetq_lane_s16(*keep,7) != 8;
+        }
+    """)
+    for mode in ([[], ["--native-pp"]] if darwin else [[]]):
+        compile_test("--check", *mode, "long.c")
+        if native:
+            subprocess.run(["clang", "long.o", "-o", "long"], cwd=work, check=True)
+            subprocess.run(["./long"], cwd=work, check=True, timeout=10)
     for bad in ("vgetq_lane_f32(a,4)", "vsetq_lane_f32(4,a,n)", "vld1q_lane_f32(p,a,4)",
+                "vmull_laneq_s16(d,e,4+4)", "vmlal_lane_s16(vmovl_s16(d),d,d,n)",
+                "vqshrun_n_s16(e,0)", "vshll_n_s16(d,17)", "vqtbl5q_s8(e,e)",
                 "vst1q_lane_f32(p,a,-1)", "vget_lane_f64(b,1)", "vaddq_f32(a,b)",
                 "vld3q_lane_f32(p,vld3q_f32(p),4)", "vextq_f32(a,a,4)", "vshl_n_s64(c,64)", "vsra_n_s64(c,c,0)",
                 "vrshrn_n_s64(vcombine_s64(c,c),33)"):
-        (work / "bad.c").write_text(header + "void f(float32x4_t a,float64x1_t b,float *p,int n,int64x1_t c){"+bad+";}")
+        (work / "bad.c").write_text(header + "void f(float32x4_t a,float64x1_t b,float *p,int n,"
+                                    "int64x1_t c,int16x4_t d,int16x8_t e){" + bad + ";}")
         compile_test("--check", "bad.c", fail=True)
     # No special treatment of an ordinary function with an ACLE name.
     (work / "plain.i").write_text("int vaddq_u8(int); int f(int i){return vaddq_u8(i);}")

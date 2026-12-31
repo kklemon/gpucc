@@ -46,6 +46,7 @@ struct ArmFlowParser {
     struct Argument { uint32_t end, type; };
     Argument pending[128];
     uint32_t live, high, frame_align, target, staged, binding, join;
+    uint32_t vector_end;
     // Call and short-circuit operators use the corresponding slot in
     // p.ops. No recursion is needed for nested calls or parentheses.
     struct Mark { uint32_t site, base, signature, first; };
@@ -111,6 +112,7 @@ struct ArmFlowParser {
     // previous argument copies when a new aggregate temporary is bound.
     uint32_t temporary_base() const {
         uint32_t bytes = extent();
+        if (vector_end > bytes) bytes = vector_end;
         return staged && pending[staged-1].end > bytes ? pending[staged-1].end : bytes;
     }
     bool bind(uint32_t name, uint32_t type, uint32_t count, uint32_t alignment = 0) {
@@ -1330,6 +1332,7 @@ struct ArmFlowParser {
         }
         if (operand) return false;
         while (p.top > floor) if (boundary() || !reduce()) return false;
+        vector_end = 0;
         return p.depth == base+1 && (unevaluated || (discard && p.values[base].type == ARM_VOID) || read(base));
     }
 
@@ -2199,7 +2202,7 @@ struct ArmFlowParser {
 #endif
         if (!p.signature(job->range, ARM_BODY_TOKENS, verify_gaps)) return false;
         frame_align = 16;
-        level = high = target = staged = binding = join = entries = 0;
+        level = high = vector_end = target = staged = binding = join = entries = 0;
         live = ncases = nlabels = 0;
         ranges = ARM_CASES;
         falls = true;

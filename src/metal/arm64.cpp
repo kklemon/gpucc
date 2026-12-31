@@ -1228,9 +1228,28 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 return decl.pos == id ? t : uint32_t(ARM_INVALID);
             };
             uint32_t func_string = UINT32_MAX, tls_uses = 0;
+            std::vector<ArmJob> neon_constants;
             for (uint32_t k = body+1; k < j; ++k) {
                 auto op = ts.d_kind[k];
                 if (!saved.empty()) restore_enums(k);
+                if (!neon_constants.empty() && neon_constants.back().first == k) {
+                    // The final operand is an integer constant expression.
+                    // Stage compound forms in lexical order, including nested calls.
+                    ArmParser q{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                    q.plain_char = plain_char;
+                    q.host_aliases = &aliases;
+                    q.host_tags = &tags;
+                    q.file_objects = &ts;
+                    q.pos = k;
+                    q.end = neon_constants.back().end;
+                    neon_constants.pop_back();
+                    uint64_t value;
+                    if (!integer_expr(q,value) || q.pos != q.end || value > 64)
+                        throw runtime_error("invalid ARM64 NEON immediate");
+                    refs.push_back({k,ARM_EVAL,uint32_t(value),q.end});
+                    k = q.end-1;
+                    continue;
+                }
                 if (op == TK_ALIGNOF && k+3 < j && ts.d_kind[k+1] == TK_LPAREN &&
                     ts.d_kind[k+2] == TK_IDENT && ts.d_kind[k+3] == TK_RPAREN) {
                     auto found = global_names.find(spelling(ts,k+2));
@@ -1775,7 +1794,19 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 } else if (op == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN && ts.d_kind[k-1] != TK_DOT && ts.d_kind[k-1] != TK_ARROW) {
                     if (special_builtin(spelling(ts,k))) flow = true;
                     if (ts.d_src[ts.d_off[k]] == 'v' && aliases.count("__gpucc_neon_header") &&
-                        neon_call(ts,k)) flow = true;
+                        neon_call(ts,k)) {
+                        flow = true;
+                        if (arm_neon_immediate(symbols.at(spelling(ts,k)).neon)) {
+                            uint32_t close = ts.d_match[k+1], arg = close;
+                            if (close <= k+1 || close >= j) throw runtime_error("invalid ARM64 NEON call");
+                            while (arg > k+2 && ts.d_kind[arg-1] != TK_COMMA) {
+                                auto prev = ts.d_kind[--arg];
+                                if (prev == TK_RPAREN || prev == TK_RBRACK || prev == TK_RBRACE)
+                                    arg = ts.d_match[arg];
+                            }
+                            if (arg > k+2 && arg+1 < close) neon_constants.push_back({arg,close});
+                        }
+                    }
                     // Some SDK macros emit checked memory operations directly
                     // without declaring the libc entry point in the header.
                     if (ts.d_len[k] == 15 && spelling(ts,k) == "__builtin_bzero") {
@@ -2061,9 +2092,9 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
                 const auto& signature = resolve(ts,k);
                 dest = signature.type;
                 if (signature.neon) {
-                    if (dest.variadic || !dest.arity || dest.arity > 3)
+                    if (dest.variadic || !dest.arity || dest.arity > ARM_NEON_RESULT)
                         throw runtime_error("invalid ARM64 NEON signature");
-                    dest.args[3] = dest.result;
+                    dest.args[ARM_NEON_RESULT] = dest.result;
                     dest.result = signature.neon;
                 }
             }
