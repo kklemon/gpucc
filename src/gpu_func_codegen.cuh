@@ -5398,20 +5398,21 @@ struct FuncCompilerT {
         }
 
         // Compound assignment: += -= *= /= %= <<= >>= &= ^= |=
-        // Load current LHS value from [rsp] (addr)
-        a.mov_rm64(RAX, RSP, 0);
-        emit_load(lv.type_id, RAX, 0, lv.addr_space);
-        if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
-
-        bool lfloat = ty_is_float(env->types[lv.type_id]);
-        if (lfloat) { a.sub_ri64(RSP, 8); a.movsd_mx(RSP, 0, XMM0); }
-        else a.push(RAX);
-
+        // The right operand first, as it can change the left one: x |= f()
         ExprVal rhs = gen_assign(depth + 1);
         uint32_t rtid = ty_decay(*env, rhs.type_id);
+        bool rfloat = ty_is_float(env->types[rtid]);
+        if (rfloat) { a.sub_ri64(RSP, 8); a.movsd_mx(RSP, 0, XMM0); }
+        else a.push(RAX);
 
-        if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
-        else a.pop(RCX);
+        a.mov_rm64(RAX, RSP, 8);
+        emit_load(lv.type_id, RAX, 0, lv.addr_space);
+        if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
+        if (ty_is_float(env->types[lv.type_id])) a.movsd_rr(XMM1, XMM0);
+        else a.mov_rr64(RCX, RAX);
+
+        if (rfloat) { a.movsd_xm(XMM0, RSP, 0); a.add_ri64(RSP, 8); }
+        else a.pop(RAX);
 
         uint8_t binop = TK_PLUS;
         switch (op) {
