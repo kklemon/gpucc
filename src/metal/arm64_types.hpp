@@ -33,11 +33,51 @@ struct ArmNumber {
     uint32_t type;
 };
 
+// A single narrow character or escape, shared by the device parser and
+// the host's static initializer reader. Return 256 on malformed input.
+inline uint32_t arm_byte(ARM_DEVICE const char* s, uint32_t n, ARM_THREAD uint32_t& i) {
+    if (i >= n) return 256;
+    uint32_t c = uint8_t(s[i++]);
+    if (c != '\\') return c;
+    if (i >= n) return 256;
+    c = uint8_t(s[i++]);
+    switch (c) {
+        case '\\': case '"': case '\'': case '?': return c;
+        case 'a': return 7;
+        case 'b': return 8;
+        case 'f': return 12;
+        case 'n': return 10;
+        case 'r': return 13;
+        case 't': return 9;
+        case 'v': return 11;
+    }
+    bool hex = c == 'x';
+    if (!hex && (c < '0' || c > '7')) return 256;
+    if (!hex) --i;
+    uint32_t start = i, v = 0;
+    while (i < n && (hex || i-start < 3)) {
+        char a = s[i];
+        uint32_t digit = a >= '0' && a <= '9' ? a-'0' :
+                         a >= 'a' && a <= 'f' ? a-'a'+10 :
+                         a >= 'A' && a <= 'F' ? a-'A'+10 : 16;
+        if (digit >= (hex ? 16u : 8u)) break;
+        v = (v << (hex ? 4 : 3)) | digit;
+        if (v > 255) return 256;
+        ++i;
+    }
+    return i == start ? 256 : v;
+}
+
 // Integer suffixes can be in either order, but the two Ls must match.
 // Accumulate in 64 bits, rejecting overflow before the multiply.
 inline ArmNumber arm_number(ARM_DEVICE const char* s, uint32_t n) {
     ArmNumber bad{0, ARM_INVALID};
     if (!n || n > 70) return bad;
+    if (s[0] == '\'') {
+        uint32_t i = 1, v = arm_byte(s, n-1, i);
+        if (i != n-1 || v > 255 || s[n-1] != '\'') return bad;
+        return {v > 127 ? uint64_t(v)-256 : uint64_t(v), ARM_INT};
+    }
     uint32_t i = 0, base = 10;
     if (n > 1 && s[0] == '0') {
         if (s[1] == 'x' || s[1] == 'X') { base = 16; i = 2; }

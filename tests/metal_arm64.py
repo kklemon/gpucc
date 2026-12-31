@@ -320,14 +320,90 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work, check=True)
         subprocess.run([work / "memory"], check=True, timeout=10)
 
+    # File-private names must remain distinct across objects. Include
+    # separate data-only output and unused externs, which need no import.
+    (work / "globals.c").write_text(r"""
+        static const long xs[] = {1, 2, -3, 0x23456789abcdefL};
+        const long *pick = &xs[2];
+        static int hits;
+        extern int imported, unused;
+        int out[8];
+        char buf[16] = "OK";
+        const char *s = "hello" "!\n";
+        static int add(int x) { return x + imported; }
+        long get(int x) { hits++; out[1]=add(x); return *pick+hits+xs[3]+out[1]; }
+        const char *str(void) { return "test\t\101\x42"; }
+        int strsz(void) { return sizeof("ABC") + '!' + '\n' + 'x'; }
+        int shadow(int hits) { int imported = 9; return hits + imported; }
+        int letter(void) { return '\xff'; }
+    """)
+    (work / "vars.i").write_text("""
+        extern int imported;
+        int imported = 25;
+        int imported;
+        int *link = &imported;
+        unsigned char extra[4] = {255, 1};
+        long zeros[2];
+    """)
+    (work / "globals_main.c").write_text(r"""
+        extern long get(int);
+        extern const char *str(void);
+        extern int strsz(void), shadow(int), letter(void);
+        extern int out[8], *link;
+        extern char buf[16];
+        extern unsigned char extra[4];
+        extern long zeros[2];
+        extern const char *s;
+        static int hits = 456;
+        int main(void) {
+            if (get(7)!=0x23456789abcdefL+30 || get(8)!=0x23456789abcdefL+32) return 1;
+            if (out[0] || out[1]!=33 || buf[0]!='O' || s[5]!='!') return 2;
+            if (str()[5]!='A' || str()[6]!='B' || str()[7]!=0 || strsz()!=167) return 3;
+            if (hits!=456 || shadow(4)!=13 || letter()!=-1) return 4;
+            if (*link!=25 || extra[0]!=255 || extra[2] || zeros[1]) return 5;
+            *link = 30;
+            if (get(0)!=0x23456789abcdefL+30) return 6;
+            return 0;
+        }
+    """)
+    sources = ["globals.c", "vars.i", "globals_main.c"]
+    run("--cpu", *sources)
+    files = [work / Path(name).with_suffix(".o") for name in sources]
+    objects = [path.read_bytes() for path in files]
+    for opts in (["--host-codegen"], []):
+        stats = run("--check", *opts, *sources)
+        assert int(stats["gpu_parsed"]) == (7 if metal and not opts else 0)
+        assert objects == [path.read_bytes() for path in files]
+    data_obj = objects[0]
+    assert b"_unused\0" not in data_obj and b"_imported\0" in data_obj
+    assert struct.unpack_from("<I", data_obj, 32+64)[0] == 4
+    for i, section in enumerate([b"__text", b"__const", b"__data", b"__bss"]):
+        start = 32+72+80*i
+        assert data_obj[start:start+16].rstrip(b"\0") == section
+        at, n = struct.unpack_from("<II", data_obj, start+56)
+        kinds = [struct.unpack_from("<I", data_obj, at+8*j+4)[0] >> 24 for j in range(n)]
+        if not i:
+            assert set(kinds) == {0x2d, 0x3d, 0x4c, 0x5d, 0x6c}
+        else:
+            assert kinds == ([0x0e, 0x0e] if i == 2 else [])
+    assert run("--check", "vars.i")["functions"] == "0"
+    if metal and platform.machine() == "arm64":
+        for main in ("globals_main.c", "globals_main.o"):
+            subprocess.run(["clang", "-O2", main, "globals.o", "vars.o", "-o", "globals"],
+                           cwd=work, check=True)
+            subprocess.run([work / "globals"], check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int global;", "long f(int *p){return p+p;}",
+    for bad in ["", "int global = ;", "long x; int x;", "int a=1,a=2;",
+                "static int f(int); int g(){return f(1);}", "int *p=&missing;",
+                "int a[2]={1,2,3};", 'char a[2]="abc";', "int a=foo();",
+                "int x; int x(){return 0;}", "long x[];", "long f(int *p){return p+p;}",
                 "int f(void){int a[3]={1,2,3,4};return a[0];}",
                 "int f(){int a[0];return 0;}", "int f(){long a[1000];return a[0];}",
                 "long f(){return (long)&3;}", "long f(int *p){return p*3;}",
                 "long f(unsigned long); long f(int a){return a;}", "int f(int a, int a){return a;}",
-                "int f(){return 1;} int f(){return 2;}", "int f(){return 1;} int g;",
+                "int f(){return 1;} int f(){return 2;}", "int f(){return 1;} int g",
                 "int f(){return 2;} #pragma weak f", "int f(int *p){return **p;}",
                 "int f(int a){if(a)return 1;}", "int f(){return foo();}",
                 "int f(int x){int x=3;return x;}", "int f(){break; return 1;}",

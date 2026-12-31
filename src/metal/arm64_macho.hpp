@@ -1,0 +1,145 @@
+#pragma once
+#include "compiler.hpp"
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace gpucc {
+
+// MH_OBJECT for Darwin arm64. The same writer runs on Linux without a
+// Darwin SDK. Section and symbol indices are remapped after all inputs
+// have contributed their definitions, imports and relocation records.
+struct MachImage {
+    enum : uint32_t { text, constants, data, bss, undefined };
+    enum : uint32_t {
+        address = 0x0e000000, branch = 0x2d000000,
+        page = 0x3d000000, pageoff = 0x4c000000,
+        got = 0x5d000000, gotoff = 0x6c000000
+    };
+    struct Fixup { uint32_t offset, kind, symbol; };
+    struct Section {
+        const char* section;
+        const char* segment;
+        uint32_t flags, align;
+        uint32_t size = 0, number = 0, addr = 0, reloc = 0;
+        std::vector<Fixup> fixups{};
+    };
+    struct Symbol {
+        std::string_view name;
+        uint32_t section, offset;
+        bool local;
+    };
+    Section sections[4] = {
+        {"__text", "__TEXT", 0x80000400, 2},
+        {"__const", "__TEXT", 0, 3},
+        {"__data", "__DATA", 0, 3},
+        {"__bss", "__DATA", 1, 3}
+    };
+    std::vector<Symbol> symbols;
+    uint32_t content = 0;
+
+    static uint32_t checked(uint64_t n) {
+        if (n > UINT32_MAX) throw std::runtime_error("Mach-O object exceeds 32-bit file offsets");
+        return uint32_t(n);
+    }
+
+    uint32_t allocate(uint32_t section, uint32_t bytes, uint32_t alignment) {
+        auto& sec = sections[section];
+        uint64_t offset = (uint64_t(sec.size) + alignment-1) & ~uint64_t(alignment-1);
+        sec.size = checked(offset+bytes);
+        return uint32_t(offset);
+    }
+
+    uint32_t add(std::string_view name, uint32_t section = undefined, uint32_t offset = 0,
+                 bool local = false) {
+        if (symbols.size() >= (1u << 24)) throw std::runtime_error("Mach-O symbol index overflow");
+        symbols.push_back({name, section, offset, local});
+        return uint32_t(symbols.size()-1);
+    }
+
+    Bytes layout() {
+        uint32_t nsects = 0;
+        uint64_t memory = 0, file = 0;
+        for (auto& s : sections) {
+            if (!s.size && &s != &sections[text]) continue;
+            s.number = ++nsects;
+            uint64_t mask = (1u << s.align)-1;
+            memory = (memory + mask) & ~mask;
+            s.addr = checked(memory);
+            memory += s.size;
+            if (&s != &sections[bss]) file = memory;
+        }
+        uint32_t cmds = 72 + 80*nsects + 24 + 24 + 80;
+        content = 32 + cmds;
+        uint64_t pos = (content + file + 7) & ~uint64_t(7);
+        for (auto& s : sections) {
+            if (s.fixups.empty()) continue;
+            s.reloc = checked(pos);
+            pos += s.fixups.size()*8;
+        }
+        uint32_t sym = checked(pos), str = checked(pos + symbols.size()*16);
+        uint32_t locals = 0, defined = 0;
+        uint64_t len = 1;
+        for (auto& s : symbols) {
+            locals += s.local;
+            defined += s.section != undefined;
+            len += s.name.size()+2;
+        }
+        uint32_t strings = checked((len+7) & ~uint64_t(7));
+        Bytes out(checked(uint64_t(str)+strings));
+        size_t cursor = 0;
+        auto put = [&](uint32_t v) { memcpy(out.data()+cursor, &v, 4); cursor += 4; };
+        auto wide = [&](uint64_t v) { put(uint32_t(v)); put(uint32_t(v >> 32)); };
+        auto label = [&](const char* s) { memcpy(out.data()+cursor, s, strlen(s)); cursor += 16; };
+
+        // mach_header_64, LC_SEGMENT_64 and the nonempty section_64 records.
+        put(0xfeedfacf); put(0x0100000c); put(0); put(1);
+        put(4); put(cmds); put(0x2000); put(0); // MH_SUBSECTIONS_VIA_SYMBOLS
+        put(0x19); put(72+80*nsects); cursor += 16;
+        wide(0); wide(memory); wide(content); wide(file);
+        put(7); put(7); put(nsects); put(0);
+        for (auto& s : sections) {
+            if (!s.number) continue;
+            label(s.section); label(s.segment);
+            wide(s.addr); wide(s.size);
+            put(&s == &sections[bss] ? 0 : content+s.addr);
+            put(s.align); put(s.reloc); put(s.fixups.size());
+            put(s.flags); cursor += 12;
+        }
+        put(0x32); put(24); put(1); put(11 << 16); put(0); put(0); // macOS 11.0
+        put(2); put(24); put(sym); put(symbols.size()); put(str); put(strings);
+        put(0xb); put(80); put(0); put(locals); put(locals); put(defined-locals);
+        put(defined); put(symbols.size()-defined); cursor += 48;
+        if (cursor != content) throw std::runtime_error("invalid Mach-O command layout");
+
+        // LC_DYSYMTAB requires contiguous local, external and undefined groups.
+        uint32_t local = 0, ext = locals, undef = defined, offset = 1;
+        std::vector<uint32_t> indices;
+        indices.reserve(symbols.size());
+        for (auto& s : symbols) {
+            bool missing = s.section == undefined;
+            uint32_t index = missing ? undef++ : s.local ? local++ : ext++;
+            indices.push_back(index);
+            cursor = sym + 16*index;
+            put(offset);
+            put(missing ? 1 : (sections[s.section].number << 8) | (s.local ? 0x0e : 0x0f));
+            wide(missing ? 0 : uint64_t(sections[s.section].addr) + s.offset);
+            out[str+offset] = '_';
+            memcpy(out.data()+str+offset+1, s.name.data(), s.name.size());
+            offset += s.name.size()+2;
+        }
+        for (auto& s : sections) {
+            cursor = s.reloc;
+            // The compiler records sites in ascending byte order.
+            uint32_t previous = s.size;
+            for (auto it = s.fixups.rbegin(); it != s.fixups.rend(); ++it) {
+                if (it->offset >= previous) throw std::runtime_error("invalid Mach-O relocation order");
+                previous = it->offset;
+                put(it->offset);
+                put(it->kind | indices.at(it->symbol));
+            }
+        }
+        return out;
+    }
+};
+} // namespace gpucc

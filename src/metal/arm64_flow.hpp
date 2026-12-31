@@ -2,11 +2,16 @@
 
 // Included by arm64.hpp. Keep the large per-function buffers off the
 // compact path. The host resolves direct call signatures in token order.
-// Each result lists its call sites in instruction order (inner calls first).
+// Results list instruction fixups in emission order. A data site covers a
+// pair of instructions, with an import going through the global offset table.
+struct ArmBinding { uint32_t token, index, type; };
+enum : uint32_t { ARM_DATA_SITE = 0x80000000u, ARM_IMPORT = 0x80000000u };
 struct ArmFlowJob {
     ArmJob range;
     uint32_t targets;
     ArmPrototype signatures[32];
+    uint32_t bindings;
+    ArmBinding refs[32];
 };
 struct ArmCall { uint32_t word, token; };
 struct ArmFlowCode {
@@ -83,6 +88,19 @@ struct ArmFlowParser {
         uint32_t t = v.type | (v.count ? v.count << 9 : uint32_t(ARM_LVALUE));
         p.values[p.depth++] = {r, t};
         return p.emit(0x910003e0u | (v.offset << 10) | r);
+    }
+    bool global_value(uint32_t token) {
+        for (uint32_t i = 0; i < job->bindings; ++i) {
+            auto ref = job->refs[i];
+            if (ref.token != token) continue;
+            if (p.out->calls == 32 || p.depth == 8) return false;
+            uint32_t r = 8+p.depth;
+            p.values[p.depth++] = {r, ref.type};
+            p.out->sites[p.out->calls++] = ArmCall{p.used | ARM_DATA_SITE, ref.index & ~ARM_IMPORT};
+            uint32_t base = ref.index & ARM_IMPORT ? 0xf9400000u : 0x91000000u;
+            return p.emit(0x90000000u | r) && p.emit(base | (r << 5) | r);
+        }
+        return false;
     }
     bool read(uint32_t i) {
         auto v = p.values[i];
@@ -220,9 +238,13 @@ struct ArmFlowParser {
                 continue;
             }
             uint32_t id = p.pos++;
-            if (operand && (op == TK_IDENT || op == TK_INT || op == PENDING_LITERAL)) {
+            if (operand && (op == TK_IDENT || op == TK_INT || op == PENDING_LITERAL ||
+                            op == TK_STR || op == TK_CHAR)) {
                 if (p.depth == 8) return false;
-                if (op != TK_IDENT) {
+                if (op == TK_STR) {
+                    if (!global_value(id)) return false;
+                    while (p.take(TK_STR)) {}
+                } else if (op != TK_IDENT) {
                     if (!p.literal(id)) return false;
                 } else if (p.take(TK_LPAREN)) {
                     if (target >= job->targets || lookup(id) != live) return false;
@@ -234,7 +256,10 @@ struct ArmFlowParser {
                         continue;
                     }
                     if (!call(mark)) return false;
-                } else if (!value(lookup(id))) return false;
+                } else {
+                    auto slot = lookup(id);
+                    if (!(slot == live ? global_value(id) : value(slot))) return false;
+                }
                 operand = false;
                 continue;
             }

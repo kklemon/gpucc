@@ -1,0 +1,146 @@
+#include "arm64.hpp"
+#include "arm64_macho.hpp"
+#include <cstring>
+#include <stdexcept>
+
+namespace gpucc {
+using std::runtime_error;
+
+static Bytes string_bytes(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end) {
+    Bytes bytes;
+    while (pos < end && ts.d_kind[pos] == TK_STR) {
+        const char* s = ts.d_src + ts.d_off[pos];
+        uint32_t n = ts.d_len[pos++];
+        if (n < 2 || s[0] != '"' || s[n-1] != '"') throw runtime_error("expected a narrow string");
+        for (uint32_t i = 1; i < n-1;) {
+            uint32_t c = arm_byte(s, n-1, i);
+            if (c > 255) throw runtime_error("invalid escape in ARM64 string");
+            bytes.push_back(uint8_t(c));
+        }
+    }
+    bytes.push_back(0);
+    if (bytes.size() >= (1u << 23)) throw runtime_error("ARM64 string too large");
+    return bytes;
+}
+
+uint32_t ArmUnit::string_literal(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end) {
+    uint32_t index = globals.size();
+    Global g{};
+    g.name = ".str." + std::to_string(index);
+    g.bytes = string_bytes(ts, pos, end);
+    g.type = ARM_CHAR;
+    g.count = g.bytes.size();
+    g.section = MachImage::constants;
+    g.local = g.initialized = true;
+    globals.push_back(std::move(g));
+    return index;
+}
+
+static uint64_t constant(ArmParser& p) {
+    bool negative = p.take(TK_MINUS);
+    bool invert = !negative && p.take(TK_TILDE);
+    if (!negative && !invert) p.take(TK_PLUS);
+    if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != PENDING_LITERAL)
+        throw runtime_error("expected an integer constant in ARM64 initializer");
+    uint32_t id = p.pos++;
+    auto v = arm_number(p.src+p.off[id], p.len[id]);
+    if (v.type == ARM_INVALID) throw runtime_error("invalid integer constant in ARM64 initializer");
+    uint64_t value = negative ? 0-v.value : invert ? ~v.value : v.value;
+    return v.type == ARM_UINT ? uint32_t(value) : value;
+}
+
+// File-scope objects are laid out once per translation unit. Keep references
+// as object indices until tentative definitions and imports have been resolved.
+void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, bool local, bool ext) {
+    ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.pos = start;
+    p.end = end;
+    uint32_t base = arm_specifier(p);
+    bool immutable = false;
+    for (uint32_t k = start; k < p.pos; ++k) immutable |= p.kind[k] == TK_CONST;
+    do {
+        Global g{};
+        g.local = local;
+        g.type = arm_pointer(p, base);
+        if (g.type == ARM_INVALID || g.type == ARM_VOID || p.peek() != TK_IDENT)
+            throw runtime_error("unsupported ARM64 object declaration");
+        auto spelling = [&](uint32_t id) { return std::string_view(p.src+p.off[id], p.len[id]); };
+        auto key = spelling(p.pos++);
+        g.name = key;
+        if (symbols.count(key)) throw runtime_error("conflicting declarations of " + g.name);
+        bool array = p.take(TK_LBRACK);
+        if (array) {
+            if (p.peek() != TK_RBRACK) {
+                uint64_t count = constant(p);
+                if (!count || count >= (1u << 23)) throw runtime_error("invalid ARM64 array bound");
+                g.count = uint32_t(count);
+            }
+            if (!p.take(TK_RBRACK)) throw runtime_error("expected ] after ARM64 array bound");
+        }
+        uint32_t stride = arm_size(g.type);
+        g.initialized = p.take(TK_ASSIGN);
+        g.section = ext ? MachImage::undefined : MachImage::bss;
+        if (g.initialized) {
+            g.section = immutable && g.type < ARM_PTR ? MachImage::constants : MachImage::data;
+            bool braces = p.take(TK_LBRACE);
+            if (array && p.peek() == TK_STR && g.type >= ARM_SCHAR && g.type <= ARM_CHAR) {
+                g.bytes = string_bytes(ts, p.pos, p.end);
+                if (g.count && g.count+1 == g.bytes.size()) g.bytes.pop_back();
+                if (braces) p.take(TK_COMMA);
+            } else {
+                if (array && !braces) throw runtime_error("expected array initializer for " + g.name);
+                do {
+                    uint64_t value = 0;
+                    if (g.type >= ARM_PTR && (p.peek() == TK_STR || p.peek() == TK_AMP || p.peek() == TK_IDENT)) {
+                        uint32_t target;
+                        if (p.peek() == TK_STR) {
+                            target = string_literal(ts, p.pos, p.end);
+                        } else {
+                            bool address = p.take(TK_AMP);
+                            if (p.peek() != TK_IDENT) throw runtime_error("invalid address initializer");
+                            auto it = global_names.find(spelling(p.pos++));
+                            if (it == global_names.end()) throw runtime_error("unknown ARM64 object initializer");
+                            target = it->second;
+                            if (address && p.take(TK_LBRACK)) {
+                                if (!globals[target].count) throw runtime_error("subscript of scalar object");
+                                value = constant(p) * arm_size(globals[target].type);
+                                if (!p.take(TK_RBRACK)) throw runtime_error("missing ] in address initializer");
+                            } else if (address == bool(globals[target].count)) {
+                                throw runtime_error("expected a scalar address or array name");
+                            }
+                        }
+                        if (p.peek() == TK_PLUS || p.peek() == TK_MINUS)
+                            value += constant(p) * arm_size(globals[target].type);
+                        g.addresses.push_back({uint32_t(g.bytes.size()), target});
+                    } else {
+                        value = constant(p);
+                        if (g.type == ARM_BOOL) value = value != 0;
+                    }
+                    size_t at = g.bytes.size();
+                    g.bytes.resize(at+stride);
+                    memcpy(g.bytes.data()+at, &value, stride);
+                } while (braces && p.take(TK_COMMA) && p.peek() != TK_RBRACE);
+            }
+            if (braces && !p.take(TK_RBRACE)) throw runtime_error("unterminated ARM64 initializer");
+            if (array && !g.count) g.count = g.bytes.size()/stride;
+            if (g.count >= (1u<<23) || g.bytes.size() > (g.count ? g.count : 1)*stride)
+                throw runtime_error("excess initializer for " + g.name);
+        }
+        if (array && !g.count) throw runtime_error("unsized ARM64 object " + g.name);
+
+        auto entry = global_names.emplace(key, uint32_t(globals.size()));
+        if (entry.second) globals.push_back(std::move(g));
+        else {
+            auto& old = globals[entry.first->second];
+            if (old.type != g.type || old.count != g.count || (old.initialized && g.initialized) ||
+                (!ext && old.local != g.local))
+                throw runtime_error("conflicting ARM64 objects named " + g.name);
+            if (old.section == MachImage::undefined || g.initialized) {
+                g.local |= old.local;
+                old = std::move(g);
+            }
+        }
+    } while (p.take(TK_COMMA));
+    if (!p.take(TK_SEMI) || p.pos != end) throw runtime_error("unsupported ARM64 global initializer");
+}
+} // namespace gpucc

@@ -213,8 +213,9 @@ struct ArmEmitter {
         return emit((op == TK_PLUS ? 0x8b000000u : 0xcb000000u) | (shift << 10) | regs);
     }
 
-    bool function_type(bool prototype) {
-        uint32_t result = arm_pointer(*this, arm_specifier(*this));
+    bool function_type(bool prototype, uint32_t base = ARM_INVALID) {
+        if (base == ARM_INVALID) base = arm_specifier(*this);
+        uint32_t result = arm_pointer(*this, base);
         if (result == ARM_INVALID || peek() != TK_IDENT) return false;
         proto.result = uint8_t(result);
         name = pos++;
@@ -298,7 +299,7 @@ struct ArmEmitter {
                 continue;
             }
             uint8_t op = kind[pos++];
-            if (operand && (op == TK_IDENT || op == TK_INT || op == PENDING_LITERAL)) {
+            if (operand && (op == TK_IDENT || op == TK_INT || op == TK_CHAR || op == PENDING_LITERAL)) {
                 if (depth == 8) return false;
                 if (op == TK_IDENT) {
                     auto r = lookup(pos-1);
@@ -366,8 +367,8 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 332 && sizeof(ArmCall) == 8);
-struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; };
+static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 720 && sizeof(ArmCall) == 8);
+struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
 struct ArmBatch {
     std::vector<ArmJob> leaves;
     std::vector<ArmFlowJob> flow;
@@ -378,17 +379,31 @@ struct ArmUnit {
     struct Definition {
         ArmJob range;
         uint32_t body, index;
-        bool flow, calls;
+        bool flow, calls, local;
+        uint32_t refs, bindings;
+    };
+    struct Global {
+        std::string name;
+        uint32_t type, count, section, offset = 0, symbol = UINT32_MAX;
+        bool local, initialized;
+        Bytes bytes;
+        struct Address { uint32_t offset, target; };
+        std::vector<Address> addresses;
     };
     std::vector<Definition> definitions;
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0;
     std::unordered_map<std::string_view, ArmSignature> symbols;
+    std::vector<Global> globals;
+    std::vector<ArmBinding> refs;
+    std::unordered_map<std::string_view, uint32_t> global_names;
     void collect(const TokenStreamSoA&, const TuDesc&);
     void stage(const TokenStreamSoA&, ArmBatch&);
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
 private:
-    void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol);
+    void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local);
+    void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool);
+    uint32_t string_literal(const TokenStreamSoA&, uint32_t&, uint32_t);
     ArmSignature& resolve(const TokenStreamSoA&, uint32_t token);
 };
 } // namespace gpucc

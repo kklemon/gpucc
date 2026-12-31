@@ -605,7 +605,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
             arm.extended = nullptr;
             per_unit([&](size_t i){ units[i].stage(b.ts, arm); });
 #ifdef __APPLE__
-            if (metal && !host_codegen) lower_ms = in.slot.gpu->arm_compile(arm, gpu);
+            if (metal && !host_codegen && (wide || simple)) lower_ms = in.slot.gpu->arm_compile(arm, gpu);
 #endif
             if (simple && !arm.compact) {
                 auto& scalar = in.slot.scalar_leaves;
