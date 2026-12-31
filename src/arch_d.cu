@@ -4284,8 +4284,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     // Phase 1: FUSED Skeletons + Solo-SM Heavy Funcs + Dynamic Chunks + Bulk across ALL 82 SMs AT t=0!
     // Eliminates the entire serial `skel` barrier (~7-10ms/wave)!
 #if GPUCC_HIP
-    // AMD exposes no compute-unit id to a kernel: blocks are dealt round-robin onto virtual SMs.
-    uint32_t smid = blockIdx.x % sm_cnt;
+    uint32_t smid = __smid(); // compute unit and shader engine, packed
 #else
     uint32_t smid = 0u;
     asm("mov.u32 %0, %%smid;" : "=r"(smid));

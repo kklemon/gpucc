@@ -97,7 +97,7 @@ What the HIP build changes:
 - **32-lane logical warps**: every kernel assumes `lane = threadIdx.x & 31` and 32-bit ballot masks. AMD wavefronts are 64 lanes on GCN/CDNA and 32 on RDNA, so `__ballot_sync`, `__shfl*_sync`, `__any/__all_sync` and `__match_any_sync` are reimplemented per 32-lane half of the wavefront. HIP's own versions address the whole wavefront and are disabled.
 - **`__syncwarp()`** is a wave barrier: a no-op at run time, but a point the compiler must let all lanes reach together.
 - **`-mllvm -keep-loops`**: LLVM otherwise threads `if (lane == 0)` branches through loop headers. Lane 0 then claims work in a different loop iteration than the lanes waiting for its `__shfl_sync` broadcast, and the work-stealing loops never terminate.
-- **SM affinity**: AMD exposes no compute-unit id to a kernel, so the solo-SM scheduler of `k_arch_d_parse_to_ir` deals blocks onto virtual SMs (`blockIdx.x % sm_count`).
+- **SM affinity**: the solo-SM scheduler of `k_arch_d_parse_to_ir` takes HIP's `__smid()`, the packed compute-unit and shader-engine id, where CUDA reads `%smid`.
 - **NVIDIA-only tuning is dropped**: the L1 / shared-memory carveout, and the blocks-per-SM argument of `__launch_bounds__` (HIP would read it as a waves-per-execution-unit register budget).
 - **Stack**: kernels recurse, so `hipLimitStackSize` (49152 bytes per lane, as on CUDA) bounds parser depth; an overflow is a GPU memory access fault.
 
