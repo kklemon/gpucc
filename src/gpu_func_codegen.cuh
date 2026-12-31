@@ -4932,7 +4932,10 @@ struct FuncCompilerT {
                             cur_imm_ir = a.pos;
                             a.mov_ri32(RAX, 0);
                             cur_is_imm = true; cur_imm = 0;
-                        } else cur_is_imm = false;
+                        } else {
+                            a.mov_ri32(RAX, 0);
+                            cur_is_imm = false;
+                        }
                         skip_logical_rhs(TK_LAND);
                         lhs = {TID_I32, false, 0, 0};
                         lhs_known_bool = 0;
@@ -4985,7 +4988,10 @@ struct FuncCompilerT {
                             cur_imm_ir = a.pos;
                             a.mov_ri32(RAX, 1);
                             cur_is_imm = true; cur_imm = 1;
-                        } else cur_is_imm = false;
+                        } else {
+                            a.mov_ri32(RAX, 1);  // not the value of the left operand
+                            cur_is_imm = false;
+                        }
                         skip_logical_rhs(TK_LOR);
                         lhs = {TID_I32, false, 0, 0};
                         lhs_known_bool = 1;
