@@ -55,7 +55,8 @@ struct CliOpts {
     bool profile = false;
     bool compile_only = false;
     bool nostdinc = false;
-    bool is_c11 = false;
+    bool preprocess_only = false;
+    long stdc_version = 199901L;
     bool show_help = false;
     uint32_t compile_flags = CF_NONE;
 };
@@ -106,6 +107,7 @@ static void print_usage(FILE* fp) {
         "Common options:\n"
         "  -o <file>              Output executable (or object file with -c)\n"
         "  -c                     Compile to .o object file(s) without linking\n"
+        "  -E                     Preprocess only, to stdout or the -o file\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
@@ -130,6 +132,45 @@ static bool has_suffix(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+// __STDC_VERSION__ for the argument of -std=. Unknown and older standards keep the C99 default.
+static long stdc_version_of(const std::string& std_name) {
+    std::string y = std_name.rfind("gnu", 0) == 0 ? std_name.substr(3) : std_name.rfind("c", 0) == 0 ? std_name.substr(1) : "";
+    if (y == "11" || y == "1x") return 201112L;
+    if (y == "17" || y == "18") return 201710L;
+    if (y == "23" || y == "2x") return 202311L;
+    if (y == "2y") return 202500L;
+    return 199901L;
+}
+
+// Reports the first active #error of every TU (see gpu_find_error_directives). True if there was one.
+static bool report_error_directives(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, const std::vector<std::string>& names) {
+    if (!gpu_find_error_directives(ts, d_tus, num_tus)) return false;
+    std::vector<TuDesc> tus(num_tus);
+    CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
+    for (uint32_t i = 0; i < num_tus; i++) {
+        if (tus[i].error_code == 0) continue;
+        std::string text(std::min(512u, ts.src_size - tus[i].error_line), '\0');
+        CUDA_CHECK(cudaMemcpy(&text[0], ts.d_src + tus[i].error_line, text.size(), cudaMemcpyDeviceToHost));
+        text.resize(std::min(text.find_first_of(std::string("\n\0", 2)), text.size()));
+        fprintf(stderr, "%s: error: %s\n", names[i].c_str(), text.c_str());
+    }
+    return true;
+}
+
+// -E: the preprocessed text of the wave's TUs.
+static bool write_preprocessed(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, FILE* out) {
+    std::vector<TuDesc> tus(num_tus);
+    CUDA_CHECK(cudaMemcpy(tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
+    std::string text;
+    for (const TuDesc& t : tus) {
+        text.resize(t.pp_len);
+        if (t.pp_len) CUDA_CHECK(cudaMemcpy(&text[0], ts.d_src + t.pp_off, t.pp_len, cudaMemcpyDeviceToHost));
+        while (!text.empty() && text.back() == '\0') text.pop_back();
+        if (fwrite(text.data(), 1, text.size(), out) != text.size()) return false;
+    }
+    return fflush(out) == 0;
+}
+
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -137,6 +178,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
         if (a == "-c") { opt.compile_only = true; }
+        else if (a == "-E") { opt.preprocess_only = true; }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
@@ -157,7 +199,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
-        else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
+        else if (a.rfind("-std=", 0) == 0) { opt.stdc_version = stdc_version_of(a.substr(5)); }
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
                  a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic") {
@@ -419,7 +461,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.reserve(1024);
         env_key.append(cwd); env_key.push_back('\0');
         env_key.append(std::to_string(opt.compile_flags)); env_key.push_back('\0');
-        env_key.push_back(opt.is_c11 ? '1' : '0');
+        env_key.append(std::to_string(opt.stdc_version));
         env_key.push_back(opt.nostdinc ? '1' : '0');
         env_key.push_back('\0');
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
@@ -462,7 +504,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         if (daemon) daemon->vfs_snap.invalidate();
         all_tu_fids = vfs_b.build_host(
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
-            opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
+            opt.force_includes, opt.nostdinc, opt.compile_flags, opt.stdc_version,
             enable_pch ? &pch_plan : nullptr, max_pchs,
             daemon ? &daemon->vfs_cache : nullptr);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
@@ -768,6 +810,24 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         CompileProfile wp{};
         gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
         auto tw_s2 = std::chrono::high_resolution_clock::now();
+
+        std::vector<std::string> wave_names(w_count);
+        for (uint32_t i = 0; i < w_count; i++) wave_names[i] = opt.inputs[wave_order[w_start + i]];
+        bool failed = report_error_directives(ts, d_tus, w_count, wave_names);
+        if (!failed && opt.preprocess_only) {
+            FILE* out = opt.out_file.empty() ? stdout : fopen(opt.out_file.c_str(), w == 0 ? "w" : "a");
+            failed = !out || !write_preprocessed(ts, d_tus, w_count, out);
+            if (failed) perror("gpucc: cannot write the preprocessed output");
+            if (out && out != stdout) fclose(out);
+            if (!failed) continue;
+        }
+        if (failed) {
+            if (writer_thr.joinable()) writer_thr.join();
+            precreator.join_all();
+            join_bg_pin();
+            if (out_dir_fd >= 0) ::close(out_dir_fd);
+            return 1;
+        }
 
         CompiledObjResult obj_out;
         if (daemon) {
@@ -1265,7 +1325,7 @@ static int run_daemon_server(const std::string& sock_path) {
 }
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
-    bool auto_link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
+    bool auto_link = !opt.compile_only && !opt.preprocess_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
                      !has_suffix(opt.out_file, ".o");
     if (!auto_link) {
         return run_compile(opt, daemon);

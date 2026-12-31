@@ -1681,17 +1681,49 @@ struct HostVfsBuilder {
         }
     }
 
-    // Calls f(name) for each `__builtin_*` identifier in the text until f returns true.
+    // __has_builtin(x), __has_attribute(x), __has_c_attribute(x): paste x to a name that is defined for
+    // what gpucc implements. Any other name is an undefined identifier, so 0 in #if.
+    static void add_feature_tests(std::string& pd) {
+        static constexpr const char* builtins[] = {
+            "va_start", "va_end", "va_arg", "va_copy", "offsetof", "expect", "constant_p", "unreachable", "bswap16",
+            "bswap32", "bswap64", "clz", "clzl", "clzll", "ctz", "ctzl", "ctzll", "popcount", "popcountl", "popcountll",
+            "ffs", "ffsl", "ffsll", "inf", "inff", "huge_val", "nan", "nanf", "choose_expr", "types_compatible_p", "trap",
+            "prefetch", "object_size", "dynamic_object_size", "return_address", "frame_address", "memcpy", "memset",
+            "memmove", "memcmp", "strlen", "add_overflow", "sub_overflow", "mul_overflow", "alloca" };
+        static constexpr const char* attributes[] = {
+            "packed", "aligned", "section", "weak", "alias", "used", "unused", "constructor", "destructor" };
+        static constexpr const char* c_attributes[] = {
+            "nodiscard", "maybe_unused", "deprecated", "fallthrough", "noreturn", "unsequenced", "reproducible" };
+        pd += "#define __has_builtin(x) __gpucc_has_builtin(x)\n#define __gpucc_has_builtin(x) __gpucc_hb_##x\n"
+              "#define __has_attribute(x) __gpucc_has_attribute(x)\n#define __gpucc_has_attribute(x) __gpucc_ha_##x\n"
+              "#define __has_c_attribute(x) __gpucc_has_c_attribute(x)\n#define __gpucc_has_c_attribute(x) __gpucc_hca_##x\n";
+        for (const char* b : builtins) { pd += "#define __gpucc_hb___builtin_"; pd += b; pd += " 1\n"; }
+        for (const char* a : attributes) {
+            pd += "#define __gpucc_ha_"; pd += a; pd += " 1\n#define __gpucc_ha___"; pd += a; pd += "__ 1\n";
+        }
+        for (const char* a : c_attributes) {
+            pd += "#define __gpucc_hca_"; pd += a; pd += " 202311L\n#define __gpucc_hca___"; pd += a; pd += "__ 202311L\n";
+        }
+        pd += "#define __gpucc_hca__Noreturn 202311L\n#define __gpucc_hca____Noreturn__ 202311L\n";
+    }
+
+    static std::string_view ident_at(const char* p, const char* end) {
+        const char* e = p;
+        while (e < end && (isalnum((unsigned char)*e) || *e == '_')) e++;
+        return std::string_view(p, (size_t)(e - p));
+    }
+
+    // Calls f(name) for each `__builtin_*`, `__sync_*` or `__atomic_*` identifier in the text until f returns true.
     template <class F>
     static bool any_builtin_name(std::string_view text, F&& f) {
-        constexpr std::string_view pre = "__builtin_";
-        const char* p = text.data();
-        const char* end = p + text.size();
-        while ((p = (const char*)memmem(p, (size_t)(end - p), pre.data(), pre.size())) != nullptr) {
-            const char* e = p + pre.size();
-            while (e < end && (isalnum((unsigned char)*e) || *e == '_')) e++;
-            if (f(std::string_view(p, (size_t)(e - p)))) return true;
-            p = e;
+        const char* end = text.data() + text.size();
+        for (std::string_view pre : {std::string_view("__builtin_"), std::string_view("__sync_"), std::string_view("__atomic_")}) {
+            const char* p = text.data();
+            while ((p = (const char*)memmem(p, (size_t)(end - p), pre.data(), pre.size())) != nullptr) {
+                std::string_view name = ident_at(p, end);
+                if (f(name)) return true;
+                p += name.size();
+            }
         }
         return false;
     }
@@ -1727,7 +1759,7 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        bool is_c11 = false,
+        long stdc_version = 199901L,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
         DaemonVfsCache* dcache = nullptr)
@@ -1762,7 +1794,14 @@ struct HostVfsBuilder {
         pd.reserve(4096);
         pd += "#define __STDC__ 1\n";
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
-        pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
+        if (is_kernel && stdc_version < 201112L) stdc_version = 201112L;
+        pd += "#define __STDC_VERSION__ " + std::to_string(stdc_version) + "L\n";
+        if (stdc_version >= 202311L) {
+            pd += "#define bool _Bool\n#define true 1\n#define false 0\n#define nullptr ((void *)0)\n"
+                  "#define alignas _Alignas\n#define alignof _Alignof\n#define thread_local _Thread_local\n"
+                  "#define constexpr static const\n";
+        }
+        if (!is_kernel) add_feature_tests(pd);
         pd +=
             "#define __GPUCC__ 1\n"
             "#define __x86_64__ 1\n"
@@ -2005,12 +2044,12 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        bool is_c11 = false,
+        long stdc_version = 199901L,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0)
     {
         auto fids = build_host(tu_paths, user_inc_dirs, builtin_inc_dir, cli_defines,
-                               force_includes, nostdinc, compile_flags, is_c11,
+                               force_includes, nostdinc, compile_flags, stdc_version,
                                out_pch_plan, max_pchs, nullptr);
         if (fids.empty() && !tu_paths.empty()) exit(1);
         upload_to_gpu(out_vfs, nullptr);

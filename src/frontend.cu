@@ -3,6 +3,47 @@
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
 
+// The preprocessor copies an active `#error` line to its output, at the start of a line; the lexer skips it.
+static constexpr uint32_t ERR_SCAN_CHUNK = 64;
+__global__ void k_find_error_directives(
+    const char* __restrict__ src, uint32_t n, const TuDesc* __restrict__ d_tus, uint32_t* __restrict__ d_first, uint32_t num_tus)
+{
+    uint32_t base = (blockIdx.x * blockDim.x + threadIdx.x) * ERR_SCAN_CHUNK;
+    for (uint32_t i = base; i < base + ERR_SCAN_CHUNK && i < n; i++) {
+        if (src[i] != '#' || (i > 0 && src[i - 1] != '\n' && src[i - 1] != '\0')) continue;
+        uint32_t j = i + 1;
+        while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
+        if (j + 5 > n || !dev_streq_cstr(src + j, 5, "error")) continue;
+        uint32_t l = 0, r = num_tus;   // last TU with pp_off <= i
+        while (r - l > 1u) { uint32_t m = (l + r) >> 1; if (d_tus[m].pp_off <= i) l = m; else r = m; }
+        atomicMin(d_first + l, i);
+        return;
+    }
+}
+
+bool gpu_find_error_directives(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus) {
+    if (ts.src_size == 0 || num_tus == 0) return false;
+    std::vector<uint32_t> first(num_tus, UINT32_MAX);
+    uint32_t* d_first = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_first, sizeof(uint32_t) * num_tus));
+    CUDA_CHECK(cudaMemcpy(d_first, first.data(), sizeof(uint32_t) * num_tus, cudaMemcpyHostToDevice));
+    uint32_t chunks = (ts.src_size + ERR_SCAN_CHUNK - 1u) / ERR_SCAN_CHUNK;
+    k_find_error_directives<<<(chunks + 255u) / 256u, 256>>>(ts.d_src, ts.src_size, d_tus, d_first, num_tus);
+    CUDA_CHECK(cudaMemcpy(first.data(), d_first, sizeof(uint32_t) * num_tus, cudaMemcpyDeviceToHost));
+    cudaFree(d_first);
+    bool any = false;
+    for (uint32_t t = 0; t < num_tus; t++) {
+        if (first[t] == UINT32_MAX) continue;
+        any = true;
+        TuDesc td;
+        CUDA_CHECK(cudaMemcpy(&td, d_tus + t, sizeof(TuDesc), cudaMemcpyDeviceToHost));
+        td.error_code = 1;
+        td.error_line = first[t];
+        CUDA_CHECK(cudaMemcpy(d_tus + t, &td, sizeof(TuDesc), cudaMemcpyHostToDevice));
+    }
+    return any;
+}
+
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,

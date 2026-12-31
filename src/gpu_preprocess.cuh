@@ -70,7 +70,7 @@ enum DirKind : uint8_t {
     DIR_PRAGMA_ONCE  = 13,
     DIR_ELIF_0       = 14,
     DIR_ELIF_1       = 15,
-    DIR_PRAGMA_PACK  = 16
+    DIR_PRAGMA_PACK  = 16  // copied through to the output, like an active #error
 };
 
 enum GapFlags : uint8_t {
@@ -405,8 +405,9 @@ struct VfsDirEntry {
     uint32_t macro_def_id;  // index into d_vmd_defs for DIR_DEFINE
     uint8_t  kind;          // DirKind
     uint8_t  gap_flags;     // GapFlags for gap preceding this directive
-    uint8_t  _pad[2];
+    uint8_t  _pad[2];       // [0]: #if text needs no comment/splice stripping, [1]: ElifDefKind
 };
+enum ElifDefKind : uint8_t { ELIF_EXPR = 0, ELIF_DEFINED = 1, ELIF_NOT_DEFINED = 2 };
 
 // Lock-free per-thread bump-stack scratchpad in VRAM
 struct PpScratch {
@@ -6178,6 +6179,20 @@ __global__ void k_vfs_predecode_dirs(
         if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "once")) d.kind = DIR_PRAGMA_ONCE;
         else if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "pack") &&
                  (cln - k == 4 || !is_ident_cont_ch((unsigned char)cl[k + 4]))) d.kind = DIR_PRAGMA_PACK;
+    } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "error")) {
+        d.kind = DIR_PRAGMA_PACK;
+    } else if ((kw_l == 7 && dev_streq_cstr(data + kw_s, 7, "elifdef")) ||
+               (kw_l == 8 && dev_streq_cstr(data + kw_s, 8, "elifndef"))) {
+        // An #elif whose condition k_vfs_compile_ifs builds from arg_* instead of the text.
+        uint32_t k = rest_s;
+        while (k < rest_e && (data[k] == ' ' || data[k] == '\t')) k++;
+        uint32_t ns = k;
+        while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
+        if (k > ns) {
+            d.kind = DIR_ELIF;
+            d._pad[1] = (kw_l == 7) ? ELIF_DEFINED : ELIF_NOT_DEFINED;
+            d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns);
+        }
     }
 }
 
@@ -7932,7 +7947,7 @@ __global__ __launch_bounds__(1, 16) void k_vfs_fold_tmpl_ifs(
         uint32_t did = d_if_list[slot];
         VfsDirEntry& d = d_dirs[did];
         int32_t fid = d_owner_fid[did];
-        if (fid < 0) continue;
+        if (fid < 0 || d._pad[1] != ELIF_EXPR) continue;
 
         const VfsFileEntry& f = vfs.d_files[fid];
         const char* s = vfs.d_data + f.data_off;
@@ -8311,7 +8326,12 @@ __global__ void k_vfs_compile_ifs(
 
     IfBcInst tmp[48];
     IfBcCompiler comp{vfs.d_data, d.arg_off, d.arg_off + d.arg_len, tmp, 0u, 47u, true};
-    comp.parse_expr(0);
+    if (d._pad[1] != ELIF_EXPR) {
+        comp.emit(IBC_PUSH_DEFINED, d._pad[1] == ELIF_NOT_DEFINED ? 1u : 0u, d.arg_hash, d.arg_off, (uint16_t)d.arg_len);
+        comp.p = comp.end;
+    } else {
+        comp.parse_expr(0);
+    }
     comp.skip_ws();
     if (!comp.ok || comp.p != comp.end || comp.cnt == 0) return;
     tmp[comp.cnt++] = {0ULL, 0u, 0u, IBC_END, 0u};

@@ -7,6 +7,23 @@
 
 #define _Atomic
 
+#if __STDC_VERSION__ >= 202311L
+#define __STDC_VERSION_STDATOMIC_H__ 202311L
+#endif
+
+#define ATOMIC_BOOL_LOCK_FREE 2
+#define ATOMIC_CHAR_LOCK_FREE 2
+#define ATOMIC_CHAR16_T_LOCK_FREE 2
+#define ATOMIC_CHAR32_T_LOCK_FREE 2
+#define ATOMIC_WCHAR_T_LOCK_FREE 2
+#define ATOMIC_SHORT_LOCK_FREE 2
+#define ATOMIC_INT_LOCK_FREE 2
+#define ATOMIC_LONG_LOCK_FREE 2
+#define ATOMIC_LLONG_LOCK_FREE 2
+#define ATOMIC_POINTER_LOCK_FREE 2
+#define kill_dependency(y) (y)
+#define atomic_is_lock_free(obj) (sizeof(*(obj)) <= 8)
+
 typedef enum {
     memory_order_relaxed = 0,
     memory_order_consume = 1,
@@ -28,6 +45,9 @@ typedef long               atomic_long;
 typedef unsigned long      atomic_ulong;
 typedef long long          atomic_llong;
 typedef unsigned long long atomic_ullong;
+typedef uint_least16_t     atomic_char16_t;
+typedef uint_least32_t     atomic_char32_t;
+typedef wchar_t            atomic_wchar_t;
 typedef size_t             atomic_size_t;
 typedef ptrdiff_t          atomic_ptrdiff_t;
 typedef intptr_t           atomic_intptr_t;
