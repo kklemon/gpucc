@@ -49,6 +49,7 @@ enum RelocTargetKind : uint8_t {
     REL_SYM    = 0, // sym_id is TU symbol index
     REL_RODATA = 1, // sym_id is byte offset inside TU's .rodata
     REL_DATA   = 2, // sym_id is byte offset inside TU's .data
+    REL_DYNAMIC_BASE = 4, // internal frame fixup, consumed before ELF emission
     REL_BSS    = 3  // sym_id is byte offset inside TU's .bss
 };
 
@@ -143,6 +144,48 @@ struct X64Asm {
             if (b3 == 4) sib(0, 4, base);
             emit32((uint32_t)disp);
         }
+    }
+
+    __device__ __forceinline__ void reserve_dynamic_init() {}
+    __device__ __forceinline__ void load_dynamic_base() {
+        mov_rm64(RCX, RBP, INT32_MIN); // force a disp32 for frame finalization
+        add_reloc(pos - 4, 0, 0, 0, REL_DYNAMIC_BASE);
+    }
+    __device__ __forceinline__ void store_dynamic_base() {
+        mov_mr64(RBP, INT32_MIN, RAX);
+        add_reloc(pos - 4, 0, 0, 0, REL_DYNAMIC_BASE);
+    }
+    __device__ void finish_frame(uint32_t imm_at, uint32_t locals) {
+        patch32(imm_at, (locals + 15u) & ~15u);
+        if (overflow) return;
+        uint32_t first = 0;
+        while (first < num_relocs && relocs[first].target_kind != REL_DYNAMIC_BASE) ++first;
+        if (first == num_relocs) return;
+
+        uint32_t frame = locals + 8;
+        int32_t slot = -(int32_t)frame;
+        patch32(imm_at, (frame + 15u) & ~15u);
+        uint32_t end = pos;
+        mov_mr64(RBP, slot, RSP);
+        if (overflow) return;
+        uint32_t init_bytes = pos - end;
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < num_relocs; ++i) {
+            RelocRec r = relocs[i];
+            if (r.target_kind == REL_DYNAMIC_BASE) {
+                patch32(r.offset, (uint32_t)slot);
+            } else {
+                r.offset += init_bytes;
+                relocs[keep++] = r;
+            }
+        }
+        num_relocs = keep;
+        // Shift the whole body equally, preserving all internal branch distances.
+        uint32_t body = imm_at + 4;
+        for (uint32_t i = end; i > body; --i) buf[i - 1 + init_bytes] = buf[i - 1];
+        pos = body;
+        mov_mr64(RBP, slot, RSP);
+        pos = end + init_bytes;
     }
 
     // ---- Basic control / stack ----

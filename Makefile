@@ -35,6 +35,8 @@ test: all
 	./build/gpucc -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features && ./build/test_kernel_features
 	@echo "==> Running inline asm torture suite..."
 	./build/gpucc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
+	./build/gpucc tests/dynamic_alloc.c -o build/test_dynamic_alloc && ./build/test_dynamic_alloc
+	sh tests/dynamic_frame.sh build/test_dynamic_alloc
 	@echo "==> All test suites passed!"
 
 clean:

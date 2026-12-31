@@ -443,6 +443,20 @@ struct FuncCompilerT {
         return -frame_used;
     }
 
+    __device__ __noinline__ void emit_dynamic_alloc() {
+        a.add_ri64(RAX, 15);
+        a.and_ri64(RAX, -16);
+        a.load_dynamic_base();
+        a.mov_rr64(RSI, RSP);
+        a.sub_rr64(RSP, RAX);
+        a.mov_rr64(RDI, RSP);
+        a.sub_rr64(RCX, RSI);
+        // Move live operands downward before returning the aligned block above them.
+        a.rep_movsb();
+        a.mov_rr64(RAX, RDI);
+        a.store_dynamic_base();
+    }
+
     __device__ inline uint32_t tag_cur_off(uint32_t off) const {
         if (pch_ts && cur.ts == pch_ts && !(off & 0xC0000000u)) return off | 0x40000000u;
         return off;
@@ -3261,10 +3275,7 @@ struct FuncCompilerT {
             ExprVal szv = gen_assign(depth + 1);
             cur.match(TK_RPAREN);
             emit_cast(ty_decay(*env, szv.type_id), TID_U64);
-            a.add_ri64(RAX, 15);
-            a.and_ri64(RAX, -16);
-            a.sub_rr64(RSP, RAX);
-            a.mov_rr64(RAX, RSP);
+            emit_dynamic_alloc();
             return {TID_VOIDPTR, false, 0, 0};
         }
         if (k == TK_BUILTIN_MEMCPY || k == TK_BUILTIN_MEMSET || k == TK_BUILTIN_MEMMOVE ||
@@ -5939,11 +5950,9 @@ struct FuncCompilerT {
                 cur.match(TK_RBRACK);
                 uint32_t esz = env->types[base_tid].size ? env->types[base_tid].size : 1;
                 if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
-                a.add_ri64(RAX, 15);
-                a.and_ri64(RAX, -16);
-                a.sub_rr64(RSP, RAX);
+                emit_dynamic_alloc();
                 int32_t ptr_slot = alloc_stack(8, 8);
-                a.mov_mr64(RBP, ptr_slot, RSP);
+                a.mov_mr64(RBP, ptr_slot, RAX);
                 add_local(cur.ts->d_val[name_tok], cur.ts->d_off[name_tok], cur.ts->d_len[name_tok],
                           tu_make_ptr(*env, base_tid), ptr_slot, 4);
                 if (!cur.match(TK_COMMA)) break;
@@ -8135,8 +8144,7 @@ struct FuncCompilerT {
     __device__ __noinline__ void compile_function() {
         const TypeRec& ft = env->types[func_type_id];
         ret_tid = ft.base;
-        frame_used = 0;
-        max_frame_used = 0;
+        frame_used = max_frame_used = 0;
         num_locals = num_ltypedefs = scope_depth = num_breaks = num_conts = num_cases = 0;
         switch_depth = loop_depth = num_labels = num_gotos = num_rets = 0;
         sret_rbp_off = rsa_rbp_off = 0;
@@ -8188,6 +8196,7 @@ struct FuncCompilerT {
         a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); // sub rsp, imm32
         uint32_t frame_imm_at = a.pos;
         a.emit32(0);
+        a.reserve_dynamic_init();
 
         // Save Register Save Area (176 bytes) for variadic functions
         if (ft.is_variadic) {
@@ -8293,8 +8302,7 @@ struct FuncCompilerT {
         a.ret();
 
         // Patch stack frame allocation (16-byte aligned!)
-        uint32_t aligned_frame = ((uint32_t)max_frame_used + 15u) & ~15u;
-        a.patch32(frame_imm_at, aligned_frame);
+        a.finish_frame(frame_imm_at, (uint32_t)max_frame_used);
 
 #ifdef GPUCC_ARCH_D_ONLY
         // Persist const_memo_epoch back to scratch (may have incremented during function!)
