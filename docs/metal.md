@@ -83,9 +83,10 @@ cd ../..
 * Functions can have internal or external linkage. Direct calls can reference an earlier definition, the current function or a prototype. Mixed integer and FP arguments use independent register banks. The caller packs overflow parameters at their natural alignment and passes unnamed arguments on the stack in eight-byte slots. Variadic functions can use the `__builtin_va_*` operations on a local `__builtin_va_list`. Function pointer typedefs support indirect calls, callback parameters and tables of function addresses.
 * Expressions include arithmetic, bitwise operations, shifts, comparisons, short-circuit logic, conditional expressions, prefix and postfix increment and decrement, assignments, compound assignments, the three `__builtin_bswap` widths and `__func__`.
 * Statements include scoped declarations, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue`, labels and `goto`, braced `switch` statements with integer or character cases, static locals and explicit returns. The current parser rejects functions that combine labels with VLAs. Non-void functions must return on every path. The parser conservatively assumes loops can finish.
-* Named structs and unions can contain scalar fields and integer bitfields. The parser supports member access, designated field initializers and compound literals. Small values travel in integer registers. Homogeneous floating-point aggregates use up to four FP registers. Large non-homogeneous records use caller-owned copies and an indirect return address in `x8`. The current subset requires register space for record parameters and supports up to 16 layouts of 32 fields per translation unit.
-* File-scope objects support extern declarations, static storage, scalar and array initializers, and relocatable addresses of earlier objects. The Mach-O writer emits text, constants, data, zero-fill storage, local and public symbols, imports, and branch, page, GOT and pointer relocations.
-* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. General aggregate declarations, arbitrary declarators, inline assembly and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
+* Named structs and unions can contain scalars, fixed arrays, nested records, function pointers and integer bitfields. Record layout honors `#pragma pack` and forward tag declarations. The parser supports member access, designated field initializers and compound literals. Small values travel in integer registers. Homogeneous floating-point aggregates use up to four FP registers. Large non-homogeneous records use caller-owned copies and an indirect return address in `x8`. The current subset requires register space for record parameters and supports up to 32 layouts of 64 fields per translation unit.
+* File-scope objects support extern declarations, static storage, integer enumerators, scalar and aggregate initializers, two-dimensional arrays and relocatable addresses of earlier objects and functions. The Mach-O writer emits text, constants, data, zero-fill storage, local and public symbols, imports, and branch, page, GOT and pointer relocations.
+* The statement parser accepts a single GNU inline assembly instruction with integer local operands. It handles `rev`, `clz`, `rbit` and the ARM CRC32 variants, plus a basic `nop` and empty compiler barriers. It requires explicit `%w` or `%x` operand widths. Other constraints, arbitrary assembly and file-scope assembly remain unsupported.
+* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. General aggregate declarations, arbitrary declarators, custom Mach-O sections and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
 
 ### Execution and limits
 
@@ -102,7 +103,7 @@ Both kernels allow 24 pending operators and eight live expression values. The st
 
 `gpu_parsed` counts functions processed on Metal. `arm_flow` counts functions routed to the statement parser on either backend. `--host-codegen` runs both parsers on CPU workers after Metal tokenization. `--cpu` also moves tokenization to the CPU and works on Linux. `--check` compares Metal tokens, names, instruction words and relocation sites against the scalar paths. On Apple Silicon, `make test-metal` additionally links and executes the objects against independently compiled Clang references.
 
-At `9285e57` the unmodified `tests/c99_torture.c` built and passed all 39 checks on the M3 Ultra. Metal parsed all 20 emitted functions including the SDK helpers. The suite also links gpucc objects with Clang callers and callees to check ABI details independently. This coverage is narrower than the Linux compiler. In a separate check of 15 zlib sources, only `adler32.c` built at this revision.
+At `d3abb03` the unmodified `tests/c99_torture.c` built and passed all 39 checks on the M3 Ultra. Metal parsed all 20 emitted functions including the SDK helpers. The suite also links gpucc objects with Clang callers and callees to check ABI details independently. This coverage is narrower than the Linux compiler.
 
 To compare zlib 1.3.1 against Clang on an Apple Silicon machine, run the optional test with a local source tree.
 
@@ -110,27 +111,32 @@ To compare zlib 1.3.1 against Clang on an Apple Silicon machine, run the optiona
 python3 tests/metal_arm64_zlib.py build/metal/gpucc /path/to/zlib-1.3.1
 ```
 
-At `d31d280` the unmodified source and headers for `adler32.c` produced eight functions on the M3 Ultra. Metal parsed all five zlib functions and three static SDK helpers. The linked object matched the Clang reference for 12,669 input lengths, including block boundaries. The earlier `d209b6e` test supplied type aliases in place of the internal header. The Linux C99 and kernel tests exercise the x86-64 target separately.
+At `d3abb03` the unmodified 15 source files compiled in a single batch with `-DZ_HAVE_UNISTD_H`. Metal parsed all 194 emitted functions, including SDK helpers. The 15 Mach-O objects matched the CPU parser byte for byte. The test builds a second copy with Clang and `Z_PREFIX` to compare the implementations in a single executable. Neither depends on the system zlib at link time.
+
+* Adler-32 matched at 12,669 lengths and CRC-32 matched on 10,752 inputs with different lengths and alignments.
+* The two builds produced identical compressed streams on 121 input and level combinations. Decompression recovered every input. A gzip write, read and seek test also verified the decoded bytes with Python.
+* The original `test/example.c` compiled with all 14 functions parsed on Metal. Its output matched the Clang-compiled driver, including the large stream, synchronization and dictionary tests.
 
 ### ARM64 measurements
 
-Each row reports milliseconds on the M3 Ultra from resident tokenization through object assembly. The 32 preprocessed files contain equal numbers of functions. Each mode ran six warm daemon requests in alternating order with `-j 32 --bench 11`. Values are medians of the six per-request medians. Input reads, pipeline startup, file writes and linking are excluded.
+Each row reports milliseconds on the M3 Ultra from resident tokenization through object assembly. The two synthetic workloads use 32 preprocessed files with equal numbers of functions. The zlib row uses the 15 preprocessed library sources. Each mode ran six warm daemon requests in alternating order with `-j 32 --bench 11`. Values are medians of the six per-request medians. Input reads, pipeline startup, file writes and linking are excluded.
 
 * Arithmetic functions return `((x * K + y) ^ (y >> 3)) + (x & 65535u)`.
 * Loop functions initialize an unsigned accumulator to K, iterate over `0 <= k < y`, skip even indices, add `step(x + k)` for odd indices and return the accumulator. The prototype is `extern unsigned step(unsigned);`. Both workloads use unsigned inputs and per-function constants K starting at 5.
 
 | Workload | Functions | Metal | Metal lexer, host parser | CPU |
 | --- | ---: | ---: | ---: | ---: |
-| Arithmetic | 32 | 0.752 | 0.590 | 0.469 |
-| Arithmetic | 1,024 | 1.265 | 1.104 | 0.957 |
-| Arithmetic | 32,768 | 2.090 | 2.107 | 2.117 |
-| Arithmetic | 131,072 | 4.973 | 5.834 | 5.742 |
-| Loop and external call | 32 | 0.873 | 0.534 | 0.476 |
-| Loop and external call | 1,024 | 1.558 | 1.220 | 1.038 |
-| Loop and external call | 8,192 | 1.796 | 1.689 | 1.623 |
-| Loop and external call | 32,768 | 3.198 | 3.670 | 3.574 |
+| Arithmetic | 32 | 0.837 | 0.604 | 0.491 |
+| Arithmetic | 1,024 | 1.299 | 1.148 | 0.996 |
+| Arithmetic | 32,768 | 2.056 | 2.298 | 2.064 |
+| Arithmetic | 131,072 | 4.950 | 5.828 | 5.717 |
+| Loop and external call | 32 | 0.877 | 0.550 | 0.507 |
+| Loop and external call | 1,024 | 1.556 | 1.218 | 1.071 |
+| Loop and external call | 8,192 | 1.788 | 1.764 | 1.654 |
+| Loop and external call | 32,768 | 3.209 | 3.642 | 3.550 |
+| zlib 1.3.1 | 194 | 34.624 | 1.855 | 1.732 |
 
-At `9285e57` the CPU led on small inputs. On 32,768 loop functions the Metal path took 10.5% less time than CPU and 12.9% less than Metal tokenization with host parsing. The GPU parsing and encoding stage took 0.386 ms. This workload measures compilation only.
+At `d3abb03` the CPU led on small inputs. On 32,768 loop functions Metal took 9.6% less time than CPU. GPU parsing and encoding took 0.402 ms. On zlib that stage alone took 32.763 ms. One lane processes a complete function, so latency depends on the longest job. Varying the threadgroup size from 1 through 64 did little to change zlib throughput. The CPU remains the faster choice for this workload.
 
 A separate cold-build probe of the original compact parser at `b2b4196` examined 74,376 live Linux x86-64 function jobs. Five complete definitions matched its call-free grammar. Six more matched direct-call syntax before prototype validation. Those counts describe the earlier parser. The Linux target continues to use its full host parser.
 
