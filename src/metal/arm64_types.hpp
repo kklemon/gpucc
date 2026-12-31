@@ -251,8 +251,13 @@ inline bool arm_bits_builtin(uint8_t op) {
 inline bool arm_qualifier(uint8_t k) {
     return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
 }
+inline bool arm_float_specifier(uint8_t k) {
+    return k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_FLOAT32 || k == TK_FLOAT64 ||
+           k == TK_FLOAT32X || k == TK_FLOAT64X;
+}
 inline bool arm_type_start(uint8_t k) {
-    return k == TK_INT128 || k == TK_COMPLEX || k == TK_STRUCT || k == TK_UNION || k == TK_ENUM || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
+    return k == TK_INT128 || k == TK_COMPLEX || k == TK_STRUCT || k == TK_UNION || k == TK_ENUM ||
+           arm_float_specifier(k) || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
            k == TK_SHORT || k == TK_LONG || k == TK_CHAR_KW || k == TK_BOOL || arm_qualifier(k);
 }
 
@@ -279,9 +284,11 @@ __attribute__((noinline)) uint32_t arm_base_specifier(ARM_THREAD Parser& p) {
         return t;
     }
     if (p.take(TK_BUILTIN_VA_LIST)) return ARM_VOID + ARM_PTR;
-    if (p.take(TK_FLOAT_KW) || p.take(TK_DOUBLE)) {
-        uint32_t t = p.kind[p.pos-1] == TK_DOUBLE ? ARM_DOUBLE : ARM_FLOAT;
-        if (t == ARM_DOUBLE) p.take(TK_LONG);
+    if (arm_float_specifier(p.peek())) {
+        // Match gpucc's GNU aliases. Darwin long double is binary64.
+        auto k = p.kind[p.pos++];
+        uint32_t t = k == TK_FLOAT_KW || k == TK_FLOAT32 ? ARM_FLOAT : ARM_DOUBLE;
+        if (k == TK_DOUBLE) p.take(TK_LONG);
         while (arm_qualifier(p.peek())) ++p.pos;
         return t;
     }

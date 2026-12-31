@@ -1549,7 +1549,7 @@ struct ArmFlowParser {
             if (align < ref.type) align = ref.type;
             p.pos = ref.upper;
         }
-        p.take(TK_REGISTER);
+        if (!p.take(TK_REGISTER)) p.take(TK_AUTO);
         bool enum_body = false;
         if (p.peek() == TK_ENUM || p.peek() == TK_STRUCT || p.peek() == TK_UNION) {
             while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
@@ -2035,7 +2035,8 @@ struct ArmFlowParser {
 
     bool type_start() const {
         return p.peek() == TK_ALIGNAS || p.peek() == TK_AUTO_TYPE || p.peek() == TK_TYPEOF ||
-               p.peek() == TK_REGISTER || (p.type_at(p.pos) && (p.peek() != TK_IDENT || lookup(p.pos) == live));
+               p.peek() == TK_REGISTER || p.peek() == TK_AUTO ||
+               (p.type_at(p.pos) && (p.peek() != TK_IDENT || lookup(p.pos) == live));
     }
     bool push(uint32_t k) {
         if (level == control_limit) return false;

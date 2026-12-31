@@ -4506,6 +4506,55 @@ with tempfile.TemporaryDirectory() as d:
             subprocess.run(["clang", "rows.o", "-o", "rows"], cwd=work, check=True)
             subprocess.run(["./rows"], cwd=work, check=True, timeout=10)
 
+    # Match the project's extended floating spellings at the Darwin ABI.
+    # Clang lacks these GNU keywords here, so the caller uses ABI equivalents.
+    (work / "gnu_floats.c").write_text("""
+        typedef _Float32 F;
+        typedef struct { _Float64x a, b; } Pair;
+        static const _Float32x delta = 0x1.0p-3f32x;
+        F mix(F a, _Float64 b, _Float32x c, _Float64x d) {
+            auto F local = a + 0.25F32;
+            for (auto int i=0; i<3; ++i) local += 0.5f32;
+            return (F)(local + b - c + d + delta);
+        }
+        Pair scale(Pair p, F x) {
+            auto _Float64x first = ({ auto _Float64 d = p.a; register F f = x; d + f; });
+            return (Pair){first*2.0F64X, p.b + 1.25f64};
+        }
+        int widths(void) {
+            return sizeof(_Float32) == 4 && sizeof(_Float64) == 8 && sizeof(_Float32x) == 8 &&
+                   sizeof(_Float64x) == 8 && sizeof(2.0f32) == 4 && sizeof(2.0f64x) == 8;
+        }
+    """)
+    if metal and platform.machine() == "arm64":
+        (work / "float_caller.c").write_text("""
+            typedef struct { long double a,b; } Pair;
+            float mix(float,double,double,long double);
+            Pair scale(Pair,float);
+            int widths(void);
+            int main(void) {
+                if (!widths()) return 1;
+                for (int i=-8192;i<=8192;i++) {
+                    float a=i/37.0f;
+                    double b=i/53.0, c=i/71.0;
+                    long double d=i/29.0L;
+                    float local=a+0.25f;
+                    for (int j=0;j<3;++j) local+=0.5f;
+                    if (mix(a,b,c,d)!=(float)(local+b-c+d+0.125)) return 2;
+                    Pair p=scale((Pair){d,b},a);
+                    if (p.a!=(d+a)*2.0 || p.b!=b+1.25) return 3;
+                }
+                return 0;
+            }
+        """)
+    for mode in ([[], ["--native-pp"]] if metal else [[]]):
+        stats = run("--check", *mode, "gnu_floats.c")
+        assert int(stats["gpu_parsed"]) == (3 if metal else 0)
+        if metal and platform.machine() == "arm64":
+            subprocess.run(["clang", "-O2", "-ffp-contract=off", "float_caller.c", "gnu_floats.o",
+                            "-o", "gnu_floats"], cwd=work, check=True)
+            subprocess.run(["./gnu_floats"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4640,6 +4689,8 @@ with tempfile.TemporaryDirectory() as d:
                 "__attribute__((destructor)) void f(int n){}",
                 "__attribute__((constructor(105),constructor(112))) void f(void){}",
                 "__attribute__((constructor)) int a=7;",
+                "double f(void){return 0.5f33;}",
+                "double f(void){return 1.0f32xx;}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

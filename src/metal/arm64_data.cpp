@@ -20,6 +20,18 @@ ArmNumber arm_real(std::string_view spelling) {
     char suffix = spelling.back();
     bool single = suffix == 'f' || suffix == 'F';
     if (single || suffix == 'l' || suffix == 'L') spelling.remove_suffix(1);
+    else {
+        bool extended = suffix == 'x' || suffix == 'X';
+        size_t length = extended ? 4 : 3;
+        if (spelling.size() > length) {
+            auto tail = spelling.substr(spelling.size()-length);
+            if ((tail[0] == 'f' || tail[0] == 'F') &&
+                (tail.substr(1,2) == "32" || tail.substr(1,2) == "64")) {
+                single = !extended && tail[1] == '3';
+                spelling.remove_suffix(length);
+            }
+        }
+    }
     std::string temp(spelling);
     char* last = nullptr;
     uint64_t value = 0;

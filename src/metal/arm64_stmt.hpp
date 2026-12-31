@@ -146,6 +146,7 @@ __attribute__((noinline)) bool statement_item(ARM_THREAD bool& operand) {
         return true;
     }
     if (!type_start()) return true;
+    if (!p.take(TK_REGISTER)) p.take(TK_AUTO);
     uint32_t spec = p.pos;
     auto t = arm_specifier(p);
     return statement_local(t,spec);
