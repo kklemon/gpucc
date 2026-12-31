@@ -535,29 +535,6 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
 static uint16_t special_builtin(std::string_view key) {
     if (key.size() < 8 || key[0] != '_' || key[1] != '_') return 0;
     if (key.substr(0,10) == "__builtin_") {
-        if (key.substr(0,16) == "__builtin_gpucc_") {
-            key.remove_prefix(16);
-            if (key == "vld1_u8" || key == "vld1_s16") return ARM_VLD1;
-            if (key == "vld1q_u8" || key == "vld1q_s16") return ARM_VLD1Q;
-            if (key == "vst1_u8" || key == "vst1_s16") return ARM_VST1;
-            if (key == "vst1q_u8" || key == "vst1q_s16") return ARM_VST1Q;
-            if (key == "vld2q_u16") return ARM_VLD2Q;
-            if (key == "vld4q_u8") return ARM_VLD4Q;
-            if (key == "vdupq_n_u8" || key == "vdupq_n_s16") return ARM_VDUPQ;
-            if (key == "vdup_n_s16") return ARM_VDUP;
-            if (key == "vbsl_s16") return ARM_VBSL;
-            if (key == "vbslq_s16") return ARM_VBSLQ;
-            if (key == "vget_high_s16") return ARM_VHIGH;
-            if (key == "vceqq_u8") return ARM_VCEQQ;
-            if (key == "vreinterpret_u64_u8") return ARM_VREINTERPRET;
-            if (key == "vreinterpretq_u16_u8") return ARM_VREINTERPRETQ;
-            if (key == "vreinterpretq_u8_u16") return ARM_VREINTERPRETQ;
-            if (key == "vget_lane_u64") return ARM_VGET64;
-            if (key == "vshrn_n_u16") return ARM_VSHRN;
-            if (key == "vsli_n_u8") return ARM_VSLI;
-            if (key == "vsriq_n_u8") return ARM_VSRIQ;
-            return 0;
-        }
         if (key == "__builtin_assume") return ARM_ASSUME;
         if (key == "__builtin_infl" || key == "__builtin_huge_vall") return ARM_INFL;
         if (key == "__builtin_fabsf") return ARM_FABSF;
@@ -1729,6 +1706,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     ++calls;
                 } else if (op == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN && ts.d_kind[k-1] != TK_DOT && ts.d_kind[k-1] != TK_ARROW) {
                     if (special_builtin(spelling(ts,k))) flow = true;
+                    if (ts.d_src[ts.d_off[k]] == 'v' && aliases.count("__gpucc_neon_header") &&
+                        neon_call(ts,k)) flow = true;
                     // Some SDK macros emit checked memory operations directly
                     // without declaring the libc entry point in the header.
                     if (ts.d_len[k] == 15 && spelling(ts,k) == "__builtin_bzero") {
@@ -1914,19 +1893,22 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
             auto key = callee(ts,k);
             if (auto builtin = special_builtin(key)) {
                 dest = {};
-                if (builtin >= ARM_NEON) {
-                    // Preserve the declared vector identities for type checking.
-                    dest = resolve(ts,k).type;
-                    if (dest.variadic || dest.arity > 3) throw runtime_error("invalid ARM64 NEON signature");
-                    dest.args[3] = dest.result;
-                }
                 dest.result = builtin;
             } else if (!callbacks.empty() && !symbols.count(key)) {
                 // Only a typed local or global callback can satisfy this
                 // call. The GPU resolves the nearest lexical binding.
                 dest = {};
                 dest.result = ARM_INVALID;
-            } else dest = resolve(ts, k).type;
+            } else {
+                const auto& signature = resolve(ts,k);
+                dest = signature.type;
+                if (signature.neon) {
+                    if (dest.variadic || !dest.arity || dest.arity > 3)
+                        throw runtime_error("invalid ARM64 NEON signature");
+                    dest.args[3] = dest.result;
+                    dest.result = signature.neon;
+                }
+            }
         }
 
     }

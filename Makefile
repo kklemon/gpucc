@@ -50,4 +50,5 @@ metal:
 test-metal: metal
 	python3 tests/metal_backend.py build/metal/gpucc
 	python3 tests/metal_arm64.py build/metal/gpucc
+	python3 tests/metal_arm64_neon.py build/metal/gpucc
 	python3 tests/metal_daemon.py build/metal/gpucc

@@ -606,7 +606,12 @@ static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
 static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 56 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 ArmNumber arm_imaginary(std::string_view spelling);
-struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local, hidden = false; };
+struct ArmSignature {
+    ArmPrototype type;
+    uint32_t declared, symbol;
+    bool local, hidden = false;
+    uint16_t neon = 0;
+};
 struct ArmPlan {
     size_t targets = 0, bindings = 0, words = 0, records = 0, fields = 0;
     void append(const ArmPlan& part) {
@@ -745,6 +750,7 @@ private:
                   uint32_t type = ARM_INVALID, uint32_t past = 0, ArmAttributes attrs = {});
     uint32_t file_assembly(const TokenStreamSoA&, uint32_t, uint32_t);
     uint32_t string_literal(const TokenStreamSoA&, uint32_t&, uint32_t);
+    bool neon_call(const TokenStreamSoA&, uint32_t token);
     ArmSignature& resolve(const TokenStreamSoA&, uint32_t token);
 };
 } // namespace gpucc
