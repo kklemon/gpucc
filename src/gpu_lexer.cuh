@@ -366,7 +366,7 @@ __device__ __forceinline__ void parse_number_token(
                 v = (v << 1) | (s[i++] - '0');
             }
         } else if (s[0] == '0' && len > 1) {
-            i = 1;
+            i = (s[1] == 'o' || s[1] == 'O') ? 2 : 1;
             while (i < len && s[i] >= '0' && s[i] <= '7') {
                 v = (v << 3) | (s[i++] - '0');
             }

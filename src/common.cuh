@@ -159,12 +159,28 @@ __host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32
         case 'e': return 27;
         case 'x': {
             int val = 0;
+            if (i < end && s[i] == '{') {   // C2y delimited escape
+                i++;
+                while (i < end && s[i] != '}') {
+                    char d = s[i++];
+                    val = (val << 4) | ((d <= '9') ? (d - '0') : ((d | 32) - 'a' + 10));
+                }
+                if (i < end) i++;
+                return val;
+            }
             while (i < end && is_xdigit_ch((unsigned char)s[i])) {
                 char d = s[i++];
                 int v = (d >= '0' && d <= '9') ? (d - '0') :
                         (d >= 'a' && d <= 'f') ? (d - 'a' + 10) : (d - 'A' + 10);
                 val = (val << 4) | v;
             }
+            return val;
+        }
+        case 'o': {
+            if (i >= end || s[i] != '{') return 'o';
+            int val = 0;
+            for (i++; i < end && s[i] != '}'; i++) val = (val << 3) | (s[i] - '0');
+            if (i < end) i++;
             return val;
         }
         default:
