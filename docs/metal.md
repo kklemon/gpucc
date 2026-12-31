@@ -1,6 +1,6 @@
 # Experimental Apple Silicon backend
 
-The macOS driver defaults to **Linux x86-64 ELF relocatable objects**. Link and execute those on Linux x86-64. An optional [ARM64 Darwin target](#native-arm64-objects) emits native Mach-O for a subset of integer C functions. The CUDA build stays independent.
+The macOS driver defaults to **Linux x86-64 ELF relocatable objects**. Link and execute those on Linux x86-64. An optional [ARM64 Darwin target](#native-arm64-objects) emits native Mach-O for a subset of scalar C. The CUDA build stays independent.
 
 ## Quick start
 
@@ -79,25 +79,35 @@ cd ../..
 
 ### Supported C subset
 
-* Use externally visible functions with 32-bit `int`, `signed int` or `unsigned int` results and up to eight named integer parameters. Use `void` for a prototype with no arguments. Calls can reference an earlier definition, the current function or a prototype. The compiler checks signatures and argument counts, supports nested calls and recursion, and emits `ARM64_RELOC_BRANCH26` relocations for direct calls and tail calls.
-* Expressions support parentheses, arithmetic, bitwise operators, shifts, comparisons, logical negation, short-circuit `&&` and `||`, and decimal, octal, hexadecimal and binary 32-bit literals with an optional unsigned suffix.
-* Statements include scoped integer declarations, assignments, compound assignments, standalone increment and decrement, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue` and explicit returns. Each function must return on every path. The parser conservatively assumes loops can finish.
-* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. Pointers, arrays, globals, static linkage, floating point, indirect calls, variadic calls and assignments within expressions remain outside this subset. Unsupported syntax produces a diagnostic. There is no Clang code generation fallback.
+* The native path uses Darwin LP64. It accepts signed and unsigned integer types through `long long`, `_Bool`, `float`, `double`, Darwin `long double`, pointers, fixed-size arrays and `void` functions. It supports casts, `sizeof`, pointer arithmetic, indexing, character constants and narrow string literals.
+* Functions can have internal or external linkage. Direct calls can reference an earlier definition, the current function or a prototype. Mixed integer and FP arguments use independent register banks. The caller packs overflow parameters at their natural alignment and passes unnamed arguments on the stack in eight-byte slots. Variadic functions can use the `__builtin_va_*` operations on a local `__builtin_va_list`.
+* Expressions include arithmetic, bitwise operations, shifts, comparisons, short-circuit logic, conditional expressions, prefix and postfix increment and decrement, assignments, compound assignments and the three `__builtin_bswap` widths.
+* Statements include scoped declarations, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue` and explicit returns. Non-void functions must return on every path. The parser conservatively assumes loops can finish.
+* File-scope objects support extern declarations, static storage, scalar and array initializers, and relocatable addresses of earlier objects. The Mach-O writer emits text, constants, data, zero-fill storage, local and public symbols, imports, and branch, page, GOT and pointer relocations.
+* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. The native subset still lacks general SDK headers, typedefs, aggregates, indirect calls, switch, goto and VLAs. The driver has no Clang code generation fallback.
 
 ### Execution and limits
 
-The host groups functions using delimiter links and resolves call signatures. It submits the two Metal kernels together when both groups are present. Each GPU thread handles one function. Short single-return expressions and simple tail calls use the compact kernel. Longer functions, control flow and nested calls use a statement parser with explicit operator and control stacks. It emits frame records, keeps the stack 16-byte aligned, saves live operands across calls and fixes local branches. The host writes instructions in source order, symbols and relocations using the [Darwin load command layout](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h).
+The host groups functions using delimiter links, resolves file-scope declarations and call signatures, decodes static initializers and converts floating literals to IEEE bit patterns. Metal parses function bodies and emits integer and floating-point instructions. The GPU needs no double-precision arithmetic to encode CPU FP64 instructions. Short single-return integer expressions and simple tail calls use the compact kernel. Other functions use a statement parser with explicit operator and control stacks. Both kernels run in one submission after lexing and indexing. The host writes instructions in source order, symbols and relocations using the [Darwin load command layout](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h).
 
 | Limit | Compact | Statement |
 | --- | ---: | ---: |
-| Input tokens per function | 48 | 1,024 |
-| Instructions per function | 96 | 512 |
-| Result bytes reserved per function | 400 | 2,316 |
-| Direct call sites | 1 | 32 |
+| Input tokens per function | 48 | 16,384 |
+| Instructions per function | 96 | 32 + 3 per input token |
+| Named scalar parameters | 8 | 32 |
+| Call and data relocation sites | 1 tail call | Sized per function |
 
-Both kernels allow 24 pending operators and eight live expression values, including staged arguments. The statement parser allows 32 simultaneously scoped parameters and locals, and 24 nested blocks or control statements including the function body. A batch may contain up to 1,048,576 definitions, including at most 131,072 statement functions.
+Both kernels allow 24 pending operators and eight live expression values. The statement parser stages up to 64 arguments across nested calls, allows 32 simultaneously scoped parameters and locals, and supports 24 nested blocks or control statements including the function body. Local storage is limited to 4,000 bytes. A batch may contain up to 1,048,576 definitions, including at most 131,072 statement functions.
 
-`gpu_parsed` counts functions processed on Metal. `arm_flow` counts functions routed to the statement parser on either backend. `--host-codegen` runs both parsers on CPU workers after Metal tokenization. `--cpu` also moves tokenization to the CPU and works on Linux. `--check` compares Metal tokens, names, instruction words and call sites against the scalar paths. On Apple Silicon, `make test-metal` additionally links and executes the objects against independently compiled Clang references.
+`gpu_parsed` counts functions processed on Metal. `arm_flow` counts functions routed to the statement parser on either backend. `--host-codegen` runs both parsers on CPU workers after Metal tokenization. `--cpu` also moves tokenization to the CPU and works on Linux. `--check` compares Metal tokens, names, instruction words and relocation sites against the scalar paths. On Apple Silicon, `make test-metal` additionally links and executes the objects against independently compiled Clang references.
+
+To compare zlib 1.3.1 against Clang on an Apple Silicon machine, run the optional test with a local source tree.
+
+```sh
+python3 tests/metal_arm64_zlib.py build/metal/gpucc /path/to/zlib-1.3.1
+```
+
+At `d209b6e` all five functions in `adler32.c` parsed on Metal. The resulting native code matched Clang on 12,669 lengths including block boundaries. This test supplies type aliases through preprocessing flags in place of the internal header. Clang builds the reference with the original header. The full Linux C99 and kernel tests exercise the x86-64 target separately.
 
 ### ARM64 measurements
 
@@ -108,16 +118,16 @@ Each row reports milliseconds on the M3 Ultra from resident tokenization through
 
 | Workload | Functions | Metal | Metal lexer, host parser | CPU |
 | --- | ---: | ---: | ---: | ---: |
-| Arithmetic | 32 | 0.659 | 0.532 | 0.462 |
-| Arithmetic | 1,024 | 1.256 | 1.131 | 0.971 |
-| Arithmetic | 32,768 | 1.817 | 1.829 | 1.833 |
-| Arithmetic | 131,072 | 4.376 | 4.392 | 4.903 |
-| Loop and external call | 32 | 0.857 | 0.581 | 0.512 |
-| Loop and external call | 1,024 | 1.502 | 1.283 | 1.119 |
-| Loop and external call | 8,192 | 1.734 | 1.659 | 1.497 |
-| Loop and external call | 32,768 | 2.883 | 2.967 | 3.091 |
+| Arithmetic | 32 | 0.768 | 0.596 | 0.467 |
+| Arithmetic | 1,024 | 1.214 | 1.119 | 0.999 |
+| Arithmetic | 32,768 | 2.026 | 2.027 | 2.014 |
+| Arithmetic | 131,072 | 4.724 | 5.171 | 5.363 |
+| Loop and external call | 32 | 0.823 | 0.524 | 0.491 |
+| Loop and external call | 1,024 | 1.455 | 1.236 | 1.099 |
+| Loop and external call | 8,192 | 1.731 | 1.732 | 1.603 |
+| Loop and external call | 32,768 | 3.008 | 3.244 | 3.433 |
 
-The CPU led on small inputs. On 32,768 loop functions the Metal path took 6.7% less time than CPU and 2.8% less than Metal tokenization with host parsing. The GPU parsing and encoding stage took 0.259 ms. This workload measures compilation only.
+At `d209b6e` the CPU led on small inputs. On 32,768 loop functions the Metal path took 12.4% less time than CPU and 7.3% less than Metal tokenization with host parsing. The GPU parsing and encoding stage took 0.350 ms. This workload measures compilation only.
 
 A separate cold-build probe of the original compact parser at `b2b4196` examined 74,376 live Linux x86-64 function jobs. Five complete definitions matched its call-free grammar. Six more matched direct-call syntax before prototype validation. Those counts describe the earlier parser. The Linux target continues to use its full host parser.
 
