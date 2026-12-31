@@ -972,9 +972,98 @@ with tempfile.TemporaryDirectory() as d:
         assert "39 PASSED, 0 FAILED" in output, output
         print("Darwin", output.strip(), "GPU functions", stats["gpu_parsed"])
 
+    # Cross-unit addresses, table layouts, forward types and single
+    # instruction GNU asm. Keep a prefix file in the second invocation
+    # to catch symbol names derived from absolute token numbers.
+    (work / "tables.i").write_text("""
+        typedef enum { FIRST=1<<1, SECOND, LAST } Kind;
+        typedef struct Link *Chain;
+        typedef struct Info Info;
+        struct Link { Chain next; const Info *info; int value; };
+        struct Info { int count; };
+        struct Entry {
+            union { int low; unsigned raw; } word;
+            int values[2+1];
+            int (*op)(int);
+        };
+        extern const int adjust[];
+        static int twice(int n) { return n*2; }
+        static const struct Entry table[] = {
+            {{4}, {1,2,3}, twice}, {{7}, {4,5}, twice}
+        };
+        static const unsigned rows[][3] = {{1,2,3}, {4,5}};
+        int lookup(Chain list, int row, int col) {
+            static const int bonus[] = {7,6,5};
+            register int n=0;
+            for(int i=0; i<2; i++, list=list->next)
+                n+=list->value+list->info->count;
+            Kind k=LAST;
+            n+=table[row].op(table[row].values[col]);
+            return n+rows[row][col]+table[row].word.low+bonus[col]+adjust[row]+k+sizeof(rows[0]);
+        }
+        struct Storage { unsigned char bytes[6003]; };
+        void copy(struct Storage *out, const struct Storage *in) { *out=*in; }
+        unsigned long instructions(unsigned long word,unsigned seed) {
+            unsigned long swapped;
+            unsigned bits;
+            asm volatile("nop");
+            asm volatile("" ::: "memory");
+            asm ("rev %x0, %x1" : "=r"(swapped) : "r"(word));
+            asm ("rbit %w0, %w1" : "=r"(bits) : "r"(seed));
+            asm ("crc32b %w0,%w0,%w1" : "+r"(bits) : "r"(seed));
+            asm ("crc32x %w0, %w0, %x1" : "+r"(bits) : "r"(word));
+            return swapped ^ bits;
+        }
+    """)
+    run("--cpu", "tables.i")
+    tables = (work / "tables.o").read_bytes()
+    for opcode in (0xd503201f, 0xdac00d28, 0x5ac00128, 0x1ac94108, 0x9ac94d08):
+        assert struct.pack("<I", opcode) in tables
+    stats = run("--check", "expressions.i", "tables.i")
+    assert (work / "tables.o").read_bytes() == tables
+    assert int(stats["gpu_parsed"]) == (len(exprs)+4 if metal else 0)
+    if metal and platform.machine() == "arm64":
+        (work / "tables_main.c").write_text("""
+            #include <string.h>
+            #include <arm_acle.h>
+            struct Info { int count; };
+            struct Link { struct Link *next; const struct Info *info; int value; };
+            const int adjust[]={-4,77};
+            int lookup(struct Link*,int,int);
+            struct Storage { unsigned char bytes[6003]; };
+            void copy(struct Storage *,const struct Storage *);
+            unsigned long instructions(unsigned long,unsigned);
+            int main(void) {
+                struct Info info={14};
+                struct Link b={0,&info,2}, a={&b,&info,31};
+                for(int r=0;r<2;r++) for(int c=0;c<3;c++) {
+                    int item=r && c==2 ? 0 : 3*r+c+1;
+                    int total=61+3*item+(r?7:4)+7-c+adjust[r]+4+12;
+                    if (lookup(&a,r,c)!=total) return 1;
+                }
+                struct Storage in,out;
+                for (unsigned i=0;i<sizeof in;i++) in.bytes[i]=(unsigned char)(i*7u+1);
+                copy(&out,&in);
+                if (memcmp(&in,&out,sizeof in)) return 2;
+                for (unsigned i=0;i<10000;i++) {
+                    unsigned long word=i*0xfccba00324327UL;
+                    unsigned bits=__crc32b(__builtin_bitreverse32(i),i);
+                    if (instructions(word,i)!=(__builtin_bswap64(word)^__crc32d(bits,word))) return 3;
+                }
+                return 0;
+            }
+        """)
+        subprocess.run(["clang", "-O2", "tables_main.c", "tables.o", "-o", "tables"], cwd=work, check=True)
+        subprocess.run([work / "tables"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "struct X {int a;}; int f(struct X x){return x.b;}",
+    for bad in ["", "int a[][2]={{1,2,3}};", "int a[][0]={{}};", "extern int a[]; int f(){return sizeof(a);}",
+                "typedef struct O *P; int f(P p){return p->missing;}",
+                'void f(int v){asm("rev %x0, %x1":"=r"(v):"r"(v));}',
+                'void f(int v){asm("crc32b %w0, %w1, %w0":"+r"(v):"r"(v));}',
+                'void f(void){asm volatile("unknown");}', 'void f(void){asm volatile("nop":::"x1");}',
+                "struct X {int a;}; int f(struct X x){return x.b;}",
                 "struct X {int a:5;}; long f(struct X x){return (long)&x.a;}", "int f(int n){int a[n]={1};return a[0];}",
                 "int f(int n){goto x;int a[n];x:return a[0];}", "int f(void){goto unknown;}", "int f(){start: start: return 1;}",
                 "int f(){case 1:return 2;}", "int f(){switch(1){case 0:case 0:break;}return 0;}",

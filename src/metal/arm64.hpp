@@ -263,7 +263,8 @@ struct ArmEmitter {
         uint32_t size = arm_record(elem) ? layouts[elem-ARM_RECORD].size : arm_size(elem);
         if (!size) return false;
         if (arm_record(elem)) {
-            if (!emit(0xd2800010u | (size << 5))) return false;
+            if (!emit(0xd2800010u | ((size & 65535) << 5)) ||
+                (size > 65535 && !emit(0xf2a00010u | ((size >> 16) << 5)))) return false;
             if (b.type >= ARM_PTR) {
                 if (a.type != b.type || op != TK_MINUS) return false;
                 values[depth-1] = Value{dst, ARM_LONG};
@@ -501,10 +502,16 @@ struct ArmUnit {
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0;
     ArmAliases aliases, tags;
+    std::unordered_map<std::string_view, uint32_t> enumerators;
     struct Tag { uint32_t first, open, end, pack, alias, type = ARM_INVALID; };
     std::unordered_map<uint32_t, Tag> sources;
     std::unordered_map<std::string_view, uint32_t> layouts, alias_records;
+    std::unordered_multimap<std::string_view, uint32_t> forward_aliases;
+    std::unordered_map<std::string_view, uint32_t> opaque;
+    struct Incomplete { uint32_t record, field, token; };
+    std::vector<Incomplete> incomplete;
     std::vector<ArmRecord> records;
+    uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
     std::vector<ArmPrototype> callbacks;
     uint32_t callback_type(const ArmPrototype&) const;
@@ -517,6 +524,7 @@ struct ArmUnit {
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
 private:
     void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local);
+    void enumeration(const TokenStreamSoA&, uint32_t, uint32_t, bool);
     void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
     void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false);
     uint32_t string_literal(const TokenStreamSoA&, uint32_t&, uint32_t);

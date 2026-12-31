@@ -14,12 +14,13 @@ struct ArmPrototype {
 };
 // The upper half of the byte describes function pointers and additional
 // levels of indirection through them. Each TU interns matching signatures.
+enum : uint32_t { ARM_ENUM = 0xfffffffeu, ARM_ARRAY_FIELD = 0x80000000u, ARM_UNKNOWN_COUNT = (1u<<23)-1 };
 struct ArmField {
     uint32_t name, type, offset, bits;
 };
 struct ArmRecord {
     uint32_t size, align, count, hfa;
-    ArmField fields[32];
+    ArmField fields[64];
 };
 // A record reference has a five-bit layout index. Leave 255 invalid.
 enum : uint32_t { ARM_RECORD_LIMIT = 32 };
@@ -138,7 +139,7 @@ inline bool arm_qualifier(uint8_t k) {
     return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
 }
 inline bool arm_type_start(uint8_t k) {
-    return k == TK_STRUCT || k == TK_UNION || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
+    return k == TK_STRUCT || k == TK_UNION || k == TK_ENUM || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
            k == TK_SHORT || k == TK_LONG || k == TK_CHAR_KW || k == TK_BOOL || arm_qualifier(k);
 }
 
@@ -148,10 +149,16 @@ __attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
     bool uns = false, sign = false, is_int = false, is_char = false, small = false;
     uint32_t longs = 0;
     while (arm_qualifier(p.peek())) ++p.pos;
+    if (p.take(TK_ENUM)) {
+        if (!p.take(TK_IDENT)) return ARM_INVALID;
+        return ARM_INT;
+    }
     bool tagged = p.take(TK_STRUCT) || p.take(TK_UNION);
     if (tagged && p.peek() != TK_IDENT) return ARM_INVALID;
     if (p.peek() == TK_IDENT) {
         uint32_t t = p.alias_type(p.pos);
+        if (tagged && t == ARM_INVALID && p.pos+1 < p.end && p.kind[p.pos+1] == TK_STAR)
+            t = ARM_VOID;
         if (t == ARM_INVALID) return t;
         ++p.pos;
         while (arm_qualifier(p.peek())) ++p.pos;

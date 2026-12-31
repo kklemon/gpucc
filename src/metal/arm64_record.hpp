@@ -13,6 +13,23 @@ bool by_address(uint32_t t) const {
 }
 bool copy_value(uint32_t t, uint32_t dst, uint32_t src) {
     uint32_t bytes = size_of(t);
+    if (bytes > 32) {
+        // Copy downwards in 8-byte chunks. x16 holds the payload and
+        // x17 the offset. Preserve live ABI arguments when dst uses x17.
+        bool save = dst == 17;
+        if (save) {
+            dst = src == 7 ? 6u : 7u;
+            if (!p.emit(0xf81f0fe0u | dst) || !p.emit(0xaa1103e0u | dst)) return false;
+        }
+        uint32_t start = bytes-8;
+        if (!p.emit(0xd2800011u | ((start & 65535) << 5)) ||
+            (start > 65535 && !p.emit(0xf2a00011u | ((start >> 16) << 5))) ||
+            !p.emit(0xf8716810u | (src << 5)) || !p.emit(0xf8316810u | (dst << 5)) ||
+            !p.emit(0xf1002231u) || !p.emit(0x54ffffa5u)) return false;
+        if ((bytes & 7) && (!memory(false, ARM_LONG, 16, src) ||
+                            !memory(true, ARM_LONG, 16, dst))) return false;
+        return !save || p.emit(0xf84107e0u | dst);
+    }
     for (uint32_t k = 0; k < bytes;) {
         uint32_t n = bytes-k;
         uint32_t u = n >= 8 ? ARM_ULONG : n >= 4 ? ARM_UINT : n >= 2 ? ARM_USHORT : ARM_UCHAR;
@@ -38,8 +55,12 @@ bool member(bool arrow) {
     if (index == no_site) return false;
     auto f = records[(t & 255)-ARM_RECORD].fields[index];
     uint32_t reg = 8+i;
-    p.values[i] = {reg, f.type | ARM_LVALUE, f.bits};
-    return !f.offset || p.emit(0x91000000u | (f.offset << 10) | (reg << 5) | reg);
+    if (f.bits & ARM_ARRAY_FIELD)
+        p.values[i] = {reg, f.type | ((f.bits & ~ARM_ARRAY_FIELD) << 9)};
+    else p.values[i] = {reg, f.type | ARM_LVALUE, f.bits};
+    uint32_t add = 0x91000000u | (reg << 5) | reg;
+    if (f.offset >= 4096 && !p.emit(add | 0x400000u | ((f.offset >> 12) << 10))) return false;
+    return !(f.offset & 4095) || p.emit(add | ((f.offset & 4095) << 10));
 }
 // bits packs width in the high byte and bit offset in the low byte.
 bool extract(uint32_t t, uint32_t reg, uint32_t bits) {
@@ -50,6 +71,7 @@ bool extract(uint32_t t, uint32_t reg, uint32_t bits) {
     return p.emit(op | (start << 16) | (end << 10) | (reg << 5) | reg);
 }
 bool store_field(uint32_t t, uint32_t addr, uint32_t reg, uint32_t bits) {
+    if (bits & ARM_ARRAY_FIELD) return false;
     if (arm_record(t)) return copy_value(t, addr, reg);
     if (!bits) return memory(true, t, reg, addr);
     uint32_t start = bits & 255, width = bits >> 8;
