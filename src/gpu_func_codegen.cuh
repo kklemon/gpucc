@@ -443,13 +443,10 @@ struct FuncCompilerT {
         return -frame_used;
     }
 
-    // [rbp-8] separates persistent dynamic storage from temporary expression operands.
-    static constexpr int32_t dynamic_base_slot = -8;
-
     __device__ __noinline__ void emit_dynamic_alloc() {
         a.add_ri64(RAX, 15);
         a.and_ri64(RAX, -16);
-        a.mov_rm64(RCX, RBP, dynamic_base_slot);
+        a.load_dynamic_base();
         a.mov_rr64(RSI, RSP);
         a.sub_rr64(RSP, RAX);
         a.mov_rr64(RDI, RSP);
@@ -457,7 +454,7 @@ struct FuncCompilerT {
         // Move live operands downward before returning the aligned block above them.
         a.rep_movsb();
         a.mov_rr64(RAX, RDI);
-        a.mov_mr64(RBP, dynamic_base_slot, RAX);
+        a.store_dynamic_base();
     }
 
     __device__ inline uint32_t tag_cur_off(uint32_t off) const {
@@ -8147,7 +8144,7 @@ struct FuncCompilerT {
     __device__ __noinline__ void compile_function() {
         const TypeRec& ft = env->types[func_type_id];
         ret_tid = ft.base;
-        frame_used = max_frame_used = -dynamic_base_slot;
+        frame_used = max_frame_used = 0;
         num_locals = num_ltypedefs = scope_depth = num_breaks = num_conts = num_cases = 0;
         switch_depth = loop_depth = num_labels = num_gotos = num_rets = 0;
         sret_rbp_off = rsa_rbp_off = 0;
@@ -8199,7 +8196,7 @@ struct FuncCompilerT {
         a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); // sub rsp, imm32
         uint32_t frame_imm_at = a.pos;
         a.emit32(0);
-        a.mov_mr64(RBP, dynamic_base_slot, RSP);
+        a.reserve_dynamic_init();
 
         // Save Register Save Area (176 bytes) for variadic functions
         if (ft.is_variadic) {
@@ -8305,8 +8302,7 @@ struct FuncCompilerT {
         a.ret();
 
         // Patch stack frame allocation (16-byte aligned!)
-        uint32_t aligned_frame = ((uint32_t)max_frame_used + 15u) & ~15u;
-        a.patch32(frame_imm_at, aligned_frame);
+        a.finish_frame(frame_imm_at, (uint32_t)max_frame_used);
 
 #ifdef GPUCC_ARCH_D_ONLY
         // Persist const_memo_epoch back to scratch (may have incremented during function!)

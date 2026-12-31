@@ -68,6 +68,7 @@ enum IrOpcode : uint8_t {
     IR_CVTSI2SD64, IR_CVTSI2SS64, IR_CVTTSD2SI64, IR_CVTTSS2SI64,
     // Frame placeholder (patched with aligned frame size!)
     IR_PROLOGUE_SUB_RSP,
+    IR_LOAD_DYNAMIC_BASE, IR_STORE_DYNAMIC_BASE,
     // Inline assembly & symbolic C labels for asm goto
     IR_ASM_BARRIER,
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
@@ -119,6 +120,15 @@ struct X64IrRec {
     __device__ __forceinline__ void emit32(uint32_t imm) { emit_ir(IR_PROLOGUE_SUB_RSP, RSP, 0, imm); }
     __device__ __forceinline__ void patch32(uint32_t at, uint32_t v) {
         if (at < cap) ops[at].imm = v;
+    }
+    __device__ __forceinline__ void reserve_dynamic_init() { emit_ir(IR_NOP); }
+    __device__ __forceinline__ void load_dynamic_base() { emit_ir(IR_LOAD_DYNAMIC_BASE); }
+    __device__ __forceinline__ void store_dynamic_base() { emit_ir(IR_STORE_DYNAMIC_BASE); }
+    __device__ __forceinline__ void finish_frame(uint32_t at, uint32_t locals) {
+        if (at < cap) {
+            ops[at].imm = (locals + 15u) & ~15u;
+            ops[at].aux = locals;
+        }
     }
     __device__ __forceinline__ bool try_get_single_imm(uint32_t start_pos, int64_t& out_val) const {
         if (!overflow && pos == start_pos + 1u && start_pos < cap) {
@@ -388,10 +398,12 @@ __device__ inline void opt_regalloc_warp(
     const uint64_t H__SETJMP   = cexpr_fnv("_setjmp");
     const uint64_t H_SIGSETJMP = cexpr_fnv("__sigsetjmp");
     uint32_t my_asm = 0u, my_sj = 0u;
+    bool dynamic = false;
     uint32_t nsyms = env.num_syms;
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
+        if (op == IR_LOAD_DYNAMIC_BASE || op == IR_STORE_DYNAMIC_BASE) dynamic = true;
         if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) my_asm = 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
@@ -404,6 +416,28 @@ __device__ inline void opt_regalloc_warp(
     bool has_asm    = (__any_sync(0xFFFFFFFFu, my_asm) != 0);
     bool has_setjmp = (__any_sync(0xFFFFFFFFu, my_sj) != 0);
     __syncwarp();
+
+    // Resolve after chunk stitching and discarded-expression rollback, before register allocation.
+    if (__any_sync(0xFFFFFFFFu, dynamic)) {
+        uint32_t prologue = 0;
+        while (prologue < n && ops[prologue].op != IR_PROLOGUE_SUB_RSP) ++prologue;
+        if (prologue + 1 < n) {
+            uint32_t frame = ops[prologue].aux + 8u;
+            uint64_t slot = (uint64_t)-(int64_t)frame;
+            for (uint32_t i = lane; i < n; i += 32u) {
+                if (ops[i].op == IR_LOAD_DYNAMIC_BASE)
+                    ops[i] = {IR_MOV_RM64, RCX, RBP, 0, 0, slot};
+                else if (ops[i].op == IR_STORE_DYNAMIC_BASE)
+                    ops[i] = {IR_MOV_MR64, RBP, RAX, 0, 0, slot};
+            }
+            __syncwarp();
+            if (lane == 0) {
+                ops[prologue].imm = (frame + 15u) & ~15u;
+                ops[prologue + 1] = {IR_MOV_MR64, RBP, RSP, 0, 0, slot};
+            }
+            __syncwarp();
+        }
+    }
 
     // Step 0b (32-lane coalesced): mark branch targets (bit 0) & loop-bucket bitmask in SMEM!
     for (uint32_t i = lane; i < n; i += 32u) {

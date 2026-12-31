@@ -3,6 +3,24 @@
 
 struct Buffers { unsigned char *first, *second; };
 
+int plain_leaf(void) { return 8; }
+
+int unevaluated_leaf(void) {
+    return _Generic(__builtin_alloca(17), void *: 8, default: 0);
+}
+
+static int fixed_buffer(int n) {
+    volatile unsigned char buf[32];
+    buf[n & 31] = 42;
+    return buf[n & 31];
+}
+
+static int vla_only(int n) {
+    volatile unsigned char buf[n];
+    buf[n - 1] = 42;
+    return buf[n - 1];
+}
+
 static int check(int n) {
     struct Buffers b;
     b.first = __builtin_alloca(n);
@@ -16,7 +34,7 @@ static int check(int n) {
     for (int i = 1; i < n; ++i) {
         unsigned char *p = __builtin_alloca(i);
         p[i - 1] = 9;
-        if (p[i - 1] + b.first[n - 1] + b.second[0] + vla[1] != 68)
+        if (p[i - 1] + b.first[n - 1] + b.second[0] + vla[1] + plain_leaf() != 76)
             return 2;
     }
     return 0;
@@ -24,5 +42,7 @@ static int check(int n) {
 
 int main(int argc, char **argv) {
     (void)argv;
+    if (unevaluated_leaf() != plain_leaf() || fixed_buffer(argc) != vla_only(32 + argc))
+        return 3;
     return check(32 + argc);
 }

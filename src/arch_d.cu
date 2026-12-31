@@ -3570,6 +3570,7 @@ __global__ void k_par_stitch(
         // Patch prologue stack frame size (16-byte aligned!)
         uint32_t aligned_fr = ((uint32_t)s_max_frame + 15u) & ~15u;
         dst[pd.frame_imm_at].imm = aligned_fr;
+        dst[pd.frame_imm_at].aux = (uint32_t)s_max_frame;
 
         // Emit switch dispatch chain (if PAR_SWITCH)
         if (pd.mode == PAR_SWITCH) {
