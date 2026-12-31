@@ -7,6 +7,8 @@ enum : uint32_t {
     ARM_SHORT, ARM_USHORT, ARM_SCHAR, ARM_UCHAR, ARM_CHAR, ARM_BOOL,
     ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 255, ARM_LVALUE = 256
 };
+struct ArmBinding { uint32_t token, index, type, upper; };
+enum : uint32_t { ARM_ALIAS = 0x40000000u };
 struct ArmPrototype {
     uint8_t arity, result, variadic, args[32];
 };
@@ -126,10 +128,17 @@ inline bool arm_type_start(uint8_t k) {
 
 // Shared by host prototype resolution and both Metal parsers.
 template<class Parser>
-inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
+__attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
     bool uns = false, sign = false, is_int = false, is_char = false, small = false;
     uint32_t longs = 0;
     while (arm_qualifier(p.peek())) ++p.pos;
+    if (p.peek() == TK_IDENT) {
+        uint32_t t = p.alias_type(p.pos);
+        if (t == ARM_INVALID) return t;
+        ++p.pos;
+        while (arm_qualifier(p.peek())) ++p.pos;
+        return t;
+    }
     if (p.take(TK_BUILTIN_VA_LIST)) return ARM_VOID + ARM_PTR;
     if (p.take(TK_FLOAT_KW) || p.take(TK_DOUBLE)) {
         uint32_t t = p.kind[p.pos-1] == TK_DOUBLE ? ARM_DOUBLE : ARM_FLOAT;

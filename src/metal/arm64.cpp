@@ -12,19 +12,75 @@ static std::string_view spelling(const TokenStreamSoA& ts, uint32_t token) {
     return {ts.d_src + ts.d_off[token], ts.d_len[token]};
 }
 
+static bool tag(uint8_t kind) {
+    return kind == TK_STRUCT || kind == TK_UNION || kind == TK_ENUM;
+}
+
+static bool tag_only(const TokenStreamSoA& ts, uint32_t first, uint32_t end) {
+    uint32_t i = first+1;
+    if (i < end && ts.d_kind[i] == TK_IDENT) ++i;
+    if (i < end && ts.d_kind[i] == TK_LBRACE) i = ts.d_match[i]+1;
+    while (i+1 < end && ts.d_kind[i] == TK_ATTRIBUTE && ts.d_kind[i+1] == TK_LPAREN)
+        i = ts.d_match[i+1]+1;
+    return i == end;
+}
+
+// A type declaration alone emits no storage. Retain supported aliases and
+// reject any use of an unrepresented type when its declarator is needed.
+void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end) {
+    ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.host_aliases = &aliases;
+    p.pos = start;
+    p.end = end;
+    uint32_t base = arm_specifier(p);
+    if (base == ARM_INVALID) return;
+    do {
+        uint32_t t = arm_pointer(p, base);
+        if (p.peek() != TK_IDENT || t == ARM_INVALID) return;
+        uint32_t name = p.pos++;
+        if (p.peek() != TK_COMMA && p.peek() != TK_SEMI) return;
+        auto key = spelling(ts, name);
+        auto result = aliases.emplace(key, ArmAlias{t, name});
+        if ((!result.second && result.first->second.type != t) || symbols.count(key) || global_names.count(key))
+            throw runtime_error("conflicting ARM64 typedef " + std::string(key));
+    } while (p.take(TK_COMMA));
+}
+
 // Parse prototype types with the same rules that lanes use for definitions.
 void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, uint32_t symbol, bool local) {
     ArmEmitter<ArmFlowCode> p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.host_aliases = &aliases;
     p.pos = start;
     p.end = end;
     bool prototype = symbol == UINT32_MAX;
     uint32_t base = arm_specifier(p);
-    if (base == ARM_INVALID) throw runtime_error("invalid ARM64 return type");
+    if (base == ARM_INVALID) {
+        if (prototype) return;
+        throw runtime_error("invalid ARM64 return type");
+    }
     do {
-        if (!p.function_type(prototype, base)) throw runtime_error("unsupported ARM64 function signature");
+        if (!p.function_type(prototype, base)) {
+            if (prototype) return;
+            throw runtime_error("unsupported ARM64 function signature");
+        }
+        // A declaration involving an asm label or calling convention
+        // requires a corresponding target-specific lowering.
+        if (prototype) {
+            while (p.take(TK_ATTRIBUTE)) {
+                if (p.peek() != TK_LPAREN || ts.d_match[p.pos] >= end) return;
+                for (uint32_t k = p.pos; k < ts.d_match[p.pos]; ++k) {
+                    if (ts.d_kind[k] != TK_IDENT) continue;
+                    auto attr = spelling(ts, k);
+                    if (attr == "pcs" || attr == "swiftcall" || attr == "ms_abi" ||
+                        attr == "aarch64_vector_pcs") return;
+                }
+                p.pos = ts.d_match[p.pos]+1;
+            }
+            if (p.peek() == TK_ASM) return;
+        }
         auto name = p.name;
         auto key = spelling(ts, name);
-        if (global_names.count(key)) throw runtime_error("conflicting declarations of " + std::string(key));
+        if (global_names.count(key) || aliases.count(key)) throw runtime_error("conflicting declarations of " + std::string(key));
         auto entry = symbols.emplace(key, ArmSignature{p.proto, name, symbol, local});
         if (!entry.second) {
             auto& old = entry.first->second;
@@ -40,8 +96,17 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
         throw runtime_error("unsupported ARM64 function declaration");
 }
 
-ArmSignature& ArmUnit::resolve(const TokenStreamSoA& ts, uint32_t token) {
+// Darwin's fortified headers declare the checked libc entry points, then
+// call them using the corresponding builtin spelling. Preserve the check.
+static std::string_view callee(const TokenStreamSoA& ts, uint32_t token) {
     auto name = spelling(ts, token);
+    if (name.substr(0, 12) == "__builtin___" && name.substr(name.size()-4) == "_chk")
+        name.remove_prefix(10);
+    return name;
+}
+
+ArmSignature& ArmUnit::resolve(const TokenStreamSoA& ts, uint32_t token) {
+    auto name = callee(ts, token);
     auto found = symbols.find(name);
     if (found == symbols.end() || found->second.declared >= token)
         throw runtime_error("undeclared ARM64 callee " + std::string(name));
@@ -57,9 +122,18 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     bool need_types = false;
     uint32_t start = td.tok_start, end = start + td.tok_count - 1;
     while (start < end) {
-        bool local = false, ext = false, inlined = false;
+        bool local = false, ext = false, inlined = false, attributed = false;
         while (start < end) {
             uint8_t op = ts.d_kind[start];
+            if (op == TK_ATTRIBUTE && start+1 < end && ts.d_kind[start+1] == TK_LPAREN) {
+                gap(ts.d_off[start]);
+                attributed = true;
+                uint32_t close = ts.d_match[start+1];
+                if (close <= start+1 || close >= end) throw runtime_error("invalid ARM64 attribute");
+                start = close+1;
+                prev = ts.d_off[close] + ts.d_len[close];
+                continue;
+            }
             if (op == TK_STATIC && !ext && !local) local = true;
             else if (op == TK_EXTERN && !local && !ext) ext = true;
             else if (op == TK_INLINE && !inlined) inlined = true;
@@ -68,13 +142,18 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             prev = ts.d_off[start] + ts.d_len[start];
             ++start;
         }
+        if (start == end) throw runtime_error("missing ARM64 declaration");
+        bool alias = ts.d_kind[start] == TK_TYPEDEF;
         bool initializer = false, function = false;
+        bool tagged = tag(ts.d_kind[start]);
         uint32_t j = start;
         for (; j < end; ++j) {
             uint8_t op = ts.d_kind[j];
-            if (op == TK_SEMI || (!initializer && op == TK_LBRACE)) break;
+            if (op == TK_SEMI || (!alias && !initializer && op == TK_LBRACE &&
+                                  (!tagged || function))) break;
             if (op == TK_ASSIGN) initializer = true;
-            if (op == TK_LPAREN && !initializer) function = true;
+            if (op == TK_LPAREN && !initializer && j > start && ts.d_kind[j-1] != TK_ATTRIBUTE)
+                function = true;
             if (op == TK_LPAREN || op == TK_LBRACE || op == TK_LBRACK) {
                 if (ts.d_match[j] <= j || ts.d_match[j] >= end)
                     throw runtime_error("unmatched ARM64 declaration delimiter");
@@ -83,9 +162,16 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         }
         if (j == end) throw runtime_error("incomplete ARM64 declaration");
         else if (ts.d_kind[j] == TK_SEMI) {
-            if (function) declare(ts, start, j+1, UINT32_MAX, local);
-            else if (!inlined) variable(ts, start, j+1, local, ext);
-            else throw runtime_error("invalid inline variable");
+            if (alias) type_alias(ts, start+1, j+1);
+            else if (function) declare(ts, start, j+1, UINT32_MAX, local);
+            else if (tagged && !initializer && tag_only(ts, start, j)) {
+                // Tag only, without an object declarator.
+            } else if (ext && !initializer &&
+                       (tagged || (ts.d_kind[start] == TK_IDENT && !aliases.count(spelling(ts, start))) ||
+                        (j >= start+2 && ts.d_kind[j-2] == TK_LBRACK && ts.d_kind[j-1] == TK_RBRACK))) {
+                // An opaque extern emits nothing. Its use remains unsupported.
+            } else if (!inlined && !attributed) variable(ts, start, j+1, local, ext);
+            else throw runtime_error("unsupported ARM64 object at byte " + std::to_string(ts.d_off[start]-td.pp_off));
             for (; start <= j; ++start) {
                 gap(ts.d_off[start]);
                 prev = ts.d_off[start] + ts.d_len[start];
@@ -96,6 +182,13 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             j = ts.d_match[j];
             if (j <= body || j >= end) throw runtime_error("unmatched ARM64 function body");
             prev = ts.d_off[j] + ts.d_len[j];
+            if (inlined && attributed && !local && !ext) {
+                // C99 inline definitions without external storage do not
+                // provide an out-of-line definition for the translation unit.
+                start = j+1;
+                continue;
+            }
+            if (attributed) throw runtime_error("unsupported attribute on ARM64 definition");
             if (j+1-start > 16384) throw runtime_error("ARM64 function exceeds 16384 tokens");
             // Route before submission. Both kernels share one command
             // buffer, with no CPU readback between parsing passes.
@@ -104,7 +197,15 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             uint32_t calls = 0;
             uint32_t ref_start = refs.size();
             uint32_t commas = 0;
-            for (uint32_t k = start; k < body && !flow; ++k) {
+            auto type_ref = [&](uint32_t token) {
+                if (aliases.empty() || ts.d_kind[token] != TK_IDENT) return false;
+                auto a = aliases.find(spelling(ts, token));
+                if (a == aliases.end()) return false;
+                refs.push_back({token, ARM_ALIAS, a->second.type, 0});
+                return true;
+            };
+            for (uint32_t k = start; k < body && (!flow || !aliases.empty()); ++k) {
+                if (type_ref(k)) flow = true;
                 auto op = ts.d_kind[k];
                 if (op == TK_ELLIPSIS || (op == TK_COMMA && ++commas >= 8) ||
                     op == TK_LBRACK || op == TK_STAR || arm_qualifier(op) ||
@@ -113,7 +214,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
             for (uint32_t k = body+1; k < j; ++k) {
                 auto op = ts.d_kind[k];
-                if (op == TK_INC || op == TK_DEC || op == TK_QUEST ||
+                if (op == TK_INC || op == TK_DEC || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE ||
                     (op >= TK_ASSIGN && op <= TK_OR_ASSIGN) ||
                     (op >= TK_BUILTIN_BSWAP16 && op <= TK_BUILTIN_BSWAP64) ||
                     op == TK_LAND || op == TK_LOR || op == TK_LBRACK || op == TK_SIZEOF ||
@@ -122,6 +223,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     char c = ts.d_src[ts.d_off[k]+ts.d_len[k]-1];
                     if (ts.d_len[k] >= 10 || c == 'l' || c == 'L') flow = true;
                 }
+                if (type_ref(k)) flow = true;
                 if (op == TK_FLOAT || op == PENDING_LITERAL) {
                     auto v = arm_real(spelling(ts, k));
                     if (v.type != ARM_INVALID) {
@@ -208,7 +310,7 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         cursor.append({def.calls, def.bindings, def.capacity()});
         for (uint32_t i = 0; i < def.bindings; ++i) {
             auto ref = refs[def.refs+i];
-            if (!arm_fp(ref.type) && globals[ref.index].section == MachImage::undefined) ref.index |= ARM_IMPORT;
+            if (ref.index != ARM_ALIAS && !arm_fp(ref.type) && globals[ref.index].section == MachImage::undefined) ref.index |= ARM_IMPORT;
             batch.refs[job.first_ref+i] = ref;
         }
         if (!def.calls) continue;
@@ -272,7 +374,7 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             throw runtime_error("wrong number of arguments for " + std::string(spelling(ts, token)));
         if (sig.symbol == UINT32_MAX) {
             if (sig.local) throw runtime_error("undefined static ARM64 function");
-            sig.symbol = image.add(spelling(ts, token));
+            sig.symbol = image.add(callee(ts, token));
         }
         text.fixups.push_back({offset, MachImage::branch, sig.symbol});
     };

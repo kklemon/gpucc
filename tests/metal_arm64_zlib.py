@@ -19,15 +19,17 @@ with tempfile.TemporaryDirectory() as directory:
     def run(*args):
         return subprocess.check_output(args, cwd=work, text=True, timeout=90)
 
-    # Keep all five original function bodies. Supply scalar aliases in
-    # place of the full internal header until the parser accepts it.
-    flags = ["-DZUTIL_H", "-DuLong=unsigned long", "-DuInt=unsigned int",
-             "-DBytef=unsigned char", "-Dz_size_t=unsigned long", "-Dz_off64_t=long",
-             "-Dz_off_t=long", "-DZ_NULL=0", "-DZEXPORT=", "-Dlocal=static"]
-    report = run(cc, "--target=arm64-darwin", "--check", *flags, source)
+    report = run(cc, "--target=arm64-darwin", "--check", source)
     print(report, end="")
     stats = dict(x.split("=", 1) for x in report.split() if "=" in x)
-    assert stats["gpu_parsed"] == stats["functions"] == "5"
+    # SDK versions may contribute additional static inline helpers.
+    assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) >= 5
+    obj = (work / "adler32.o").read_bytes()
+    for suffix in ("", "_z", "_combine", "_combine64", "_combine_"):
+        assert ("_adler32" + suffix).encode() + b"\0" in obj
+    run(cc, "--target=arm64-darwin", "--cpu", source)
+    assert (work / "adler32.o").read_bytes() == obj
+    (work / "adler32.o").write_bytes(obj)
     run("clang", "-O2", "-c", source, "-Dadler32_z=ref_z", "-Dadler32=ref_adler",
         "-Dadler32_combine=ref_combine", "-Dadler32_combine64=ref_64", "-o", "ref.o")
     (work / "oracle.c").write_text(r"""

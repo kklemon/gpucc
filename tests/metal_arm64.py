@@ -631,9 +631,81 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work, check=True)
         subprocess.run([work / "effects"], cwd=work, check=True, timeout=10)
 
+    (work / "aliases.c").write_text("""
+        typedef unsigned long count_t;
+        typedef count_t index_t;
+        typedef const unsigned char *bytes_t;
+        typedef double real;
+        static int values[] = {[2]=30, [0]=10, [1]=20, [3]=40};
+        static int *ptrs[3] = {[2]=values+3,[0]=values+1};
+        count_t sum(bytes_t buf, index_t n) {
+            count_t total = 0;
+            for (index_t i=0; i<n; ++i) total += buf[i];
+            return total;
+        }
+        real aliases(index_t n) {
+            unsigned char a[] = {1,2,3,4};
+            return (real)sum(a,n) + sizeof(index_t) + *ptrs[2] + *ptrs[0];
+        }
+        count_t known(void) {
+            char a[24];
+            return __builtin_object_size(a,0);
+        }
+        count_t unknown(char *p) { return __builtin_object_size(p,1); }
+    """)
+    run("--cpu", "aliases.c")
+    aliases = (work / "aliases.o").read_bytes()
+    run("--check", "aliases.c")
+    assert (work / "aliases.o").read_bytes() == aliases
+    if metal and platform.machine() == "arm64":
+        (work / "sdk.c").write_text(r"""
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <stdint.h>
+            #include <stdbool.h>
+            #include <stddef.h>
+            #include <stdarg.h>
+            #include <string.h>
+            #include <math.h>
+            extern double aliases(size_t);
+            extern size_t known(void), unknown(char *);
+            static double sum_va_double(int count, ...) {
+                va_list ap;
+                va_start(ap, count);
+                double total = 0.0;
+                for (int i = 0; i < count; i++) total += va_arg(ap, double);
+                va_end(ap);
+                return total;
+            }
+            static int fmt_wrapper(char *buf, size_t n, const char *fmt, ...) {
+                va_list ap;
+                va_start(ap, fmt);
+                int r = vsnprintf(buf, n, fmt, ap);
+                va_end(ap);
+                return r;
+            }
+            int main(void) {
+                uint64_t big = 0x123456789ABCDEF0ULL;
+                if ((big >> 32) != 0x12345678ULL) return 1;
+                char fbuf[64];
+                fmt_wrapper(fbuf, sizeof(fbuf), "%s=%d,%.1f", "ok", 42, sum_va_double(2, 2.0, 1.5));
+                if (strcmp(fbuf, "ok=42,3.5")!=0) return 2;
+                if (aliases(4)!=78 || known()!=24 || unknown(fbuf)!=~0UL) return 3;
+                return 0;
+            }
+        """)
+        run("--cpu", "sdk.c")
+        sdk_ref = (work / "sdk.o").read_bytes()
+        stats = run("--check", "sdk.c")
+        assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) >= 3
+        assert (work / "sdk.o").read_bytes() == sdk_ref
+        subprocess.run(["clang", "sdk.o", "aliases.o", "-o", "sdk"], cwd=work, check=True)
+        subprocess.run([work / "sdk"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int f(){return 1 ? 2;}", "int f(){return 1 : 2;}",
+    for bad in ["", "typedef int X; typedef unsigned X; X f(){return 1;}",
+                "int x[3]={[3]=2};", "int x[] = {[-1]=2};", "int f(){return 1 ? 2;}", "int f(){return 1 : 2;}",
                 "int f(){return ++3;}", "int f(int a){return (a+1)=4;}", "int f(double x){return x&3;}", "double f(double x){return ~x;}",
                 "long f(double a,int *b){return a-b;}", "int f(int,...); int g(){return f();}",
                 "int f(int); int f(int x,...){return x;}",

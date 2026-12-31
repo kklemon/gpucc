@@ -16,6 +16,11 @@ namespace gpucc {
 
 #include "arm64_types.hpp"
 
+#ifndef GPUCC_METAL_SHADER
+struct ArmAlias { uint32_t type, declared; };
+using ArmAliases = std::unordered_map<std::string_view, ArmAlias>;
+#endif
+
 struct ArmJob { uint32_t first, end; };
 struct ArmCode {
     enum : uint32_t { capacity = 96, typed = 0 };
@@ -37,6 +42,11 @@ struct ArmEmitter {
     ARM_DEVICE Output* out;
     ARM_DEVICE uint32_t* words;
     uint32_t capacity;
+    ARM_DEVICE const ArmBinding* bindings = nullptr;
+    uint32_t binding_count = 0;
+#ifndef GPUCC_METAL_SHADER
+    const ArmAliases* host_aliases = nullptr;
+#endif
     uint32_t pos, end, nargs, depth, top, used;
     uint32_t args[Output::typed ? 32 : 8];
     uint32_t name;
@@ -56,6 +66,30 @@ struct ArmEmitter {
         if (peek() != k) return false;
         ++pos;
         return true;
+    }
+    __attribute__((noinline)) uint32_t alias_type(uint32_t id) const {
+#ifndef GPUCC_METAL_SHADER
+        if (host_aliases) {
+            auto it = host_aliases->find({src + off[id], len[id]});
+            if (it == host_aliases->end() || it->second.declared >= id) return ARM_INVALID;
+            return it->second.type;
+        }
+#endif
+        // The host resolves file-scope typedef names in source order.
+        // The GPU still parses declarators, casts and expression types.
+        uint32_t lo = 0, hi = binding_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi-lo)/2;
+            if (bindings[mid].token < id) lo = mid+1;
+            else hi = mid;
+        }
+        if (lo == binding_count || bindings[lo].token != id || bindings[lo].index != ARM_ALIAS)
+            return ARM_INVALID;
+        return bindings[lo].type;
+    }
+    bool type_at(uint32_t id) const {
+        return id < end && (arm_type_start(kind[id]) ||
+               (kind[id] == TK_IDENT && alias_type(id) != ARM_INVALID));
     }
     uint32_t lookup(uint32_t id) const {
         for (uint32_t i = 0; i < nargs; ++i) {
@@ -94,7 +128,7 @@ struct ArmEmitter {
     // Convert a promoted integer to the required register representation.
     // A W write clears the high half. Narrow signed values stay extended
     // to 32 bits until a 64-bit context needs a further extension.
-    bool convert(uint32_t i, uint32_t to) {
+    __attribute__((noinline)) bool convert(uint32_t i, uint32_t to) {
         auto v = values[i];
         if (v.type == ARM_VOID || to == ARM_INVALID) return false;
         values[i].type = to;
@@ -131,7 +165,7 @@ struct ArmEmitter {
 
     // The compact parser references arguments in w0..w7 directly. The
     // typed parser owns x8..x15, so operand conversions can run in place.
-    bool reduce() {
+    __attribute__((noinline)) bool reduce() {
         uint8_t op = ops[--top];
         if (!depth) return false;
         auto b = values[depth-1];
@@ -436,6 +470,7 @@ struct ArmUnit {
     ArmPlan plan, base;
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0;
+    ArmAliases aliases;
     std::unordered_map<std::string_view, ArmSignature> symbols;
     std::vector<Global> globals;
     std::vector<ArmBinding> refs;
@@ -445,6 +480,7 @@ struct ArmUnit {
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
 private:
     void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local);
+    void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
     void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool);
     uint32_t string_literal(const TokenStreamSoA&, uint32_t&, uint32_t);
     ArmSignature& resolve(const TokenStreamSoA&, uint32_t token);

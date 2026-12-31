@@ -106,6 +106,7 @@ static uint64_t constant(ArmParser& p) {
 // as object indices until tentative definitions and imports have been resolved.
 void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, bool local, bool ext) {
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.host_aliases = &aliases;
     p.pos = start;
     p.end = end;
     uint32_t base = arm_specifier(p);
@@ -116,11 +117,11 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         g.local = local;
         g.type = arm_pointer(p, base);
         if (g.type == ARM_INVALID || g.type == ARM_VOID || p.peek() != TK_IDENT)
-            throw runtime_error("unsupported ARM64 object declaration");
+            throw runtime_error("unsupported ARM64 object declaration at " + std::string(p.src+p.off[start], p.len[start]));
         auto spelling = [&](uint32_t id) { return std::string_view(p.src+p.off[id], p.len[id]); };
         auto key = spelling(p.pos++);
         g.name = key;
-        if (symbols.count(key)) throw runtime_error("conflicting declarations of " + g.name);
+        if (symbols.count(key) || aliases.count(key)) throw runtime_error("conflicting declarations of " + g.name);
         bool array = p.take(TK_LBRACK);
         if (array) {
             if (p.peek() != TK_RBRACK) {
@@ -142,7 +143,23 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 if (braces) p.take(TK_COMMA);
             } else {
                 if (array && !braces) throw runtime_error("expected array initializer for " + g.name);
+                uint32_t at = 0;
+                bool designated = false;
                 do {
+                    if (array && p.take(TK_LBRACK)) {
+                        auto index = constant(p);
+                        if (index >= (1u<<23)-1 || (g.count && index >= g.count) ||
+                            !p.take(TK_RBRACK) || !p.take(TK_ASSIGN))
+                            throw runtime_error("invalid array designator for " + g.name);
+                        at = uint32_t(index)*stride;
+                        designated = true;
+                    }
+                    if (designated && !g.addresses.empty()) {
+                        // A later initializer may overwrite a pointer.
+                        auto& a = g.addresses;
+                        a.erase(std::remove_if(a.begin(), a.end(),
+                                [&](Global::Address addr) { return addr.offset == at; }), a.end());
+                    }
                     uint64_t value = 0;
                     if (arm_fp(g.type)) {
                         value = real_constant(p, g.type);
@@ -166,15 +183,17 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         }
                         if (p.peek() == TK_PLUS || p.peek() == TK_MINUS)
                             value += constant(p) * arm_size(globals[target].type);
-                        g.addresses.push_back({uint32_t(g.bytes.size()), target});
+                        g.addresses.push_back({at, target});
                     } else {
                         value = constant(p);
                         if (g.type == ARM_BOOL) value = value != 0;
                     }
-                    size_t at = g.bytes.size();
-                    g.bytes.resize(at+stride);
+                    if (g.bytes.size() < at+stride) g.bytes.resize(at+stride);
                     memcpy(g.bytes.data()+at, &value, stride);
+                    at += stride;
                 } while (braces && p.take(TK_COMMA) && p.peek() != TK_RBRACE);
+                if (designated) std::sort(g.addresses.begin(), g.addresses.end(),
+                    [](Global::Address a, Global::Address b) { return a.offset < b.offset; });
             }
             if (braces && !p.take(TK_RBRACE)) throw runtime_error("unterminated ARM64 initializer");
             if (array && !g.count) g.count = g.bytes.size()/stride;
