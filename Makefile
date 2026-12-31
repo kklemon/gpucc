@@ -38,7 +38,7 @@ ifeq ($(BACKEND),hip)
   gpu_flags = -O$(1) $(if $(3),-Xarch_host -mavx2)
   GPU_LIBS := -lamdhip64
 else
-  GPU_ARCH ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '.' | sed 's/^/sm_/' | grep -E '^sm_[0-9]+$$' || echo sm_75)
+  GPU_ARCH ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '.' | sed 's/^/sm_/' | grep -E '^sm_[0-9]+$$' || echo $(if $(filter cuda,$(BACKEND)),native,sm_75))
   ifeq ($(BACKEND),clang-cuda)
     CLANGXX ?= clang++
     CUDA_PATH ?= /usr/local/cuda

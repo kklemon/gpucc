@@ -14,6 +14,29 @@
     } \
 } while (0)
 
+// Polling backoff. `nanosleep` only exists on sm_70+; older GPUs spin on the SM clock (~1 cycle/ns).
+__device__ __forceinline__ void gpu_backoff(uint32_t ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    const uint32_t t0 = (uint32_t)clock();
+    while ((uint32_t)clock() - t0 < ns) {}
+#else
+    __nanosleep(ns);
+#endif
+}
+
+// Lanes of a fully active warp holding the same `key`. `match.any` only exists on sm_70+.
+__device__ __forceinline__ uint32_t gpu_match_any_warp(uint32_t key) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    uint32_t same = 0u;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        if (__shfl_sync(0xFFFFFFFFu, key, i) == key) same |= 1u << i;
+    }
+    return same;
+#else
+    return __match_any_sync(0xFFFFFFFFu, key);
+#endif
+}
+
 struct GpuDevInfo {
     int    sm_count;
     int    cc_major;
