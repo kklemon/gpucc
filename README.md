@@ -49,6 +49,9 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 # Build gpucc (auto-detects your GPU architecture; override with GPU_ARCH=sm_XX)
 make -j$(nproc)
 
+# Optional: install to /usr/local (override with PREFIX=...; `make uninstall` removes it)
+sudo make install
+
 # Run the C99, kernel-features, and inline-asm torture suites
 make test
 
