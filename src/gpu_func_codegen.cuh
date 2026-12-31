@@ -533,7 +533,24 @@ struct FuncCompilerT {
         }
     }
     __device__ inline LocalTypedefTable get_ltabs() const {
-        return {sc->ltypedefs, num_ltypedefs, sc->locals, local_hash_ptr, env};
+        LocalTypedefTable lt{sc->ltypedefs, num_ltypedefs, sc->locals, local_hash_ptr, env};
+        lt.new_locals  = sc->locals;
+        lt.new_hash    = local_hash_ptr;
+        lt.num_locals  = const_cast<uint32_t*>(&num_locals);
+        lt.max_locals  = FC_MAX_LOCALS;
+        lt.scope_start = (scope_depth > 0) ? sc->scope_base[scope_depth - 1] : 0u;
+        lt.func_start  = fn_local_base;
+        lt.off_tag     = tag_cur_off(0);
+        return lt;
+    }
+    __device__ __noinline__ bool has_local_enumerators() const {
+        for (uint32_t i = 0; i < num_locals; i++) if (sc->locals[i].kind == 3) return true;
+        return false;
+    }
+    // Constant expression, in which local enumerators and types are visible
+    __device__ __noinline__ int64_t const_expr(TokCursor& c) {
+        LocalTypedefTable lt = get_ltabs();
+        return eval_const_expr_lt(c, *env, &lt, 0);
     }
 
     __device__ inline int32_t find_local(uint64_t h, const char* /*nm*/, uint32_t len) const {
@@ -3092,7 +3109,8 @@ struct FuncCompilerT {
             gen_assign(depth + 1); // ap pointer in RAX
             a.push(RAX);
             cur.match(TK_COMMA);
-            uint32_t vtid = parse_type_name(cur, *env, 0);
+            LocalTypedefTable lt_v = get_ltabs();
+            uint32_t vtid = parse_type_name(cur, *env, 0, &lt_v);
             cur.match(TK_RPAREN);
             a.pop(R10); // ap pointer in R10
 
@@ -3258,7 +3276,7 @@ struct FuncCompilerT {
         }
         if (k == TK_BUILTIN_CHOOSE_EXPR) {
             cur.pos++; cur.match(TK_LPAREN);
-            int64_t cond = parse_const_expr(cur, *env, 0);
+            int64_t cond = const_expr(cur);
             cur.match(TK_COMMA);
             ExprVal res{TID_I32, false, 0, 0};
             if (cond) {
@@ -3354,7 +3372,7 @@ struct FuncCompilerT {
             cur.pos++; cur.match(TK_LPAREN);
             skip_dead_expr(TK_COMMA, TK_RPAREN);
             int64_t os_type = 0;
-            if (cur.match(TK_COMMA)) os_type = parse_const_expr(cur, *env, 0);
+            if (cur.match(TK_COMMA)) os_type = const_expr(cur);
             cur.match(TK_RPAREN);
             a.mov_ri64(RAX, (os_type & 2) ? 0ULL : ~0ULL);
             return {TID_U64, false, 0, 0};
@@ -5566,8 +5584,8 @@ struct FuncCompilerT {
                     uint32_t range_hi = UINT32_MAX;
                     if (cur.kind() == TK_LBRACK) {
                         cur.pos++;
-                        idx = (uint32_t)parse_const_expr(cur, *env, 0);
-                        if (cur.match(TK_ELLIPSIS)) range_hi = (uint32_t)parse_const_expr(cur, *env, 0);
+                        idx = (uint32_t)const_expr(cur);
+                        if (cur.match(TK_ELLIPSIS)) range_hi = (uint32_t)const_expr(cur);
                         cur.match(TK_RBRACK);
                         if (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK) {
                             int32_t cur_off = base_rbp_off + (int32_t)(idx * esz);
@@ -5580,7 +5598,7 @@ struct FuncCompilerT {
                                     }
                                     cur.pos++;
                                 } else if (cur.match(TK_LBRACK)) {
-                                    uint32_t si = (uint32_t)parse_const_expr(cur, *env, 0);
+                                    uint32_t si = (uint32_t)const_expr(cur);
                                     cur.match(TK_RBRACK);
                                     if (env->types[cur_tid].kind == TY_ARRAY) {
                                         cur_tid = env->types[cur_tid].base;
@@ -5654,7 +5672,7 @@ struct FuncCompilerT {
                                     }
                                     cur.pos++;
                                 } else if (cur.match(TK_LBRACK)) {
-                                    uint32_t si = (uint32_t)parse_const_expr(cur, *env, 0);
+                                    uint32_t si = (uint32_t)const_expr(cur);
                                     cur.match(TK_RBRACK);
                                     if (env->types[cur_tid].kind == TY_ARRAY) {
                                         cur_tid = env->types[cur_tid].base;
@@ -6230,7 +6248,7 @@ struct FuncCompilerT {
                         bool deferred_init = false;
 #ifdef GPUCC_ARCH_D_ONLY
                         if (d_def_static && d_def_static_cnt && num_ltypedefs == 0 && cur.ts->d_match &&
-                            cur.kind() == TK_LBRACE && env->types[decl_tid].kind == TY_ARRAY) {
+                            cur.kind() == TK_LBRACE && env->types[decl_tid].kind == TY_ARRAY && !has_local_enumerators()) {
                             const TypeRec& dat = env->types[decl_tid];
                             const TypeRec& det = env->types[dat.base];
                             bool d_fp = (det.kind == TY_F32 || det.kind == TY_F64);
@@ -6363,7 +6381,7 @@ struct FuncCompilerT {
                                 oc.pos++;
                             }
                             int64_t os_type = 0;
-                            if (oc.match(TK_COMMA)) os_type = parse_const_expr(oc, *env, 0);
+                            if (oc.match(TK_COMMA)) os_type = const_expr(oc);
                             l_kk = 1;
                             l_kval = (os_type & 2) ? 0LL : -1LL;
                         } else if (try_extract_global_sym_expr(is, ie, false, gsid, gadd)) {
@@ -7550,9 +7568,9 @@ struct FuncCompilerT {
                     if (tk == TK_RBRACE) { if (bdep > 0) bdep--; p++; continue; }
                     if (bdep == 0 && tk == TK_CASE) {
                         TokCursor cc{cur.ts, p + 1, body_rbrace, cur.dscr};
-                        int64_t cv = parse_const_expr(cc, *env, 0);
+                        int64_t cv = const_expr(cc);
                         int64_t cv_hi = cv;
-                        if (cc.match(TK_ELLIPSIS)) cv_hi = parse_const_expr(cc, *env, 0);
+                        if (cc.match(TK_ELLIPSIS)) cv_hi = const_expr(cc);
                         cc.match(TK_COLON);
                         if (sw_val >= cv && sw_val <= cv_hi && match_pos == UINT32_MAX) match_pos = cc.pos;
                         p = cc.pos;
@@ -7581,8 +7599,8 @@ struct FuncCompilerT {
                         if (nk == TK_CASE || nk == TK_DEFAULT) {
                             if (num_breaks > b_start) { broke = true; break; }
                             if (nk == TK_CASE) {
-                                cur.pos++; parse_const_expr(cur, *env, 0);
-                                if (cur.match(TK_ELLIPSIS)) parse_const_expr(cur, *env, 0);
+                                cur.pos++; const_expr(cur);
+                                if (cur.match(TK_ELLIPSIS)) const_expr(cur);
                                 cur.match(TK_COLON);
                             } else { cur.pos++; cur.match(TK_COLON); }
                             continue;
@@ -7869,12 +7887,13 @@ struct FuncCompilerT {
                 }
                 if (lk == TK_CASE) {
                     cur.pos++;
-                    int64_t val = parse_const_expr(cur, *env, 0);
+                    int64_t val = const_expr(cur);
                     uint64_t span = 0;
                     bool empty_range = false;
                     if (cur.match(TK_ELLIPSIS)) {
                         // GNU C case range: `case lo ... hi:` (used in Linux kernel & FFmpeg!)
-                        ConstEval ev{cur, *env, 0};
+                        LocalTypedefTable lt_r = get_ltabs();
+                        ConstEval ev{cur, *env, 0, &lt_r};
                         int64_t val_hi = ev.eval_cond();
                         span = (uint64_t)val_hi - (uint64_t)val;
                         empty_range = (ev.last_ct == 3) ? (uint64_t)val_hi < (uint64_t)val : val_hi < val;

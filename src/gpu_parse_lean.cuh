@@ -359,7 +359,7 @@ struct LeanCompiler {
                 uint64_t th = __ldg(vals + pos);
                 int32_t tsid = tu_find_sym_ro(*env, wave_src, env->tag_hash, th, src + __ldg(offs + pos), __ldg(lens + pos));
                 pos++;
-                if (kind() == TK_LBRACE) { fail(6u); return ty; }
+                if (kind() == TK_LBRACE || kind() == TK_SEMI) { fail(6u); return ty; }
                 ty = (tsid >= 0 && env->syms[tsid].type_id < env->max_types) ? norm_tid(env->syms[tsid].type_id) : LeanType{TID_I32, 0};
                 got_explicit = true;
                 continue;
@@ -380,7 +380,7 @@ struct LeanCompiler {
                 if (tsid < 0 || env->syms[tsid].type_id >= env->max_types) { fail(6u); return ty; }
                 uint32_t tid = env->syms[tsid].type_id;
                 pos++;
-                if (kind() == TK_LBRACE) { fail(6u); return ty; }
+                if (kind() == TK_LBRACE || kind() == TK_SEMI) { fail(6u); return ty; }
                 ty = {tid, 0};
                 got_explicit = true;
                 continue;
