@@ -27,6 +27,20 @@ struct ArmCode {
     uint32_t name, count, callee, arity, words[capacity];
 };
 
+#ifdef GPUCC_METAL_SHADER
+#define ARM_CONSTANT constant
+#else
+#define ARM_CONSTANT
+#endif
+// Keep one copy of the bounded comparison loop. Inlining the check at
+// each attribute name severely increases Metal pipeline creation time.
+__attribute__((noinline)) inline bool arm_word(ARM_DEVICE const char* s, uint32_t len, ARM_CONSTANT const char* word) {
+    for (uint32_t i = 0; i < len; ++i)
+        if (!word[i] || s[i] != word[i]) return false;
+    return !word[len];
+}
+#undef ARM_CONSTANT
+
 inline bool arm_space(ARM_DEVICE const char* src, uint32_t start, uint32_t end) {
     for (; start < end; ++start) {
         if (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n') continue;
@@ -57,7 +71,7 @@ struct ArmEmitter {
 #ifndef GPUCC_METAL_SHADER
     const ArmAliases* host_aliases = nullptr;
     const ArmAliases* host_tags = nullptr;
-    bool file_objects = false;
+    const TokenStreamSoA* file_objects = nullptr;
 #endif
     uint32_t pos, end, nargs, depth, top, used;
     uint32_t args[Output::typed ? 32 : 8];
@@ -326,24 +340,23 @@ struct ArmEmitter {
 
     bool function_type(bool prototype, uint32_t base = ARM_INVALID) {
         if (base == ARM_INVALID) base = arm_specifier(*this);
-        take(TK_INLINE);
-        while (take(TK_ATTRIBUTE)) {
+        while (take(TK_INLINE) || take(TK_ATTRIBUTE)) {
+            if (kind[pos-1] == TK_INLINE) continue;
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             if (take(TK_CONST)) {
                 if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
                 continue;
             }
-            if (peek() == TK_IDENT && len[pos] == 6) {
-                ARM_DEVICE const char* c = src+off[pos++];
-                if (c[0]!='u' || c[1]!='n' || c[2]!='u' || c[3]!='s' || c[4]!='e' || c[5]!='d' ||
-                    !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
-                continue;
+            if (peek() != TK_IDENT) return false;
+            ARM_DEVICE const char* a = src+off[pos];
+            uint32_t n = len[pos++];
+            if (n > 4 && a[0]=='_' && a[1]=='_' && a[n-2]=='_' && a[n-1]=='_') {
+                a += 2;
+                n -= 4;
             }
-            if (peek() != TK_IDENT || len[pos] != 8) return false;
-            ARM_DEVICE const char* a = src+off[pos++];
-            bool known = (a[2]=='r' && a[3]=='e' && a[4]=='t' && a[5]=='u' && a[6]=='r' && a[7]=='n') ||
-                         (a[2]=='i' && a[3]=='n' && a[4]=='l' && a[5]=='i' && a[6]=='n' && a[7]=='e');
-            if (a[0]!='n' || a[1]!='o' || !known || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+            bool known = arm_word(a,n,"cold") || arm_word(a,n,"hot") || arm_word(a,n,"unused") ||
+                         arm_word(a,n,"noreturn") || arm_word(a,n,"noinline") || arm_word(a,n,"always_inline");
+            if (!known || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
         }
         uint32_t result = arm_pointer(*this, base);
         bool grouped = take(TK_LPAREN);
@@ -622,7 +635,7 @@ struct ArmAttributes {
     std::string_view section, alias;
     uint32_t align = 0;
     uint16_t descriptor = 0;
-    bool unsupported = false, tls = false, hidden = false, terminal = false;
+    bool unsupported = false, tls = false, hidden = false, terminal = false, read_only = false;
     uint32_t parse(const TokenStreamSoA&, uint32_t, uint32_t);
 };
 struct ArmUnit {
@@ -672,13 +685,13 @@ struct ArmUnit {
     uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0);
     uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
-    uint32_t literal_count(const TokenStreamSoA&, ArmParser) const;
+    uint32_t literal_count(const TokenStreamSoA&, ArmParser, unsigned depth = 0) const;
     void reserve_tag(const TokenStreamSoA&, uint32_t id);
     std::vector<ArmPrototype> callbacks;
     uint32_t callback_type(const ArmPrototype&) const;
     uint32_t intern_callback(const ArmPrototype&);
     bool callback_parameters(ArmEmitter<ArmFlowCode>&, ArmPrototype&, unsigned, bool = false);
-    uint32_t callback_object(ArmEmitter<ArmFlowCode>&, uint32_t, uint32_t&, unsigned, bool* = nullptr,
+    uint32_t callback_object(ArmEmitter<ArmFlowCode>&, uint32_t, uint32_t&, unsigned, uint32_t* = nullptr,
                              const TokenStreamSoA* field = nullptr);
     bool callback_prototype(ArmEmitter<ArmFlowCode>&, uint32_t, bool);
     std::unordered_map<std::string_view, ArmSignature> symbols;

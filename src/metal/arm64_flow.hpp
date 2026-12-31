@@ -471,8 +471,11 @@ struct ArmFlowParser {
         } else {
             uint32_t step = t >= ARM_PTR ? size_of(arm_pointee(t)) : 1;
             uint32_t sf = arm_wide(t) ? 0x80000000u : 0;
-            if (!step || !p.emit(sf | (op == TK_INC ? 0x11000000u : 0x51000000u) |
-                                 (r << 5) | r | (step << 10))) return false;
+            if (!step) return false;
+            if (step >= 4096) {
+                if (!adjust_address(r,step,op == TK_DEC)) return false;
+            } else if (!p.emit(sf | (op == TK_INC ? 0x11000000u : 0x51000000u) |
+                               (r << 5) | r | (step << 10))) return false;
             if (arm_size(t) < 4) {
                 p.values[i].type = ARM_INT;
                 if (!coerce(i, t)) return false;
@@ -721,8 +724,12 @@ struct ArmFlowParser {
                 ARM_DEVICE const auto& layout = records[m.signature-ARM_RECORD];
                 if (m.first >= layout.count || p.top == ARM_OPERATORS) return false;
                 auto f = layout.fields[m.first];
-                if (f.bits || !arm_record(f.type)) return false;
                 ++p.pos;
+                if (f.bits & ARM_ARRAY_FIELD) {
+                    if (!begin_member_array(f,m.site+f.offset)) return false;
+                    continue;
+                }
+                if (f.bits || !arm_record(f.type)) return false;
                 marks[p.top] = Mark{m.site+f.offset, p.depth, f.type, 0};
                 p.ops[p.top++] = TK_LBRACE;
                 if (!designator(p.top-1)) return false;
@@ -840,8 +847,10 @@ struct ArmFlowParser {
                     if (op != TK_COMMA && op != TK_RBRACE) return false;
                     ++p.pos;
                     operand = op == TK_COMMA && !p.take(TK_RBRACE);
-                    if (!(arm_record(marks[p.top-1].signature) ? record_element(!operand) : literal_element(!operand)))
-                        return false;
+                    uint32_t type = marks[p.top-1].signature;
+                    if (type & ARM_ARRAY) {
+                        if (!member_array_element(!operand)) return false;
+                    } else if (!(arm_record(type) ? record_element(!operand) : literal_element(!operand))) return false;
                     continue;
                 }
                 if (op == TK_RBRACE) return false;
@@ -917,20 +926,8 @@ struct ArmFlowParser {
                 continue;
             }
             if (operand && (op == TK_BUILTIN_INF || op == TK_BUILTIN_NAN)) {
-                bool single = p.len[id] == 14 || p.len[id] == 19;
-                uint64_t bits = single ? 0x7f800000ull : 0x7ff0000000000000ull;
-                if (!p.take(TK_LPAREN)) return false;
-                if (op == TK_BUILTIN_NAN) {
-                    if (p.peek() != TK_STR || p.len[p.pos] < 2) return false;
-                    if (p.len[p.pos] > 2) {
-                        auto n = arm_number(p.src+p.off[p.pos]+1,p.len[p.pos]-2);
-                        if (n.type == ARM_INVALID) return false;
-                        bits |= n.value & (single ? 0x3fffffull : 0x7ffffffffffffull);
-                    }
-                    ++p.pos;
-                    bits |= single ? 0x400000ull : 0x8000000000000ull;
-                }
-                if (!p.take(TK_RPAREN) || !p.immediate(bits,single ? ARM_FLOAT : ARM_DOUBLE)) return false;
+                auto number = arm_special_real(p,id);
+                if (!p.immediate(number.value,number.type)) return false;
                 operand = false;
                 continue;
             }
@@ -1221,6 +1218,52 @@ struct ArmFlowParser {
                 return memory(false, ARM_LONG, 16, 19, locals[i].offset+8) && p.emit(0x9100021fu);
         return true;
     }
+    // Each row layout encodes one inner dimension. Keep the end index
+    // of every open initializer so closing a short row skips its zero tail.
+    // The caller has already cleared the whole array.
+    __attribute__((noinline)) bool row_initializer(uint32_t slot) {
+        auto v = locals[slot];
+        uint32_t widths[17], ends[17];
+        uint32_t t = v.type, dimensions = 1;
+        while (arm_record(t) && !records[t-ARM_RECORD].count) {
+            auto row = records[t-ARM_RECORD].fields[0];
+            if (!(row.bits & ARM_ARRAY_FIELD) || dimensions >= 17) return false;
+            widths[dimensions++] = row.bits & ~ARM_ARRAY_FIELD;
+            t = row.type;
+        }
+        if (arm_record(t) || !v.count || !arm_size(t)) return false;
+        uint32_t span = 1;
+        for (uint32_t i = dimensions-1; i; --i) {
+            uint32_t count = widths[i];
+            widths[i] = span;
+            span *= count;
+        }
+        widths[0] = span;
+        ends[0] = span*v.count;
+        uint32_t depth = 0, next = 0;
+        for (;;) {
+            if (p.peek() != TK_RBRACE) {
+                if (next >= ends[depth]) return false;
+                if (p.take(TK_LBRACE)) {
+                    if (depth+1 == dimensions || next % widths[depth]) return false;
+                    ends[depth+1] = next + widths[depth];
+                    ++depth;
+                    continue;
+                }
+                if (!expression() || !coerce(0,t) ||
+                    !memory(true,t,8,19,v.offset+next*arm_size(t))) return false;
+                ++next;
+                p.depth = 0;
+                if (p.take(TK_COMMA)) continue;
+            }
+            do {
+                if (!p.take(TK_RBRACE)) return false;
+                if (!depth) return true;
+                next = ends[depth--];
+            } while (!p.take(TK_COMMA));
+        }
+    }
+
     __attribute__((noinline)) bool declaration(uint32_t scope) {
         uint32_t align = 0;
         while (p.peek() == TK_ALIGNAS) {
@@ -1232,11 +1275,14 @@ struct ArmFlowParser {
             p.pos = ref.upper;
         }
         p.take(TK_REGISTER);
+        bool enum_body = false;
         if (p.peek() == TK_ENUM || p.peek() == TK_STRUCT || p.peek() == TK_UNION) {
             while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
             if (binding < job->bindings && refs[binding].token == p.pos && refs[binding].index == ARM_EVAL) {
+                enum_body = p.peek() == TK_ENUM;
                 p.pos = refs[binding++].upper;
-                return p.peek() == TK_SEMI;
+                if (p.peek() == TK_SEMI) return true;
+                if (!enum_body) return false;
             }
         }
         if (p.take(TK_AUTO_TYPE)) {
@@ -1254,7 +1300,7 @@ struct ArmFlowParser {
             return true;
         }
         uint32_t spec = p.pos;
-        uint32_t base = arm_specifier(p);
+        uint32_t base = enum_body ? uint32_t(ARM_INT) : arm_specifier(p);
         if (arm_record(base) && p.take(TK_LBRACE)) {
             uint32_t braces = 1;
             while (braces && p.pos < p.end) {
@@ -1286,6 +1332,18 @@ struct ArmFlowParser {
             auto old = lookup(p.pos);
             if (old != live && old >= scope) return false;
             uint32_t id = p.pos++, slot = live, count = 0;
+            if (after && p.peek() == TK_LBRACK) {
+                while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
+                if (binding == job->bindings || refs[binding].token != p.pos ||
+                    refs[binding].index != ARM_EVAL || refs[binding].upper != after) return false;
+                count = refs[binding++].type;
+                if (count == ARM_UNKNOWN_COUNT) {
+                    if (after+1 >= p.end || p.kind[after] != TK_ASSIGN || p.kind[after+1] != TK_LBRACE)
+                        return false;
+                    count = initializer_count(after+2);
+                    if (!count) return false;
+                }
+            }
             if (after) p.pos = after;
             if (arm_record(type) && !records[type-ARM_RECORD].count && p.peek() != TK_LBRACK) {
                 auto row = records[type-ARM_RECORD].fields[0];
@@ -1336,7 +1394,14 @@ struct ArmFlowParser {
                 if (binding == job->bindings || refs[binding].token != p.pos ||
                     refs[binding].index != ARM_ALIAS) return false;
                 auto row = refs[binding++];
-                if (!arm_record(row.type) || records[row.type-ARM_RECORD].fields[0].type != type) return false;
+                uint32_t element = row.type;
+                if (!arm_record(element)) return false;
+                do {
+                    ARM_DEVICE const auto& layout = records[element-ARM_RECORD];
+                    if (layout.count || !(layout.fields[0].bits & ARM_ARRAY_FIELD)) return false;
+                    element = layout.fields[0].type;
+                } while (element != type && arm_record(element));
+                if (element != type) return false;
                 type = row.type;
                 p.pos = row.upper;
             }
@@ -1386,21 +1451,7 @@ struct ArmFlowParser {
                     if (!zero_frame(off,(extent()-off)/8)) return false;
                 }
                 if (rows) {
-                    auto row = records[type-ARM_RECORD].fields[0];
-                    if (!count || arm_record(row.type)) return false;
-                    for (uint32_t i = 0; p.peek() != TK_RBRACE; ++i) {
-                        if (i == count || !p.take(TK_LBRACE)) return false;
-                        uint32_t dest = off + i*size_of(type);
-                        for (uint32_t n = 0; p.peek() != TK_RBRACE; ++n) {
-                            if (n == (row.bits & ~ARM_ARRAY_FIELD) || !expression() ||
-                                !coerce(0,row.type) || !memory(true,row.type,8,19,dest+n*arm_size(row.type))) return false;
-                            p.depth = 0;
-                            if (!p.take(TK_COMMA)) break;
-                        }
-                        if (!p.take(TK_RBRACE)) return false;
-                        if (!p.take(TK_COMMA)) break;
-                    }
-                    if (!p.take(TK_RBRACE)) return false;
+                    if (!row_initializer(slot)) return false;
                     continue;
                 }
                 if (count && type >= ARM_SCHAR && type <= ARM_CHAR && p.peek() == TK_STR) {

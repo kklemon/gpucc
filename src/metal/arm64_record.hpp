@@ -49,6 +49,19 @@ uint32_t member_index(uint32_t type, uint32_t name) const {
         if (p.same(rec.fields[i].name, name)) return i;
     return no_site;
 }
+// ADD/SUB immediate accepts a 12-bit quantity, optionally shifted by 12.
+// Split larger member offsets and pointer strides without clobbering the
+// address or the old value saved in x16 and x17 for postfix operations.
+bool adjust_address(uint32_t reg, uint32_t bytes, bool subtract) {
+    uint32_t op = (subtract ? 0xd1000000u : 0x91000000u) | (reg << 5) | reg;
+    uint32_t pages = bytes >> 12;
+    while (pages) {
+        uint32_t n = pages > 4095 ? 4095u : pages;
+        if (!p.emit(op | 0x400000u | (n << 10))) return false;
+        pages -= n;
+    }
+    return !(bytes & 4095) || p.emit(op | ((bytes & 4095) << 10));
+}
 bool member(bool arrow) {
     if (!p.depth || p.peek() != TK_IDENT) return false;
     uint32_t i = p.depth-1;
@@ -67,9 +80,7 @@ bool member(bool arrow) {
         uint32_t flags = count == 1 && index+1 == layout.count ? ARM_TRAILING : ARM_SUBARRAY;
         p.values[i] = {reg, f.type | ARM_ARRAY | flags, count};
     } else p.values[i] = {reg, f.type | ARM_LVALUE, f.bits};
-    uint32_t add = 0x91000000u | (reg << 5) | reg;
-    if (f.offset >= 4096 && !p.emit(add | 0x400000u | ((f.offset >> 12) << 10))) return false;
-    return !(f.offset & 4095) || p.emit(add | ((f.offset & 4095) << 10));
+    return adjust_address(reg,f.offset,false);
 }
 // bits packs width in the high byte and bit offset in the low byte.
 bool extract(uint32_t t, uint32_t reg, uint32_t bits) {
@@ -133,11 +144,35 @@ bool start_record(uint32_t type, uint32_t slot, uint32_t delta = 0) {
     p.ops[p.top++] = TK_LBRACE;
     return designator(p.top-1);
 }
+// A nested array initializer writes directly into its parent's cleared
+// storage. Pack the element count above the four-bit expression depth.
+bool begin_member_array(ArmField f, uint32_t off) {
+    uint32_t count = f.bits & ~ARM_ARRAY_FIELD;
+    if (!count || count == ARM_UNKNOWN_COUNT || arm_record(f.type)) return false;
+    marks[p.top] = Mark{off,p.depth | (count << 4),f.type | ARM_ARRAY,0};
+    p.ops[p.top++] = TK_LBRACE;
+    return array_index(marks[p.top-1].first,count);
+}
+bool member_array_element(bool last) {
+    auto m = marks[p.top-1];
+    uint32_t base = m.base & 15, count = m.base >> 4, type = m.signature & ARM_TYPE_MASK;
+    if (p.depth != base+1 || m.first >= count || !read(base) || !coerce(base,type) ||
+        !frame_address(17,m.site+m.first*arm_size(type)) ||
+        !memory(true,type,base+8,17)) return false;
+    if (last) {
+        --p.top;
+        // No array-to-pointer conversion or copy at the enclosing brace.
+        p.values[base] = {base+8, ARM_VOID, ARM_ARRAY_FIELD};
+        return true;
+    }
+    --p.depth;
+    return array_index(++marks[p.top-1].first,count);
+}
 __attribute__((noinline)) bool record_element(bool last) {
     uint32_t n = p.top-1;
     auto m = marks[n];
     ARM_DEVICE const auto& rec = records[m.signature-ARM_RECORD];
-    if (p.depth != m.base+1 || !read(m.base)) return false;
+    if (p.depth != m.base+1) return false;
     uint32_t chain = (m.first & field_chain) ? (m.first & ~field_chain)+1 : 0;
     uint32_t first = chain ? member_index(m.signature,chain) : m.first;
     if (first >= rec.count) return false;
@@ -151,8 +186,15 @@ __attribute__((noinline)) bool record_element(bool last) {
         offset += f.offset;
     }
     uint32_t r = m.base+8;
-    if (!coerce(m.base, f.type) || !frame_address(17, m.site+offset) ||
-        !store_field(f.type, 17, r, f.bits)) return false;
+    if (p.values[m.base].type == ARM_VOID && p.values[m.base].bits == ARM_ARRAY_FIELD) {
+        if (!(f.bits & ARM_ARRAY_FIELD)) return false;
+    } else {
+        // A final scalar can initialize the first element without braces.
+        if (last && (f.bits & ARM_ARRAY_FIELD) && (f.bits & ~ARM_ARRAY_FIELD) != ARM_UNKNOWN_COUNT)
+            f.bits = 0;
+        if (!read(m.base) || !coerce(m.base, f.type) || !frame_address(17, m.site+offset) ||
+            !store_field(f.type, 17, r, f.bits)) return false;
+    }
     if (last) {
         --p.top;
         p.values[m.base] = {r, m.signature | ARM_LVALUE};

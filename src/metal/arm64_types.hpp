@@ -30,7 +30,8 @@ struct ArmPrototype {
 // Reserve separate ranges for scalars, callbacks and records. Each
 // translation unit interns its own signatures and layout indices.
 enum : uint32_t { ARM_ENUM = 0xfffffffeu, ARM_CASE = 0xfffffffdu,
-                  ARM_LABEL = 0xfffffffcu, ARM_EVAL = 0xfffffffbu, ARM_LABEL_VALUE = 0x80000000u, ARM_ARRAY_FIELD = 0x80000000u, ARM_UNKNOWN_COUNT = (1u<<23)-1 };
+                  ARM_LABEL = 0xfffffffcu, ARM_EVAL = 0xfffffffbu, ARM_LABEL_VALUE = 0x80000000u, ARM_ARRAY_FIELD = 0x80000000u,
+                  ARM_LAYOUT_LIMIT = 1u<<27, ARM_UNKNOWN_COUNT = (1u<<28)-1 };
 struct ArmField {
     uint32_t name, type, offset, bits;
     // Sibling alternatives of an anonymous union occupy one initializer slot.
@@ -175,6 +176,28 @@ inline ArmNumber arm_number(ARM_DEVICE const char* s, uint32_t n, uint32_t plain
         return {v, (uns || v > 0x7fffffffu) ? uint32_t(ARM_UINT) : uint32_t(ARM_INT)};
     if (!uns && base == 10 && v > 0x7fffffffffffffffull) return bad;
     return {v, (longs == 2 ? ARM_LLONG : ARM_LONG) + uint32_t(uns || v > 0x7fffffffffffffffull)};
+}
+
+// Preserve IEEE payload bits on the host and Metal, including on GPUs
+// without FP64 arithmetic. The caller consumed the builtin name.
+template<class Parser>
+inline ArmNumber arm_special_real(ARM_THREAD Parser& p, uint32_t id) {
+    ArmNumber bad{0,ARM_INVALID};
+    bool single = p.len[id] == 14 || p.len[id] == 19;
+    uint64_t bits = single ? 0x7f800000ull : 0x7ff0000000000000ull;
+    if (!p.take(TK_LPAREN)) return bad;
+    if (p.kind[id] == TK_BUILTIN_NAN) {
+        if (p.peek() != TK_STR || p.len[p.pos] < 2) return bad;
+        if (p.len[p.pos] > 2) {
+            auto n = arm_number(p.src+p.off[p.pos]+1,p.len[p.pos]-2);
+            if (n.type == ARM_INVALID) return bad;
+            bits |= n.value & (single ? 0x3fffffull : 0x7ffffffffffffull);
+        }
+        ++p.pos;
+        bits |= single ? 0x400000ull : 0x8000000000000ull;
+    }
+    if (!p.take(TK_RPAREN)) return bad;
+    return {bits,single ? ARM_FLOAT : ARM_DOUBLE};
 }
 
 inline bool arm_overflow_builtin(uint8_t op) {

@@ -2767,6 +2767,94 @@ with tempfile.TemporaryDirectory() as d:
             subprocess.run(["clang","use_table.c","literal_table.o","-o","literal_table"],cwd=work,check=True)
             subprocess.run([work / "literal_table"],cwd=work,check=True)
 
+    # Inner row strides, omitted elements, grouped arrays and enum objects.
+    (work / "rows.i").write_text("""
+        typedef const struct Entry { int x; } Entry;
+        typedef __attribute__((aligned(8))) struct { short x, y, u, v; } Pair;
+        struct Sample { char tag; short a[5]; int n; };
+        struct Data { int (*p[2])[3]; int (*func[2])(int); };
+        static int __attribute__((always_inline)) inline next(int x) { return x+1; }
+        static int __attribute__((cold)) prev(int x) { return x-1; }
+        static const Entry one={5}, two={9};
+        static const Entry *const *entries=(const Entry *const []){ &one, &two };
+        static const int grid[][3] = { {1,2,3}, {4,5,6} };
+        extern const int (* const tables_by_row[2])[3];
+        const int (* const tables_by_row[2])[3]={grid, grid};
+        extern const int (* const grouped[2][2])[3];
+        const int (* const grouped[2][2])[3] = {{grid,grid},{grid,grid}};
+        const static int extent = sizeof((int[]){[4]=12, 21})/sizeof(((int[]){1,2})[0]);
+        static float payload = __builtin_nanf("0x123");
+        static double limit = -__builtin_inf();
+        int mixed_rows(int x) {
+            int (*fn[])(int) = { next, prev };
+            if (tables_by_row[1][1][2]!=6 || fn[0](11)!=12 || fn[1](11)!=10) return -4;
+            if (grouped[1][1][1][2]!=6) return -6;
+            if (extent!=6 || payload==payload || limit!=-__builtin_inf()) return -5;
+            enum Mode { LOW, HIGH } mode = HIGH;
+            int cube[2][2][3]={{{1, x},{3}},{{5,6,7},{8,9}}};
+            int flat[2][3]={1,2,3,4};
+            struct Sample a={.tag=1, .a={[1]=x, [4]=12}, .n=7};
+            struct Sample b={0,{0},0};
+            struct Data d;
+            d.p[0]=cube[0];
+            d.p[1]=cube[1];
+            d.func[0]=next;
+            d.func[1]=prev;
+            if (_Alignof(Pair)!=8 || sizeof(cube)!=48 || sizeof(cube[0])!=24) return -1;
+            if (a.a[0] || a.a[2] || b.a[0] || a.n!=7 || a.a[4]!=12) return -2;
+            if (cube[0][1][1] || cube[0][0][2] || cube[1][1][2] || flat[1][2]) return -3;
+            return d.func[mode](d.p[0][0][1]) + d.func[LOW](d.p[1][1][0]) +
+                   entries[1]->x + a.a[1] + flat[1][0];
+        }
+    """)
+    run("--cpu","rows.i")
+    rows = (work / "rows.o").read_bytes()
+    run("--check","rows.i")
+    assert rows == (work / "rows.o").read_bytes()
+    if metal and platform.machine() == "arm64":
+        (work / "rows_driver.c").write_text("""
+            int mixed_rows(int);
+            int main(void) {
+                for (int i=0;i<1000;i++) if (mixed_rows(i)!=2*i+21) return 1;
+                return 0;
+            }
+        """)
+        subprocess.run(["clang","rows_driver.c","rows.o","-o","row_test"],cwd=work,check=True)
+        subprocess.run([work / "row_test"],cwd=work,check=True)
+
+    # The high part of the field offset, and the stride of ++ and --,
+    # exceed even a shifted ARM64 ADD immediate. Preserve postfix values.
+    (work / "giant.i").write_text("""
+        struct Giant { unsigned char bytes[(1<<24)+3]; unsigned tag; };
+        unsigned giant_step(struct Giant *p) {
+            struct Giant *old = p++;
+            unsigned v = old->tag + p->tag;
+            p->tag = 91;
+            if ((p--)->tag!=91 || p!=old) return 0;
+            if ((++p)->bytes[0]!=37 || (--p)->tag!=11) return 0;
+            if (sizeof(struct Giant)!=16777224 || sizeof(p->bytes)!=16777219) return 0;
+            return v;
+        }
+    """)
+    run("--cpu", "giant.i")
+    giant = (work / "giant.o").read_bytes()
+    run("--check","giant.i")
+    assert giant == (work / "giant.o").read_bytes()
+    if metal and platform.machine() == "arm64":
+        (work / "giant_driver.c").write_text("""
+            struct Giant { unsigned char bytes[(1<<24)+3]; unsigned tag; };
+            unsigned giant_step(struct Giant *);
+            static struct Giant a[2];
+            int main(void) {
+                a[0].tag=11;
+                a[1].tag=13;
+                a[1].bytes[0]=37;
+                return giant_step(a)!=24 || a[0].tag!=11 || a[1].tag!=91;
+            }
+        """)
+        subprocess.run(["clang","giant_driver.c","giant.o","-o","giant_test"],cwd=work,check=True)
+        subprocess.run([work / "giant_test"],cwd=work,check=True)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -2827,8 +2915,13 @@ with tempfile.TemporaryDirectory() as d:
                 "int x = (int)1e90;",
                 "_Noreturn void stop(void); int f(int x){if(x)stop();}",
                 "int *x=(int[1]){1,2};",
-                "int *x=(int[]){[9000000]=1};",
+                "int *x=(int[]){[300000000]=1};",
                 "#pragma GCC visibility pop\nint x;",
+                "int f(){int a[2][2][2]={{{1,2,3}}};return a[0][0][0];}",
+                "int f(){int (*p[0])(int);return 0;}",
+                "int n=sizeof((int[]){[300000000]=0});",
+                "int f(){struct A{int a[2];} x={{1,2,3}};return x.a[0];}",
+                "struct TooLarge{char a[1<<27];char b;}; int f(){return sizeof(struct TooLarge);}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",
