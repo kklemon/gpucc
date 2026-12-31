@@ -36,7 +36,7 @@ struct ArmEmitter {
     ARM_DEVICE const uint32_t* len;
     ARM_DEVICE Output* out;
     uint32_t pos, end, nargs, depth, top, used;
-    uint32_t args[8];
+    uint32_t args[Output::typed ? 32 : 8];
     uint32_t name;
     ArmPrototype proto{};
     struct Value { uint32_t reg, type; };
@@ -220,11 +220,16 @@ struct ArmEmitter {
         proto.result = uint8_t(result);
         name = pos++;
         if (!take(TK_LPAREN)) return false;
-        nargs = 0;
+        nargs = proto.variadic = 0;
         if (peek() == TK_VOID && pos+1 < end && kind[pos+1] == TK_RPAREN) ++pos;
         else if (prototype || peek() != TK_RPAREN) {
             do {
-                if (nargs == 8) return false;
+                if (nargs && take(TK_ELLIPSIS)) {
+                    if (!Output::typed) return false;
+                    proto.variadic = 1;
+                    break;
+                }
+                if (nargs == (Output::typed ? 32u : 8u)) return false;
                 uint32_t t = arm_pointer(*this, arm_specifier(*this));
                 if (t == ARM_INVALID || t == ARM_VOID) return false;
                 if (peek() == TK_IDENT) {
@@ -367,7 +372,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 720 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 1520 && sizeof(ArmCall) == 8);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
 struct ArmBatch {
     std::vector<ArmJob> leaves;

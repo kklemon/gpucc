@@ -14,7 +14,7 @@ static std::string_view spelling(const TokenStreamSoA& ts, uint32_t token) {
 
 // Parse prototype types with the same rules that lanes use for definitions.
 void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, uint32_t symbol, bool local) {
-    ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    ArmEmitter<ArmFlowCode> p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.pos = start;
     p.end = end;
     bool prototype = symbol == UINT32_MAX;
@@ -29,6 +29,7 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
         if (!entry.second) {
             auto& old = entry.first->second;
             if ((local && !old.local && old.declared < name) || p.proto.result != old.type.result || p.proto.arity != old.type.arity ||
+                p.proto.variadic != old.type.variadic ||
                 memcmp(p.proto.args, old.type.args, p.proto.arity) || (!prototype && old.symbol != UINT32_MAX))
                 throw runtime_error("conflicting ARM64 declaration or definition of " + std::string(key));
             old.declared = std::min(old.declared, name);
@@ -102,9 +103,11 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             bool flow = ts.d_kind[body+1] != TK_RETURN || j+1-start > 48;
             bool calls = false;
             uint32_t ref_start = refs.size();
+            uint32_t commas = 0;
             for (uint32_t k = start; k < body && !flow; ++k) {
                 auto op = ts.d_kind[k];
-                if (op == TK_LBRACK || op == TK_STAR || arm_qualifier(op) ||
+                if (op == TK_ELLIPSIS || (op == TK_COMMA && ++commas >= 8) ||
+                    op == TK_LBRACK || op == TK_STAR || arm_qualifier(op) ||
                     (arm_type_start(op) && op != TK_INT_KW && op != TK_SIGNED &&
                      op != TK_UNSIGNED && (op != TK_VOID || k == start))) flow = true;
             }
@@ -164,7 +167,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         for (auto& def : definitions) {
             if (def.flow || !def.calls) continue;
             auto& type = resolve(ts, def.body+2).type;
-            if (type.result > ARM_UINT ||
+            if (type.result > ARM_UINT || type.arity > 8 || type.variadic ||
                 std::any_of(type.args, type.args+type.arity, [](uint8_t t){ return t > ARM_UINT; })) {
                 def.flow = true;
                 --leaves;

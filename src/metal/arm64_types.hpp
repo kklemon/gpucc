@@ -8,7 +8,7 @@ enum : uint32_t {
     ARM_VOID, ARM_PTR = 16, ARM_INVALID = 255, ARM_LVALUE = 256
 };
 struct ArmPrototype {
-    uint8_t arity, result, args[8];
+    uint8_t arity, result, variadic, args[32];
 };
 inline bool arm_wide(uint32_t t) {
     return t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
@@ -118,7 +118,7 @@ inline bool arm_qualifier(uint8_t k) {
     return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
 }
 inline bool arm_type_start(uint8_t k) {
-    return k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
+    return k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
            k == TK_SHORT || k == TK_LONG || k == TK_CHAR_KW || k == TK_BOOL || arm_qualifier(k);
 }
 
@@ -128,6 +128,7 @@ inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
     bool uns = false, sign = false, is_int = false, is_char = false, small = false;
     uint32_t longs = 0;
     while (arm_qualifier(p.peek())) ++p.pos;
+    if (p.take(TK_BUILTIN_VA_LIST)) return ARM_VOID + ARM_PTR;
     if (p.take(TK_VOID) || p.take(TK_BOOL)) {
         uint32_t t = p.kind[p.pos-1] == TK_VOID ? ARM_VOID : ARM_BOOL;
         while (arm_qualifier(p.peek())) ++p.pos;

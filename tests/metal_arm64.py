@@ -393,9 +393,76 @@ with tempfile.TemporaryDirectory() as d:
                            cwd=work, check=True)
             subprocess.run([work / "globals"], check=True, timeout=10)
 
+    # Darwin stack args are naturally packed for fixed parameters and
+    # eight-byte aligned for variadic ones. Check both sides of the ABI.
+    (work / "abi.c").write_text(r"""
+        extern int snprintf(char *, unsigned long, const char *, ...);
+        extern long oracle(int,int,int,int,int,int,int,int,signed char,short,int,long);
+        long own(int a,int b,int c,int d,int e,int f,int g,int h,signed char i,short j,int k,long l) {
+            return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i+10*j+11*k+12*l;
+        }
+        long sum(int n,...) {
+            __builtin_va_list ap,q;
+            __builtin_va_start(ap,n);
+            __builtin_va_copy(q,ap);
+            long s=0;
+            for(int i=0;i<n;i++) s+=__builtin_va_arg(ap,long);
+            s+=__builtin_va_arg(q,long);
+            __builtin_va_end(q);
+            __builtin_va_end(ap);
+            return s;
+        }
+        long mixed_var(int a,int b,int c,int d,int e,int f,int g,int h,int i,...) {
+            __builtin_va_list ap;
+            __builtin_va_start(ap,i);
+            int j=__builtin_va_arg(ap,int);
+            long k=__builtin_va_arg(ap,long);
+            __builtin_va_end(ap);
+            return i+j*3L+k;
+        }
+        long run(int n, char *buf) {
+            long v=n+oracle(1,2,3,4,5,6,7,8,n,n,n,0x123456789L);
+            snprintf(buf,128,"%d %s %ld %ld",n,"value",v,sum(2,1L,sum(2,5L,6L)));
+            return v+mixed_var(1,2,3,4,5,6,7,8,n,-2,3L);
+        }
+    """)
+    run("--cpu", "abi.c")
+    abi = (work / "abi.o").read_bytes()
+    stats = run("--check", "abi.c")
+    assert int(stats["gpu_parsed"]) == (4 if metal else 0)
+    assert (work / "abi.o").read_bytes() == abi
+    if metal and platform.machine() == "arm64":
+        (work / "abi_main.c").write_text(r"""
+            #include <stdio.h>
+            #include <string.h>
+            long own(int,int,int,int,int,int,int,int,signed char,short,int,long);
+            long sum(int,...),run(int,char *),mixed_var(int,int,int,int,int,int,int,int,int,...);
+            long oracle(int a,int b,int c,int d,int e,int f,int g,int h,signed char i,short j,int k,long l) {
+                return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i+10*j+11*k+12*l;
+            }
+            int main(void) {
+                if (sum(3,1L,2L,3L)!=7) return 1;
+                for (int n=-200000;n<=200000;n+=37) {
+                    char s[128],buf[128];
+                    long o=oracle(1,2,3,4,5,6,7,8,n,n,n,0x123456789L);
+                    if (own(1,2,3,4,5,6,7,8,n,n,n,0x123456789L)!=o) return 2;
+                    if (mixed_var(1,2,3,4,5,6,7,8,n,n,o)!=o+4L*n) return 3;
+                    if (run(n,buf)!=o+2*n-3) return 4;
+                    snprintf(s,sizeof s,"%d value %ld 18",n,o+n);
+                    if (strcmp(s,buf)) return 5;
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O2", "abi_main.c", "abi.o", "-o", "abi"], cwd=work, check=True)
+        subprocess.run([work / "abi"], check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int global = ;", "long x; int x;", "int a=1,a=2;",
+    for bad in ["", "int f(int,...); int g(){return f();}",
+                "int f(int); int f(int x,...){return x;}",
+                "int f(int a){__builtin_va_list v;__builtin_va_start(v,a);return a;}",
+                "int f(int a,...){__builtin_va_list v;return __builtin_va_arg(v,short);}",
+                "int global = ;", "long x; int x;", "int a=1,a=2;",
                 "static int f(int); int g(){return f(1);}", "int *p=&missing;",
                 "int a[2]={1,2,3};", 'char a[2]="abc";', "int a=foo();",
                 "int x; int x(){return 0;}", "long x[];", "long f(int *p){return p+p;}",
