@@ -15,7 +15,7 @@ static constexpr uint32_t FC_MAX_LOCALS   = 2048;
 static constexpr uint32_t FC_MAX_SCOPES   = 64;
 static constexpr uint32_t FC_MAX_BREAKS   = 1024;
 static constexpr uint32_t FC_MAX_CONTS    = 512;
-static constexpr uint32_t FC_MAX_CASES    = 1024;
+static constexpr uint32_t FC_MAX_CASES    = 3072;
 static constexpr uint32_t FC_MAX_SWITCHES = 32;
 static constexpr uint32_t FC_MAX_LOOPS    = 64;
 static constexpr uint32_t FC_MAX_LABELS   = 512;
@@ -24,8 +24,8 @@ static constexpr uint32_t FC_MAX_RETS     = 512;
 
 struct SwitchCaseRec {
     int64_t  val;
+    uint64_t span;        // `case val ... val + span`
     uint32_t target_pos;  // code offset of case body
-    uint8_t  is_default;
 };
 
 struct SwitchFrame {
@@ -7691,6 +7691,15 @@ struct FuncCompilerT {
             a.mov_rm64(RAX, RBP, sf.expr_slot);
             for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
                 const SwitchCaseRec& cr = sc->cases[i];
+                if (cr.span) {
+                    a.mov_ri64(RCX, (uint64_t)cr.val);
+                    a.mov_rr64(RDX, RAX);
+                    a.sub_rr64(RDX, RCX);
+                    a.mov_ri64(RCX, cr.span);
+                    a.cmp_rr64(RDX, RCX);
+                    a.patch_branch(a.jcc_rel32(CC_BE), cr.target_pos);
+                    continue;
+                }
                 if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
                     a.cmp_ri64(RAX, (int32_t)cr.val);
                 } else {
@@ -7856,16 +7865,21 @@ struct FuncCompilerT {
                 if (lk == TK_CASE) {
                     cur.pos++;
                     int64_t val = parse_const_expr(cur, *env, 0);
-                    int64_t val_hi = val;
+                    uint64_t span = 0;
+                    bool empty_range = false;
                     if (cur.match(TK_ELLIPSIS)) {
                         // GNU C case range: `case lo ... hi:` (used in Linux kernel & FFmpeg!)
-                        val_hi = parse_const_expr(cur, *env, 0);
-                        if (val_hi - val > 256) val_hi = val + 256;
+                        ConstEval ev{cur, *env, 0};
+                        int64_t val_hi = ev.eval_cond();
+                        span = (uint64_t)val_hi - (uint64_t)val;
+                        empty_range = (ev.last_ct == 3) ? (uint64_t)val_hi < (uint64_t)val : val_hi < val;
                     }
                     cur.match(TK_COLON);
                     if (switch_depth > 0) {
-                        for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
-                            sc->cases[num_cases++] = {cv, a.pos, 0};
+                        if (num_cases >= FC_MAX_CASES) {
+                            err_code = 1;
+                        } else if (!empty_range) {
+                            sc->cases[num_cases++] = {val, span, a.pos};
                             sc->switches[switch_depth - 1].case_count++;
                         }
                     }

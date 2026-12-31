@@ -3479,7 +3479,7 @@ __global__ void k_par_stitch(
                     if (cr.default_pos >= 0) def_pos = (int32_t)(cur_pos + (uint32_t)cr.default_pos);
                     for (uint32_t i = 0; i < cr.num_cases; i++) {
                         int64_t v = cr.cases[i].val;
-                        disp_ops += (v >= -2147483648LL && v <= 2147483647LL) ? 2u : 3u;
+                        disp_ops += cr.cases[i].span ? 6u : (v >= -2147483648LL && v <= 2147483647LL) ? 2u : 3u;
                     }
                 }
                 cur_pos += cr.ir_len;
@@ -3583,6 +3583,15 @@ __global__ void k_par_stitch(
                 for (uint32_t i = 0; i < cr.num_cases; i++) {
                     int64_t val = cr.cases[i].val;
                     uint32_t tgt = cbase + cr.cases[i].target_pos;
+                    if (cr.cases[i].span) {
+                        dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, (uint64_t)val};
+                        dst[wp++] = {IR_MOV_RR64, RDX, RAX, 0, 0, 0};
+                        dst[wp++] = {IR_SUB_RR64, RDX, RCX, 0, 0, 0};
+                        dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, cr.cases[i].span};
+                        dst[wp++] = {IR_CMP_RR64, RDX, RCX, 0, 0, 0};
+                        dst[wp++] = {IR_JCC, CC_BE, 0, 0, 0, tgt};
+                        continue;
+                    }
                     if (val >= -2147483648LL && val <= 2147483647LL) {
                         dst[wp++] = {IR_CMP_RI64, RAX, 0, 0, 0, (uint64_t)val};
                     } else {
