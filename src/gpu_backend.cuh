@@ -144,4 +144,11 @@ __device__ __forceinline__ void __syncwarp(MaskT) { __syncwarp(); }
 // Spin-wait backoff hint; S_SLEEP counts in units of 64 clocks, not nanoseconds.
 __device__ __forceinline__ void __nanosleep(unsigned int) { __builtin_amdgcn_s_sleep(8); }
 
+// CUDA's per-byte compare: 0xff in every byte where a and b are equal, 0x00 elsewhere.
+__device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigned int b) {
+    const unsigned int x = a ^ b, lo7 = 0x7f7f7f7fu;
+    const unsigned int zero_hi = ~(((x & lo7) + lo7) | x | lo7); // 0x80 in each zero byte of x
+    return (zero_hi >> 7) * 0xffu;
+}
+
 #endif // GPUCC_HIP
