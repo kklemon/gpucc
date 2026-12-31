@@ -277,6 +277,7 @@ struct FuncCompilerT {
     uint32_t         sym_cache_mask;
     uint32_t         field_cache_mask;
     uint32_t         func_sym_id;
+    int32_t  cgoto_slot = 0;     // target of `goto *`, 0 if there is none
     uint32_t     func_type_id;
     uint32_t     ret_tid;
     int32_t      sret_rbp_off;   // non-zero if returning >16B struct via hidden RDI ptr
@@ -3733,6 +3734,11 @@ struct FuncCompilerT {
             return {TID_U64, false, 0, 0};
         }
 
+        if (k == TK_LAND && cur.kind(1) == TK_IDENT) {  // GNU &&label
+            a.mov_ri64(RAX, (uint64_t)label_address_value(*cur.ts, cur.pos + 1));
+            cur.pos += 2;
+            return {TID_VOIDPTR, false, 0, 0};
+        }
         if (k == TK_AMP) {
             cur.pos++;
             ExprVal lv = gen_addr(depth + 1);
@@ -8208,6 +8214,13 @@ struct FuncCompilerT {
         }
         if (k == TK_GOTO) {
             cur.pos++;
+            if (cur.match(TK_STAR)) {
+                // All of a function's `goto *` share one dispatch at its end
+                gen_expr(depth + 1);
+                if (cgoto_slot == 0) cgoto_slot = alloc_stack(8, 8);
+                a.mov_mr64(RBP, cgoto_slot, RAX);
+                if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {0ULL, 0u, 0u, a.jmp_rel32(), 0u};
+            }
             if (cur.kind() == TK_IDENT) {
                 // Backwards out of the scope of a VLA or of a variable with a cleanup
                 for (uint32_t l = 0; has_any_cleanup && l < num_labels; l++) {
@@ -8464,7 +8477,30 @@ struct FuncCompilerT {
         va_overflow_off = caller_stk_off;
 
         // Parse and compile function body `{ ... }`!
+        const uint32_t fn_tok_s = cur.pos, fn_tok_e = cur.end;
+        cgoto_slot = 0;
         gen_stmt(0);
+
+        // Dispatch of `goto *`: compare with the label numbers of label_address_value()
+        if (cgoto_slot != 0) {
+            uint32_t j_skip = a.jmp_rel32();
+            if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {0ULL, 0u, 0u, a.pos, 0u, 0u};
+            a.mov_rm64(RAX, RBP, cgoto_slot);
+            int32_t n = 0;
+            for (uint32_t p = fn_tok_s + 1u; p < fn_tok_e; p++) {
+                if (!is_label_def(cur.kinds, p, fn_tok_e)) continue;
+                n++;
+                for (uint32_t l = 0; l < num_labels; l++) {
+                    const LabelRec& lr = sc->labels[l];
+                    if (lr.inline_id != 0 || lr.hash != cur.vals[p] || lr.len != cur.lens[p]) continue;
+                    a.cmp_ri64(RAX, n);
+                    a.patch_branch(a.jcc_rel32(CC_E), lr.code_pos);
+                    break;
+                }
+            }
+            a.ud2();
+            a.patch_branch(j_skip, a.pos);
+        }
 
         // Patch all goto statements to their target labels (scoped by inline_id so multiple inlined helpers don't collide!)
         for (uint32_t g = 0; g < num_gotos; g++) {

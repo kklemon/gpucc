@@ -908,6 +908,7 @@ __device__ __noinline__ static bool const_operand_has_float(const TokCursor& cur
 }
 struct FpConst { double d; int64_t i; uint8_t rank; };  // rank: 0 = integer, 1 = float, 2 = double
 static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth, bool& failed);
+static __device__ __noinline__ int64_t label_address_value(const TokenStreamSoA& ts, uint32_t pos);
 
 struct ConstEval {
     TokCursor& cur;
@@ -1294,6 +1295,12 @@ struct ConstEval {
             }
             int64_t v = eval_cond();
             cur.match(TK_RPAREN);
+            return v;
+        }
+        if (k == TK_LAND && cur.kind(1) == TK_IDENT) {  // GNU &&label
+            int64_t v = label_address_value(*cur.ts, cur.pos + 1);
+            cur.pos += 2;
+            last_ct = 2;
             return v;
         }
         if (k == TK_SIZEOF || k == TK_ALIGNOF) {
@@ -2170,6 +2177,38 @@ static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv
     }
     failed = true;
     return v;
+}
+
+// ============================================================
+// GNU labels as values
+// ============================================================
+__device__ __forceinline__ bool is_label_def(const uint8_t* kinds, uint32_t p, uint32_t end) {
+    if (kinds[p] != TK_IDENT || p + 1u >= end || kinds[p + 1u] != TK_COLON) return false;
+    uint8_t prev = kinds[p - 1u];
+    return prev == TK_LBRACE || prev == TK_SEMI || prev == TK_RBRACE || prev == TK_COLON || prev == TK_RPAREN || prev == TK_ELSE;
+}
+// The value of `&&label` is the number of the label within its function, and `goto *` compares with them.
+// So label tables and label differences are plain integer constants. `pos` is the label's name in `&&label`.
+static __device__ __noinline__ int64_t label_address_value(const TokenStreamSoA& ts, uint32_t pos) {
+    if (!ts.d_depth) return 0;
+    uint32_t s = pos;
+    for (int32_t bd = ts.d_depth[pos]; s > 0 && bd > 0;) {
+        uint8_t k = ts.d_kind[--s];
+        if (k == TK_LBRACE) bd--;
+        else if (k == TK_RBRACE) bd++;
+    }
+    int64_t n = 0;
+    int32_t bd = 0;
+    for (uint32_t p = s; p < ts.total_tokens; p++) {
+        uint8_t k = ts.d_kind[p];
+        if (k == TK_LBRACE) bd++;
+        else if (k == TK_RBRACE && --bd == 0) break;
+        if (p > s && is_label_def(ts.d_kind, p, ts.total_tokens)) {
+            n++;
+            if (ts.d_val[p] == ts.d_val[pos] && ts.d_len[p] == ts.d_len[pos]) return n;
+        }
+    }
+    return 0;
 }
 
 // ============================================================
