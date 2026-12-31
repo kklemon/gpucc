@@ -177,7 +177,8 @@ __attribute__((noinline)) bool stack_builtin(uint32_t i, uint8_t op) {
     uint32_t spills = 0;
     for (uint32_t k = 0; k < p.top; ++k) {
         uint8_t prior = p.ops[k];
-        if ((prior == TK_LBRACK || (p.precedence(prior) && p.precedence(prior) < 9)) &&
+        if (assignment(prior)) spills += marks[k].site;
+        else if ((prior == TK_LBRACK || (p.precedence(prior) && p.precedence(prior) < 9)) &&
             marks[k].site == no_site) ++spills;
     }
     uint32_t pair = (r << 5) | r;
@@ -206,6 +207,12 @@ bool special_value(Mark m) {
         p.out->calls = m.first;
         p.values[i] = {8+i,ARM_VOID};
         return true;
+    }
+    if (m.signature == ARM_PARITY || m.signature == ARM_PARITY64) {
+        uint32_t r = 8+i;
+        return p.depth == i+1 && read(i) &&
+               bit_count(m.signature == ARM_PARITY ? TK_BUILTIN_POPCOUNT : TK_BUILTIN_POPCOUNTLL,i) &&
+               p.emit(0x12000000u | (r << 5) | r);
     }
     if (m.signature == ARM_FABSF || m.signature == ARM_FABS) {
         uint32_t t = m.signature == ARM_FABSF ? ARM_FLOAT : ARM_DOUBLE;

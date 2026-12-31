@@ -412,16 +412,18 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
     return type;
 }
 
-uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth) {
+uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth, bool allow_incomplete) {
     // Intern row layouts. An array row has no named fields, and
     // decays to its element pointer only after the outer subscript.
-    uint64_t columns;
-    if (depth >= 16 || !integer_expr(p,columns) || !columns || !p.take(TK_RBRACK)) return ARM_INVALID;
+    uint64_t columns = 0;
+    bool incomplete = allow_incomplete && p.peek() == TK_RBRACK;
+    if (depth >= 16 || (!incomplete && (!integer_expr(p,columns) || !columns)) ||
+        !p.take(TK_RBRACK)) return ARM_INVALID;
     if (p.take(TK_LBRACK)) type = row_type(p,type,depth+1);
     if (type == ARM_INVALID) return ARM_INVALID;
     uint32_t size = arm_record(type) ? records.at(type-ARM_RECORD).size : arm_size(type);
     if (!size || columns > ARM_LAYOUT_LIMIT/size) return ARM_INVALID;
-    uint32_t bits = ARM_ARRAY_FIELD | uint32_t(columns);
+    uint32_t bits = ARM_ARRAY_FIELD | (incomplete ? ARM_UNKNOWN_COUNT : uint32_t(columns));
     size_t i = 0;
     for (; i < records.size(); ++i) {
         auto& r = records[i];
@@ -434,7 +436,7 @@ uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth) {
         row.align = arm_record(type) ? records.at(type-ARM_RECORD).align : size;
         row.fields[0] = {0,type,0,bits};
         uint32_t scalar = arm_record(type) ? records[type-ARM_RECORD].hfa : type;
-        if ((arm_fp(scalar) || scalar >= ARM_DREG) && row.size <= 4*arm_hfa_width(scalar)) row.hfa = scalar;
+        if (!incomplete && (arm_fp(scalar) || scalar >= ARM_DREG) && row.size <= 4*arm_hfa_width(scalar)) row.hfa = scalar;
         records.push_back(row);
     }
     return ARM_RECORD+uint32_t(i);
@@ -535,7 +537,16 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             if (type == ARM_INVALID) return ARM_INVALID;
             bool callback = p.peek() == TK_LPAREN;
             uint32_t name, grouped_end = 0;
-            if (callback) {
+            if (callback && p.pos+5 < p.end && p.kind[p.pos+1] == TK_CARET &&
+                p.kind[p.pos+2] == TK_IDENT && p.kind[p.pos+3] == TK_RPAREN && p.kind[p.pos+4] == TK_LPAREN) {
+                // A Darwin block field has pointer layout, but cannot be
+                // invoked through the C function pointer calling convention.
+                name = p.pos+2;
+                auto close = ts.d_match[p.pos+4];
+                if (close <= p.pos+4 || close >= p.end) return ARM_INVALID;
+                p.pos = close+1;
+                type = ARM_PTR+ARM_VOID;
+            } else if (callback) {
                 // Callback parameter lists may be the first use of a typedef.
                 for (uint32_t k = p.pos; k < p.end && p.kind[k] != TK_SEMI; ++k)
                     if (p.kind[k] == TK_IDENT && alias_records.count({p.src+p.off[k],p.len[k]}))
@@ -618,6 +629,12 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             if (grouped_end) {
                 if (p.peek() != TK_RPAREN || p.pos >= grouped_end) return ARM_INVALID;
                 p.pos = grouped_end;
+            }
+            while (callback && p.peek() == TK_ATTRIBUTE) {
+                ArmAttributes trailing;
+                p.pos = trailing.parse(ts,p.pos,p.end);
+                if (trailing.unsupported || trailing.align || trailing.descriptor ||
+                    !trailing.alias.empty() || !trailing.section.empty()) return ARM_INVALID;
             }
             if (cursor > 8u*ARM_LAYOUT_LIMIT) return ARM_INVALID;
             extent = std::max(extent, cursor);
@@ -915,7 +932,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         throw runtime_error("invalid pointer initializer cast for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
                 }
                 bool grouped_name = type >= ARM_PTR && p.peek() == TK_LPAREN && p.pos+2 < p.end &&
-                    p.kind[p.pos+1] == TK_IDENT && p.kind[p.pos+2] == TK_RPAREN;
+                    (p.kind[p.pos+1] == TK_IDENT || p.kind[p.pos+1] == TK_STR) && p.kind[p.pos+2] == TK_RPAREN;
                 if (grouped_name) ++p.pos;
                 if (block && type == ARM_VOID+ARM_PTR && p.take(TK_LAND)) {
                     if (p.peek() != TK_IDENT) throw runtime_error("expected ARM64 label name");

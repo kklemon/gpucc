@@ -2855,6 +2855,116 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","giant_driver.c","giant.o","-o","giant_test"],cwd=work,check=True)
         subprocess.run([work / "giant_test"],cwd=work,check=True)
 
+    # Chained assignments retain addresses, old values and bitfield masks
+    # across nested calls, conditional arms and dynamic stack allocation.
+    (work / "chains.i").write_text("""
+        extern int external_step(int);
+        struct Bits { unsigned first:5, second:5; };
+        struct Container { int v[3]; int pad; };
+        static const char *name = ("x");
+        int chain(int x, int *dst) {
+            int a=1,b=2,c=3,d=4,e=5;
+            int *p,*q,*r,*s,*t,*u;
+            struct Bits z={7,11};
+            dst[0]=dst[1]=dst[2]=dst[3]=dst[4]=dst[5]=dst[6]=dst[7]=
+                (x & 1) ? external_step(x) : x;
+            a += b += z.second += c += d += e += dst[7];
+            p=q=r=s=t=u=(int *)__builtin_alloca(32);
+            p[7]=a; q[0]=e; r[6]=b; s[5]=c; t[1]=d;
+            return u[0]+u[1]+u[5]+u[6]+u[7]+z.first+z.second;
+        }
+        int matrix(int x) {
+            struct Container a[4*3]={{0}};
+            struct Container b={{0}};
+            int __attribute__((aligned(16))) m[2][3]={{x}}, n[2][3]={{1},{x}};
+            int (*left)[3]=m, (*right)[3]=n;
+            int v[3+1]={1}, w[3+1]={2};
+            int tmp __attribute__((unused)) = name[0];
+            if ((unsigned long)m%16 || (unsigned long)n%16) return -1;
+            if (sizeof(a)!=192 || sizeof(w)!=16 || sizeof(n)!=24) return -2;
+            return left[0][0]+right[1][0]+v[0]+w[0]+a[11].v[2]+b.pad+
+                   ((int[1+1]){1,x})[1];
+        }
+        int parity(unsigned long x) {
+            return __builtin_parity(x) + 2*__builtin_parityl(x) + 4*__builtin_parityll(x);
+        }
+    """)
+    run("--cpu","chains.i")
+    chains = (work / "chains.o").read_bytes()
+    run("--check","chains.i")
+    assert chains == (work / "chains.o").read_bytes()
+    if metal and platform.machine() == "arm64":
+        (work / "chains_driver.c").write_text("""
+            int chain(int,int*), matrix(int), parity(unsigned long);
+            int external_step(int x){return x+7;}
+            int main(void) {
+                for (int i=0;i<1024;i++) {
+                    int dst[8]={0};
+                    int x=(i&1)?external_step(i):i;
+                    int e=5+x,d=4+e,c=3+d,z=(11+c)&31,b=2+z,a=1+b;
+                    if (chain(i,dst)!=a+b+c+d+e+7+z) return 1;
+                    for (int j=0;j<8;j++) if (dst[j]!=x) return 2;
+                    if (matrix(i)!=3*i+3) return 3;
+                    unsigned long v=i*0xABCDEFED35268973ul;
+                    if (parity(v)!=__builtin_parity(v)+6*__builtin_parityl(v)) return 4;
+                }
+                return 0;
+            }
+        """)
+        subprocess.run(["clang","chains_driver.c","chains.o","-o","chain_test"],cwd=work,check=True)
+        subprocess.run([work / "chain_test"],cwd=work,check=True)
+
+    # Only the outer array bound disappears in a parameter. Rows of
+    # pointers, callback slots and a pointer to an incomplete row all
+    # have distinct source types, even though each consumes one register.
+    (work / "params.i").write_text("""
+        typedef int (*Fn)(int);
+        typedef unsigned char Id[8];
+        struct Pair { int x, y; };
+        struct Hooks {
+            char tag;
+            union { int (*call)(int); int (^block)(int); };
+            void (*print)(const char *, ...) __attribute__((format(printf,1,2)));
+            int end;
+        };
+        int through(int (*rows[2][2])[3], int (*values)[], Fn (*pf),
+                    int (*fns[2])(int), char buf[2+sizeof(Id)*2], struct Hooks *h) {
+            struct Pair seed={11,12};
+            struct Pair ps[]={seed,{0},seed};
+            int m[][2]={{3,4},{1,0}};
+            if (sizeof(m)!=16 || sizeof(ps)!=24 || ps[1].y || sizeof(struct Hooks)!=32) return -1;
+            if (sizeof(rows[1])!=16 || sizeof(*rows[1][1])!=12) return -2;
+            buf[17] = m[1][0];
+            return (*pf)(rows[1][0][1][2]) + fns[1]((*values)[2]) +
+                   h->call(h->end) + ps[2].x;
+        }
+    """)
+    run("--cpu","params.i")
+    params = (work / "params.o").read_bytes()
+    run("--check","params.i")
+    assert params == (work / "params.o").read_bytes()
+    if metal and platform.machine() == "arm64":
+        (work / "params_driver.c").write_text("""
+            typedef int (*Fn)(int);
+            struct Hooks {
+                char tag; union { Fn call; int (^block)(int); };
+                void (*print)(const char *, ...); int end;
+            };
+            int through(int (*[2][2])[3],int (*)[],Fn *,Fn *,char *,struct Hooks *);
+            static int inc(int x){return x+1;}
+            static int dec(int x){return x-1;}
+            int main(void){
+                int a[2][3]={{3,5,7},{9,11,13}}, b[2][3]={{1,2,3},{6,7,8}};
+                int (*p[2][2])[3]={{b,b},{a,b}};
+                struct Hooks hooks={.call=inc,.end=22};
+                Fn fns[]={inc,dec};
+                char buf[18]={0};
+                return through(p,&b[0],fns,fns,buf,&hooks)!=50 || buf[17]!=1;
+            }
+        """)
+        subprocess.run(["clang","-fblocks","params_driver.c","params.o","-o","params_test"],cwd=work,check=True)
+        subprocess.run([work / "params_test"],cwd=work,check=True)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -2922,6 +3032,13 @@ with tempfile.TemporaryDirectory() as d:
                 "int n=sizeof((int[]){[300000000]=0});",
                 "int f(){struct A{int a[2];} x={{1,2,3}};return x.a[0];}",
                 "struct TooLarge{char a[1<<27];char b;}; int f(){return sizeof(struct TooLarge);}",
+                "int f(){int __attribute__((aligned(3))) x=2;return x;}",
+                "int f(){int x __attribute__((aligned(32))); return sizeof(x);}",
+                "int f(){return __builtin_parity(1,2);}",
+                "int f(){return ((int[1+1]){1,2,3})[0];}",
+                "int f(int (*arr)[]){return sizeof *arr;}",
+                "int f(int (*arr)[]){return arr[1][2];}",
+                "struct Hooks {int (^block)(int);}; int f(struct Hooks h){return h.block(0);}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

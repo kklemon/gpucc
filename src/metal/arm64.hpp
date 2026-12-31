@@ -402,7 +402,11 @@ struct ArmEmitter {
         while (peek() != TK_RBRACK && pos < end) {
             uint8_t op = kind[pos++];
             if (operand) {
-                if (op == TK_LPAREN) ++level;
+                if (op == TK_SIZEOF && take(TK_LPAREN)) {
+                    uint32_t t = arm_pointer(*this,arm_specifier(*this));
+                    if (t == ARM_INVALID || t == ARM_VOID || !take(TK_RPAREN)) return false;
+                    operand = false;
+                } else if (op == TK_LPAREN) ++level;
                 else if (op == TK_IDENT || op == TK_INT || op == PENDING_LITERAL) operand = false;
                 else if (op != TK_PLUS && op != TK_MINUS && op != TK_TILDE && op != TK_BANG) return false;
             } else if (op == TK_RPAREN) {
@@ -445,6 +449,7 @@ struct ArmEmitter {
                     args[nargs] = pos++;
                 } else if (!prototype) return false;
                 if (after) {
+                    while (take(TK_LBRACK)) if (!parameter_bound()) return false;
                     if (pos >= after || !take(TK_RPAREN)) return false;
                     pos = after;
                 } else if (take(TK_LBRACK)) {
@@ -682,7 +687,7 @@ struct ArmUnit {
     struct Incomplete { uint32_t record, field, token; };
     std::vector<Incomplete> incomplete;
     std::vector<ArmRecord> records;
-    uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0);
+    uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0, bool allow_incomplete = false);
     uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
     uint32_t literal_count(const TokenStreamSoA&, ArmParser, unsigned depth = 0) const;

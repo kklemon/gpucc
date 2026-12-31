@@ -160,6 +160,30 @@ uint32_t ArmUnit::callback_object(ArmEmitter<ArmFlowCode>& p, uint32_t result, u
         if (word == "_Nullable" || word == "_Nonnull") ++p.pos;
     }
     id = p.peek() == TK_IDENT ? p.pos++ : UINT32_MAX;
+    // In a parameter like T (*rows[H][W])[N], only H disappears.
+    // Apply W to the completed pointer type before parameter adjustment.
+    bool parameter_array = depth && p.take(TK_LBRACK);
+    uint32_t inner = 0, past = 0;
+    if (parameter_array) {
+        if (!p.parameter_bound()) return ARM_INVALID;
+        inner = p.pos;
+        while (p.take(TK_LBRACK)) if (!p.parameter_bound()) return ARM_INVALID;
+        past = p.pos;
+    }
+    auto adjusted = [&](uint32_t type) -> uint32_t {
+        if (!parameter_array) return type;
+        if (inner < past) {
+            ArmParser row{p.src,p.kind,p.off,p.len,nullptr};
+            row.plain_char = p.plain_char;
+            row.host_aliases = &aliases;
+            row.host_tags = &tags;
+            row.pos = inner+1;
+            row.end = past;
+            type = row_type(row,type);
+            if (type == ARM_INVALID || row.pos != past) return ARM_INVALID;
+        }
+        return arm_deeper(type) ? arm_pointer_to(type) : uint32_t(ARM_INVALID);
+    };
     if (field) {
         while (p.peek() == TK_LBRACK) {
             auto close = field->d_match[p.pos];
@@ -186,12 +210,12 @@ uint32_t ArmUnit::callback_object(ArmEmitter<ArmFlowCode>& p, uint32_t result, u
     ArmPrototype sig{};
     sig.result = uint16_t(result);
     if (!p.take(TK_RPAREN)) return ARM_INVALID;
-    if (!factory && field && p.peek() != TK_LPAREN && p.peek() != TK_LBRACK) {
+    if (!factory && (field || depth) && p.peek() != TK_LPAREN && p.peek() != TK_LBRACK) {
         for (uint32_t i = 0; i <= extra; ++i) {
             if (!arm_deeper(result)) return ARM_INVALID;
             result = arm_pointer_to(result);
         }
-        return result;
+        return adjusted(result);
     }
     if (!factory && p.take(TK_LBRACK)) {
         // A grouped pointer can point to a fixed row instead of a
@@ -202,14 +226,14 @@ uint32_t ArmUnit::callback_object(ArmEmitter<ArmFlowCode>& p, uint32_t result, u
         row.host_tags = &tags;
         row.pos = p.pos;
         row.end = p.end;
-        uint32_t type = row_type(row,result);
+        uint32_t type = row_type(row,result,0,true);
         if (type == ARM_INVALID) return ARM_INVALID;
         p.pos = row.pos;
         for (uint32_t i = 0; i <= extra; ++i) {
             if (!arm_deeper(type)) return ARM_INVALID;
             type = arm_pointer_to(type);
         }
-        return type;
+        return adjusted(type);
     }
     if (!callback_parameters(p,sig,depth)) return ARM_INVALID;
     if (factory) {
@@ -223,7 +247,7 @@ uint32_t ArmUnit::callback_object(ArmEmitter<ArmFlowCode>& p, uint32_t result, u
         if (!arm_deeper(t)) return ARM_INVALID;
         t = arm_pointer_to(t);
     }
-    return t;
+    return adjusted(t);
 }
 
 bool ArmUnit::callback_prototype(ArmEmitter<ArmFlowCode>& p, uint32_t base, bool bind) {
@@ -495,6 +519,8 @@ static uint16_t special_builtin(std::string_view key) {
         if (key == "__builtin_infl" || key == "__builtin_huge_vall") return ARM_INFL;
         if (key == "__builtin_fabsf") return ARM_FABSF;
         if (key == "__builtin_fabs" || key == "__builtin_fabsl") return ARM_FABS;
+        if (key == "__builtin_parity") return ARM_PARITY;
+        if (key == "__builtin_parityl" || key == "__builtin_parityll") return ARM_PARITY64;
         if (key == "__builtin_rotateleft32") return ARM_ROL32;
         if (key == "__builtin_rotateleft64") return ARM_ROL64;
         if (key == "__builtin_rotateright32") return ARM_ROR32;
@@ -1050,6 +1076,47 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     else enumerators.erase(old.name);
                 }
             };
+            // Recover the shared specifier of a local declarator, including
+            // "int a[2][3] = {{1}}, *b, (*c)[3]". Skip balanced prior
+            // dimensions and initializers, then apply only this item's stars.
+            auto local_type = [&](uint32_t id) -> uint32_t {
+                ArmParser decl{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                decl.plain_char = plain_char;
+                if (refs.size() != ref_start) decl.bindings = refs.data()+ref_start;
+                decl.binding_count = refs.size()-ref_start;
+                decl.end = decl.pos = id;
+                while (decl.pos > body+1 && (ts.d_kind[decl.pos-1] == TK_STAR ||
+                       arm_qualifier(ts.d_kind[decl.pos-1]))) --decl.pos;
+                uint32_t stars = decl.pos;
+                if (stars > body+1 && ts.d_kind[stars-1] == TK_COMMA) {
+                    --decl.pos;
+                    while (decl.pos > body+1) {
+                        auto prev = ts.d_kind[decl.pos-1];
+                        if (prev == TK_RPAREN || prev == TK_RBRACK || prev == TK_RBRACE) {
+                            auto open = ts.d_match[decl.pos-1];
+                            if (open <= body || open >= decl.pos-1) return ARM_INVALID;
+                            if (prev == TK_RBRACE && ts.d_kind[open-1] != TK_ASSIGN) break;
+                            decl.pos = open;
+                        } else if (prev == TK_SEMI || prev == TK_LBRACE || prev == TK_COLON ||
+                                   prev == TK_LPAREN || prev == TK_LBRACK) break;
+                        else --decl.pos;
+                    }
+                } else {
+                    while (decl.pos > body+2 && ts.d_kind[decl.pos-1] == TK_RPAREN) {
+                        uint32_t open = ts.d_match[decl.pos-1];
+                        if (open <= body+1 || open >= decl.pos-1 || ts.d_kind[open-1] != TK_ATTRIBUTE) break;
+                        decl.pos = open-1;
+                    }
+                    while (decl.pos > body+1 && decl.type_at(decl.pos-1)) --decl.pos;
+                }
+                if (decl.pos >= stars || !decl.type_at(decl.pos)) return ARM_INVALID;
+                uint32_t t = arm_specifier(decl);
+                if (t == ARM_INVALID) return ARM_INVALID;
+                // A trailing qualifier can be consumed with the specifier.
+                if (decl.pos < stars) decl.pos = stars;
+                t = arm_pointer(decl,t);
+                return decl.pos == id ? t : uint32_t(ARM_INVALID);
+            };
             uint32_t func_string = UINT32_MAX, tls_uses = 0;
             for (uint32_t k = body+1; k < j; ++k) {
                 auto op = ts.d_kind[k];
@@ -1101,13 +1168,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     uint32_t id = ts.d_match[k-1]-1;
                     ArmParser row{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
                     row.plain_char = plain_char;
-                    if (refs.size() != ref_start) row.bindings = refs.data()+ref_start;
-                    row.binding_count = refs.size()-ref_start;
-                    row.end = row.pos = id;
-                    while (row.pos > body+1 && (row.type_at(row.pos-1) ||
-                           ts.d_kind[row.pos-1] == TK_STAR || arm_qualifier(ts.d_kind[row.pos-1]))) --row.pos;
-                    uint32_t t = arm_pointer(row,arm_specifier(row));
-                    if (t != ARM_INVALID && t != ARM_VOID && row.pos == id && ts.d_kind[id] == TK_IDENT) {
+                    uint32_t t = local_type(id);
+                    if (t != ARM_INVALID && t != ARM_VOID && ts.d_kind[id] == TK_IDENT) {
                         row.host_aliases = &aliases;
                         row.host_tags = &tags;
                         row.pos = k+1;
@@ -1127,21 +1189,9 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 if (op == TK_LBRACK && k > body+2 &&
                     (ts.d_kind[k-1] == TK_IDENT || arm_type_start(ts.d_kind[k-1])) &&
                     ts.d_match[k] > k+2 && ts.d_match[k] < j) {
-                    uint32_t before = k-2;
-                    // Walk back across earlier uninitialized declarators in
-                    // the same declaration, including any array dimensions.
-                    for (;;) {
-                        while (before > body && (ts.d_kind[before] == TK_STAR || arm_qualifier(ts.d_kind[before]))) --before;
-                        if (before <= body+2 || ts.d_kind[before] != TK_COMMA) break;
-                        uint32_t id = before-1;
-                        while (id > body && ts.d_kind[id] == TK_RBRACK &&
-                               ts.d_match[id] > body && ts.d_match[id] < id) id = ts.d_match[id]-1;
-                        if (id <= body || ts.d_kind[id] != TK_IDENT) break;
-                        before = id-1;
-                    }
-                    if (arm_type_start(ts.d_kind[k-1]) || arm_type_start(ts.d_kind[before]) ||
-                        ts.d_kind[before] == TK_RBRACE ||
-                        (ts.d_kind[before] == TK_IDENT && aliases.count(spelling(ts,before)))) {
+                    if (arm_type_start(ts.d_kind[k-1]) || ts.d_kind[k-2] == TK_RBRACE ||
+                        (ts.d_kind[k-1] == TK_IDENT && (aliases.count(spelling(ts,k-1)) ||
+                         local_type(k-1) != ARM_INVALID))) {
                         ArmParser bound{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
                         bound.plain_char = plain_char;
                         bound.host_aliases = &aliases;
@@ -1230,27 +1280,21 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 if (op == TK_LPAREN && k+2 < j && ts.d_kind[k+1] == TK_STAR &&
                     ts.d_match[k] > k && ts.d_match[k]+1 < j && (ts.d_kind[ts.d_match[k]+1] == TK_LPAREN ||
                     ts.d_kind[ts.d_match[k]+1] == TK_LBRACK)) {
-                    uint32_t first = k;
-                    while (first > body+1 && (arm_type_start(ts.d_kind[first-1]) ||
-                           ts.d_kind[first-1] == TK_STAR || (ts.d_kind[first-1] == TK_IDENT &&
-                           aliases.count(spelling(ts,first-1))))) --first;
-                    if (first < k) {
+                    uint32_t base = local_type(k);
+                    if (base != ARM_INVALID) {
                         ArmEmitter<ArmFlowCode> decl{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
                         decl.plain_char = plain_char;
                         decl.host_aliases = &aliases;
                         decl.host_tags = &tags;
-                        decl.pos = first;
+                        decl.pos = k;
                         decl.end = j;
-                        uint32_t base = arm_pointer(decl,arm_specifier(decl)), name;
-                        if (base != ARM_INVALID && decl.pos == k) {
-                            uint32_t count = 0;
-                            uint32_t t = callback_object(decl,base,name,0,&count);
-                            if (t != ARM_INVALID) {
-                                refs.push_back({k,ARM_ALIAS,t,decl.pos});
-                                if (count && name != UINT32_MAX)
-                                    refs.push_back({name+1,ARM_EVAL,count,decl.pos});
-                                flow = true;
-                            }
+                        uint32_t count = 0, name;
+                        uint32_t t = callback_object(decl,base,name,0,&count);
+                        if (t != ARM_INVALID) {
+                            refs.push_back({k,ARM_ALIAS,t,decl.pos});
+                            if (count && name != UINT32_MAX)
+                                refs.push_back({name+1,ARM_EVAL,count,decl.pos});
+                            flow = true;
                         }
                     }
                 }
@@ -1290,6 +1334,14 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                         throw runtime_error("unsupported ARM64 case expression at byte " + std::to_string(ts.d_off[k]));
                     refs.push_back({k,ARM_CASE,uint32_t(v),uint32_t(v>>32)});
                     k = label.pos;
+                    continue;
+                }
+                if (op == TK_ATTRIBUTE && k+3 < j && ts.d_kind[k+1] == TK_LPAREN &&
+                    (spelling(ts,k+3) == "aligned" || spelling(ts,k+3) == "__aligned__")) {
+                    // Don't register aligned(N) as a call target.
+                    ArmAttributes attr;
+                    k = attr.parse(ts,k,j)-1;
+                    flow = true;
                     continue;
                 }
                 if (op == TK_ATTRIBUTE && k+6 < j && ts.d_kind[k+1] == TK_LPAREN &&
