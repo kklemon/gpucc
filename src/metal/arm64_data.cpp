@@ -1,10 +1,63 @@
 #include "arm64.hpp"
 #include "arm64_macho.hpp"
 #include <cstring>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace gpucc {
 using std::runtime_error;
+
+// MSL has no double-precision literal conversion. Round source spelling
+// directly to the requested format once on the host, then stage its bits.
+ArmNumber arm_real(std::string_view spelling) {
+    ArmNumber bad{0, ARM_INVALID};
+    if (spelling.empty() || spelling.front() == '\'') return bad;
+    bool hex = spelling.size() >= 2 && spelling[0] == '0' &&
+               (spelling[1] == 'x' || spelling[1] == 'X');
+    if (spelling.find_first_of(hex ? "pP" : ".eE") == std::string_view::npos) return bad;
+    char suffix = spelling.back();
+    bool single = suffix == 'f' || suffix == 'F';
+    if (single || suffix == 'l' || suffix == 'L') spelling.remove_suffix(1);
+    std::string temp(spelling);
+    char* last = nullptr;
+    uint64_t value = 0;
+    if (single) {
+        float f = std::strtof(temp.c_str(), &last);
+        memcpy(&value, &f, sizeof(f));
+    } else {
+        double d = std::strtod(temp.c_str(), &last);
+        memcpy(&value, &d, sizeof(d));
+    }
+    if (last != temp.c_str()+temp.size()) return bad;
+    return {value, single ? ARM_FLOAT : ARM_DOUBLE};
+}
+
+static uint64_t real_constant(ArmParser& p, uint32_t type) {
+    bool negative = p.take(TK_MINUS);
+    if (!negative) p.take(TK_PLUS);
+    if (p.peek() != TK_FLOAT && p.peek() != PENDING_LITERAL && p.peek() != TK_INT)
+        throw runtime_error("expected floating constant");
+    uint32_t id = p.pos++;
+    auto v = arm_real({p.src+p.off[id], p.len[id]});
+    double d;
+    if (v.type == ARM_INVALID) {
+        auto n = arm_number(p.src+p.off[id], p.len[id]);
+        if (n.type == ARM_INVALID) throw runtime_error("invalid floating initializer");
+        d = static_cast<double>(n.value);
+    } else if (v.type == ARM_DOUBLE) memcpy(&d, &v.value, sizeof(d));
+    else {
+        float f;
+        memcpy(&f, &v.value, sizeof(f));
+        d = f;
+    }
+    if (negative) d = -d;
+    uint64_t bits = 0;
+    if (type == ARM_FLOAT) {
+        float f = static_cast<float>(d);
+        memcpy(&bits, &f, sizeof(f));
+    } else memcpy(&bits, &d, sizeof(d));
+    return bits;
+}
 
 static Bytes string_bytes(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end) {
     Bytes bytes;
@@ -91,7 +144,9 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 if (array && !braces) throw runtime_error("expected array initializer for " + g.name);
                 do {
                     uint64_t value = 0;
-                    if (g.type >= ARM_PTR && (p.peek() == TK_STR || p.peek() == TK_AMP || p.peek() == TK_IDENT)) {
+                    if (arm_fp(g.type)) {
+                        value = real_constant(p, g.type);
+                    } else if (g.type >= ARM_PTR && (p.peek() == TK_STR || p.peek() == TK_AMP || p.peek() == TK_IDENT)) {
                         uint32_t target;
                         if (p.peek() == TK_STR) {
                             target = string_literal(ts, p.pos, p.end);

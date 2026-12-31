@@ -87,6 +87,8 @@ struct ArmEmitter {
         return immediate(v.value, v.type);
     }
 
+    #include "arm64_fp.hpp"
+
     // Convert a promoted integer to the required register representation.
     // A W write clears the high half. Narrow signed values stay extended
     // to 32 bits until a 64-bit context needs a further extension.
@@ -95,6 +97,7 @@ struct ArmEmitter {
         if (v.type == ARM_VOID || to == ARM_INVALID) return false;
         values[i].type = to;
         if (v.type == to || to == ARM_VOID) return true;
+        if (Output::typed && (arm_fp(v.type) || arm_fp(to))) return fp_convert(v, to);
         uint32_t rr = (v.reg << 5) | v.reg;
         if (to == ARM_BOOL)
             return emit((arm_wide(v.type) ? 0xf100001fu : 0x7100001fu) | (v.reg << 5)) &&
@@ -133,6 +136,15 @@ struct ArmEmitter {
         if (b.type == ARM_VOID) return false;
         uint32_t m = b.reg << 16;
         if (precedence(op) == 9) {
+            if (Output::typed && arm_fp(b.type)) {
+                if (op == plus) return true;
+                if (op == TK_BANG) {
+                    values[depth-1].type = ARM_INT;
+                    return fp_test(b, true);
+                }
+                return op == neg && to_fp(b.type, b.reg, 16) &&
+                       emit(0x1e214210u | fp_size(b.type)) && from_fp(b.type, 16, b.reg);
+            }
             if (b.type >= ARM_PTR && op != TK_BANG) return false;
             uint32_t dst = 8 + depth-1;
             uint32_t type = arm_promote(b.type);
@@ -150,6 +162,8 @@ struct ArmEmitter {
         bool shift = op == TK_SHL || op == TK_SHR;
         uint32_t type = shift ? arm_promote(a.type) : arm_common(a.type, b.type);
         bool pointer = a.type >= ARM_PTR || b.type >= ARM_PTR;
+        if (Output::typed && (arm_fp(a.type) || arm_fp(b.type)))
+            return !pointer && !shift && fp_binary(op, type);
         if (Output::typed && pointer && (op == TK_PLUS || op == TK_MINUS))
             return pointer_math(op, a, b);
         if (pointer && (op < TK_LT || op > TK_NE)) return false;
@@ -335,6 +349,7 @@ struct ArmEmitter {
 
     bool result_to_w0() {
         uint32_t r = values[0].reg;
+        if (Output::typed && arm_fp(values[0].type)) return to_fp(values[0].type, r, 0);
         if (arm_wide(values[0].type)) return emit(0xaa0003e0u | (r << 16));
         if (r >= 8) {
             // Retarget the final result unless it depends on a preceding movz.
@@ -372,7 +387,8 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 1520 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 1648 && sizeof(ArmCall) == 8);
+ArmNumber arm_real(std::string_view spelling);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
 struct ArmBatch {
     std::vector<ArmJob> leaves;

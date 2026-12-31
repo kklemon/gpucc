@@ -5,23 +5,25 @@
 enum : uint32_t {
     ARM_INT = 0, ARM_UINT, ARM_LONG, ARM_ULONG, ARM_LLONG, ARM_ULLONG,
     ARM_SHORT, ARM_USHORT, ARM_SCHAR, ARM_UCHAR, ARM_CHAR, ARM_BOOL,
-    ARM_VOID, ARM_PTR = 16, ARM_INVALID = 255, ARM_LVALUE = 256
+    ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 255, ARM_LVALUE = 256
 };
 struct ArmPrototype {
     uint8_t arity, result, variadic, args[32];
 };
+inline bool arm_fp(uint32_t t) { return t == ARM_FLOAT || t == ARM_DOUBLE; }
 inline bool arm_wide(uint32_t t) {
-    return t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
+    return t == ARM_DOUBLE || t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
 }
 inline uint32_t arm_size(uint32_t t) {
     if (t == ARM_VOID) return 0;
     if (arm_wide(t)) return 8;
-    return t <= ARM_UINT ? 4 : (t <= ARM_USHORT ? 2 : 1);
+    return t == ARM_FLOAT || t <= ARM_UINT ? 4 : (t <= ARM_USHORT ? 2 : 1);
 }
 inline uint32_t arm_promote(uint32_t t) {
     return t >= ARM_SHORT && t < ARM_VOID ? uint32_t(ARM_INT) : t;
 }
 inline uint32_t arm_common(uint32_t a, uint32_t b) {
+    if (arm_fp(a) || arm_fp(b)) return a == ARM_DOUBLE || b == ARM_DOUBLE ? ARM_DOUBLE : ARM_FLOAT;
     a = arm_promote(a);
     b = arm_promote(b);
     if (arm_wide(a) != arm_wide(b)) return arm_wide(a) ? a : b;
@@ -118,7 +120,7 @@ inline bool arm_qualifier(uint8_t k) {
     return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
 }
 inline bool arm_type_start(uint8_t k) {
-    return k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
+    return k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
            k == TK_SHORT || k == TK_LONG || k == TK_CHAR_KW || k == TK_BOOL || arm_qualifier(k);
 }
 
@@ -129,6 +131,12 @@ inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
     uint32_t longs = 0;
     while (arm_qualifier(p.peek())) ++p.pos;
     if (p.take(TK_BUILTIN_VA_LIST)) return ARM_VOID + ARM_PTR;
+    if (p.take(TK_FLOAT_KW) || p.take(TK_DOUBLE)) {
+        uint32_t t = p.kind[p.pos-1] == TK_DOUBLE ? ARM_DOUBLE : ARM_FLOAT;
+        if (t == ARM_DOUBLE) p.take(TK_LONG);
+        while (arm_qualifier(p.peek())) ++p.pos;
+        return t;
+    }
     if (p.take(TK_VOID) || p.take(TK_BOOL)) {
         uint32_t t = p.kind[p.pos-1] == TK_VOID ? ARM_VOID : ARM_BOOL;
         while (arm_qualifier(p.peek())) ++p.pos;
@@ -143,6 +151,10 @@ inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
         else if (!small && !is_char && !longs && p.take(TK_SHORT)) small = true;
         else if (!small && !is_char && !longs && !is_int && p.take(TK_CHAR_KW)) is_char = true;
         else break;
+    }
+    if (longs == 1 && !sign && !uns && !is_int && p.take(TK_DOUBLE)) {
+        while (arm_qualifier(p.peek())) ++p.pos;
+        return ARM_DOUBLE;
     }
     if (is_char) return uns ? ARM_UCHAR : sign ? ARM_SCHAR : ARM_CHAR;
     if (small) return ARM_SHORT + uint32_t(uns);

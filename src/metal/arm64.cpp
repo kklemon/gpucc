@@ -119,6 +119,13 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     char c = ts.d_src[ts.d_off[k]+ts.d_len[k]-1];
                     if (ts.d_len[k] >= 10 || c == 'l' || c == 'L') flow = true;
                 }
+                if (op == TK_FLOAT || op == PENDING_LITERAL) {
+                    auto v = arm_real(spelling(ts, k));
+                    if (v.type != ARM_INVALID) {
+                        refs.push_back({k, uint32_t(v.value), v.type, uint32_t(v.value >> 32)});
+                        flow = true;
+                    }
+                }
                 if (op == TK_STR) {
                     uint32_t token = k;
                     auto index = string_literal(ts, k, j);
@@ -189,11 +196,11 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         auto& job = batch.flow[def.index];
         job.range = def.range;
         job.targets = 0;
-        if (def.bindings > 32) throw runtime_error("too many ARM64 global references");
+        if (def.bindings > 32) throw runtime_error("too many ARM64 global references or FP literals");
         job.bindings = def.bindings;
         for (uint32_t i = 0; i < def.bindings; ++i) {
             auto ref = refs[def.refs+i];
-            if (globals[ref.index].section == MachImage::undefined) ref.index |= ARM_IMPORT;
+            if (!arm_fp(ref.type) && globals[ref.index].section == MachImage::undefined) ref.index |= ARM_IMPORT;
             job.refs[i] = ref;
         }
         if (!def.calls) continue;

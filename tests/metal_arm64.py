@@ -456,9 +456,109 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "-O2", "abi_main.c", "abi.o", "-o", "abi"], cwd=work, check=True)
         subprocess.run([work / "abi"], check=True, timeout=10)
 
+    # Scalar floating point with independent register banks, named stack
+    # parameters, default argument promotions, and IEEE unordered comparisons.
+    (work / "fp.c").write_text(r"""
+        static double table[] = {1.5, -2.25, 0x1.8p+3, 4};
+        float fcalc(float a, float b, int c) { return -(a*b)+(b+c)/1.25f; }
+        double dcalc(float x, double y, int i) {
+            double t = x+y;
+            t *= table[i&3];
+            t++;
+            return t-0.125;
+        }
+        double wide(unsigned long x) { return (double)x; }
+        unsigned long narrow_fp(double x) { return (unsigned long)x; }
+        float round_fp(double x) { return (float)x; }
+        long trunc_fp(float x) { return (long)x; }
+        int compare_fp(double a,double b) {
+            return (a==b) + 2*(a!=b) + 4*(a<b) + 8*(a>b) + 16*(a<=b) + 32*(a>=b);
+        }
+        int truth_fp(double x) {
+            int r = !x + 2*(_Bool)x + 4*(x && 0.25) + 8*(0.0 || x);
+            if (x) r+=16;
+            return r;
+        }
+        double vsum(int n,...) {
+            __builtin_va_list ap;
+            __builtin_va_start(ap,n);
+            double s=0;
+            for(int i=0;i<n;i++) s+=__builtin_va_arg(ap,double);
+            __builtin_va_end(ap);
+            return s;
+        }
+        double many(int a,double b,int c,double d,double e,double f,double g,double h,
+                    double i,double j,double k,float l,int m) {
+            return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i+10*j+11*k+12*l+13*m;
+        }
+        extern double oracle_fp(int,double,int,double,double,double,double,double,
+                                double,double,double,float,int);
+        double invoke(float f, int x) {
+            return vsum(3, f, 2.5, f+1.0f)+oracle_fp(x,f,x+1,2,3,4,5,6,7,8,9,f+1,x+2);
+        }
+        extern float bounce(float, int, double);
+        float again(float f) { return bounce(f,7,2.25); }
+        double dot(const double *x, const float *y,int n) {
+            double sum=0.0;
+            for(int i=0;i<n;i++) sum+=x[i]*y[i];
+            return sum;
+        }
+    """)
+    run("--cpu", "fp.c")
+    fp = (work / "fp.o").read_bytes()
+    for opts in (["--host-codegen"], []):
+        stats = run("--check", *opts, "fp.c")
+        assert int(stats["gpu_parsed"]) == (13 if metal and not opts else 0)
+        assert (work / "fp.o").read_bytes() == fp
+    if metal and platform.machine() == "arm64":
+        (work / "fp_main.c").write_text(r"""
+            #include <math.h>
+            double dcalc(float,double,int),wide(unsigned long),vsum(int,...),invoke(float,int);
+            float fcalc(float,float,int),round_fp(double),again(float);
+            unsigned long narrow_fp(double);
+            long trunc_fp(float);
+            int compare_fp(double,double),truth_fp(double);
+            double dot(const double *,const float *,int);
+            double many(int,double,int,double,double,double,double,double,double,double,double,float,int);
+            double oracle_fp(int a,double b,int c,double d,double e,double f,double g,double h,
+                             double i,double j,double k,float l,int m) {
+                return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i+10*j+11*k+12*l+13*m;
+            }
+            float bounce(float x,int i,double y) { return x+i-y; }
+            int main(void) {
+                double t[]={1.5,-2.25,12.0,4.0}, edge[]={-0.0,0.0,NAN,INFINITY,-INFINITY,0.5,-1,1};
+                float y[]={3.5f,-0.5f,2.0f,-1.0f};
+                if (dot(t,y,4)!=26.375 || vsum(3,1.0,2.0,-0.25)!=2.75) return 1;
+                for (int i=0;i<8;i++) {
+                    double a=edge[i];
+                    if (truth_fp(a)!=(a ? 30 : 1)) return 2;
+                    for (int j=0;j<8;j++) {
+                        double b=edge[j];
+                        if (compare_fp(a,b)!=(a==b)+2*(a!=b)+4*(a<b)+8*(a>b)+16*(a<=b)+32*(a>=b)) return 3;
+                    }
+                }
+                for (int i=-10000;i<=10000;i++) {
+                    float a=i/7.0f,b=i/11.0f;
+                    double z=i/13.0;
+                    if (fcalc(a,b,i)!=-(a*b)+(b+i)/1.25f) return 4;
+                    if (dcalc(a,z,i)!=(a+z)*t[i&3]+1-0.125) return 5;
+                    unsigned long u=(unsigned long)i*0x31415926535897UL;
+                    if (wide(u)!=(double)u || narrow_fp((double)(u>>1)+0x1p63)!=(unsigned long)((double)(u>>1)+0x1p63)) return 6;
+                    if (round_fp(z)!=(float)z || trunc_fp(a)!=(long)a || again(a)!=bounce(a,7,2.25)) return 7;
+                    double v=oracle_fp(i,a,i+1,2,3,4,5,6,7,8,9,a+1,i+2);
+                    if (many(i,a,i+1,2,3,4,5,6,7,8,9,a+1,i+2)!=v) return 8;
+                    if (invoke(a,i)!=(double)a+2.5+(a+1.0f)+v) return 9;
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O2", "-ffp-contract=off", "fp_main.c", "fp.o", "-o", "fp"],
+                       cwd=work, check=True)
+        subprocess.run([work / "fp"], check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int f(int,...); int g(){return f();}",
+    for bad in ["", "int f(double x){return x&3;}", "double f(double x){return ~x;}",
+                "long f(double a,int *b){return a-b;}", "int f(int,...); int g(){return f();}",
                 "int f(int); int f(int x,...){return x;}",
                 "int f(int a){__builtin_va_list v;__builtin_va_start(v,a);return a;}",
                 "int f(int a,...){__builtin_va_list v;return __builtin_va_arg(v,short);}",
@@ -492,7 +592,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(){return " + "(" * 26 + "1" + ")" * 26 + ";}",
                 "int f(){return " + "+".join(["1"]*300) + ";}",
                 *("int f(){return " + val + ";}" for val in
-                  ["x", "08", "42garbage", "0x10000000000000000U", "1Ll", "1UU", "$4", "1.0"])]:
+                  ["x", "08", "42garbage", "0x10000000000000000U", "1Ll", "1UU", "$4", "1.0junk"])]:
         (work / "bad.i").write_text(bad)
         run(*inputs, "bad.i", fail=True)
         assert not (work / "bad.o").exists()
