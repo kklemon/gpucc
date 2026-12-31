@@ -2495,7 +2495,9 @@ __device__ inline bool layout_struct_fields_dev(
         if (field_align_ov > fal) fal = field_align_ov;
         if (pack_align > 0 && fal > pack_align) fal = pack_align;
         uint32_t fsz = ft.size;
-        if (fal > max_align) max_align = fal;
+        bool unnamed_bf = (f.bit_width != 0 && f.name_len == 0);  // does not align the struct
+        if (unnamed_bf && f.bit_width == 255 && ft.align > fal) fal = ft.align;
+        if (fal > max_align && !unnamed_bf) max_align = fal;
 
         if (is_union) {
             f.offset = 0;
