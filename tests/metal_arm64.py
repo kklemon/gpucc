@@ -874,6 +874,11 @@ with tempfile.TemporaryDirectory() as d:
         struct Large { long a,b,c,d; };
         struct Bits { unsigned a:3; int b:5; unsigned c:10; int :0; short d; };
         union Word { unsigned u; float f; };
+        #pragma pack(push, 2)
+        typedef struct Packed { char tag; int offset; short flags; } Packed;
+        #pragma pack(pop)
+        typedef struct { char tag; Packed data; int count; } Container;
+        typedef Container *Entry;
     """
     (work / "records.c").write_text(records + """
         extern struct Mixed flip(struct Mixed,int);
@@ -896,6 +901,11 @@ with tempfile.TemporaryDirectory() as d:
             s->c=731;
             return s->a+s->b+s->c+s->d;
         }
+        long container(Entry entries,int index) {
+            Entry item=entries+index;
+            item->data.offset+=item->count;
+            return sizeof(Container)+sizeof(Packed)+item->data.offset+(item-entries);
+        }
         unsigned reinterpret_word(float value) {
             union Word w;
             w.f=value;
@@ -905,7 +915,7 @@ with tempfile.TemporaryDirectory() as d:
     run("--cpu", "records.c")
     aggregate = (work / "records.o").read_bytes()
     stats = run("--check", "records.c")
-    assert int(stats["gpu_parsed"]) == (5 if metal else 0)
+    assert int(stats["gpu_parsed"]) == (6 if metal else 0)
     assert (work / "records.o").read_bytes() == aggregate
     if metal and platform.machine() == "arm64":
         (work / "records_main.c").write_text(records + """
@@ -914,6 +924,7 @@ with tempfile.TemporaryDirectory() as d:
             struct Large big(struct Large,long);
             int fields(struct Bits*,int);
             unsigned reinterpret_word(float);
+            long container(Entry,int);
             struct Mixed flip(struct Mixed p,int k) {
                 return (struct Mixed){p.lo+k,p.hi-k};
             }
@@ -926,6 +937,11 @@ with tempfile.TemporaryDirectory() as d:
                 return p;
             }
             int main(void) {
+                Container list[3]={{0}};
+                list[2].data.offset=87;
+                list[2].count=17;
+                if(container(list,2)!=sizeof(Container)+sizeof(Packed)+106 ||
+                   list[2].data.offset!=104 || list[1].data.offset) return 6;
                 for (int n=-2048;n<=2048;n++) {
                     long w=n*0x100000007L;
                     struct Mixed m=integer_pair(n,w);

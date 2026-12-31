@@ -42,6 +42,7 @@ struct ArmEmitter {
     ARM_DEVICE Output* out;
     ARM_DEVICE uint32_t* words;
     uint32_t capacity;
+    ARM_DEVICE const ArmRecord* layouts = nullptr;
     ARM_DEVICE const ArmBinding* bindings = nullptr;
     uint32_t binding_count = 0;
 #ifndef GPUCC_METAL_SHADER
@@ -258,8 +259,22 @@ struct ArmEmitter {
             if (op != TK_PLUS) return false;
             auto tmp = a; a = b; b = tmp;
         }
-        uint32_t size = arm_size(a.type - ARM_PTR);
+        uint32_t elem = arm_pointee(a.type);
+        uint32_t size = arm_record(elem) ? layouts[elem-ARM_RECORD].size : arm_size(elem);
         if (!size) return false;
+        if (arm_record(elem)) {
+            if (!emit(0xd2800010u | (size << 5))) return false;
+            if (b.type >= ARM_PTR) {
+                if (a.type != b.type || op != TK_MINUS) return false;
+                values[depth-1] = Value{dst, ARM_LONG};
+                return emit(0xcb000000u | (b.reg << 16) | (a.reg << 5) | dst) &&
+                       emit(0x9ad00c00u | (dst << 5) | dst);
+            }
+            if (!convert(b.reg-8, ARM_LONG)) return false;
+            values[depth-1] = Value{dst, a.type};
+            return emit((op == TK_PLUS ? 0x9b100000u : 0x9b108000u) |
+                        (a.reg << 10) | (b.reg << 5) | dst);
+        }
         uint32_t shift = size == 8 ? 3 : size == 4 ? 2 : size == 2 ? 1 : 0;
         uint32_t regs = (b.reg << 16) | (a.reg << 5) | dst;
         if (b.type >= ARM_PTR) {
@@ -302,7 +317,7 @@ struct ArmEmitter {
                 if (take(TK_LBRACK)) {
                     if (peek() == TK_INT || peek() == PENDING_LITERAL) ++pos;
                     if (!take(TK_RBRACK) || !arm_deeper(t)) return false;
-                    t += ARM_PTR;
+                    t = arm_pointer_to(t);
                 }
                 proto.args[nargs++] = uint8_t(t);
             } while (take(TK_COMMA));
@@ -486,8 +501,9 @@ struct ArmUnit {
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0;
     ArmAliases aliases, tags;
-    struct Tag { uint32_t first, end; };
-    std::unordered_map<std::string_view, Tag> layouts;
+    struct Tag { uint32_t first, open, end, pack, alias, type = ARM_INVALID; };
+    std::unordered_map<uint32_t, Tag> sources;
+    std::unordered_map<std::string_view, uint32_t> layouts, alias_records;
     std::vector<ArmRecord> records;
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
     std::vector<ArmPrototype> callbacks;

@@ -21,9 +21,13 @@ struct ArmRecord {
     uint32_t size, align, count, hfa;
     ArmField fields[32];
 };
-inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_PTR; }
+// A record reference has a five-bit layout index. Leave 255 invalid.
+enum : uint32_t { ARM_RECORD_LIMIT = 32 };
+inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_RECORD_LIMIT; }
+inline uint32_t arm_pointee(uint32_t t) { return t-(t >= ARM_RECORD ? uint32_t(ARM_RECORD_LIMIT) : uint32_t(ARM_PTR)); }
+inline uint32_t arm_pointer_to(uint32_t t) { return t+(t >= ARM_RECORD ? uint32_t(ARM_RECORD_LIMIT) : uint32_t(ARM_PTR)); }
 inline bool arm_callback(uint32_t t) { return t >= ARM_CALLBACK && t < ARM_CALLBACK+ARM_PTR; }
-inline bool arm_deeper(uint32_t t) { return t < ARM_CALLBACK-ARM_PTR || arm_callback(t) || (t >= ARM_RECORD && t < 224); }
+inline bool arm_deeper(uint32_t t) { return t < ARM_CALLBACK-ARM_PTR || arm_callback(t) || (t >= ARM_RECORD && t < ARM_INVALID-ARM_RECORD_LIMIT); }
 inline bool arm_fp(uint32_t t) { return t == ARM_FLOAT || t == ARM_DOUBLE; }
 inline bool arm_wide(uint32_t t) {
     return t == ARM_DOUBLE || t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
@@ -189,7 +193,7 @@ template<class Parser>
 inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
     while (p.take(TK_STAR)) {
         if (!arm_deeper(base)) return ARM_INVALID;
-        base += ARM_PTR;
+        base = arm_pointer_to(base);
         while (arm_qualifier(p.peek())) ++p.pos;
     }
     return base;

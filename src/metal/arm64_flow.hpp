@@ -55,6 +55,7 @@ struct ArmFlowParser {
         : p(src, kind, off, len, output), job(input), signatures(types),
           refs(bindings+input->first_ref), sites(fixups+input->first_target+input->first_ref) {
         records = layouts+job->first_record;
+        p.layouts = records;
         p.bindings = refs;
         p.binding_count = input->bindings;
         p.words = code+input->first_word;
@@ -135,7 +136,7 @@ struct ArmFlowParser {
         uint32_t t = v.type & 255;
         if (v.type >> 9) {
             if (!arm_deeper(t)) return false;
-            p.values[i].type = t+ARM_PTR;
+            p.values[i].type = arm_pointer_to(t);
         } else if (v.type & ARM_LVALUE) {
             p.values[i].type = t;
             if (arm_record(t)) return true;
@@ -160,7 +161,7 @@ struct ArmFlowParser {
         if (arm_record(t)) return false;
         if (arm_callback(t)) return true;
         if (t < ARM_PTR || t == ARM_VOID + ARM_PTR) return false;
-        p.values[p.depth-1].type = (t-ARM_PTR) | ARM_LVALUE;
+        p.values[p.depth-1].type = arm_pointee(t) | ARM_LVALUE;
         return true;
     }
     // Apple packs fixed arguments that don't fit in registers at their
@@ -364,7 +365,7 @@ struct ArmFlowParser {
                 !p.emit((op == TK_INC ? 0x1e312a10u : 0x1e313a10u) | p.fp_size(t)) ||
                 !p.from_fp(t, 16, r)) return false;
         } else {
-            uint32_t step = t >= ARM_PTR ? size_of(t-ARM_PTR) : 1;
+            uint32_t step = t >= ARM_PTR ? size_of(arm_pointee(t)) : 1;
             uint32_t sf = arm_wide(t) ? 0x80000000u : 0;
             if (!step || !p.emit(sf | (op == TK_INC ? 0x11000000u : 0x51000000u) |
                                  (r << 5) | r | (step << 10))) return false;
@@ -440,7 +441,7 @@ struct ArmFlowParser {
             if (p.values[i].bits) return false;
             if (arm_callback(t)) return true;
             if (!(t & ARM_LVALUE) || !arm_deeper(t & 255)) return false;
-            p.values[i].type = (t & 255) + ARM_PTR;
+            p.values[i].type = arm_pointer_to(t & 255);
             return true;
         }
         if (op == measure) {

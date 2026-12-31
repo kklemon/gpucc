@@ -63,34 +63,48 @@ static uint64_t real_constant(ArmParser& p, uint32_t type) {
 // system headers contain many opaque and target-specific record types.
 uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
     auto key = std::string_view(ts.d_src+ts.d_off[id], ts.d_len[id]);
-    auto decl = layouts.find(key);
-    if (decl == layouts.end() || decl->second.first >= id ||
-        ts.d_kind[id-1] != ts.d_kind[decl->second.first]) return ARM_INVALID;
-    auto old = tags.find(key);
-    if (old != tags.end()) return old->second.type;
-    if (records.size() == 16) return ARM_INVALID;
-    auto range = decl->second;
+    bool tagged = id && (ts.d_kind[id-1] == TK_STRUCT || ts.d_kind[id-1] == TK_UNION);
+    auto& lookup = tagged ? layouts : alias_records;
+    auto decl = lookup.find(key);
+    if (decl == lookup.end()) return ARM_INVALID;
+    auto& range = sources.at(decl->second);
+    if (id < range.end || (tagged && ts.d_kind[id-1] != ts.d_kind[range.first])) return ARM_INVALID;
+    if (range.type != ARM_INVALID) return range.type;
+    if (records.size() >= ARM_RECORD_LIMIT) return ARM_INVALID;
     bool overlay = ts.d_kind[range.first] == TK_UNION;
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.host_aliases = &aliases;
-    p.pos = range.first+3;
+    p.host_tags = &tags;
+    p.pos = range.open+1;
     p.end = range.end;
     ArmRecord rec{};
     rec.align = 1;
     uint32_t cursor = 0, extent = 0;
     bool homogeneous = !overlay;
     while (p.peek() != TK_RBRACE) {
-        uint32_t base = arm_specifier(p);
-        if (base == ARM_INVALID || arm_record(base)) return ARM_INVALID;
+        uint32_t base = ARM_INVALID;
+        if ((p.peek() == TK_STRUCT || p.peek() == TK_UNION) &&
+            p.pos+2 < p.end && p.kind[p.pos+1] == TK_IDENT) {
+            base = record_type(ts, p.pos+1);
+            if (base == ARM_INVALID && p.kind[p.pos+2] == TK_STAR) base = ARM_VOID;
+            p.pos += 2;
+        } else {
+            if (p.peek() == TK_IDENT) record_type(ts, p.pos);
+            base = arm_specifier(p);
+        }
+        if (base == ARM_INVALID) return ARM_INVALID;
         do {
             uint32_t type = arm_pointer(p,base);
             if (type == ARM_INVALID || type == ARM_VOID) return ARM_INVALID;
             auto name = p.peek() == TK_IDENT ? p.pos++ : UINT32_MAX;
-            uint32_t size = arm_size(type), unit = 8*size;
+            uint32_t size = arm_record(type) ? records[type-ARM_RECORD].size : arm_size(type);
+            uint32_t align = arm_record(type) ? records[type-ARM_RECORD].align : size;
+            if (range.pack && range.pack < align) align = range.pack;
+            uint32_t unit = 8*align;
             if (overlay) cursor = 0;
             uint32_t bits = 0, offset = 0;
             if (p.take(TK_COLON)) {
-                if (type >= ARM_PTR || arm_fp(type) ||
+                if (size != align || type >= ARM_PTR || arm_fp(type) ||
                     (p.peek() != TK_INT && p.peek() != PENDING_LITERAL)) return ARM_INVALID;
                 auto width = arm_number(p.src+p.off[p.pos], p.len[p.pos]);
                 ++p.pos;
@@ -106,14 +120,14 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
                 if (name == UINT32_MAX) return ARM_INVALID;
                 cursor = (cursor+unit-1) & ~(unit-1);
                 offset = cursor/8;
-                cursor += unit;
+                cursor += size*8;
             }
             extent = std::max(extent, cursor);
             if (name == UINT32_MAX) continue;
             if (rec.count == 32) return ARM_INVALID;
             for (uint32_t i = 0; i < rec.count; ++i)
                 if (p.same(name, rec.fields[i].name)) return ARM_INVALID;
-            rec.align = std::max(rec.align, size);
+            rec.align = std::max(rec.align, align);
             if (!arm_fp(type) || (rec.count && type != rec.fields[0].type)) homogeneous = false;
             rec.fields[rec.count++] = {name, type, offset, bits};
         } while (p.take(TK_COMMA));
@@ -122,10 +136,18 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
     if (!rec.count || !p.take(TK_RBRACE) || p.pos != range.end) return ARM_INVALID;
     rec.size = ((extent+7)/8+rec.align-1) & ~(rec.align-1);
     if (homogeneous && rec.count <= 4) rec.hfa = rec.fields[0].type;
-    uint32_t type = ARM_RECORD+uint32_t(records.size());
+    if (records.size() >= ARM_RECORD_LIMIT) return ARM_INVALID;
+    range.type = ARM_RECORD+uint32_t(records.size());
     records.push_back(rec);
-    tags.emplace(key, ArmAlias{type, range.first});
-    return type;
+    auto bind = [&](ArmAliases& names, uint32_t token) {
+        std::string_view name(ts.d_src+ts.d_off[token], ts.d_len[token]);
+        auto r = names.emplace(name, ArmAlias{range.type, token});
+        if (!r.second && r.first->second.type != range.type)
+            throw runtime_error("conflicting ARM64 type " + std::string(name));
+    };
+    if (range.open == range.first+2) bind(tags, range.first+1);
+    if (range.alias != UINT32_MAX) bind(aliases, range.alias);
+    return range.type;
 }
 
 static Bytes string_bytes(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end) {
@@ -231,6 +253,11 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                                 [&](Global::Address addr) { return addr.offset == at; }), a.end());
                     }
                     uint64_t value = 0;
+                    if (g.type >= ARM_PTR && p.take(TK_LPAREN)) {
+                        uint32_t cast = arm_pointer(p, arm_specifier(p));
+                        if (cast == ARM_INVALID || cast < ARM_PTR || !p.take(TK_RPAREN))
+                            throw runtime_error("invalid pointer initializer cast");
+                    }
                     if (arm_fp(g.type)) {
                         value = real_constant(p, g.type);
                     } else if (arm_callback(g.type) && (p.peek() == TK_IDENT || p.peek() == TK_AMP)) {

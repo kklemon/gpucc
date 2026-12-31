@@ -60,3 +60,80 @@ int main(void) {
 """)
     run("clang", "-O2", "oracle.c", "ref.o", "adler32.o", "-o", "oracle")
     print(run(work / "oracle"), end="")
+
+    # Build related units together to exercise per-unit layouts and
+    # relocation offsets. Darwin's libz supplies the underlying codec.
+    modules = ["compress", "uncompr", "gzclose", "gzlib", "gzread", "gzwrite", "zutil"]
+    include = "-I" + str(source.parent)
+    flags = ["-DZ_HAVE_UNISTD_H", include]
+    sources = [source.with_name(name+".c") for name in modules]
+    report = run(cc, "--target=arm64-darwin", "--check", *flags, *sources)
+    print(report, end="")
+    stats = dict(x.split("=", 1) for x in report.split() if "=" in x)
+    assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) > 0
+    run("clang", "-O2", *flags, "-Dcompress=ref_compress", "-Dcompress2=ref_compress2",
+        "-DcompressBound=ref_bound", "-c", sources[0], "-o", "c_ref.o")
+    run("clang", "-O2", *flags, "-Duncompress=ref_uncompress", "-Duncompress2=ref_uncompress2",
+        "-c", sources[1], "-o", "u_ref.o")
+    (work / "wrapper.c").write_text(r"""
+#include "zlib.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+int ref_compress2(Bytef *,uLongf *,const Bytef *,uLong,int);
+int ref_uncompress2(Bytef *,uLongf *,const Bytef *,uLong *);
+uLong ref_bound(uLong);
+static unsigned char data[65536], out[70000], ref[70000], decoded[65536];
+int main(void) {
+    unsigned x=99;
+    for(int i=0;i<65536;i++){x=x*87391u+3; data[i]=i%12 ? (x>>16) : 0;}
+    int lengths[]={0,1,2,5,16,128,257,5552,8192,32767,65536}, n=0;
+    for(unsigned j=0;j<sizeof lengths/sizeof *lengths;j++){
+        unsigned count=lengths[j];
+        if(compressBound(count)!=ref_bound(count)) return 1;
+        for(int level=-1;level<=9;level++){
+            uLong a=sizeof(out), b=sizeof(ref), c=sizeof(decoded);
+            int r=compress2(out,&a,data,count,level);
+            int s=ref_compress2(ref,&b,data,count,level);
+            if(r!=Z_OK||s!=r||a!=b||memcmp(ref,out,b)) return 2;
+            if(uncompress2(decoded,&c,out,&a)!=Z_OK || c!=count||a!=b||memcmp(data,decoded,count))return 3;
+            c=sizeof(decoded);
+            if(ref_uncompress2(decoded,&c,out,&b)!=Z_OK || c!=count||a!=b||memcmp(data,decoded,count))return 4;
+            n++;
+        }
+    }
+    uLong l=1;
+    if(compress(out,&l,data,65536)!=Z_BUF_ERROR)return 5;
+    l=sizeof(decoded);
+    if(uncompress(decoded,&l,data,1024)!=Z_DATA_ERROR)return 6;
+    if(strcmp(zlibVersion(),ZLIB_VERSION) || strcmp(zError(Z_DATA_ERROR),"data error"))return 7;
+    if(gzclose(NULL)!=Z_STREAM_ERROR)return 8;
+    printf("matched Clang compression and decompression on %d cases\n",n);
+}
+""")
+    run("clang", "-O2", *flags, "wrapper.c", "c_ref.o", "u_ref.o", "compress.o", "uncompr.o",
+        "gzclose.o", "zutil.o", "-lz", "-o", "wrapper")
+    print(run(work / "wrapper"), end="")
+    (work / "gzip_test.c").write_text(r"""
+#include "zlib.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(void) {
+    unsigned char in[70001], out[70001];
+    for (int i=0;i<70001;i++) in[i]=(i*13 + i/7)&255;
+    gzFile w=gzopen("data.gz","wb6");
+    if (!w || gzbuffer(w,4096)!=0 || gzwrite(w,in,70001)!=70001) return 1;
+    if (gzprintf(w,"%s-%d\n","marker",73)!=10 || gzclose(w)!=Z_OK) return 2;
+    gzFile r=gzopen("data.gz","rb");
+    if (!r || gzread(r,out,70001)!=70001 || memcmp(in,out,70001)) return 3;
+    char s[32];
+    if (!gzgets(r,s,sizeof(s)) || strcmp(s,"marker-73\n")) return 4;
+    if (gzseek(r,301,SEEK_SET)!=301 || gzread(r,out,3500)!=3500 || memcmp(in+301,out,3500)) return 5;
+    if (gzclose(r)!=Z_OK) return 6;
+    printf("gzip round trip passed\n");
+}
+""")
+    run("clang", "-O2", *flags, "gzip_test.c", "gzlib.o", "gzwrite.o", "gzread.o", "gzclose.o",
+        "zutil.o", "adler32.o", "-lz", "-o", "gztest")
+    print(run(work / "gztest"), end="")
