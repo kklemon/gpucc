@@ -2615,6 +2615,90 @@ with tempfile.TemporaryDirectory() as d:
             subprocess.run(["clang","-O1","c11_main.c","c11_sdk.o","c11.o","-o","c11"],cwd=work,check=True)
             subprocess.run([work / "c11"],cwd=work,check=True,timeout=10)
 
+    # Typed constant folding, tagged object definitions, row pointers and
+    # block-scope initializers used by configured multimedia libraries.
+    (work / "tables.i").write_text("""
+        typedef struct Cursor *Ref;
+        static struct Cursor {
+            int value;
+            int (*step)(struct Cursor *, int);
+        } cursor = { 17, 0 };
+        static int advance(Ref p, int n) { return p->value + n; }
+        extern int (*transform)(int);
+        struct Payload { int tag; union { int z; int flag; } u; };
+        enum Index { SLOT = 4 };
+        static double constants[] = { 1.0/8, -3.5f*2, (float)16777217 - 16777216.f,
+                                      3 ? 7 : 2.5, ((unsigned char)257 + 0.25) };
+        static int truncation = (int)(-1.5 * 3);
+        __attribute__((visibility("hidden"))) int hidden_data = 12;
+        __attribute__((visibility("hidden"))) int tables(int a[][3]) {
+            int (*row)[3] = a;
+            Ref ptr = &cursor;
+            ptr->step = advance;
+            struct Payload data = { .u.flag = row[1][2], .tag = 2 };
+            int sparse[] = { [SLOT]=data.tag, [1]=9, 7 };
+            int *array = (int[]){[2]=6, [0]=sparse[2]};
+            void **null = &(void *){0};
+            static int value = 31;
+            static int *saved = &value;
+            static int sizes[] = {1,2,3,4,5};
+            int dest[sizeof(sizes)/sizeof((sizes)[0])] = { [2]=8 };
+            if (*null || sizeof(sparse)!=20 || sparse[0] || sparse[3] || array[1]) return -1;
+            if (constants[0]!=0.125 || constants[1]!=-7 || constants[2]!=0 ||
+                constants[3]!=7 || constants[4]!=1.25 || truncation!=-4) return -2;
+            if (sizeof(dest)!=20 || dest[2]!=8 || dest[4]) return -3;
+            return transform(ptr->step(ptr,data.u.flag))+*saved+sparse[4]+array[0]+array[2];
+        }
+        long full_stack(void) {
+            long a[4096];
+            a[0]=3;
+            a[4095]=4;
+            return a[0]+a[4095];
+        }
+        int large_stack(int x) {
+            char page[24576];
+            int (*p) = &x;
+            page[0]=23;
+            page[24575]=*p;
+            return transform(page[0]+page[24575]);
+        }
+    """)
+    run("--cpu","tables.i")
+    tables = (work / "tables.o").read_bytes()
+    run("--check","tables.i")
+    assert tables == (work / "tables.o").read_bytes()
+    at = 32
+    for _ in range(struct.unpack_from("<I",tables,16)[0]):
+        cmd, size = struct.unpack_from("<II",tables,at)
+        if cmd == 2:  # LC_SYMTAB
+            break
+        at += size
+    else:
+        raise AssertionError("missing symbol table")
+    sym, count, strings = struct.unpack_from("<III", tables, at+8)
+    hidden = set()
+    for at in range(sym, sym+16*count, 16):
+        if tables[at+4] == 0x1f:
+            start = strings+struct.unpack_from("<I",tables,at)[0]
+            hidden.add(tables[start:tables.index(0,start)])
+    assert hidden == {b"_tables", b"_hidden_data"}
+    run("--check","--emit-archive","tables.a","tables.i")
+    if metal and platform.machine() == "arm64":
+        (work / "table_driver.c").write_text("""
+            int tables(int a[][3]), large_stack(int);
+            extern int hidden_data;
+            long full_stack(void);
+            static int triple(int x) { return x*3; }
+            int (*transform)(int) = triple;
+            int main(void) {
+                int a[2][3] = {{0},{1,2,9}};
+                if (tables(a)!=124 || hidden_data!=12) return 1;
+                return large_stack(34)!=171 || full_stack()!=7;
+            }
+        """)
+        subprocess.run(["clang","table_driver.c","tables.a","-o","table_test"],cwd=work,check=True)
+        subprocess.run([work / "table_test"],cwd=work,check=True)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -2667,6 +2751,12 @@ with tempfile.TemporaryDirectory() as d:
                 'int a[]={[4 ... 1]=2};',
                 'int test(void){_Atomic(int) n=3;return n*=5;}',
                 'int f(int *p){return __c11_atomic_load(p,5);}',
+                "int f(void){ int a[3]={[3]=4}; return a[0]; }",
+                "int f(void){ return (int[2]){[2]=5}[0]; }",
+                "int f(void){ int a[9000]; return a[0]; }",
+                "int f(int n){ int a[n]={0}; return a[0]; }",
+                "double x = 2.0f & 4;",
+                "int x = (int)1e90;",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",
@@ -2706,7 +2796,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int a[2]={1,2,3};", 'char a[2]="abc";', "int a=foo();",
                 "int x; int x(){return 0;}", "long x[];", "long f(int *p){return p+p;}",
                 "int f(void){int a[3]={1,2,3,4};return a[0];}",
-                "int f(){int a[0];return 0;}", "int f(){long a[2049];return a[0];}",
+                "int f(){int a[0];return 0;}", "int f(){long a[4097];return a[0];}",
                 "long f(){return (long)&3;}", "long f(int *p){return p*3;}",
                 "long f(unsigned long); long f(int a){return a;}", "int f(int a, int a){return a;}",
                 "int f(){return 1;} int f(){return 2;}", "int f(){return 1;} int g",

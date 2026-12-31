@@ -1,5 +1,6 @@
 #include "arm64.hpp"
 #include "arm64_macho.hpp"
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
@@ -32,34 +33,60 @@ ArmNumber arm_real(std::string_view spelling) {
     return {value, single ? ARM_FLOAT : ARM_DOUBLE};
 }
 
-static uint64_t real_constant(ArmParser& p, uint32_t type) {
-    bool negative = p.take(TK_MINUS);
-    if (!negative) p.take(TK_PLUS);
-    if (p.peek() != TK_FLOAT && p.peek() != PENDING_LITERAL && p.peek() != TK_INT)
-        throw runtime_error("expected floating constant");
-    uint32_t id = p.pos++;
-    auto v = arm_real({p.src+p.off[id], p.len[id]});
-    double d;
-    if (v.type == ARM_INVALID) {
-        auto n = arm_number(p.src+p.off[id], p.len[id],p.plain_char);
-        if (n.type == ARM_INVALID) throw runtime_error("invalid floating initializer");
-        d = static_cast<double>(n.value);
-    } else if (v.type == ARM_DOUBLE) memcpy(&d, &v.value, sizeof(d));
+// Keep the target representation in the low bits between operators.
+// In particular a float subexpression rounds before promotion to double.
+using ScalarBits = unsigned __int128;
+template<class F> static F fp_value(ScalarBits v) {
+    F f;
+    memcpy(&f,&v,sizeof(f));
+    return f;
+}
+template<class F> static ScalarBits fp_bits(F f) {
+    ScalarBits v = 0;
+    memcpy(&v,&f,sizeof(f));
+    return v;
+}
+template<class F> static F as_real(ScalarBits v, uint32_t type) {
+    if (type == ARM_DOUBLE) return F(fp_value<double>(v));
+    if (type == ARM_FLOAT) return F(fp_value<float>(v));
+    if (type == ARM_HALF) return F(fp_value<_Float16>(v));
+    // Darwin lacks compiler-rt's direct int128-to-half conversion.
+    // Every integer in half's finite range is exact in double.
+    if constexpr (sizeof(F) == 2) return F((type & 1) ? double(v) : double(__int128(v)));
+    else return (type & 1) ? F(v) : F(__int128(v));
+}
+static bool real_conversion(ScalarBits& v, uint32_t from, uint32_t to) {
+    if (to == from || (!arm_fp(from) && !arm_fp(to))) return true;
+    if (from >= ARM_PTR || to >= ARM_PTR) return false;
+    if (to == ARM_DOUBLE) v = fp_bits(as_real<double>(v,from));
+    else if (to == ARM_FLOAT) v = fp_bits(as_real<float>(v,from));
+    else if (to == ARM_HALF) v = fp_bits(as_real<_Float16>(v,from));
+    else if (to == ARM_BOOL) v = as_real<double>(v,from) != 0;
     else {
-        float f;
-        memcpy(&f, &v.value, sizeof(f));
-        d = f;
+        double d = std::trunc(as_real<double>(v,from));
+        double limit = std::ldexp(1.0,8*int(arm_size(to))-int(!(to & 1)));
+        if (!(d >= ((to & 1) ? 0 : -limit) && d < limit)) return false;
+        v = ScalarBits(__int128(d));
     }
-    if (negative) d = -d;
-    uint64_t bits = 0;
-    if (type == ARM_HALF) {
-        _Float16 h = static_cast<_Float16>(d);
-        memcpy(&bits, &h, sizeof(h));
-    } else if (type == ARM_FLOAT) {
-        float f = static_cast<float>(d);
-        memcpy(&bits, &f, sizeof(f));
-    } else memcpy(&bits, &d, sizeof(d));
-    return bits;
+    return true;
+}
+template<class F> static bool real_binary(uint8_t op, ScalarBits& lhs, ScalarBits rhs, uint32_t& type) {
+    F a = fp_value<F>(lhs), b = fp_value<F>(rhs);
+    switch (op) {
+        case TK_PLUS: lhs = fp_bits(F(a+b)); return true;
+        case TK_MINUS: lhs = fp_bits(F(a-b)); return true;
+        case TK_STAR: lhs = fp_bits(F(a*b)); return true;
+        case TK_SLASH: lhs = fp_bits(F(a/b)); return true;
+        case TK_EQ: lhs = a == b; break;
+        case TK_NE: lhs = a != b; break;
+        case TK_LT: lhs = a < b; break;
+        case TK_LE: lhs = a <= b; break;
+        case TK_GT: lhs = a > b; break;
+        case TK_GE: lhs = a >= b; break;
+        default: return false;
+    }
+    type = ARM_INT;
+    return true;
 }
 
 // Constant extents and enumerators are part of file-scope type layout.
@@ -89,11 +116,12 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
     };
     auto normalize = [&](Constant v, uint32_t t) {
         if (t == ARM_BOOL) return Constant(v != 0);
-        if (wide(t)) return v;
+        if (wide(t) || arm_fp(t)) return v;
         Constant sign = Constant(1) << (8*arm_size(t)-1);
         v &= 2*sign-1;
         return (t & 1) || t >= ARM_PTR ? v : (v ^ sign)-sign;
     };
+    auto truth = [](Constant v, uint32_t t) { return arm_fp(t) ? as_real<double>(v,t) != 0 : v != 0; };
     uint32_t t = ARM_INT;
     if (p.take(TK_SIZEOF) || p.take(TK_ALIGNOF)) {
         bool alignment = p.kind[p.pos-1] == TK_ALIGNOF;
@@ -111,11 +139,13 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
             if (alignment) value = 1;
         } else if (p.file_objects && !p.type_at(p.pos)) {
             bool deref = p.take(TK_STAR);
+            bool grouped = p.take(TK_LPAREN);
             if (p.peek() != TK_IDENT) return false;
             auto it = global_names.find({p.src+p.off[p.pos],p.len[p.pos]});
             if (it == global_names.end()) return false;
             const auto& g = globals.at(it->second);
             ++p.pos;
+            if (grouped && !p.take(TK_RPAREN)) return false;
             uint32_t arg = g.type, count = g.count;
             while (deref || p.peek() == TK_LBRACK) {
                 if (!deref) {
@@ -179,25 +209,33 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
     } else if (p.take(TK_LPAREN)) {
         if (p.type_at(p.pos)) {
             t = arm_pointer(p,arm_specifier(p));
-            if (t == ARM_INVALID || arm_fp(t) || (arm_record(t) && !wide(t)) || t == ARM_VOID || !p.take(TK_RPAREN) ||
-                !integer_expr(p,value,11,depth+1,nullptr,evaluate)) return false;
+            uint32_t from;
+            if (t == ARM_INVALID || (arm_record(t) && !wide(t)) || t == ARM_VOID || !p.take(TK_RPAREN) ||
+                !integer_expr(p,value,11,depth+1,&from,evaluate) || (evaluate && !real_conversion(value,from,t)))
+                return false;
         } else if (!integer_expr(p,value,1,depth+1,&t,evaluate) || !p.take(TK_RPAREN)) return false;
     } else if (p.peek() == TK_TILDE || p.peek() == TK_MINUS || p.peek() == TK_PLUS || p.peek() == TK_BANG) {
         auto sign = p.kind[p.pos++];
         if (!integer_expr(p,value,11,depth+1,&t,evaluate) || !scalar(t)) return false;
         t = arm_promote(t);
+        if (sign == TK_TILDE && arm_fp(t)) return false;
         if (sign == TK_TILDE) value = ~value;
-        if (sign == TK_MINUS) value = 0-value;
-        if (sign == TK_BANG) { value = !value; t = ARM_INT; }
+        if (sign == TK_MINUS) {
+            if (arm_fp(t)) value ^= Constant(1) << (8*arm_size(t)-1);
+            else value = 0-value;
+        }
+        if (sign == TK_BANG) { value = !truth(value,t); t = ARM_INT; }
     } else if (p.peek() == TK_IDENT) {
         auto it = enumerators.find({p.src+p.off[p.pos], p.len[p.pos]});
         if (it == enumerators.end()) return false;
         value = it->second;
         ++p.pos;
     } else {
-        if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != PENDING_LITERAL) return false;
+        if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != TK_FLOAT && p.peek() != PENDING_LITERAL)
+            return false;
         uint32_t id = p.pos++;
         auto literal = arm_number(p.src+p.off[id], p.len[id],p.plain_char);
+        if (literal.type == ARM_INVALID) literal = arm_real({p.src+p.off[id],p.len[id]});
         if (literal.type == ARM_INVALID) return false;
         value = literal.value;
         t = literal.type;
@@ -215,10 +253,24 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
         uint32_t other;
         // Parse unselected operands for their types without executing
         // out-of-range shifts or a division by zero.
-        bool right = evaluate && !(op == TK_LAND && !value) && !(op == TK_LOR && value);
+        bool right = evaluate && !(op == TK_LAND && !truth(value,t)) && !(op == TK_LOR && truth(value,t));
         if (!integer_expr(p,rhs,rank(op)+1,depth+1,&other,right) ||
             !scalar(t) || !scalar(other)) return false;
+        if (op == TK_LAND || op == TK_LOR) {
+            value = op == TK_LAND ? truth(value,t) && truth(rhs,other) : truth(value,t) || truth(rhs,other);
+            t = ARM_INT;
+            continue;
+        }
         bool shift = op == TK_SHL || op == TK_SHR;
+        if (arm_fp(t) || arm_fp(other)) {
+            uint32_t from = t;
+            t = arm_common(t,other);
+            if (!real_conversion(value,from,t) || !real_conversion(rhs,other,t)) return false;
+            if (!(t == ARM_DOUBLE ? real_binary<double>(op,value,rhs,t) :
+                  t == ARM_FLOAT ? real_binary<float>(op,value,rhs,t) : real_binary<_Float16>(op,value,rhs,t)))
+                return false;
+            continue;
+        }
         t = shift ? arm_promote(t) : common(t,other);
         value = normalize(value,t);
         if (!shift) rhs = normalize(rhs,t);
@@ -227,8 +279,6 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
         if (shift && rhs >= width) return false;
         bool uns = t & 1;
         switch (op) {
-            case TK_LAND: value = value && rhs; t = ARM_INT; break;
-            case TK_LOR: value = value || rhs; t = ARM_INT; break;
             case TK_PLUS: value += rhs; break;
             case TK_MINUS: value -= rhs; break;
             case TK_STAR: value *= rhs; break;
@@ -255,11 +305,15 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
     if (minimum == 1 && p.take(TK_QUEST)) {
         Constant yes, no;
         uint32_t a, b;
-        if (!integer_expr(p,yes,1,depth+1,&a,evaluate && value) || !p.take(TK_COLON) ||
-            !integer_expr(p,no,1,depth+1,&b,evaluate && !value) || !scalar(a) || !scalar(b)) return false;
+        bool select = truth(value,t);
+        if (!integer_expr(p,yes,1,depth+1,&a,evaluate && select) || !p.take(TK_COLON) ||
+            !integer_expr(p,no,1,depth+1,&b,evaluate && !select) || !scalar(a) || !scalar(b)) return false;
         t = common(a,b);
-        value = normalize(value ? yes : no,t);
+        value = select ? yes : no;
+        if (!real_conversion(value,select ? a : b,t)) return false;
+        value = normalize(value,t);
     }
+    if (!result && arm_fp(t)) return false;
     if (result) *result = t;
     return true;
 }
@@ -281,6 +335,10 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
         do {
             if (p.peek() != TK_IDENT) break;
             auto name = spelling(p.pos++);
+            while (p.peek() == TK_ATTRIBUTE && p.pos+4 < end && p.kind[p.pos+1] == TK_LPAREN &&
+                   ts.d_match[p.pos+1] > p.pos && ts.d_match[p.pos+1] < end &&
+                   (spelling(p.pos+3) == "availability" || spelling(p.pos+3) == "deprecated"))
+                p.pos = ts.d_match[p.pos+1]+1;
             if ((p.take(TK_ASSIGN) && !integer_expr(p,value)) ||
                 (value > 0x7fffffffu && value < 0xffffffff80000000ull)) {
                 for (auto key : added) enumerators.erase(key);
@@ -312,7 +370,11 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
         return ARM_INVALID;
     }
     auto& range = sources.at(decl->second);
-    if (id < range.end || (tagged && ts.d_kind[id-1] != ts.d_kind[range.first])) return ARM_INVALID;
+    if (tagged && ts.d_kind[id-1] != ts.d_kind[range.first]) return ARM_INVALID;
+    if (id < range.end) {
+        auto it = tags.find(key);
+        return tagged && it != tags.end() && it->second.declared < id ? it->second.type : uint32_t(ARM_INVALID);
+    }
     auto type = build_layout(ts,range);
     if (!tagged && type != ARM_INVALID) aliases.emplace(key, ArmAlias{type, range.end-1});
     return type;
@@ -349,12 +411,14 @@ uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth) {
 uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned depth) {
     if (range.type != ARM_INVALID) return range.type;
     if (depth >= 32) return ARM_INVALID;
-    auto prior = opaque.end();
-    if (range.open == range.first+2) {
+    uint32_t reserved = UINT32_MAX;
+    if (range.open == range.first+2 && sources.count(range.first)) {
         uint32_t id = range.first+1;
-        prior = opaque.find({ts.d_src+ts.d_off[id],ts.d_len[id]});
+        reserve_tag(ts,id);
+        auto prior = opaque.find({ts.d_src+ts.d_off[id],ts.d_len[id]});
+        if (prior != opaque.end()) reserved = prior->second;
     }
-    if (records.size() >= ARM_RECORD_LIMIT && prior == opaque.end()) return ARM_INVALID;
+    if (records.size() >= ARM_RECORD_LIMIT && reserved == UINT32_MAX) return ARM_INVALID;
     bool overlay = ts.d_kind[range.first] == TK_UNION;
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.plain_char = plain_char;
@@ -381,7 +445,12 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
         bool tagged = p.peek() == TK_STRUCT || p.peek() == TK_UNION;
         uint32_t open = p.pos+1;
         if (open < p.end && p.kind[open] == TK_IDENT) ++open;
-        if (tagged && open < p.end && p.kind[open] == TK_LBRACE) {
+        if (p.peek() == TK_ENUM && p.pos+1 < p.end && p.kind[p.pos+1] == TK_LBRACE) {
+            uint32_t close = ts.d_match[p.pos+1];
+            if (close <= p.pos+1 || close >= p.end) return ARM_INVALID;
+            base = ARM_INT;
+            p.pos = close+1;
+        } else if (tagged && open < p.end && p.kind[open] == TK_LBRACE) {
             auto end = ts.d_match[open]+1;
             if (end <= open || end >= p.end) return ARM_INVALID;
             Tag nested{p.pos,open,end,range.pack,UINT32_MAX};
@@ -530,12 +599,12 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     if (rec.size > (1u<<20)) return ARM_INVALID;
     if (homogeneous && rec.size <= 4*arm_hfa_width(scalar)) rec.hfa = scalar;
     uint32_t index;
-    if (prior == opaque.end()) {
+    if (reserved == UINT32_MAX) {
         if (records.size() >= ARM_RECORD_LIMIT) return ARM_INVALID;
         index = records.size();
         records.push_back(rec);
     } else {
-        index = prior->second;
+        index = reserved;
         records[index] = rec;
     }
     range.type = ARM_RECORD+index;
@@ -728,8 +797,6 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 if (block && type == ARM_VOID+ARM_PTR && p.take(TK_LAND)) {
                     if (p.peek() != TK_IDENT) throw runtime_error("expected ARM64 label name");
                     g.addresses.push_back({at, ARM_LABEL_VALUE | p.pos++});
-                } else if (arm_fp(type)) {
-                    value = real_constant(p, type);
                 } else if (arm_callback(type) && (p.peek() == TK_IDENT || p.peek() == TK_AMP)) {
                     p.take(TK_AMP);
                     if (p.peek() != TK_IDENT || (!explicit_callback && callback_type(resolve(ts, p.pos).type) != type))
@@ -781,8 +848,11 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     }
                     g.addresses.push_back({at, target});
                 } else {
-                    if (!integer_expr(p,value)) throw runtime_error("invalid ARM64 constant initializer at byte " + std::to_string(p.off[p.pos]));
-                    if (type == ARM_BOOL) value = value != 0;
+                    Constant v;
+                    uint32_t from;
+                    if (!integer_expr(p,v,1,0,&from) || !real_conversion(v,from,type))
+                        throw runtime_error("invalid ARM64 constant initializer at byte " + std::to_string(p.off[p.pos]));
+                    value = type == ARM_BOOL ? v != 0 : uint64_t(v);
                 }
                 if (grouped_name && !p.take(TK_RPAREN)) throw runtime_error("invalid ARM64 grouped address");
                 return value;
@@ -975,7 +1045,9 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 (old.initialized && g.initialized) ||
                 (!ext && old.local != g.local))
                 throw runtime_error("conflicting ARM64 objects named " + g.name);
+            old.attrs.hidden |= g.attrs.hidden;
             if (old.section == MachImage::undefined || g.initialized) {
+                g.attrs.hidden |= old.attrs.hidden;
                 g.local |= old.local;
                 old = std::move(g);
             }

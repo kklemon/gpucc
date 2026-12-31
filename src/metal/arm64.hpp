@@ -31,9 +31,12 @@ inline bool arm_space(ARM_DEVICE const char* src, uint32_t start, uint32_t end) 
     for (; start < end; ++start) {
         if (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n') continue;
         // Clang emits diagnostic scopes inside SDK inline functions.
-        if (src[start] != '#' || !start || src[start-1] != '\n' || end-start < 25) return false;
-        for (uint32_t k = 0; k < 25; ++k)
-            if (src[start+k] != "#pragma clang diagnostic "[k]) return false;
+        if (src[start] != '#' || !start || src[start-1] != '\n' || end-start < 23) return false;
+        bool gcc = src[start+8] == 'G';
+        uint32_t size = gcc ? 23u : 25u;
+        if (end-start < size) return false;
+        for (uint32_t k = 0; k < size; ++k)
+            if (src[start+k] != (gcc ? "#pragma GCC diagnostic "[k] : "#pragma clang diagnostic "[k])) return false;
         while (start < end && src[start] != '\n') ++start;
     }
     return true;
@@ -83,7 +86,9 @@ struct ArmEmitter {
             auto* names = tagged ? host_tags : host_aliases;
             if (!names) return ARM_INVALID;
             auto it = names->find({src + off[id], len[id]});
-            if (it == names->end() || (it->second.declared >= id && it->first != "_Float16" && it->first != "_Atomic")) return ARM_INVALID;
+            if (it == names->end()) return ARM_INVALID;
+            bool visible = it->second.declared < id || (tagged && it->second.declared == id);
+            if (!visible && it->first != "_Float16" && it->first != "_Atomic") return ARM_INVALID;
             return alignment ? it->second.alignment : it->second.type;
         }
 #endif
@@ -321,10 +326,17 @@ struct ArmEmitter {
 
     bool function_type(bool prototype, uint32_t base = ARM_INVALID) {
         if (base == ARM_INVALID) base = arm_specifier(*this);
+        take(TK_INLINE);
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             if (take(TK_CONST)) {
                 if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+                continue;
+            }
+            if (peek() == TK_IDENT && len[pos] == 6) {
+                ARM_DEVICE const char* c = src+off[pos++];
+                if (c[0]!='u' || c[1]!='n' || c[2]!='u' || c[3]!='s' || c[4]!='e' || c[5]!='d' ||
+                    !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
                 continue;
             }
             if (peek() != TK_IDENT || len[pos] != 8) return false;
@@ -404,7 +416,9 @@ struct ArmEmitter {
                 uint32_t after = 0;
                 if (Output::typed && !prototype && peek() == TK_LPAREN) {
                     t = nested_type(pos,after);
-                    if (!take(TK_LPAREN) || !take(TK_STAR)) return false;
+                    if (!take(TK_LPAREN)) return false;
+                    take(TK_LPAREN);
+                    if (!take(TK_STAR)) return false;
                     while (peek() == TK_STAR || arm_qualifier(peek())) ++pos;
                 }
                 if (t == ARM_INVALID || t == ARM_VOID) return false;
@@ -422,6 +436,11 @@ struct ArmEmitter {
                     pos = after;
                 } else if (take(TK_LBRACK)) {
                     if (!parameter_bound() || !arm_deeper(t)) return false;
+                    if (peek() == TK_LBRACK) {
+                        t = nested_type(pos,after);
+                        if (!arm_record(t)) return false;
+                        pos = after;
+                    }
                     t = arm_pointer_to(t);
                 }
                 proto.args[nargs++] = uint16_t(t);
@@ -603,7 +622,7 @@ struct ArmAttributes {
     std::string_view section, alias;
     uint32_t align = 0;
     uint16_t descriptor = 0;
-    bool unsupported = false, tls = false;
+    bool unsupported = false, tls = false, hidden = false;
     uint32_t parse(const TokenStreamSoA&, uint32_t, uint32_t);
 };
 struct ArmUnit {
@@ -653,6 +672,7 @@ struct ArmUnit {
     uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0);
     uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
+    void reserve_tag(const TokenStreamSoA&, uint32_t id);
     std::vector<ArmPrototype> callbacks;
     uint32_t callback_type(const ArmPrototype&) const;
     uint32_t intern_callback(const ArmPrototype&);

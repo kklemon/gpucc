@@ -373,6 +373,7 @@ struct HeaderCache::Impl {
     vector<Macro> defines;
     string root;
     Source profile, darwin;
+    const NativeTarget* dialect = nullptr;
     bool arm64 = false;
     vector<string> plan_options;
     std::weak_ptr<const Parsed> plan_profile;
@@ -478,7 +479,10 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
     string base = (root.empty() ? fs::current_path() : fs::canonical(root)).string() + "/";
     cache.profile.reset();
     cache.arm64 = target != nullptr;
-    if (target && !cache.darwin) cache.darwin = std::make_shared<Parsed>(target->macros);
+    if (target && target != cache.dialect) {
+        cache.darwin = std::make_shared<Parsed>(target->macros);
+        cache.dialect = target;
+    }
     if (!profile.empty()) {
         if (!cache.pool) {
             void* ptr = nullptr;

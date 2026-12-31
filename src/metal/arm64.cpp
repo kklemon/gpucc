@@ -48,6 +48,8 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
             value = value.substr(1,value.size()-2);
             if (!field.empty() && field != value) throw runtime_error("conflicting ARM64 attributes");
             field = value;
+        } else if (key == "visibility" && arg && past == pos+3 && spelling(ts,pos+1) == "\"hidden\"") {
+            hidden = true;
         } else if (key == "visibility" && arg && past == pos+3 && spelling(ts,pos+1) == "\"default\"") {
             // Default visibility is already the Mach-O writer's public linkage.
         } else if (key != "no_sanitize" && key != "malloc" && key != "deprecated" &&
@@ -104,8 +106,10 @@ bool ArmUnit::callback_parameters(ArmEmitter<ArmFlowCode>& p, ArmPrototype& sig,
         if (sig.arity == 32 || t == ARM_INVALID) return false;
         if (p.peek() == TK_LPAREN) {
             uint32_t open = p.pos, id;
+            bool grouped = open+1 < p.end && p.kind[open+1] == TK_LPAREN;
+            if (grouped) ++p.pos;
             t = callback_object(p,t,id,depth+1);
-            if (t == ARM_INVALID || (bind && id == UINT32_MAX)) return false;
+            if ((grouped && !p.take(TK_RPAREN)) || t == ARM_INVALID || (bind && id == UINT32_MAX)) return false;
             if (bind) refs.push_back({open,ARM_ALIAS,t,p.pos});
         } else {
             if (t == ARM_VOID) return false;
@@ -117,6 +121,18 @@ bool ArmUnit::callback_parameters(ArmEmitter<ArmFlowCode>& p, ArmPrototype& sig,
             if (!p.take(TK_IDENT) && bind) return false;
             if (p.take(TK_LBRACK)) {
                 if (!p.parameter_bound() || !arm_deeper(t)) return false;
+                if (p.peek() == TK_LBRACK) {
+                    ArmParser row{p.src,p.kind,p.off,p.len,nullptr};
+                    row.plain_char = p.plain_char;
+                    row.host_aliases = &aliases;
+                    row.host_tags = &tags;
+                    row.pos = p.pos+1;
+                    row.end = p.end;
+                    t = row_type(row,t);
+                    if (t == ARM_INVALID) return false;
+                    if (bind) refs.push_back({p.pos,ARM_ALIAS,t,row.pos});
+                    p.pos = row.pos;
+                }
                 t = arm_pointer_to(t);
             }
         }
@@ -302,6 +318,18 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
     } while (p.take(TK_COMMA));
 }
 
+// Reserve identity for forward signatures and references from callback
+// fields inside the tag's own body. Fill this slot when layout completes.
+void ArmUnit::reserve_tag(const TokenStreamSoA& ts, uint32_t id) {
+    auto key = spelling(ts,id);
+    if (tags.count(key)) return;
+    if (records.size() == ARM_RECORD_LIMIT) throw runtime_error("ARM64 tag limit exceeded");
+    uint32_t index = records.size();
+    opaque.emplace(key,index);
+    records.emplace_back();
+    tags.emplace(key,ArmAlias{ARM_RECORD+index,id});
+}
+
 // Parse prototype types with the same rules that lanes use for definitions.
 void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, uint32_t symbol, bool local) {
     ArmEmitter<ArmFlowCode> p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
@@ -311,6 +339,9 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
     p.pos = start;
     p.end = end;
     bool prototype = symbol == UINT32_MAX;
+    if (prototype && start+2 < end && (ts.d_kind[start] == TK_STRUCT || ts.d_kind[start] == TK_UNION) &&
+        ts.d_kind[start+1] == TK_IDENT && ts.d_kind[start+2] == TK_STAR && !layouts.count(spelling(ts,start+1)))
+        reserve_tag(ts,start+1);
     if (prototype && !sources.empty()) {
         for (uint32_t i = start; i+1 < end; ++i) {
             if ((ts.d_kind[i] == TK_STRUCT || ts.d_kind[i] == TK_UNION) && ts.d_kind[i+1] == TK_IDENT)
@@ -763,6 +794,11 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 enumeration(ts, head, j, alias);
             } else if (body && ((alias && after+1 == j && ts.d_kind[j-1] == TK_IDENT) ||
                          (!alias && after == j))) {
+                // Enumerators declared inside a file-scope record are in
+                // scope outside it, even before the first use of the tag.
+                for (uint32_t e = open+1; e < ts.d_match[open]; ++e)
+                    if (ts.d_kind[e] == TK_ENUM && ts.d_kind[e+1] == TK_LBRACE)
+                        enumeration(ts,e,ts.d_match[e+1]+1,false);
                 sources.emplace(head, Tag{head, open, ts.d_match[open]+1, record_pack, alias ? j-1 : UINT32_MAX});
                 if (open == head+2 && !layouts.emplace(spelling(ts,head+1), head).second)
                     throw runtime_error("duplicate ARM64 record tag");
@@ -771,15 +807,23 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 if (open == head+2 && opaque.count(spelling(ts,head+1)))
                     build_layout(ts,sources.at(head));
             } else if (body && !alias && !function && !tag_only(ts,head,j)) {
-                Tag object{head,open,ts.d_match[open]+1,pack,UINT32_MAX};
+                // A file-scope definition with a declarator completes the
+                // same tag as a standalone definition, including earlier
+                // pointer typedefs and references inside the body.
+                if (open == head+2 && !layouts.emplace(spelling(ts,head+1), head).second)
+                    throw runtime_error("duplicate ARM64 record tag");
+                auto& object = sources.emplace(head, Tag{head,open,ts.d_match[open]+1,
+                                                       record_pack,UINT32_MAX}).first->second;
                 auto type = build_layout(ts,object);
                 if (type == ARM_INVALID) throw runtime_error("unsupported ARM64 inline object layout");
                 if (initializer) declare_pending();
-                variable(ts, start, j+1, local, ext, false, type, object.end, attrs);
+                variable(ts, start, j+1, local, ext, false, type, after, attrs);
             } else if (alias) {
                 type_alias(ts, start+1, j+1);
                 if (!callbacks.empty()) declare_pending();
-            } else if (function && !initializer) {
+            } else if (function && !initializer && !(start+3 < j &&
+                       ts.d_kind[start+1] == TK_LPAREN && ts.d_kind[start+2] == TK_STAR &&
+                       ts.d_kind[start+3] == TK_IDENT && ts.d_kind[start+4] == TK_RPAREN)) {
                 uint32_t name = UINT32_MAX;
                 for (uint32_t k = start; k < j; ++k) {
                     if (ts.d_kind[k] == TK_ATTRIBUTE) {
@@ -800,14 +844,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 // A pointer in an intervening prototype must retain the
                 // same identity when a later declaration completes the tag.
                 if (record && head+2 == j && ts.d_kind[head+1] == TK_IDENT) {
-                    auto key = spelling(ts,head+1);
-                    if (!layouts.count(key) && !tags.count(key)) {
-                        if (records.size() == ARM_RECORD_LIMIT) throw runtime_error("ARM64 tag limit exceeded");
-                        uint32_t index = records.size();
-                        opaque.emplace(key,index);
-                        records.emplace_back();
-                        tags.emplace(key,ArmAlias{ARM_RECORD+index,head+1});
-                    }
+                    if (!layouts.count(spelling(ts,head+1))) reserve_tag(ts,head+1);
                 }
             } else if (ext && !initializer &&
                        (tagged || (ts.d_kind[start] == TK_IDENT && !aliases.count(spelling(ts, start)) &&
@@ -883,7 +920,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 if (function_id == UINT32_MAX && ts.d_kind[k] == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN)
                     function_id = k;
                 if ((!aliases.empty() || !sources.empty()) && type_ref(k)) flow = true;
-                if (ts.d_kind[k] == TK_LPAREN && ts.d_kind[k+1] == TK_STAR) nested_signature = true;
+                if ((ts.d_kind[k] == TK_LPAREN && ts.d_kind[k+1] == TK_STAR) ||
+                    (ts.d_kind[k] == TK_RBRACK && ts.d_kind[k+1] == TK_LBRACK)) nested_signature = true;
                 auto op = ts.d_kind[k];
                 if (op == TK_ELLIPSIS || (op == TK_COMMA && ++commas >= 8) ||
                     op == TK_LBRACK || op == TK_STAR || arm_qualifier(op) ||
@@ -1084,7 +1122,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     continue;
                 }
                 if (op == TK_LPAREN && k+2 < j && ts.d_kind[k+1] == TK_STAR &&
-                    ts.d_match[k]+1 < j && ts.d_kind[ts.d_match[k]+1] == TK_LPAREN) {
+                    ts.d_match[k] > k && ts.d_match[k]+1 < j && (ts.d_kind[ts.d_match[k]+1] == TK_LPAREN ||
+                    ts.d_kind[ts.d_match[k]+1] == TK_LBRACK)) {
                     uint32_t first = k;
                     while (first > body+1 && (arm_type_start(ts.d_kind[first-1]) ||
                            ts.d_kind[first-1] == TK_STAR || (ts.d_kind[first-1] == TK_IDENT &&
@@ -1098,7 +1137,19 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                         decl.end = j;
                         uint32_t base = arm_pointer(decl,arm_specifier(decl)), name;
                         if (base != ARM_INVALID && decl.pos == k) {
-                            uint32_t t = callback_object(decl,base,name,0);
+                            uint32_t t;
+                            uint32_t next = ts.d_match[k]+1;
+                            if (ts.d_kind[next] == TK_LBRACK) {
+                                ArmParser row{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                                row.plain_char = plain_char;
+                                row.host_aliases = &aliases;
+                                row.host_tags = &tags;
+                                row.pos = next+1;
+                                row.end = j;
+                                t = row_type(row,base);
+                                if (t != ARM_INVALID) t = arm_pointer_to(t);
+                                decl.pos = row.pos;
+                            } else t = callback_object(decl,base,name,0);
                             if (t != ARM_INVALID) {
                                 refs.push_back({k,ARM_ALIAS,t,decl.pos});
                                 flow = true;
@@ -1210,7 +1261,20 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     }
                     while (k < past && ts.d_kind[k] != TK_SEMI) ++k;
                     if (k == past) throw runtime_error("unterminated ARM64 static declaration");
+                    // Earlier block statics are also address constants. Add
+                    // only live declarations while parsing this initializer.
+                    std::vector<std::pair<std::string_view,uint32_t>> saved;
+                    for (auto& v : statics) {
+                        if (begin >= v.end) continue;
+                        auto slot = global_names.emplace(v.name,v.ref.index);
+                        saved.emplace_back(v.name,slot.second ? UINT32_MAX : slot.first->second);
+                        slot.first->second = v.ref.index;
+                    }
                     variable(ts, begin, k+1, true, false, true, type, after,storage);
+                    for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+                        if (it->second == UINT32_MAX) global_names.erase(it->first);
+                        else global_names[it->first] = it->second;
+                    }
                     for (size_t n = first; n < refs.size(); ++n) {
                         if (refs[n].index == ARM_LABEL) continue;
                         statics.push_back({spelling(ts, refs[n].token), refs[n], past});
@@ -1560,7 +1624,7 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
         auto section = image.custom(attrs.section,true,MachImage::text);
         auto size = (wide ? wide->count : f->count)*4;
         uint32_t at = image.allocate(section,size,std::max(4u,attrs.align));
-        image.add(name,section,at,def.local,attrs.descriptor);
+        image.add(name,section,at,def.local,attrs.descriptor,attrs.hidden);
     }
     for (const auto& a : alias_symbols) {
         auto target = image.symbols.at(symbols.at(a.target).symbol);
@@ -1587,11 +1651,11 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             templates.push_back(g.name+"$tlv$init");
             auto init = image.add(templates.back(),g.section,g.offset,true);
             auto at = image.allocate(MachImage::thread_vars,24,8);
-            g.symbol = image.add(g.name,MachImage::thread_vars,at,g.local,g.attrs.descriptor);
+            g.symbol = image.add(g.name,MachImage::thread_vars,at,g.local,g.attrs.descriptor,g.attrs.hidden);
             auto& table = image.sections[MachImage::thread_vars].fixups;
             table.push_back({at,MachImage::address,bootstrap});
             table.push_back({at+16,MachImage::address,init});
-        } else g.symbol = image.add(g.name, g.section, g.offset, g.local, g.attrs.descriptor);
+        } else g.symbol = image.add(g.name, g.section, g.offset, g.local, g.attrs.descriptor,g.attrs.hidden);
     }
     auto object_symbol = [&](Global& g) {
         if (g.symbol == UINT32_MAX) g.symbol = image.add(g.name);

@@ -53,7 +53,7 @@ struct MachImage {
         uint32_t section, offset;
         bool local;
         uint16_t descriptor;
-        bool raw = false;
+        bool raw = false, hidden = false;
     };
     std::vector<Section> sections = {
         {"__text", "__TEXT", 0x80000400, 2},
@@ -116,10 +116,10 @@ struct MachImage {
     }
 
     uint32_t add(std::string_view name, uint32_t section = undefined, uint32_t offset = 0,
-                 bool local = false, uint16_t descriptor = 0) {
+                 bool local = false, uint16_t descriptor = 0, bool hidden = false) {
         if (symbols.size() >= (1u << 24)) throw std::runtime_error("Mach-O symbol index overflow");
         if (local && (descriptor & 0x80)) throw std::runtime_error("weak definition must be public");
-        symbols.push_back({name, section, offset, local, descriptor});
+        symbols.push_back({name, section, offset, local, descriptor, false, hidden});
         return uint32_t(symbols.size()-1);
     }
 
@@ -196,7 +196,7 @@ struct MachImage {
             cursor = sym + 16*index;
             put(offset);
             put(missing ? 1 : (uint32_t(s.descriptor) << 16) | (sections[s.section].number << 8) |
-                              (s.local ? 0x0e : 0x0f));
+                              (s.local ? 0x0e : s.hidden ? 0x1f : 0x0f));
             wide(missing ? 0 : uint64_t(sections[s.section].addr) + s.offset);
             if (!s.raw) out[str+offset++] = '_';
             memcpy(out.data()+str+offset, s.name.data(), s.name.size());

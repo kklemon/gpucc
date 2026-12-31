@@ -92,11 +92,20 @@ bool store_field(uint32_t t, uint32_t addr, uint32_t reg, uint32_t bits) {
            memory(true, t, 16, addr) && extract(t, reg, width << 8);
 }
 
+// A chained designator records the starting dot. Resolve it again at
+// store time so nested expressions need no extra per-thread mark storage.
+enum : uint32_t { field_chain = 0x80000000u };
 bool designator(uint32_t n) {
     if (!p.take(TK_DOT)) return true;
+    uint32_t first = p.pos-1;
     if (p.peek() != TK_IDENT) return false;
     uint32_t index = member_index(marks[n].signature, p.pos++);
-    if (index == no_site || !p.take(TK_ASSIGN)) return false;
+    if (index == no_site) return false;
+    if (p.peek() == TK_DOT) {
+        index = field_chain | first;
+        while (p.take(TK_DOT)) if (!p.take(TK_IDENT)) return false;
+    }
+    if (!p.take(TK_ASSIGN)) return false;
     marks[n].first = index;
     return true;
 }
@@ -124,10 +133,21 @@ __attribute__((noinline)) bool record_element(bool last) {
     uint32_t n = p.top-1;
     auto m = marks[n];
     ARM_DEVICE const auto& rec = records[m.signature-ARM_RECORD];
-    if (p.depth != m.base+1 || m.first >= rec.count || !read(m.base)) return false;
-    auto f = rec.fields[m.first];
+    if (p.depth != m.base+1 || !read(m.base)) return false;
+    uint32_t chain = (m.first & field_chain) ? (m.first & ~field_chain)+1 : 0;
+    uint32_t first = chain ? member_index(m.signature,chain) : m.first;
+    if (first >= rec.count) return false;
+    auto f = rec.fields[first];
+    uint32_t next = first+1+f.alternatives, offset = f.offset;
+    while (chain && chain+2 < p.pos && p.kind[chain+1] == TK_DOT) {
+        chain += 2;
+        uint32_t field = member_index(f.type,chain);
+        if (f.bits || field == no_site) return false;
+        f = records[f.type-ARM_RECORD].fields[field];
+        offset += f.offset;
+    }
     uint32_t r = m.base+8;
-    if (!coerce(m.base, f.type) || !frame_address(17, m.site+f.offset) ||
+    if (!coerce(m.base, f.type) || !frame_address(17, m.site+offset) ||
         !store_field(f.type, 17, r, f.bits)) return false;
     if (last) {
         --p.top;
@@ -135,8 +155,72 @@ __attribute__((noinline)) bool record_element(bool last) {
         return frame_address(r, m.site);
     }
     --p.depth;
-    marks[n].first += 1+f.alternatives;
+    marks[n].first = next;
     return designator(n);
+}
+
+// Find the largest occupied index, including out-of-order designators.
+// Lookahead cannot consume references needed by the real expression pass.
+__attribute__((noinline)) uint32_t initializer_count(uint32_t start) {
+    uint32_t count = 0, next = 0, depth = 0;
+    for (uint32_t k = start; k < p.end && (depth || p.kind[k] != TK_RBRACE); ++k) {
+        uint8_t op = p.kind[k];
+        if (!depth && (k == start || p.kind[k-1] == TK_COMMA)) {
+            if (op == TK_LBRACK) {
+                uint32_t prev = p.pos, saved = binding;
+                p.pos = k+1;
+                bool ok = constant_argument(next,frame_limit-1) && p.take(TK_RBRACK) && p.take(TK_ASSIGN);
+                p.pos = prev;
+                binding = saved;
+                if (!ok) return 0;
+            }
+            if (++next > count) count = next;
+        }
+        if (op == TK_LPAREN || op == TK_LBRACE || op == TK_LBRACK) ++depth;
+        if (op == TK_RPAREN || op == TK_RBRACE || op == TK_RBRACK) {
+            if (!depth) return 0;
+            --depth;
+        }
+    }
+    return count;
+}
+bool array_index(ARM_THREAD uint32_t& i, uint32_t count) {
+    if (p.take(TK_LBRACK) &&
+        (!constant_argument(i,count-1) || !p.take(TK_RBRACK) || !p.take(TK_ASSIGN))) return false;
+    return i < count;
+}
+
+// Scalar and one-dimensional array compound literals have block lifetime.
+// Keep the home slot on the expression stack until the closing brace.
+__attribute__((noinline)) bool start_literal(uint32_t type, uint32_t count) {
+    if (p.top == ARM_OPERATORS || arm_record(type) || !p.take(TK_LBRACE)) return false;
+    if (count == no_site) {
+        count = initializer_count(p.pos);
+        if (!count) return false;
+    }
+    uint32_t slot = live;
+    if (!bind(no_site,type,count)) return false;
+    auto off = locals[slot].offset;
+    if (count && !zero_frame(off,(extent()-off)/8)) return false;
+    marks[p.top] = Mark{slot,p.depth,type,0};
+    p.ops[p.top++] = TK_LBRACE;
+    return !count || array_index(marks[p.top-1].first,count);
+}
+bool literal_element(bool last) {
+    auto m = marks[p.top-1];
+    auto v = locals[m.site];
+    uint32_t r = 8+m.base;
+    if (p.depth != m.base+1 || m.first >= (v.count ? v.count : 1u) ||
+        !read(m.base) || !coerce(m.base,v.type) ||
+        !memory(true,v.type,r,19,v.offset+m.first*arm_size(v.type))) return false;
+    if (last) {
+        --p.top;
+        p.values[m.base] = {r,v.type | (v.count ? ARM_ARRAY : ARM_LVALUE),v.count};
+        return frame_address(r,v.offset);
+    }
+    --p.depth;
+    ++marks[p.top-1].first;
+    return v.count && array_index(marks[p.top-1].first,v.count);
 }
 
 // A register bank that cannot hold the whole value is exhausted. Darwin

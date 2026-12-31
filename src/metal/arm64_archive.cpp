@@ -24,7 +24,8 @@ static std::vector<std::string_view> definitions(const Bytes& member) {
             obj.slice(str,bytes);
             for (uint32_t i = 0; i < count; ++i) {
                 uint64_t at = sym+16ull*i;
-                if ((obj.word(at+4) & 255) != 0x0f) continue; // N_SECT | N_EXT
+                // Private extern definitions remain resolvable at static link time.
+                if ((obj.word(at+4) & 0xef) != 0x0f) continue; // N_SECT | N_EXT, ignoring N_PEXT
                 uint32_t off = obj.word(at);
                 if (off >= bytes) throw std::runtime_error("invalid Mach-O symbol offset");
                 names.push_back(obj.name(uint64_t(str)+off,bytes-off));

@@ -602,6 +602,18 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             assert [obj.read_bytes() for obj in objects] == expected
         request(*kernel, "--kernel-token-mib", "-1", fail=True)
 
+        # Switch language modes in a single process. The parsed Darwin
+        # environment and its __STDC_VERSION__ must follow each request.
+        (root / "version.c").write_text("long version(void){return __STDC_VERSION__;}\n")
+        versions = {}
+        for std in ["gnu99", "gnu17", "gnu11", "gnu17", "gnu99"]:
+            args = ["--target=arm64-darwin", "-std="+std, "version.c"]
+            request("--cpu", *args)
+            clang = (root / "version.o").read_bytes()
+            request("--native-pp", "--check", *args)
+            assert (root / "version.o").read_bytes() == versions.setdefault(std,clang) == clang
+        assert len(set(versions.values())) == 3
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)

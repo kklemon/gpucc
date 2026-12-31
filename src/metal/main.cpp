@@ -111,13 +111,13 @@ string preprocess(const string& name, const std::vector<string>& cpp, string& di
 }
 
 // Ask the installed toolchain for the Darwin target environment once
-// per process. The query has no source input. Subsequent native requests
+// per language mode. The query has no source input. Subsequent native requests
 // resolve includes and expand macros without spawning a process per TU.
-const NativeTarget& darwin_target() {
-    static const NativeTarget target = [] {
+const NativeTarget& darwin_target(const string& standard) {
+    auto discover = [&] {
         NativeTarget env;
         string diagnostics;
-        std::vector<string> options{"-dM"};
+        std::vector<string> options{"-dM",standard};
 #ifdef __APPLE__
         options.emplace_back("-v");
 #else
@@ -146,8 +146,19 @@ const NativeTarget& darwin_target() {
         if (env.system_dirs.empty()) throw runtime_error("cannot discover Darwin SDK header paths");
 #endif
         return env;
-    }();
-    return target;
+    };
+    // Separate static storage keeps existing references stable when a
+    // daemon client switches the header dialect between requests.
+    if (standard == "-std=gnu17") {
+        static const NativeTarget gnu17 = discover();
+        return gnu17;
+    }
+    if (standard == "-std=gnu11") {
+        static const NativeTarget gnu11 = discover();
+        return gnu11;
+    }
+    static const NativeTarget gnu99 = discover();
+    return gnu99;
 }
 
 // Reuse compiler scratch across benchmark iterations. Jobs own disjoint TUs.
@@ -280,6 +291,7 @@ struct BuildRequest {
 #endif
     bool codegen = false, lower = false, arm64 = false;
     std::vector<string> cpp;
+    string standard = "-std=gnu99";
     std::vector<Bytes> objects;
     std::vector<CompileStats> counts;
     struct {
@@ -367,7 +379,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         if (use_native && !cache_started) {
             cache_started = true;
             size_t budget = session.daemon && plan_mib > 0 ? size_t(plan_mib) << 20 : 0;
-            cache.begin(cpp, kernel_root, profile, check, budget, arm64 ? &darwin_target() : nullptr);
+            cache.begin(cpp, kernel_root, profile, check, budget, arm64 ? &darwin_target(standard) : nullptr);
             if (!manifest.empty()) {
                 size_t mib = token_mib < 0 ? 512 : token_mib;
                 session.declarations.begin(session.daemon ? mib << 20 : 0,
@@ -924,6 +936,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "--metal") metal = true;
         else if (arg == "--target=arm64-darwin") arm64 = true;
         else if (arg == "--target=x86_64-linux") arm64 = false;
+        else if (arg == "-std=gnu99" || arg == "-std=gnu11" || arg == "-std=gnu17") standard = arg;
         else if (arg == "--arm-gpu-limit") arm_limit = number(48);
         else if (arg == "--native-pp") native = true;
         else if (arg == "--kernel-manifest") manifest = value();
@@ -951,11 +964,16 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Default --target=x86_64-linux (ELF). --target=arm64-darwin (Mach-O) supports scalar C, data, control flow and direct calls.\n"
+                         "Darwin preprocessing accepts -std=gnu99 (default), -std=gnu11 or -std=gnu17.\n"
                          "--arm-gpu-limit N sends ARM64 definitions over N tokens to CPU workers (N >= 48).\n"
                          "--bench skips object writes.\n";
             return;
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);
         else files.push_back(arg);
+    }
+    if (standard != "-std=gnu99") {
+        if (!arm64) throw runtime_error("GNU11 and GNU17 preprocessing require arm64-darwin");
+        cpp.push_back(standard);
     }
     if (arm_limit && (!arm64 || arm_limit > ARM_BODY_TOKENS || lex_only || index_only))
         throw runtime_error("--arm-gpu-limit requires arm64-darwin object compilation and at most 65536 tokens");
