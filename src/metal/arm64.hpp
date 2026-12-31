@@ -523,11 +523,25 @@ struct ArmBatch {
     std::vector<ArmBinding> refs;
     std::vector<uint32_t> scalar_words;
     std::vector<ArmCall> scalar_sites;
+    std::vector<ArmFlowCode> scalar_flow;
+    // The first gpu_flow jobs run on Metal. Remaining jobs have disjoint
+    // host output buffers. Offsets into both are in source order.
+    size_t gpu_flow = 0;
+    uint32_t gpu_limit = UINT32_MAX;
     size_t word_count = 0, site_count = 0;
     const ArmCall* sites = nullptr;
     const uint32_t* words = nullptr;
     const ArmCode* compact = nullptr;
     const ArmFlowCode* extended = nullptr;
+    const ArmFlowCode& code(size_t i) const {
+        return i < gpu_flow ? extended[i] : scalar_flow[i-gpu_flow];
+    }
+    const uint32_t* instructions(size_t i) const {
+        return (i < gpu_flow ? words : scalar_words.data()) + flow[i].first_word;
+    }
+    const ArmCall* calls(size_t i) const {
+        return (i < gpu_flow ? sites : scalar_sites.data()) + flow[i].first_target + flow[i].first_ref;
+    }
 };
 struct ArmAttributes {
     std::string_view section, alias;
@@ -544,7 +558,8 @@ struct ArmUnit {
         bool flow, local;
         uint32_t calls, refs, bindings;
         uint32_t attributes = 0;
-        uint32_t capacity() const { return 32 + 3*(range.end-range.first); }
+        uint32_t tokens() const { return range.end-range.first; }
+        uint32_t capacity() const { return 32 + 3*tokens(); }
     };
     struct Global {
         std::string name;
@@ -562,7 +577,8 @@ struct ArmUnit {
     std::vector<AliasSymbol> alias_symbols;
     ArmPlan plan, base;
     size_t leaves = 0, statements = 0;
-    size_t first = 0, flow_first = 0;
+    size_t first = 0, flow_first = 0, host_first = 0;
+    size_t definition_tokens = 0, host_tokens = 0, host_statements = 0;
     ArmAliases aliases, tags;
     std::unordered_map<std::string_view, uint32_t> enumerators;
     struct Tag { uint32_t first, open, end, pack, alias, type = ARM_INVALID; };

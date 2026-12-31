@@ -107,6 +107,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert int(stats["functions"]) > 0 and stats["functions"] == stats["gpu_parsed"]
     assert int(stats["units"]) == 2 and [obj.read_bytes() for obj in objects] == expected
+    mixed = run(cc, target, *pp, "--check", "--arm-gpu-limit", "256", *sources).decode()
+    share = dict(x.split("=", 1) for x in mixed.split() if "=" in x)
+    assert 0 < int(share["gpu_parse_tokens"]) < int(share["definition_tokens"])
+    assert [obj.read_bytes() for obj in objects] == expected
     # Cross-link the translation units to check both sides of their ABI.
     for src in sources:
         run("clang", "-O1", "-c", src, "-o", "ref_"+src.stem+".o")

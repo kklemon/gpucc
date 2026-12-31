@@ -217,7 +217,6 @@ struct Slot {
     std::vector<UnitIR> programs;
     ArmBatch arm;
     std::vector<ArmCode> scalar_leaves;
-    std::vector<ArmFlowCode> scalar_flow;
 #ifdef __APPLE__
     std::unique_ptr<MetalBackend> gpu;
 #endif
@@ -267,7 +266,7 @@ struct BuildRequest {
     ~BuildRequest() { if (cache_started) session.cache.finish(false); }
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     unsigned copies = 1, repeat = 0, pipeline_mib = 0;
-    unsigned kernel_batch = 0;
+    unsigned kernel_batch = 0, arm_limit = 0;
     int token_mib = -1, plan_mib = -1, state_mib = -1;
     string manifest, kernel_root, profile;
     std::vector<std::vector<string>> per_file;
@@ -290,6 +289,7 @@ struct BuildRequest {
         size_t allocations = 0, submissions = 0, fused = 0, headers = 0, hits = 0, candidates = 0;
         size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
+        size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
         bool has_raw = false;
     } times;
 
@@ -629,18 +629,37 @@ void BuildRequest::build(Input& in, bool prefetched) {
                     for (size_t i = 0; i < n; ++i) process(i);
                 } else workers.run(n, process);
             };
+            const bool device = metal && !host_codegen;
+            arm.gpu_limit = device ? (arm_limit ? arm_limit : UINT32_MAX) : 0;
             per_unit([&](size_t i){
-                if (flags & CF_UNSIGNED_CHAR) units[i].plain_char = ARM_UCHAR;
-                units[i].collect(b.ts, b.units[i]);
+                auto& u = units[i];
+                if (flags & CF_UNSIGNED_CHAR) u.plain_char = ARM_UCHAR;
+                u.collect(b.ts, b.units[i]);
+                for (auto& def : u.definitions) {
+                    u.definition_tokens += def.tokens();
+                    if (def.flow && def.tokens() > arm.gpu_limit) {
+                        ++u.host_statements;
+                        u.host_tokens += def.tokens();
+                    }
+                }
             });
-            size_t simple = 0, wide = 0;
+            size_t simple = 0, wide = 0, host = 0;
             ArmPlan plan;
             for (size_t i = 0; i < n; ++i) {
                 auto& u = units[i];
                 u.base = plan;
                 plan.append(u.plan);
                 u.first = simple;
-                u.flow_first = wide;
+                u.flow_first = wide-host;
+                u.host_first = host;
+                host += u.host_statements;
+                if (!pass) {
+                    times.definition_tokens += u.definition_tokens;
+                    if (device) {
+                        times.gpu_parsed += u.definitions.size()-u.host_statements;
+                        times.gpu_parse_tokens += u.definition_tokens-u.host_tokens;
+                    }
+                }
                 simple += u.leaves;
                 wide += u.statements;
                 counts[in.first+i].functions = u.definitions.size();
@@ -649,6 +668,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
             if (simple + wide > (1u << 20) || wide > (1u << 17))
                 throw runtime_error("too many ARM64 functions in batch");
             if (!pass) times.arm_flow += wide;
+            arm.gpu_flow = wide-host;
             // Bound individual Metal allocations and the 32-bit slice
             // indices before assigning disjoint function output ranges.
             if (plan.words > (1u<<28) || plan.targets > (1u<<24) || plan.bindings > (1u<<25))
@@ -663,9 +683,28 @@ void BuildRequest::build(Input& in, bool prefetched) {
             arm.compact = nullptr;
             arm.extended = nullptr;
             per_unit([&](size_t i){ units[i].stage(b.ts, arm); });
+            if (host || (wide && check && !pass)) {
+                arm.scalar_sites.resize(arm.site_count);
+                arm.scalar_words.resize(arm.word_count);
+            }
+            if (arm.scalar_flow.size() < host) arm.scalar_flow.resize(host);
+            auto host_work = [&] {
+                if (!host) return;
+                // A small number of long functions can dominate the GPU
+                // dispatch. Give those functions to individual CPU workers.
+                size_t block = device ? 1 : 16;
+                workers.run((host+block-1)/block, [&](size_t k){
+                    size_t end = std::min(host, (k+1)*block);
+                    for (size_t j = k*block; j < end; ++j)
+                        parse_flow(arm.gpu_flow+j, arm.scalar_flow[j]);
+                });
+            };
 #ifdef __APPLE__
-            if (metal && !host_codegen && (wide || simple)) lower_ms = in.slot.gpu->arm_compile(arm, gpu);
+            if (device && (arm.gpu_flow || simple))
+                lower_ms = in.slot.gpu->arm_compile(arm, gpu, host_work);
+            else
 #endif
+                host_work();
             if (simple && !arm.compact) {
                 auto& scalar = in.slot.scalar_leaves;
                 if (scalar.size() < simple) scalar.resize(simple);
@@ -674,21 +713,6 @@ void BuildRequest::build(Input& in, bool prefetched) {
                     for (size_t j = block*64; j < end; ++j) parse_arm(j, scalar[j]);
                 });
                 arm.compact = scalar.data();
-            }
-            if (wide && (!arm.extended || (check && !pass))) {
-                arm.scalar_sites.resize(arm.site_count);
-                arm.scalar_words.resize(arm.word_count);
-            }
-            if (wide && !arm.extended) {
-                arm.sites = arm.scalar_sites.data();
-                arm.words = arm.scalar_words.data();
-                auto& results = in.slot.scalar_flow;
-                if (results.size() < wide) results.resize(wide);
-                workers.run((wide+15)/16, [&](size_t block){
-                    size_t end = std::min(wide, (block+1)*16);
-                    for (size_t j = block*16; j < end; ++j) parse_flow(j, results[j]);
-                });
-                arm.extended = results.data();
             }
             per_unit([&](size_t i){ objects[in.first+i] = units[i].object(b.ts, b.units[i], arm); });
         } else if (codegen) workers.run(n, [&](size_t k){
@@ -739,7 +763,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                     memcmp(got.words, ref.words, ref.count * 4))
                     throw runtime_error("ARM64 parser or instruction mismatch");
             });
-            if (!flow.empty()) workers.run(flow.size(), [&](size_t j) {
+            if (arm.gpu_flow) workers.run(arm.gpu_flow, [&](size_t j) {
                 ArmFlowCode ref;
                 parse_flow(j, ref);
                 auto& got = arm.extended[j];
@@ -900,6 +924,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "--metal") metal = true;
         else if (arg == "--target=arm64-darwin") arm64 = true;
         else if (arg == "--target=x86_64-linux") arm64 = false;
+        else if (arg == "--arm-gpu-limit") arm_limit = number(48);
         else if (arg == "--native-pp") native = true;
         else if (arg == "--kernel-manifest") manifest = value();
         else if (arg == "--kernel-root") kernel_root = value();
@@ -926,11 +951,14 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
                          "Default --target=x86_64-linux (ELF). --target=arm64-darwin (Mach-O) supports scalar C, data, control flow and direct calls.\n"
+                         "--arm-gpu-limit N sends ARM64 definitions over N tokens to CPU workers (N >= 48).\n"
                          "--bench skips object writes.\n";
             return;
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);
         else files.push_back(arg);
     }
+    if (arm_limit && (!arm64 || arm_limit > ARM_BODY_TOKENS || lex_only || index_only))
+        throw runtime_error("--arm-gpu-limit requires arm64-darwin object compilation and at most 65536 tokens");
     if (arm64 && (!manifest.empty() || (flags & (CF_KERNEL_MODEL | CF_NO_SSE))))
         throw runtime_error("arm64-darwin does not support kernel options or -mno-sse");
     if (!manifest.empty()) {
@@ -1103,10 +1131,12 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
            "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu asm_functions=%zu asm_external_tus=%zu lower_ms=%.3f write_ms=%.3f%s\n",
            metal ? "metal" : "cpu", jobs, n, times.bytes, times.tokens, size_t(repeat ? repeat : 1),
            times.device, times.lex, 1000*mb/times.lex, times.totals, 1000*mb/times.totals,
-           times.setup, ms(start,Clock::now()), times.allocations, metal && !host_codegen ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check ? " verified" : "");
+           times.setup, ms(start,Clock::now()), times.allocations, arm64 ? times.gpu_parsed : metal && !host_codegen ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check ? " verified" : "");
     result = line;
     if (arm64) result.insert(result.size()-1, " target=arm64-darwin gpu_parsed=" +
-                             std::to_string(metal && !host_codegen ? functions : 0) +
+                             std::to_string(times.gpu_parsed) +
+                             " gpu_parse_tokens=" + std::to_string(times.gpu_parse_tokens) +
+                             " definition_tokens=" + std::to_string(times.definition_tokens) +
                              " arm_flow=" + std::to_string(times.arm_flow));
     snprintf(line, sizeof(line), " metal_submits=%zu metal_wait_ms=%.3f pp_fused=%zu batches=%zu",
              times.submissions, times.wait, times.fused, batches.size());

@@ -38,6 +38,11 @@ with tempfile.TemporaryDirectory() as directory:
     for obj, want in zip(objects, expected):
         assert (work / obj).read_bytes() == want, obj
 
+    mixed = run(cc, "--target=arm64-darwin", *pp, "--check", "--arm-gpu-limit", "256", *flags, *sources)
+    share = dict(x.split("=", 1) for x in mixed.split() if "=" in x)
+    assert 0 < int(share["gpu_parse_tokens"]) < int(share["definition_tokens"])
+    assert [(work / obj).read_bytes() for obj in objects] == expected
+
     # Link the original example against an indexed library too. The
     # system linker must extract transitive dependencies from the archive.
     run(cc, "--target=arm64-darwin", *pp, "--check", "--emit-archive", "libgpucc.a", *flags, *sources)

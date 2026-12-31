@@ -18,6 +18,8 @@ parser.add_argument("--pipeline", action="store_true",
                     help="submit all files together and split inside the compiler using --mib")
 stage = parser.add_mutually_exclusive_group()
 stage.add_argument("--objects", action="store_true", help="include code generation and object assembly")
+parser.add_argument("--arm-gpu-limit", type=int,
+                    help="parse ARM64 definitions over this token count on the CPU")
 parser.add_argument("--target", choices=["arm64-darwin", "x86_64-linux"], help="object target")
 stage.add_argument("--index", action="store_true", help="include structural indexing")
 parser.add_argument("--kernel", action="store_true", help="use kernel code model, no SSE and unsigned char")
@@ -65,6 +67,10 @@ if args.request_gap_ms < 0 or (args.request_gap_ms and not args.requests):
 if args.pipeline and (not args.objects or not (args.requests or args.emit) or args.mib >= 1024):
     parser.error("--pipeline needs --objects, --requests or --emit, and --mib below 1024")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
+if args.arm_gpu_limit is not None:
+    if args.target != "arm64-darwin" or not args.objects or not 48 <= args.arm_gpu_limit <= 65536:
+        parser.error("--arm-gpu-limit needs --target=arm64-darwin --objects and a limit from 48 to 65536")
+    flags += ["--arm-gpu-limit", str(args.arm_gpu_limit)]
 if args.target:
     if args.target == "arm64-darwin" and args.kernel:
         parser.error("arm64-darwin requires user-space inputs")
@@ -173,7 +179,7 @@ def requests():
             allocated = 0
             setup = wall = pp = gpu_pp = gpu = wait = 0.0
             hits = headers = submissions = fused = 0
-            parsed = functions = candidates = 0
+            parsed = functions = candidates = gpu_tokens = definition_tokens = 0
             stages = {}
             for group in groups:
                 cmd = [binary, *options, *extra, *group]
@@ -183,6 +189,8 @@ def requests():
                 stats = dict(x.split("=", 1) for x in result.stdout.split() if "=" in x)
                 parsed += int(stats.get("gpu_parsed", 0))
                 functions += int(stats.get("functions", 0))
+                gpu_tokens += int(stats.get("gpu_parse_tokens", 0))
+                definition_tokens += int(stats.get("definition_tokens", 0))
                 candidates += int(stats.get("pp_candidates", 0))
                 allocated += int(stats["metal_allocs"])
                 submissions += int(stats.get("metal_submits", 0))
@@ -207,7 +215,7 @@ def requests():
             if args.native_pp:
                 details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
             if args.target == "arm64-darwin" and args.objects:
-                details += f" gpu_parsed={parsed}/{functions}"
+                details += f" gpu_parsed={parsed}/{functions} gpu_parse_tokens={gpu_tokens}/{definition_tokens}"
                 if args.native_pp:
                     details += f" pp_candidates={candidates}"
             if args.kernel_manifest and "pp_expansions" in stats:

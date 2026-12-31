@@ -161,6 +161,20 @@ python3 scripts/bench_metal.py /path/to/sqlite-amalgamation-3470200 \
     --objects --sources --target=arm64-darwin --native-pp --jobs 32 --requests 7 --steady
 ```
 
+### Concurrent CPU and GPU parsing
+
+By default, Metal parses every emitted function definition. `--arm-gpu-limit N` (48 through 65,536 tokens) lets CPU workers parse definitions longer than N while the GPU runs the compact and remaining statement jobs. Each side writes to separate storage. The object writer consumes both in source order. The threshold counts signature and body tokens, excluding other file-scope declarations. `gpu_parse_tokens` and `definition_tokens` report that coverage alongside `gpu_parsed` and `functions`. The CPU and host-codegen modes always report zero GPU parsing. `--check` independently repeats the GPU jobs on the host.
+
+The table shows median compiler `wall_ms` for seven warm requests on the M3 Ultra with `--native-pp -j 32`, reversing the order each round. This timer includes object writes and excludes client startup. Across the three workloads, limits of 64, 128, 256, 512, 1,024, 2,048 and 4,096 tokens all produced byte-identical objects to CPU compilation. The two coverage columns use the 256-token limit.
+
+| Workload | Full GPU parser | Limit 256 | Host parser | GPU functions | GPU definition tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| zlib | 46.138 ms | 14.845 ms | 8.425 ms | 150/194 | 11,143/57,116 |
+| Lua | 156.381 ms | 20.704 ms | 16.396 ms | 993/1,171 | 94,185/217,226 |
+| SQLite | 155.171 ms | 46.493 ms | 46.109 ms | 2,528/3,120 | 223,446/704,568 |
+
+Lua illustrates the effect of a single long job. At a limit of 4,096 tokens Metal parsed 1,170 of 1,171 functions (173,845 of 217,226 tokens) and the median fell to 36.855 ms. Each GPU lane works through a whole definition, so the 43,381-token function accounts for a disproportionate share of full-GPU runtime. To see per-request coverage, add `--arm-gpu-limit 256` to the benchmark command above.
+
 ### ARM64 measurements
 
 Each row reports milliseconds on the M3 Ultra from resident tokenization through object assembly. The two synthetic workloads use 32 preprocessed files with equal numbers of functions. The zlib, Lua and SQLite rows use 15, 34 and two preprocessed sources respectively. Each mode ran six warm daemon requests in alternating order with `-j 32 --bench 11`. Values are medians of the six per-request medians. Input reads, pipeline startup, file writes and linking are excluded.

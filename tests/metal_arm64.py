@@ -2014,6 +2014,68 @@ with tempfile.TemporaryDirectory() as d:
                  ["-mno-sse"], ["--emit-archive", "expressions.i"]):
         run("expressions.i", *opts, fail=True)
 
+    # Keep source-order objects and fixups when a single TU spans
+    # the compact, Metal statement and concurrent CPU statement paths.
+    (work / "mixed_jobs.i").write_text("""
+        int tiny(int x) { return x+17; }
+        int flag = 4;
+        int large(int x) {
+            for (int i=0;i<10;i++) {
+                x += tiny(i) + flag;
+                if ((x & 3) == 0) x -= flag;
+                if (x > 1500) break;
+            }
+            return x;
+        }
+        int small(int x) { return large(x)+flag; }
+    """)
+    (work / "cpu_jobs.i").write_text("""
+        extern int flag;
+        int small(int);
+        int total(int n) {
+            int v=0;
+            for (int i=0;i<n;i++) {
+                switch(i%3) {
+                case 0: v+=small(i); break;
+                case 1: v+=2*flag; break;
+                default: v+=i;
+                }
+            }
+            return v;
+        }
+    """)
+    jobs = ["mixed_jobs.i","cpu_jobs.i","expressions.i"]
+    output_paths = [work / (Path(f).stem+".o") for f in jobs]
+    def coverage(stats, host_count):
+        assert int(stats["functions"]) >= host_count
+        gpu = int(stats["functions"])-host_count if metal else 0
+        assert int(stats["gpu_parsed"]) == int(stats["gpu_functions"]) == gpu
+        actual, total = int(stats["gpu_parse_tokens"]), int(stats["definition_tokens"])
+        assert total > 0
+        if not gpu:
+            assert actual == 0
+        elif host_count:
+            assert 0 < actual < total
+        else:
+            assert actual == total
+    run("--cpu",*jobs)
+    job_bytes = [f.read_bytes() for f in output_paths]
+    coverage(run("--check", *jobs),0)
+    threshold = ["--check","--arm-gpu-limit","48"]
+    coverage(run(*threshold,*jobs[:2]),2)
+    assert [f.read_bytes() for f in output_paths] == job_bytes
+    only_host = run(*threshold,"cpu_jobs.i")
+    coverage(only_host,1)
+    assert (work / "cpu_jobs.o").read_bytes() == job_bytes[1]
+    counts = run("--bench","2","--copies","3",*threshold,*jobs[:2])
+    coverage(counts,6)
+    assert counts["functions"]=="12"
+    if metal:
+        assert only_host["metal_submits"] == "1"
+    run("--arm-gpu-limit","47","mixed_jobs.i",fail=True)
+    run("--arm-gpu-limit","65537","mixed_jobs.i",fail=True)
+    run("--arm-gpu-limit","128","--lex-only","mixed_jobs.i",fail=True)
+
     # Target defaults, quoted includes, object and function macros, and
     # mixed .c/.i jobs. Compare the object to independent Clang preprocessing.
     (work / "inc").mkdir()
@@ -2058,6 +2120,9 @@ with tempfile.TemporaryDirectory() as d:
     def request(*args):
         return subprocess.check_output([exe.with_name("gpucc-client"), *args], cwd=work, env=env, timeout=90)
     try:
+        for extra in (threshold, ["--check"], ["--cpu"], threshold):
+            request(target,*extra,*jobs)
+            assert [f.read_bytes() for f in output_paths] == job_bytes
         request(target, "--check", "--native-pp", *opts)
         assert (work / "native.o").read_bytes() == raw
         (work / "target.c").write_text("""

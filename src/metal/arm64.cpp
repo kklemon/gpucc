@@ -1159,7 +1159,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
 }
 
 void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
-    size_t simple = first, wide = flow_first;
+    size_t simple = first, wide = flow_first, host = batch.gpu_flow+host_first;
     ArmPlan cursor = base;
     for (auto& record : records) batch.records[cursor.records++] = record;
     for (auto& type : callbacks) batch.signatures[cursor.targets++] = type;
@@ -1172,7 +1172,7 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
             batch.leaves[def.index] = def.range;
             continue;
         }
-        def.index = wide++;
+        def.index = def.tokens() <= batch.gpu_limit ? wide++ : host++;
         auto& job = batch.flow[def.index];
         job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
                uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity(),
@@ -1220,7 +1220,7 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
     // them into the local, public and undefined partitions at serialization.
     for (const auto& def : definitions) {
         auto* f = def.flow ? nullptr : &batch.compact[def.index];
-        auto* wide = def.flow ? &batch.extended[def.index] : nullptr;
+        auto* wide = def.flow ? &batch.code(def.index) : nullptr;
         uint32_t id = wide ? wide->name : f->name;
         check_token(id);
         if ((f && (!f->count || f->count > ArmCode::capacity)) ||
@@ -1287,10 +1287,9 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             if (f.callee) branch(text,offset+f.count*4-4, f.callee, f.arity);
             continue;
         }
-        auto& f = batch.extended[def.index];
-        auto& job = batch.flow[def.index];
-        auto* sites = batch.sites + job.first_target + job.first_ref;
-        auto* words = batch.words + job.first_word;
+        auto& f = batch.code(def.index);
+        auto* sites = batch.calls(def.index);
+        auto* words = batch.instructions(def.index);
         for (uint32_t j = 0; j < f.calls; ++j) {
             auto site = sites[j];
             if (site.word & ARM_LABEL_SITE) {
@@ -1339,8 +1338,8 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
         auto sym = image.symbols[&def-definitions.data()];
         uint32_t pos = image.content+image.sections[sym.section].addr+sym.offset;
         auto index = def.index;
-        auto* code = def.flow ? batch.words + batch.flow[index].first_word : batch.compact[index].words;
-        auto count = def.flow ? batch.extended[index].count : batch.compact[index].count;
+        auto* code = def.flow ? batch.instructions(index) : batch.compact[index].words;
+        auto count = def.flow ? batch.code(index).count : batch.compact[index].count;
         memcpy(out.data()+pos, code, count*4);
 
     }
