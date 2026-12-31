@@ -8,14 +8,22 @@ enum : uint32_t {
     ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 255, ARM_LVALUE = 256
 };
 struct ArmBinding { uint32_t token, index, type, upper; };
-enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128 };
+enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128, ARM_RECORD = 160 };
 struct ArmPrototype {
     uint8_t arity, result, variadic, args[32];
 };
 // The upper half of the byte describes function pointers and additional
 // levels of indirection through them. Each TU interns matching signatures.
+struct ArmField {
+    uint32_t name, type, offset, bits;
+};
+struct ArmRecord {
+    uint32_t size, align, count, hfa;
+    ArmField fields[32];
+};
+inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_PTR; }
 inline bool arm_callback(uint32_t t) { return t >= ARM_CALLBACK && t < ARM_CALLBACK+ARM_PTR; }
-inline bool arm_deeper(uint32_t t) { return t < ARM_CALLBACK-ARM_PTR || (t >= ARM_CALLBACK && t < 239); }
+inline bool arm_deeper(uint32_t t) { return t < ARM_CALLBACK-ARM_PTR || arm_callback(t) || (t >= ARM_RECORD && t < 224); }
 inline bool arm_fp(uint32_t t) { return t == ARM_FLOAT || t == ARM_DOUBLE; }
 inline bool arm_wide(uint32_t t) {
     return t == ARM_DOUBLE || t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
@@ -126,7 +134,7 @@ inline bool arm_qualifier(uint8_t k) {
     return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
 }
 inline bool arm_type_start(uint8_t k) {
-    return k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
+    return k == TK_STRUCT || k == TK_UNION || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
            k == TK_SHORT || k == TK_LONG || k == TK_CHAR_KW || k == TK_BOOL || arm_qualifier(k);
 }
 
@@ -136,6 +144,8 @@ __attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
     bool uns = false, sign = false, is_int = false, is_char = false, small = false;
     uint32_t longs = 0;
     while (arm_qualifier(p.peek())) ++p.pos;
+    bool tagged = p.take(TK_STRUCT) || p.take(TK_UNION);
+    if (tagged && p.peek() != TK_IDENT) return ARM_INVALID;
     if (p.peek() == TK_IDENT) {
         uint32_t t = p.alias_type(p.pos);
         if (t == ARM_INVALID) return t;

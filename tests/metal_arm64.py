@@ -867,9 +867,99 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "-O2", "vla_main.c", "vla.o", "-o", "vla"], cwd=work, check=True)
         subprocess.run([work / "vla"], cwd=work, check=True, timeout=10)
 
+    # Exercise both directions of the Darwin aggregate ABI against Clang.
+    records = """
+        struct Mixed { int lo; long hi; };
+        struct HFA { double a,b,c; };
+        struct Large { long a,b,c,d; };
+        struct Bits { unsigned a:3; int b:5; unsigned c:10; int :0; short d; };
+        union Word { unsigned u; float f; };
+    """
+    (work / "records.c").write_text(records + """
+        extern struct Mixed flip(struct Mixed,int);
+        extern struct HFA shuffle(struct HFA,double);
+        extern struct Large change(struct Large,long);
+        struct Mixed integer_pair(int lo,long hi) {
+            struct Mixed v={.hi=hi,.lo=lo};
+            return flip(v,3);
+        }
+        struct HFA floating(struct HFA p,double x) {
+            return shuffle((struct HFA){p.c,p.a,p.b},x);
+        }
+        struct Large big(struct Large p,long offset) {
+            struct Large result=change(p,offset);
+            result.c+=p.a;
+            return result;
+        }
+        int fields(struct Bits *s, int value) {
+            s->b=value;
+            s->c=731;
+            return s->a+s->b+s->c+s->d;
+        }
+        unsigned reinterpret_word(float value) {
+            union Word w;
+            w.f=value;
+            return w.u;
+        }
+    """)
+    run("--cpu", "records.c")
+    aggregate = (work / "records.o").read_bytes()
+    stats = run("--check", "records.c")
+    assert int(stats["gpu_parsed"]) == (5 if metal else 0)
+    assert (work / "records.o").read_bytes() == aggregate
+    if metal and platform.machine() == "arm64":
+        (work / "records_main.c").write_text(records + """
+            struct Mixed integer_pair(int,long);
+            struct HFA floating(struct HFA,double);
+            struct Large big(struct Large,long);
+            int fields(struct Bits*,int);
+            unsigned reinterpret_word(float);
+            struct Mixed flip(struct Mixed p,int k) {
+                return (struct Mixed){p.lo+k,p.hi-k};
+            }
+            struct HFA shuffle(struct HFA p,double x) {
+                return (struct HFA){p.a+x,p.b-x,p.c+x};
+            }
+            struct Large change(struct Large p,long n) {
+                p.a+=n;
+                p.d-=n;
+                return p;
+            }
+            int main(void) {
+                for (int n=-2048;n<=2048;n++) {
+                    long w=n*0x100000007L;
+                    struct Mixed m=integer_pair(n,w);
+                    if (m.lo!=n+3 || m.hi!=w-3) return 1;
+                    struct HFA f=floating((struct HFA){1.25,3.5,-5.0},n);
+                    if (f.a!=-5.0+n || f.b!=1.25-n || f.c!=3.5+n) return 2;
+                    struct Large b=big((struct Large){w,3,5,7},n);
+                    if (b.a!=w+n || b.b!=3 || b.c!=w+5 || b.d!=7-n) return 3;
+                    struct Bits s={5,1,0,-123};
+                    int v=n%16;
+                    if (fields(&s,v)!=5+v+731-123 || s.b!=v || s.c!=731 || s.d!=-123) return 4;
+                    union Word test={.f=n*0.25f};
+                    if (reinterpret_word(test.f)!=test.u) return 5;
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O2", "records_main.c", "records.o", "-o", "records"],
+                       cwd=work, check=True)
+        subprocess.run([work / "records"], cwd=work, check=True, timeout=10)
+
+        # Unmodified project suite, including real SDK headers. Only the
+        # link step uses Clang after gpucc has emitted the Mach-O object.
+        torture = Path(__file__).resolve().with_name("c99_torture.c")
+        stats = run("--check", torture)
+        assert stats["functions"] == stats["gpu_parsed"] and int(stats["functions"]) >= 17
+        subprocess.run(["clang", "c99_torture.o", "-o", "torture"], cwd=work, check=True)
+        output = subprocess.check_output([work / "torture"], cwd=work, text=True, timeout=10)
+        assert "39 PASSED, 0 FAILED" in output, output
+        print("Darwin", output.strip(), "GPU functions", stats["gpu_parsed"])
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int f(int n){int a[n]={1};return a[0];}",
+    for bad in ["", "struct X {int a;}; int f(struct X x){return x.b;}",
+                "struct X {int a:5;}; long f(struct X x){return (long)&x.a;}", "int f(int n){int a[n]={1};return a[0];}",
                 "int f(int n){goto x;int a[n];x:return a[0];}", "int f(void){goto unknown;}", "int f(){start: start: return 1;}",
                 "int f(){case 1:return 2;}", "int f(){switch(1){case 0:case 0:break;}return 0;}",
                 "int f(){switch(1){default:default:break;}return 0;}", "typedef int (*F)(int); int f(F g){return g(1,2);}",

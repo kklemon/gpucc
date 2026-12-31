@@ -46,12 +46,13 @@ struct ArmEmitter {
     uint32_t binding_count = 0;
 #ifndef GPUCC_METAL_SHADER
     const ArmAliases* host_aliases = nullptr;
+    const ArmAliases* host_tags = nullptr;
 #endif
     uint32_t pos, end, nargs, depth, top, used;
     uint32_t args[Output::typed ? 32 : 8];
     uint32_t name;
     ArmPrototype proto{};
-    struct Value { uint32_t reg, type; };
+    struct Value { uint32_t reg, type, bits; };
     Value values[8];
     uint8_t ops[24];
     enum : uint8_t { neg = 253, plus = 254 };
@@ -70,8 +71,11 @@ struct ArmEmitter {
     __attribute__((noinline)) uint32_t alias_type(uint32_t id) const {
 #ifndef GPUCC_METAL_SHADER
         if (host_aliases) {
-            auto it = host_aliases->find({src + off[id], len[id]});
-            if (it == host_aliases->end() || it->second.declared >= id) return ARM_INVALID;
+            bool tagged = id && (kind[id-1] == TK_STRUCT || kind[id-1] == TK_UNION);
+            auto* names = tagged ? host_tags : host_aliases;
+            if (!names) return ARM_INVALID;
+            auto it = names->find({src + off[id], len[id]});
+            if (it == names->end() || it->second.declared >= id) return ARM_INVALID;
             return it->second.type;
         }
 #endif
@@ -136,6 +140,7 @@ struct ArmEmitter {
         if (v.type == ARM_VOID || to == ARM_INVALID) return false;
         values[i].type = to;
         if (v.type == to || to == ARM_VOID) return true;
+        if (arm_record(v.type) || arm_record(to)) return false;
         if (arm_callback(v.type) && arm_callback(to)) return false;
         if (Output::typed && (arm_fp(v.type) || arm_fp(to))) return fp_convert(v, to);
         uint32_t rr = (v.reg << 5) | v.reg;
@@ -173,7 +178,7 @@ struct ArmEmitter {
         uint8_t op = ops[--top];
         if (!depth) return false;
         auto b = values[depth-1];
-        if (b.type == ARM_VOID) return false;
+        if (b.type == ARM_VOID || arm_record(b.type)) return false;
         uint32_t m = b.reg << 16;
         if (precedence(op) == 9) {
             if (Output::typed && arm_fp(b.type)) {
@@ -198,7 +203,7 @@ struct ArmEmitter {
         if (depth < 2) return false;
         --depth;
         auto a = values[depth-1];
-        if (a.type == ARM_VOID) return false;
+        if (a.type == ARM_VOID || arm_record(a.type)) return false;
         bool shift = op == TK_SHL || op == TK_SHR;
         uint32_t type = shift ? arm_promote(a.type) : arm_common(a.type, b.type);
         bool pointer = a.type >= ARM_PTR || b.type >= ARM_PTR;
@@ -434,21 +439,23 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 40 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 48 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
 struct ArmPlan {
-    size_t targets = 0, bindings = 0, words = 0;
+    size_t targets = 0, bindings = 0, words = 0, records = 0;
     void append(const ArmPlan& part) {
         targets += part.targets;
         bindings += part.bindings;
         words += part.words;
+        records += part.records;
     }
 };
 struct ArmBatch {
     std::vector<ArmJob> leaves;
     std::vector<ArmFlowJob> flow;
     std::vector<ArmPrototype> signatures;
+    std::vector<ArmRecord> records;
     std::vector<ArmBinding> refs;
     std::vector<uint32_t> scalar_words;
     std::vector<ArmCall> scalar_sites;
@@ -478,7 +485,11 @@ struct ArmUnit {
     ArmPlan plan, base;
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0;
-    ArmAliases aliases;
+    ArmAliases aliases, tags;
+    struct Tag { uint32_t first, end; };
+    std::unordered_map<std::string_view, Tag> layouts;
+    std::vector<ArmRecord> records;
+    uint32_t record_type(const TokenStreamSoA&, uint32_t id);
     std::vector<ArmPrototype> callbacks;
     uint32_t callback_type(const ArmPrototype&) const;
     std::unordered_map<std::string_view, ArmSignature> symbols;

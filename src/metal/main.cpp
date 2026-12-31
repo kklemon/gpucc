@@ -566,7 +566,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
         auto parse_flow = [&](size_t j, ArmFlowCode& code) {
             ArmFlowParser parser{b.ts.d_src, b.ts.d_kind, b.ts.d_off, b.ts.d_len, &flow[j], &code,
                                  arm.signatures.data(), arm.refs.data(), arm.scalar_sites.data(),
-                                 arm.scalar_words.data()};
+                                 arm.scalar_words.data(), arm.records.data()};
             parser.compile();
         };
         auto parse_arm = [&](size_t j, ArmCode& code) {
@@ -609,6 +609,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
             if (plan.words > (1u<<28) || plan.targets > (1u<<24) || plan.bindings > (1u<<25))
                 throw runtime_error("ARM64 batch storage exceeded, use a smaller --pipeline-mib");
             arm.signatures.resize(plan.targets+1);
+            arm.records.resize(plan.records+1);
             arm.refs.resize(plan.bindings+1);
             arm.word_count = plan.words;
             arm.site_count = plan.targets+plan.bindings+1;

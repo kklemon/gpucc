@@ -59,6 +59,75 @@ static uint64_t real_constant(ArmParser& p, uint32_t type) {
     return bits;
 }
 
+// Only instantiate layouts referenced by the translation unit. Darwin
+// system headers contain many opaque and target-specific record types.
+uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
+    auto key = std::string_view(ts.d_src+ts.d_off[id], ts.d_len[id]);
+    auto decl = layouts.find(key);
+    if (decl == layouts.end() || decl->second.first >= id ||
+        ts.d_kind[id-1] != ts.d_kind[decl->second.first]) return ARM_INVALID;
+    auto old = tags.find(key);
+    if (old != tags.end()) return old->second.type;
+    if (records.size() == 16) return ARM_INVALID;
+    auto range = decl->second;
+    bool overlay = ts.d_kind[range.first] == TK_UNION;
+    ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.host_aliases = &aliases;
+    p.pos = range.first+3;
+    p.end = range.end;
+    ArmRecord rec{};
+    rec.align = 1;
+    uint32_t cursor = 0, extent = 0;
+    bool homogeneous = !overlay;
+    while (p.peek() != TK_RBRACE) {
+        uint32_t base = arm_specifier(p);
+        if (base == ARM_INVALID || arm_record(base)) return ARM_INVALID;
+        do {
+            uint32_t type = arm_pointer(p,base);
+            if (type == ARM_INVALID || type == ARM_VOID) return ARM_INVALID;
+            auto name = p.peek() == TK_IDENT ? p.pos++ : UINT32_MAX;
+            uint32_t size = arm_size(type), unit = 8*size;
+            if (overlay) cursor = 0;
+            uint32_t bits = 0, offset = 0;
+            if (p.take(TK_COLON)) {
+                if (type >= ARM_PTR || arm_fp(type) ||
+                    (p.peek() != TK_INT && p.peek() != PENDING_LITERAL)) return ARM_INVALID;
+                auto width = arm_number(p.src+p.off[p.pos], p.len[p.pos]);
+                ++p.pos;
+                if (width.type == ARM_INVALID || width.value > unit ||
+                    (!width.value && name != UINT32_MAX)) return ARM_INVALID;
+                if (!width.value || cursor%unit + width.value > unit)
+                    cursor = (cursor+unit-1) & ~(unit-1);
+                offset = cursor/unit*size;
+                bits = (uint32_t(width.value) << 8) | (cursor%unit);
+                cursor += width.value;
+                homogeneous = false;
+            } else {
+                if (name == UINT32_MAX) return ARM_INVALID;
+                cursor = (cursor+unit-1) & ~(unit-1);
+                offset = cursor/8;
+                cursor += unit;
+            }
+            extent = std::max(extent, cursor);
+            if (name == UINT32_MAX) continue;
+            if (rec.count == 32) return ARM_INVALID;
+            for (uint32_t i = 0; i < rec.count; ++i)
+                if (p.same(name, rec.fields[i].name)) return ARM_INVALID;
+            rec.align = std::max(rec.align, size);
+            if (!arm_fp(type) || (rec.count && type != rec.fields[0].type)) homogeneous = false;
+            rec.fields[rec.count++] = {name, type, offset, bits};
+        } while (p.take(TK_COMMA));
+        if (!p.take(TK_SEMI)) return ARM_INVALID;
+    }
+    if (!rec.count || !p.take(TK_RBRACE) || p.pos != range.end) return ARM_INVALID;
+    rec.size = ((extent+7)/8+rec.align-1) & ~(rec.align-1);
+    if (homogeneous && rec.count <= 4) rec.hfa = rec.fields[0].type;
+    uint32_t type = ARM_RECORD+uint32_t(records.size());
+    records.push_back(rec);
+    tags.emplace(key, ArmAlias{type, range.first});
+    return type;
+}
+
 static Bytes string_bytes(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end) {
     Bytes bytes;
     while (pos < end && ts.d_kind[pos] == TK_STR) {

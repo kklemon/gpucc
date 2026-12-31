@@ -37,7 +37,7 @@ struct MetalBackend::Impl {
     id<MTLLibrary> library;
     Pipeline armLeaf, armFlow;
     Buffer armJobs, armOutput, armFlowJobs, armFlowOutput;
-    Buffer armSignatures, armRefs, armSites, armWords;
+    Buffer armSignatures, armRefs, armSites, armWords, armRecords;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
         std::vector<Buffer> levels;
@@ -565,11 +565,12 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats) {
             upload(p.armFlowJobs, batch.flow);
             upload(p.armSignatures, batch.signatures);
             upload(p.armRefs, batch.refs);
+            upload(p.armRecords, batch.records);
             p.reserve(p.armFlowOutput, batch.flow.size()*sizeof(ArmFlowCode));
             p.reserve(p.armSites, batch.site_count*sizeof(ArmCall));
             p.reserve(p.armWords, batch.word_count*sizeof(uint32_t));
             p.dispatch(enc, p.armFlow, batch.flow.size(), {p.src, p.kind, p.off, p.len,
-                       p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords});
+                       p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords, p.armRecords});
             batch.extended = static_cast<const ArmFlowCode*>(p.armFlowOutput.contents);
             batch.sites = static_cast<const ArmCall*>(p.armSites.contents);
             batch.words = static_cast<const uint32_t*>(p.armWords.contents);

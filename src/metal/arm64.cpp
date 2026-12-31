@@ -39,6 +39,7 @@ uint32_t ArmUnit::callback_type(const ArmPrototype& type) const {
 void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end) {
     ArmEmitter<ArmFlowCode> p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.host_aliases = &aliases;
+    p.host_tags = &tags;
     p.pos = start;
     p.end = end;
     uint32_t base = arm_specifier(p);
@@ -71,9 +72,15 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
 void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, uint32_t symbol, bool local) {
     ArmEmitter<ArmFlowCode> p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.host_aliases = &aliases;
+    p.host_tags = &tags;
     p.pos = start;
     p.end = end;
     bool prototype = symbol == UINT32_MAX;
+    if (prototype && !layouts.empty()) {
+        for (uint32_t i = start; i+1 < end; ++i)
+            if ((ts.d_kind[i] == TK_STRUCT || ts.d_kind[i] == TK_UNION) && ts.d_kind[i+1] == TK_IDENT)
+                record_type(ts, i+1);
+    }
     uint32_t base = arm_specifier(p);
     if (base == ARM_INVALID) {
         if (prototype) return;
@@ -197,7 +204,12 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
             else if (function) declare(ts, start, j+1, UINT32_MAX, local);
             else if (tagged && !initializer && tag_only(ts, start, j)) {
-                // Tag only, without an object declarator.
+                if (j > start+3 && ts.d_kind[start+1] == TK_IDENT && ts.d_kind[start+2] == TK_LBRACE &&
+                    ts.d_match[start+2]+1 == j && ts.d_kind[start] != TK_ENUM) {
+                    auto name = spelling(ts, start+1);
+                    if (!layouts.emplace(name, Tag{start,j}).second)
+                        throw runtime_error("duplicate ARM64 tag " + std::string(name));
+                }
             } else if (ext && !initializer &&
                        (tagged || (ts.d_kind[start] == TK_IDENT && !aliases.count(spelling(ts, start))) ||
                         (j >= start+2 && ts.d_kind[j-2] == TK_LBRACK && ts.d_kind[j-1] == TK_RBRACK))) {
@@ -224,19 +236,26 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             if (j+1-start > 16384) throw runtime_error("ARM64 function exceeds 16384 tokens");
             // Route before submission. Both kernels share one command
             // buffer, with no CPU readback between parsing passes.
-            // Up to two words per token, with room for return/argument moves.
+            // Statement jobs reserve three words per token plus the frame.
             bool flow = ts.d_kind[body+1] != TK_RETURN || j+1-start > 48;
             uint32_t calls = 0;
             uint32_t ref_start = refs.size();
             uint32_t commas = 0;
             auto type_ref = [&](uint32_t token) {
-                if (aliases.empty() || ts.d_kind[token] != TK_IDENT) return false;
+                if (ts.d_kind[token] != TK_IDENT) return false;
+                if (token > start && (ts.d_kind[token-1] == TK_STRUCT || ts.d_kind[token-1] == TK_UNION)) {
+                    uint32_t type = record_type(ts, token);
+                    if (type == ARM_INVALID) throw runtime_error("unsupported ARM64 record " + std::string(spelling(ts,token)));
+                    refs.push_back({token, ARM_ALIAS, type, 0});
+                    return true;
+                }
+                if (aliases.empty()) return false;
                 auto a = aliases.find(spelling(ts, token));
                 if (a == aliases.end()) return false;
                 refs.push_back({token, ARM_ALIAS, a->second.type, 0});
                 return true;
             };
-            for (uint32_t k = start; k < body && (!flow || !aliases.empty()); ++k) {
+            for (uint32_t k = start; k < body && (!flow || !aliases.empty() || !layouts.empty()); ++k) {
                 if (type_ref(k)) flow = true;
                 auto op = ts.d_kind[k];
                 if (op == TK_ELLIPSIS || (op == TK_COMMA && ++commas >= 8) ||
@@ -380,6 +399,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
         }
     }
+    plan.records = records.size();
     plan.targets = callbacks.size();
     if (statements) {
         for (const auto& def : definitions) {
@@ -391,6 +411,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
 void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
     size_t simple = first, wide = flow_first;
     ArmPlan cursor = base;
+    for (auto& record : records) batch.records[cursor.records++] = record;
     for (auto& type : callbacks) batch.signatures[cursor.targets++] = type;
     for (auto& def : definitions) {
         if (!def.flow) {
@@ -402,7 +423,7 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         auto& job = batch.flow[def.index];
         job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
                uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity(),
-               uint32_t(base.targets), uint32_t(callbacks.size())};
+               uint32_t(base.targets), uint32_t(callbacks.size()), uint32_t(base.records), uint32_t(records.size())};
         cursor.append({def.calls, def.bindings, def.capacity()});
         for (uint32_t i = 0; i < def.bindings; ++i) {
             auto ref = refs[def.refs+i];
