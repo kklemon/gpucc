@@ -718,10 +718,12 @@ __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t 
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
+    if (bytes >= 16u && align < 16u) align = 16u;  // SysV AMD64 ABI 3.1.2
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
+    if (bytes >= 16u && align < 16u) align = 16u;
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
 }
 
