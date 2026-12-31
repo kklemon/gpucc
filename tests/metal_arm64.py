@@ -555,6 +555,21 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work, check=True)
         subprocess.run([work / "fp"], check=True, timeout=10)
 
+    # Functions can exceed the original fixed 32 fixups, 512 instructions
+    # and 1024 tokens. Mix sizes and copy batches to test slice boundaries.
+    (work / "large.i").write_text(
+        "int g(void){return 1;} int n=2; int large(){return " +
+        "+".join(["g()+n"]*180) + ";} int tail(){long a[480]={1};return large()-540+a[479]+a[0]-1;}")
+    run("--cpu", "large.i")
+    large = (work / "large.o").read_bytes()
+    run("--check", "large.i")
+    assert (work / "large.o").read_bytes() == large
+    assert int(run("--check", "--bench", "2", "--copies", "7", "large.i")["functions"]) == 21
+    if metal and platform.machine() == "arm64":
+        (work / "large_main.c").write_text("int tail(void); int main(void){return tail();}")
+        subprocess.run(["clang", "large_main.c", "large.o", "-o", "large"], cwd=work, check=True)
+        subprocess.run([work / "large"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", "int f(double x){return x&3;}", "double f(double x){return ~x;}",
@@ -583,14 +598,13 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(){return 0;} int g(){int f=1; return f()+2;}",
                 "int f(){" + "{ "*24 + "return 0;" + "}"*25,
                 "int f(){" + "".join(f"int a{i}=0;" for i in range(33)) + "return 0;}",
-                "int g(void); int f(){return " + "+".join(["g()"]*33) + ";}",
                 "extern int f(int); int g(void){return f();}",
                 "extern int f(int); int g(void){return f(1,2);}",
                 "extern int f(int); int g(int f){return f(1);}",
                 "extern int f(int); int g(void){return f(());}",
                 "long long long f(){return 0;}", "int f(){return 1 + ;}",
                 "int f(){return " + "(" * 26 + "1" + ")" * 26 + ";}",
-                "int f(){return " + "+".join(["1"]*300) + ";}",
+                "int f(){return " + "+".join(["1"]*8200) + ";}",
                 *("int f(){return " + val + ";}" for val in
                   ["x", "08", "42garbage", "0x10000000000000000U", "1Ll", "1UU", "$4", "1.0junk"])]:
         (work / "bad.i").write_text(bad)

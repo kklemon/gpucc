@@ -8,26 +8,25 @@ struct ArmBinding { uint32_t token, index, type, upper; };
 enum : uint32_t { ARM_DATA_SITE = 0x80000000u, ARM_IMPORT = 0x80000000u };
 struct ArmFlowJob {
     ArmJob range;
-    uint32_t targets;
-    ArmPrototype signatures[32];
-    uint32_t bindings;
-    ArmBinding refs[32];
+    uint32_t targets, bindings;
+    uint32_t first_target, first_ref, first_word, capacity;
 };
 struct ArmCall { uint32_t word, token; };
 struct ArmFlowCode {
-    enum : uint32_t { capacity = 512, typed = 1 };
+    enum : uint32_t { typed = 1 };
     uint32_t name, count, calls;
-    ArmCall sites[32];
-    uint32_t words[capacity];
 };
 
 struct ArmFlowParser {
     ArmEmitter<ArmFlowCode> p;
     ARM_DEVICE const ArmFlowJob* job;
+    ARM_DEVICE const ArmPrototype* signatures;
+    ARM_DEVICE const ArmBinding* refs;
+    ARM_DEVICE ArmCall* sites;
     enum : uint32_t { slots = 32, no_site = 0xffffffffu };
     struct Local { uint32_t name, type, offset, count; };
     Local locals[slots];
-    uint32_t live, high, target, staged;
+    uint32_t live, high, target, staged, binding;
     // Call and short-circuit operators use the corresponding slot in
     // p.ops. No recursion is needed for nested calls or parentheses.
     struct Mark { uint32_t site, base, signature, first; };
@@ -42,8 +41,14 @@ struct ArmFlowParser {
 
     ArmFlowParser(ARM_DEVICE const char* src, ARM_DEVICE const uint8_t* kind,
                   ARM_DEVICE const uint32_t* off, ARM_DEVICE const uint32_t* len,
-                  ARM_DEVICE const ArmFlowJob* input, ARM_DEVICE ArmFlowCode* output)
-        : p(src, kind, off, len, output), job(input) {}
+                  ARM_DEVICE const ArmFlowJob* input, ARM_DEVICE ArmFlowCode* output,
+                  ARM_DEVICE const ArmPrototype* types, ARM_DEVICE const ArmBinding* bindings,
+                  ARM_DEVICE ArmCall* fixups, ARM_DEVICE uint32_t* code)
+        : p(src, kind, off, len, output), job(input), signatures(types+input->first_target),
+          refs(bindings+input->first_ref), sites(fixups+input->first_target+input->first_ref) {
+        p.words = code+input->first_word;
+        p.capacity = input->capacity;
+    }
 
     uint32_t lookup(uint32_t id) const {
         for (uint32_t i = live; i; --i) {
@@ -90,14 +95,16 @@ struct ArmFlowParser {
         return p.emit(0x910003e0u | (v.offset << 10) | r);
     }
     bool global_value(uint32_t token) {
-        for (uint32_t i = 0; i < job->bindings; ++i) {
-            auto ref = job->refs[i];
+        // The parser consumes tokens monotonically, including sizeof and
+        // the update clauses of for loops. Skip any shadowed names once.
+        while (binding < job->bindings) {
+            auto ref = refs[binding++];
             if (ref.token != token) continue;
             if (arm_fp(ref.type)) return p.immediate((uint64_t(ref.upper) << 32) | ref.index, ref.type);
-            if (p.out->calls == 32 || p.depth == 8) return false;
+            if (p.out->calls >= job->targets+job->bindings || p.depth == 8) return false;
             uint32_t r = 8+p.depth;
             p.values[p.depth++] = {r, ref.type};
-            p.out->sites[p.out->calls++] = ArmCall{p.used | ARM_DATA_SITE, ref.index & ~ARM_IMPORT};
+            sites[p.out->calls++] = ArmCall{p.used | ARM_DATA_SITE, ref.index & ~ARM_IMPORT};
             uint32_t base = ref.index & ARM_IMPORT ? 0xf9400000u : 0x91000000u;
             return p.emit(0x90000000u | r) && p.emit(base | (r << 5) | r);
         }
@@ -111,7 +118,7 @@ struct ArmFlowParser {
             p.values[i].type = t+ARM_PTR;
         } else if (v.type & ARM_LVALUE) {
             p.values[i].type = t;
-            auto last = p.out->words[p.used-1];
+            auto last = p.words[p.used-1];
             // Fold the immediately preceding add xN,sp,#local into ldr.
             if ((last & 0xffc003ffu) == (0x910003e0u | v.reg)) {
                 --p.used;
@@ -147,7 +154,7 @@ struct ArmFlowParser {
         }
     };
     bool stage_args(Mark mark) const {
-        auto type = job->signatures[mark.signature];
+        auto type = signatures[mark.signature];
         return type.variadic || mark.base + type.arity > 8;
     }
     // Save an argument as soon as its expression is complete. Nested calls
@@ -156,7 +163,7 @@ struct ArmFlowParser {
         if (p.depth <= mark.base || !read(p.depth-1)) return false;
         if (!stage_args(mark)) return true;
         if (p.depth != mark.base+1 || staged >= 64) return false;
-        auto type = job->signatures[mark.signature];
+        auto type = signatures[mark.signature];
         uint32_t i = staged - mark.first;
         if (i >= type.arity && !type.variadic) return false;
         uint32_t t = i < type.arity ? type.args[i] : arm_promote(p.values[mark.base].type);
@@ -167,8 +174,8 @@ struct ArmFlowParser {
         return p.convert(mark.base, t) && memory(true, ARM_LONG, 8+mark.base, 31, offset);
     }
     __attribute__((noinline)) bool call(Mark mark) {
-        auto type = job->signatures[mark.signature];
-        if (mark.base >= 8 || p.out->calls == 32) return false;
+        auto type = signatures[mark.signature];
+        if (mark.base >= 8 || p.out->calls >= job->targets+job->bindings) return false;
         if (p.depth > mark.base && !argument(mark)) return false;
         bool stack_call = stage_args(mark);
         uint32_t count = stack_call ? staged-mark.first : p.depth-mark.base;
@@ -207,7 +214,7 @@ struct ArmFlowParser {
                 } else if (!p.emit(mov | ((8+i) << 16) | dst)) return false;
             }
         }
-        p.out->sites[p.out->calls++] = ArmCall{p.used, mark.site};
+        sites[p.out->calls++] = ArmCall{p.used, mark.site};
         if (!p.emit(0x94000000u)) return false;
         if (outgoing && !p.emit(0x910003ffu | (outgoing << 10))) return false;
         if (arm_fp(type.result)) {
@@ -254,12 +261,12 @@ struct ArmFlowParser {
         return p.take(TK_RPAREN);
     }
 
-    // All branch spans fit within a 512-instruction result.
+    // The 16K token limit bounds conditional branch spans to under 1 MiB.
     uint32_t branch(uint32_t from, uint32_t to) const {
         return 0x14000000u | ((to-from) & 0x03ffffffu);
     }
     void patch_test(uint32_t from) {
-        p.out->words[from] |= ((p.used-from) & 0x7ffffu) << 5;
+        p.words[from] |= ((p.used-from) & 0x7ffffu) << 5;
     }
     enum : uint8_t { address = 245, indirect, cast, measure };
     bool boundary() const {
@@ -459,8 +466,14 @@ struct ArmFlowParser {
                 uint32_t off = locals[slot].offset;
                 if (count) {
                     if (!p.take(TK_LBRACE)) return false;
-                    for (uint32_t k = off; k < extent(); k += 8)
-                        if (!memory(true, ARM_LONG, 31, 31, k)) return false;
+                    uint32_t blocks = (extent()-off)/8;
+                    if (blocks > 5) {
+                        if (!p.emit(0x910003f1u | (off << 10)) || !p.emit(0xd2800010u | (blocks << 5)) ||
+                            !p.emit(0xf800863fu) || !p.emit(0xf1000610u) || !p.emit(0x54ffffc1u)) return false;
+                    } else {
+                        for (uint32_t k = off; k < extent(); k += 8)
+                            if (!memory(true, ARM_LONG, 31, 31, k)) return false;
+                    }
                 }
                 uint32_t i = 0;
                 while (!count || p.peek() != TK_RBRACE) {
@@ -544,7 +557,7 @@ struct ArmFlowParser {
     // A trailing cset w8,cc follows a comparison. Branch on its flags
     // directly. The encoded CSINC condition is the inverse of cc.
     uint32_t condition(bool nonzero) {
-        auto word = p.out->words[p.used-1];
+        auto word = p.words[p.used-1];
         if ((word & 0xffff0fffu) == 0x1a9f07e8u) {
             --p.used;
             return 0x54000000u | (((word >> 12) & 15u) ^ uint32_t(nonzero));
@@ -571,7 +584,7 @@ struct ArmFlowParser {
         stack[level-1].start = p.used;
         if (!p.take(TK_RPAREN) && (!update() || !p.take(TK_RPAREN))) return false;
         if (!p.emit(branch(p.used, cond))) return false;
-        p.out->words[skip] = branch(skip, p.used);
+        p.words[skip] = branch(skip, p.used);
         return true;
     }
     bool transfer(bool stop) {
@@ -591,8 +604,8 @@ struct ArmFlowParser {
     void patch_chain(uint32_t head, uint32_t to) {
         while (head) {
             uint32_t at = head-1;
-            head = p.out->words[at];
-            p.out->words[at] = branch(at, to);
+            head = p.words[at];
+            p.words[at] = branch(at, to);
         }
     }
 
@@ -615,7 +628,7 @@ struct ArmFlowParser {
                 patch_test(c.exit);
                 falls = c.entry;
             } else if (c.kind == TK_ELSE) {
-                if (c.exit != no_site) p.out->words[c.exit] = branch(c.exit, p.used);
+                if (c.exit != no_site) p.words[c.exit] = branch(c.exit, p.used);
                 falls = falls || c.entry;
             } else {
                 if (c.kind == TK_DO) {
@@ -641,8 +654,8 @@ struct ArmFlowParser {
         return p.emit(0x910003bfu) && p.emit(0xa8c17bfdu) && p.emit(0xd65f03c0u);
     }
     bool parse() {
-        if (!p.signature(job->range, 1024)) return false;
-        level = high = target = staged = 0;
+        if (!p.signature(job->range, 16384)) return false;
+        level = high = target = staged = binding = 0;
         live = 0;
         falls = true;
         if (!p.emit(0xa9bf7bfdu) || !p.emit(0x910003fdu) || !p.emit(0xd10003ffu)) return false;
@@ -691,7 +704,7 @@ struct ArmFlowParser {
         }
         // Keep SP 16-byte aligned at every call.
         if (high > 4080 || staged) return false;
-        p.out->words[2] |= ((high+15) & ~15u) << 10;
+        p.words[2] |= ((high+15) & ~15u) << 10;
         if (falls && (p.proto.result != ARM_VOID || !epilogue())) return false;
         return !level && p.pos == p.end && target == job->targets;
     }
@@ -709,8 +722,12 @@ kernel void arm_flow(device const char* src [[buffer(0)]],
                      device const uint* len [[buffer(3)]],
                      device const ArmFlowJob* jobs [[buffer(4)]],
                      device ArmFlowCode* output [[buffer(5)]],
+                     device const ArmPrototype* signatures [[buffer(6)]],
+                     device const ArmBinding* refs [[buffer(7)]],
+                     device ArmCall* sites [[buffer(8)]],
+                     device uint* words [[buffer(9)]],
                      uint i [[thread_position_in_grid]]) {
-    ArmFlowParser parser{src, kind, off, len, jobs+i, output+i};
+    ArmFlowParser parser{src, kind, off, len, jobs+i, output+i, signatures, refs, sites, words};
     parser.compile();
 }
 #endif

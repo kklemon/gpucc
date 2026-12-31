@@ -564,7 +564,9 @@ void BuildRequest::build(Input& in, bool prefetched) {
         auto& leaves = arm.leaves;
         auto& flow = arm.flow;
         auto parse_flow = [&](size_t j, ArmFlowCode& code) {
-            ArmFlowParser parser{b.ts.d_src, b.ts.d_kind, b.ts.d_off, b.ts.d_len, &flow[j], &code};
+            ArmFlowParser parser{b.ts.d_src, b.ts.d_kind, b.ts.d_off, b.ts.d_len, &flow[j], &code,
+                                 arm.signatures.data(), arm.refs.data(), arm.scalar_sites.data(),
+                                 arm.scalar_words.data()};
             parser.compile();
         };
         auto parse_arm = [&](size_t j, ArmCode& code) {
@@ -588,8 +590,11 @@ void BuildRequest::build(Input& in, bool prefetched) {
             };
             per_unit([&](size_t i){ units[i].collect(b.ts, b.units[i]); });
             size_t simple = 0, wide = 0;
+            ArmPlan plan;
             for (size_t i = 0; i < n; ++i) {
                 auto& u = units[i];
+                u.base = plan;
+                plan.append(u.plan);
                 u.first = simple;
                 u.flow_first = wide;
                 simple += u.leaves;
@@ -599,6 +604,14 @@ void BuildRequest::build(Input& in, bool prefetched) {
             if (simple + wide > (1u << 20) || wide > (1u << 17))
                 throw runtime_error("too many ARM64 functions in batch");
             if (!pass) times.arm_flow += wide;
+            // Bound individual Metal allocations and the 32-bit slice
+            // indices before assigning disjoint function output ranges.
+            if (plan.words > (1u<<28) || plan.targets > (1u<<24) || plan.bindings > (1u<<25))
+                throw runtime_error("ARM64 batch storage exceeded, use a smaller --pipeline-mib");
+            arm.signatures.resize(plan.targets+1);
+            arm.refs.resize(plan.bindings+1);
+            arm.word_count = plan.words;
+            arm.site_count = plan.targets+plan.bindings+1;
             leaves.resize(simple);
             flow.resize(wide);
             arm.compact = nullptr;
@@ -616,7 +629,13 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 });
                 arm.compact = scalar.data();
             }
+            if (wide && (!arm.extended || (check && !pass))) {
+                arm.scalar_sites.resize(arm.site_count);
+                arm.scalar_words.resize(arm.word_count);
+            }
             if (wide && !arm.extended) {
+                arm.sites = arm.scalar_sites.data();
+                arm.words = arm.scalar_words.data();
                 auto& results = in.slot.scalar_flow;
                 if (results.size() < wide) results.resize(wide);
                 workers.run((wide+15)/16, [&](size_t block){
@@ -678,9 +697,11 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 ArmFlowCode ref;
                 parse_flow(j, ref);
                 auto& got = arm.extended[j];
+                auto site = flow[j].first_target + flow[j].first_ref;
+                auto word = flow[j].first_word;
                 if (got.name != ref.name || got.count != ref.count || got.calls != ref.calls ||
-                    memcmp(got.sites, ref.sites, ref.calls * sizeof(ArmCall)) ||
-                    memcmp(got.words, ref.words, ref.count * 4))
+                    memcmp(arm.sites+site, arm.scalar_sites.data()+site, ref.calls * sizeof(ArmCall)) ||
+                    memcmp(arm.words+word, arm.scalar_words.data()+word, ref.count * 4))
                     throw runtime_error("ARM64 statement, call site or instruction mismatch");
             });
         }
@@ -856,7 +877,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
-                         "Default --target=x86_64-linux (ELF). --target=arm64-darwin (Mach-O) supports integer functions, control flow and direct calls.\n"
+                         "Default --target=x86_64-linux (ELF). --target=arm64-darwin (Mach-O) supports scalar C, data, control flow and direct calls.\n"
                          "--bench skips object writes.\n";
             return;
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);

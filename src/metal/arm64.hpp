@@ -35,6 +35,8 @@ struct ArmEmitter {
     ARM_DEVICE const uint32_t* off;
     ARM_DEVICE const uint32_t* len;
     ARM_DEVICE Output* out;
+    ARM_DEVICE uint32_t* words;
+    uint32_t capacity;
     uint32_t pos, end, nargs, depth, top, used;
     uint32_t args[Output::typed ? 32 : 8];
     uint32_t name;
@@ -65,8 +67,8 @@ struct ArmEmitter {
         return nargs;
     }
     bool emit(uint32_t word) {
-        if (used == Output::capacity) return false;
-        out->words[used++] = word;
+        if (used >= capacity) return false;
+        words[used++] = word;
         return true;
     }
 
@@ -354,15 +356,17 @@ struct ArmEmitter {
         if (r >= 8) {
             // Retarget the final result unless it depends on a preceding movz.
             if (!used) return false;
-            auto last = out->words[used-1];
+            auto last = words[used-1];
             if ((last & 0x7f800000u) == 0x72800000u)
                 return emit(0x2a0003e0u | (r << 16));
-            out->words[used-1] = last & ~31u;
+            words[used-1] = last & ~31u;
         } else if (r && !emit(0x2a0003e0u | (r << 16))) return false;
         return true;
     }
 
     void compile(ArmJob job) {
+        words = out->words;
+        capacity = ArmCode::capacity;
         out->count = 0;
         if (parse(job)) out->count = used;
         else out->name = pos < end ? pos : end-1;
@@ -387,12 +391,27 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 1648 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 32 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
+struct ArmPlan {
+    size_t targets = 0, bindings = 0, words = 0;
+    void append(const ArmPlan& part) {
+        targets += part.targets;
+        bindings += part.bindings;
+        words += part.words;
+    }
+};
 struct ArmBatch {
     std::vector<ArmJob> leaves;
     std::vector<ArmFlowJob> flow;
+    std::vector<ArmPrototype> signatures;
+    std::vector<ArmBinding> refs;
+    std::vector<uint32_t> scalar_words;
+    std::vector<ArmCall> scalar_sites;
+    size_t word_count = 0, site_count = 0;
+    const ArmCall* sites = nullptr;
+    const uint32_t* words = nullptr;
     const ArmCode* compact = nullptr;
     const ArmFlowCode* extended = nullptr;
 };
@@ -400,8 +419,9 @@ struct ArmUnit {
     struct Definition {
         ArmJob range;
         uint32_t body, index;
-        bool flow, calls, local;
-        uint32_t refs, bindings;
+        bool flow, local;
+        uint32_t calls, refs, bindings;
+        uint32_t capacity() const { return 32 + 3*(range.end-range.first); }
     };
     struct Global {
         std::string name;
@@ -412,6 +432,7 @@ struct ArmUnit {
         std::vector<Address> addresses;
     };
     std::vector<Definition> definitions;
+    ArmPlan plan, base;
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0;
     std::unordered_map<std::string_view, ArmSignature> symbols;

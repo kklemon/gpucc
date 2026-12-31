@@ -96,12 +96,12 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             j = ts.d_match[j];
             if (j <= body || j >= end) throw runtime_error("unmatched ARM64 function body");
             prev = ts.d_off[j] + ts.d_len[j];
-            if (j+1-start > 1024) throw runtime_error("ARM64 function exceeds 1024 tokens");
+            if (j+1-start > 16384) throw runtime_error("ARM64 function exceeds 16384 tokens");
             // Route before submission. Both kernels share one command
             // buffer, with no CPU readback between parsing passes.
             // Up to two words per token, with room for return/argument moves.
             bool flow = ts.d_kind[body+1] != TK_RETURN || j+1-start > 48;
-            bool calls = false;
+            uint32_t calls = 0;
             uint32_t ref_start = refs.size();
             uint32_t commas = 0;
             for (uint32_t k = start; k < body && !flow; ++k) {
@@ -142,12 +142,12 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     }
                 }
                 if (op == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN) {
-                    calls = true;
+                    ++calls;
                     if (k != body+2 || ts.d_match[k+1]+2 != j) flow = true;
                 }
             }
-            need_types |= calls;
-            definitions.push_back({{start, j+1}, body, 0, flow, calls, local,
+            need_types |= calls != 0;
+            definitions.push_back({{start, j+1}, body, 0, flow, local, calls,
                                    ref_start, uint32_t(refs.size()-ref_start)});
             if (flow) ++statements;
             else ++leaves;
@@ -182,10 +182,16 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
         }
     }
+    if (statements) {
+        for (const auto& def : definitions) {
+            if (def.flow) plan.append({def.calls, def.bindings, def.capacity()});
+        }
+    }
 }
 
 void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
     size_t simple = first, wide = flow_first;
+    ArmPlan cursor = base;
     for (auto& def : definitions) {
         if (!def.flow) {
             def.index = simple++;
@@ -194,21 +200,22 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         }
         def.index = wide++;
         auto& job = batch.flow[def.index];
-        job.range = def.range;
-        job.targets = 0;
-        if (def.bindings > 32) throw runtime_error("too many ARM64 global references or FP literals");
-        job.bindings = def.bindings;
+        job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
+               uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity()};
+        cursor.append({def.calls, def.bindings, def.capacity()});
         for (uint32_t i = 0; i < def.bindings; ++i) {
             auto ref = refs[def.refs+i];
             if (!arm_fp(ref.type) && globals[ref.index].section == MachImage::undefined) ref.index |= ARM_IMPORT;
-            job.refs[i] = ref;
+            batch.refs[job.first_ref+i] = ref;
         }
         if (!def.calls) continue;
+        uint32_t n = 0;
         for (uint32_t k = def.body+1; k+1 < job.range.end; ++k) {
             if (ts.d_kind[k] != TK_IDENT || ts.d_kind[k+1] != TK_LPAREN) continue;
-            if (job.targets == 32) throw runtime_error("too many direct calls in ARM64 function");
-            job.signatures[job.targets++] = resolve(ts, k).type;
+            if (n >= def.calls) throw runtime_error("unexpected ARM64 call");
+            batch.signatures[job.first_target+n++] = resolve(ts, k).type;
         }
+        if (n != def.calls) throw runtime_error("invalid ARM64 call count");
     }
 }
 
@@ -230,7 +237,7 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
         uint32_t id = wide ? wide->name : f->name;
         check_token(id);
         if ((f && (!f->count || f->count > ArmCode::capacity)) ||
-            (wide && (!wide->count || wide->calls > 32 || wide->count > ArmFlowCode::capacity)))
+            (wide && (!wide->count || wide->calls > def.calls+def.bindings || wide->count > def.capacity())))
             throw runtime_error("unsupported arm64-darwin statement or expression at byte " +
                                 std::to_string(ts.d_off[id] - td.pp_off));
         auto name = spelling(ts, id);
@@ -275,20 +282,23 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             continue;
         }
         auto& f = batch.extended[def.index];
+        auto& job = batch.flow[def.index];
+        auto* sites = batch.sites + job.first_target + job.first_ref;
+        auto* words = batch.words + job.first_word;
         for (uint32_t j = 0; j < f.calls; ++j) {
-            auto site = f.sites[j];
+            auto site = sites[j];
             uint32_t word = site.word & ~ARM_DATA_SITE;
             if (site.word & ARM_DATA_SITE) {
                 auto& g = globals.at(site.token);
                 bool ext = g.section == MachImage::undefined;
-                if (word+1 >= f.count || (f.words[word] & ~31u) != 0x90000000u ||
-                    (f.words[word+1] & ~1023u) != (ext ? 0xf9400000u : 0x91000000u))
+                if (word+1 >= f.count || (words[word] & ~31u) != 0x90000000u ||
+                    (words[word+1] & ~1023u) != (ext ? 0xf9400000u : 0x91000000u))
                     throw runtime_error("invalid ARM64 data relocation");
                 uint32_t symbol = object_symbol(g);
                 text.fixups.push_back({offset+word*4, ext ? MachImage::got : MachImage::page, symbol});
                 text.fixups.push_back({offset+word*4+4, ext ? MachImage::gotoff : MachImage::pageoff, symbol});
             } else {
-                if (word >= f.count || f.words[word] != 0x94000000u)
+                if (word >= f.count || words[word] != 0x94000000u)
                     throw runtime_error("invalid ARM64 call relocation");
                 branch(offset+word*4, site.token, UINT32_MAX);
             }
@@ -297,13 +307,12 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
     }
     Bytes out = image.layout();
     uint32_t pos = image.content;
-    auto copy = [&](const auto& f) {
-        memcpy(out.data()+pos, f.words, f.count*4);
-        pos += f.count*4;
-    };
     for (const auto& def : definitions) {
-        if (def.flow) copy(batch.extended[def.index]);
-        else copy(batch.compact[def.index]);
+        auto index = def.index;
+        auto* code = def.flow ? batch.words + batch.flow[index].first_word : batch.compact[index].words;
+        auto count = def.flow ? batch.extended[index].count : batch.compact[index].count;
+        memcpy(out.data()+pos, code, count*4);
+        pos += count*4;
     }
     for (const auto& g : globals) {
         if (!g.bytes.empty())
