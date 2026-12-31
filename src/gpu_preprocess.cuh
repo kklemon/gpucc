@@ -70,7 +70,9 @@ enum DirKind : uint8_t {
     DIR_PRAGMA_ONCE  = 13,
     DIR_ELIF_0       = 14,
     DIR_ELIF_1       = 15,
-    DIR_PRAGMA_PACK  = 16  // copied through to the output, like an active #error
+    DIR_PRAGMA_PACK  = 16, // copied through to the output, like an active #error
+    DIR_PUSH_MACRO   = 17, // arg_*: the macro name
+    DIR_POP_MACRO    = 18
 };
 
 enum GapFlags : uint8_t {
@@ -984,6 +986,29 @@ __device__ __forceinline__ bool pp_is_special_builtin_mut(const char* s, uint32_
     if (ilen == 17u) return dev_streq_cstr(s, 17, "__INCLUDE_LEVEL__");
     if (ilen == 18u) return dev_streq_cstr(s, 18, "__has_include_next");
     return false;
+}
+
+// Names that #ifdef and defined() see as macros although they have no definition.
+__device__ __noinline__ bool pp_is_always_defined(const char* s, uint32_t len) {
+    return pp_is_special_builtin_mut(s, len);
+}
+
+// Character constant at s[p], after an optional L/u/U prefix, for #if. Moves p behind it.
+__device__ __noinline__ int64_t pp_parse_char_const(const char* s, uint32_t& p, uint32_t n) {
+    bool wide = (s[p] != '\'');
+    if (wide) p++;
+    uint32_t start = p;
+    for (p++; p < n && s[p] != '\''; p++) if (s[p] == '\\') p++;
+    if (p < n) p++;
+    StrUnitReader rd(s + start, p - start, wide ? TF_WIDE : TF_NONE, wide ? 4u : 1u);
+    rd.i = 1u;   // the prefix is not part of the text
+    int64_t v = 0;
+    uint32_t u = 0;
+    while (rd.next(u)) v = wide ? (int64_t)u : ((v << 8) | (int64_t)(u & 0xFFu));
+    return v;
+}
+__device__ __forceinline__ bool pp_at_char_const(const char* s, uint32_t p, uint32_t n) {
+    return s[p] == '\'' || ((s[p] == 'L' || s[p] == 'u' || s[p] == 'U') && p + 1u < n && s[p + 1u] == '\'');
 }
 
 // Fast numeric-literal-aware + Bloom-filtered check whether a slice needs macro expansion!
@@ -4176,15 +4201,7 @@ struct PpIfParser {
             if (p < n && s[p] == ')') p++;
             return v;
         }
-        if (s[p] == '\'') {
-            p++; int64_t cv = 0;
-            while (p < n && s[p] != '\'') {
-                int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
-                cv = (cv << 8) | (ch & 0xFF);
-            }
-            if (p < n && s[p] == '\'') p++;
-            return {cv, false};
-        }
+        if (pp_at_char_const(s, p, n)) return {pp_parse_char_const(s, p, n), false};
         if (is_digit_ch((unsigned char)s[p])) {
             uint64_t v = 0; bool is_u = false;
             if (s[p] == '0' && p + 1 < n && (s[p+1] == 'x' || s[p+1] == 'X')) {
@@ -4199,6 +4216,7 @@ struct PpIfParser {
                 while (p < n && (s[p] == '0' || s[p] == '1')) v = (v << 1) | (s[p++] - '0');
             } else if (s[p] == '0') {
                 p++;
+                if (p < n && (s[p] == 'o' || s[p] == 'O')) p++;
                 while (p < n && s[p] >= '0' && s[p] <= '7') v = (v << 3) | (s[p++] - '0');
             } else {
                 while (p < n && is_digit_ch((unsigned char)s[p])) v = v * 10ULL + (s[p++] - '0');
@@ -4683,6 +4701,7 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                     while (p < n && (s[p] == '0' || s[p] == '1')) v = (v << 1) | (s[p++] - '0');
                 } else if (c == '0') {
                     p++;
+                if (p < n && (s[p] == 'o' || s[p] == 'O')) p++;
                     while (p < n && s[p] >= '0' && s[p] <= '7') v = (v << 3) | (s[p++] - '0');
                 } else {
                     while (p < n && is_digit_ch((unsigned char)s[p])) v = v * 10ULL + (s[p++] - '0');
@@ -4696,13 +4715,8 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                 expect_val = false;
                 continue;
             }
-            if (c == '\'') {
-                p++; int64_t cv = 0;
-                while (p < n && s[p] != '\'') {
-                    int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
-                    cv = (cv << 8) | (ch & 0xFF);
-                }
-                if (p < n && s[p] == '\'') p++;
+            if (pp_at_char_const(s, p, n)) {
+                int64_t cv = pp_parse_char_const(s, p, n);
                 if (!push_val(cv, false)) return false;
                 expect_val = false;
                 continue;
@@ -6075,6 +6089,7 @@ __global__ void k_vfs_predecode_dirs(
         uint32_t ns = k;
         while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
         if (k > ns) { d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns); }
+        if (pp_is_always_defined(data + ns, k - ns)) d.kind = DIR_IF_1;
     } else if (kw_l == 6 && dev_streq_cstr(data + kw_s, 6, "ifndef")) {
         d.kind = DIR_IFNDEF;
         uint32_t k = rest_s;
@@ -6082,6 +6097,7 @@ __global__ void k_vfs_predecode_dirs(
         uint32_t ns = k;
         while (k < rest_e && is_ident_cont_ch((unsigned char)data[k])) k++;
         if (k > ns) { d.arg_off = ns; d.arg_len = k - ns; d.arg_hash = fnv1a_hash(data + ns, k - ns); }
+        if (pp_is_always_defined(data + ns, k - ns)) d.kind = DIR_IF_0;
     } else if (kw_l == 2 && dev_streq_cstr(data + kw_s, 2, "if")) {
         d.kind = DIR_IF;
         // Fast-fold simple `#if 0`, `#if 1`, `#if defined(X)`, `#if !defined(X)`!
@@ -6111,6 +6127,7 @@ __global__ void k_vfs_predecode_dirs(
                         if (dev_streq(data + rk, ne - ns, cl + ns, ne - ns) &&
                             (rk == rest_s || !is_ident_cont_ch((unsigned char)data[rk - 1])) &&
                             (rk + (ne - ns) == rest_e || !is_ident_cont_ch((unsigned char)data[rk + (ne - ns)]))) {
+                            if (pp_is_always_defined(cl + ns, ne - ns)) { d.kind = neg ? DIR_IF_0 : DIR_IF_1; return; }
                             d.kind = neg ? DIR_IFNDEF : DIR_IFDEF;
                             d.arg_off  = rk;
                             d.arg_len  = ne - ns;
@@ -6179,6 +6196,18 @@ __global__ void k_vfs_predecode_dirs(
         if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "once")) d.kind = DIR_PRAGMA_ONCE;
         else if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "pack") &&
                  (cln - k == 4 || !is_ident_cont_ch((unsigned char)cl[k + 4]))) d.kind = DIR_PRAGMA_PACK;
+        else if ((cln - k > 10 && dev_streq_cstr(cl + k, 10, "push_macro")) ||
+                 (cln - k > 9 && dev_streq_cstr(cl + k, 9, "pop_macro"))) {
+            uint32_t ns = rest_s;
+            while (ns < rest_e && data[ns] != '"') ns++;
+            uint32_t ne = ++ns;
+            while (ne < rest_e && is_ident_cont_ch((unsigned char)data[ne])) ne++;
+            if (ne > ns && ne < rest_e && data[ne] == '"') {
+                d.kind = (cl[k + 1] == 'u') ? DIR_PUSH_MACRO : DIR_POP_MACRO;
+                d.arg_off = ns; d.arg_len = ne - ns; d.arg_hash = fnv1a_hash(data + ns, ne - ns);
+                bloom_set_atomic(d_global_undef_bloom, PP_UBLOOM_MASK, d.arg_hash);
+            }
+        }
     } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "error")) {
         d.kind = DIR_PRAGMA_PACK;
     } else if ((kw_l == 7 && dev_streq_cstr(data + kw_s, 7, "elifdef")) ||
@@ -7101,6 +7130,12 @@ __device__ __noinline__ void run_pp_skeleton_one(
     static constexpr uint32_t P1_MAX_REC_ACTS = 2048u;
     static constexpr uint32_t P1_MAX_REC_DEPS = 64u;
 
+    // #pragma push_macro stack
+    static constexpr int PP_MAX_PUSHED = 32;
+    struct PushedMacro { uint64_t hash; uint32_t def_id; };
+    PushedMacro pushed[PP_MAX_PUSHED];
+    int n_pushed = 0;
+
     auto rec_push_act = [&](uint64_t w0, uint32_t w1, uint32_t w2) {
         if (!rec_ok) return;
         if (rec_nacts < P1_MAX_REC_ACTS) {
@@ -7562,6 +7597,24 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (d_p1_prof) t_inc += clock64() - ti0;
             continue;
         }
+        if (dk == DIR_PUSH_MACRO || dk == DIR_POP_MACRO) {
+            rec_ok = false;
+            const char* mn = vfs.d_data + dir.arg_off;
+            if (dk == DIR_PUSH_MACRO) {
+                int32_t mid = pp_bc_lookup_global(st, sh, mn, dir.arg_len, dir.arg_hash);
+                if (n_pushed < PP_MAX_PUSHED) pushed[n_pushed++] = {dir.arg_hash, mid >= 0 ? st.macros[mid].def_id : UINT32_MAX};
+            } else {
+                int q = n_pushed - 1;
+                while (q >= 0 && pushed[q].hash != dir.arg_hash) q--;
+                if (q >= 0) {
+                    uint32_t def = pushed[q].def_id;
+                    for (n_pushed--; q < n_pushed; q++) pushed[q] = pushed[q + 1];
+                    pp_undef_macro(st, sh, mn, dir.arg_len, dir.arg_hash);
+                    if (def != UINT32_MAX) pp_install_macro_def(st, sh, def, dir.arg_hash);
+                }
+            }
+            continue;
+        }
         if (dk == DIR_PRAGMA_ONCE) {
             uint32_t word = (uint32_t)fr.file_id >> 5;
             uint32_t bit  = 1u << ((uint32_t)fr.file_id & 31);
@@ -7858,7 +7911,7 @@ __global__ void k_vfs_mark_mutable_macros(
     const VfsDirEntry& d = d_dirs[did];
     if (d.kind == DIR_DEFINE && d.macro_def_id != UINT32_MAX) {
         bloom_set_atomic(d_mut_bloom, PP_GBLOOM_MASK, d_defs[d.macro_def_id].name_hash);
-    } else if (d.kind == DIR_UNDEF && d.arg_len > 0) {
+    } else if ((d.kind == DIR_UNDEF || d.kind == DIR_POP_MACRO) && d.arg_len > 0) {
         bloom_set_atomic(d_mut_bloom, PP_GBLOOM_MASK, d.arg_hash);
     } else if ((d.kind == DIR_INCLUDE || d.kind == DIR_INCLUDE_NEXT) && d.resolved_fid >= 0) {
         uint32_t tf = (uint32_t)d.resolved_fid;
@@ -7885,7 +7938,7 @@ __global__ void k_vfs_mark_reinc_tmpl_macros(
     const VfsDirEntry& d = d_dirs[did];
     if (d.kind == DIR_DEFINE && d.macro_def_id != UINT32_MAX) {
         bloom_set_atomic(d_mut_bloom, PP_GBLOOM_MASK, d_defs[d.macro_def_id].name_hash);
-    } else if (d.kind == DIR_UNDEF && d.arg_len > 0) {
+    } else if ((d.kind == DIR_UNDEF || d.kind == DIR_POP_MACRO) && d.arg_len > 0) {
         bloom_set_atomic(d_mut_bloom, PP_GBLOOM_MASK, d.arg_hash);
     }
 }
@@ -7990,6 +8043,8 @@ struct IfBcCompiler {
     uint32_t    cnt;
     uint32_t    cap;
     bool        ok;
+    const GpuVfs* vfs;
+    int32_t     fid;
 
     __device__ void skip_ws() {
         while (p < end) {
@@ -8046,18 +8101,8 @@ struct IfBcCompiler {
             p++;
             return;
         }
-        if (c == '\'') {
-            p++;
-            int64_t cv = 0;
-            if (p < end && data[p] == '\\') {
-                p++;
-                if (p >= end) { ok = false; return; }
-                cv = (int64_t)decode_escape_char(data, p, end);
-            } else if (p < end && data[p] != '\'') {
-                cv = (unsigned char)data[p++];
-            } else { ok = false; return; }
-            if (p >= end || data[p] != '\'') { ok = false; return; }
-            p++;
+        if (pp_at_char_const(data, p, end)) {
+            int64_t cv = pp_parse_char_const(data, p, end);
             emit(IBC_PUSH_INT, 0u, (uint64_t)cv);
             return;
         }
@@ -8075,6 +8120,7 @@ struct IfBcCompiler {
                 while (p < end && (data[p] == '0' || data[p] == '1')) v = (v << 1) | (data[p++] - '0');
             } else if (c == '0') {
                 p++;
+                if (p < end && (data[p] == 'o' || data[p] == 'O')) p++;
                 while (p < end && data[p] >= '0' && data[p] <= '7') v = (v << 3) | (data[p++] - '0');
             } else {
                 while (p < end && is_digit_ch((unsigned char)data[p])) v = v * 10ULL + (data[p++] - '0');
@@ -8111,6 +8157,7 @@ struct IfBcCompiler {
                 uint32_t ml = p - ms;
                 if (par) { skip_ws(); if (p >= end || data[p] != ')') { ok = false; return; } p++; }
                 if (ml == 0 || ml > 65535u) { ok = false; return; }
+                if (pp_is_always_defined(data + ms, ml)) { emit(IBC_PUSH_INT, 0u, 1ULL); return; }
                 emit(IBC_PUSH_DEFINED, 0u, mh, ms, (uint16_t)ml);
                 return;
             }
@@ -8120,6 +8167,21 @@ struct IfBcCompiler {
                 ok = false; return;
             }
             skip_ws();
+            bool hi_next = (nl == 18u && dev_streq_cstr(data + ns, 18u, "__has_include_next"));
+            if (p < end && data[p] == '(' && (hi_next || (nl == 13u && dev_streq_cstr(data + ns, 13u, "__has_include")))) {
+                // Knows the headers the host loaded: those that some #include names, and all of the project's.
+                p++; skip_ws();
+                char open = (p < end) ? data[p] : 0;
+                if (open != '"' && open != '<') { ok = false; return; }
+                uint32_t hs = ++p;
+                while (p < end && data[p] != (open == '<' ? '>' : '"')) p++;
+                bool found = vfs_resolve_include(*vfs, fid, data + hs, p - hs, open == '"', hi_next) >= 0;
+                p++; skip_ws();
+                if (p >= end || data[p] != ')') { ok = false; return; }
+                p++;
+                emit(IBC_PUSH_INT, 0u, found ? 1ULL : 0ULL);
+                return;
+            }
             if (p < end && data[p] == '(') {
                 uint32_t arg_s = ++p;
                 int pd = 1;
@@ -8315,6 +8377,7 @@ struct IfBcCompiler {
 __global__ void k_vfs_compile_ifs(
     GpuVfs vfs,
     VfsDirEntry* __restrict__ d_dirs,
+    const int32_t* __restrict__ d_owner_fid,
     const uint32_t* __restrict__ d_if_list,
     uint32_t num_ifs,
     IfBcInst* __restrict__ d_if_bc,
@@ -8329,7 +8392,7 @@ __global__ void k_vfs_compile_ifs(
     if (d.arg_len == 0 || d.arg_off + d.arg_len > vfs.data_size) return;
 
     IfBcInst tmp[48];
-    IfBcCompiler comp{vfs.d_data, d.arg_off, d.arg_off + d.arg_len, tmp, 0u, 47u, true};
+    IfBcCompiler comp{vfs.d_data, d.arg_off, d.arg_off + d.arg_len, tmp, 0u, 47u, true, &vfs, d_owner_fid[did]};
     if (d._pad[1] != ELIF_EXPR) {
         comp.emit(IBC_PUSH_DEFINED, d._pad[1] == ELIF_NOT_DEFINED ? 1u : 0u, d.arg_hash, d.arg_off, (uint16_t)d.arg_len);
         comp.p = comp.end;
@@ -9524,6 +9587,10 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                         if (d_p1_prof) t_inc += clock64() - ti0;
                         continue;
+                    }
+                    if (dk == DIR_PUSH_MACRO || dk == DIR_POP_MACRO) {
+                        abort_fb = true; fb_reason = 3u; fb_dir = cur_did; fb_st = 0u;
+                        break;
                     }
                     if (dk == DIR_PRAGMA_ONCE) {
                         uint32_t word = (uint32_t)fr.file_id >> 5;
@@ -12044,7 +12111,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             IfBcInst* d_if_bc = C.if_bc.ensure<IfBcInst>(max_if_bc);
             CUDA_CHECK(cudaMemset(d_cnts + 15, 0, sizeof(uint32_t)));
             k_vfs_compile_ifs<<<(h_num_ifs + 127u) / 128u, 128u>>>(
-                vfs, d_dirs, d_if_list, h_num_ifs, d_if_bc, d_cnts + 15, max_if_bc);
+                vfs, d_dirs, d_owner_fid, d_if_list, h_num_ifs, d_if_bc, d_cnts + 15, max_if_bc);
         }
         if (getenv("GPUCC_TRACE")) {
             CUDA_CHECK(cudaMemcpy(&h_folded, d_cnts + 14, sizeof(uint32_t), cudaMemcpyDeviceToHost));
