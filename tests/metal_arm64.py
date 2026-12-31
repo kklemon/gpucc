@@ -3459,6 +3459,72 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work,check=True)
         subprocess.run(["./branch_check"],cwd=work,check=True,timeout=20)
 
+    # Standalone Darwin assembly stays outside Metal and preserves input
+    # order, including when sources are split across pipeline batches.
+    (work / "inc.h").write_text("#define STEP (BASE + 1)\n")
+    (work / "add step.S").write_text("""
+        #include "inc.h"
+        #if !defined(__ASSEMBLER__) || !defined(__arm64__) || !defined(__APPLE__)
+        #error bad assembly environment
+        #endif
+        .text
+        .globl _add_step
+        _add_step:
+          add w0, w0, #STEP
+          ret
+    """)
+    (work / "twice.s").write_text("""
+        .text
+        .globl _twice
+        _twice:
+          add w0, w0, w0
+          ret
+    """)
+    (work / "dispatch.c").write_text("""
+        int add_step(int), twice(int);
+        int dispatch(int i) { return twice(add_step(i)); }
+    """ + (" " * (1 << 20)))
+    (work / "entrypoint.i").write_text("int dispatch(int); int mixed_asm(void){return dispatch(10);}")
+    mixed = ["add step.S", "dispatch.c", "twice.s", "entrypoint.i"]
+    asm_flags = ["-DBASE=10", "-I.", "-std=gnu17"]
+    for source in mixed[::2]:
+        stats = run("--check", *asm_flags, source, "-o", "asm_only.o")
+        assert stats["asm_inputs"] == stats["asm_external_tus"] == stats["units"] == "1"
+        assert stats["metal_submits"] == stats["functions"] == stats["gpu_parsed"] == "0"
+        assert stats["MB/s"] == stats["front_MB/s"] == "0.00"
+        reference = subprocess.check_output(["clang", "-target", "arm64-apple-macos11",
+                                             "-c", "-fPIC", "-Qunused-arguments", *asm_flags[:2],
+                                             source, "-o", "-"], cwd=work)
+        assert (work / "asm_only.o").read_bytes() == reference
+    run("--cpu", *asm_flags, *mixed)
+    names = [Path(src).stem+".o" for src in mixed]
+    baseline = [(work / name).read_bytes() for name in names]
+    for mode in ([], ["--native-pp"]):
+        stats = run("--check", *mode, *asm_flags, "--pipeline-mib", "1",
+                    "--emit-archive", "mixed.a", *mixed)
+        assert stats["units"] == "4" and stats["batches"] == "2"
+        assert stats["asm_inputs"] == stats["asm_external_tus"] == "2"
+        assert stats["functions"] == "2" and int(stats["gpu_parsed"]) == (2 if metal else 0)
+        mixed_blob = (work / "mixed.a").read_bytes()
+        at = 8
+        for name, data in zip(["__.SYMDEF", *names], [None, *baseline]):
+            start = at+60+int(mixed_blob[at+3:at+16])
+            end = at+60+int(mixed_blob[at+48:at+58])
+            assert mixed_blob[at+60:start].rstrip(b"\0").decode() == name
+            if data is not None:
+                assert mixed_blob[start:start+len(data)] == data
+            at = end
+        assert at == len(mixed_blob)
+    (work / "broken.s").write_text(".text\n  not_an_instruction\n")
+    run("--emit-archive", "mixed.a", "dispatch.c", "broken.s", fail=True)
+    assert (work / "mixed.a").read_bytes() == mixed_blob
+    run("--lex-only", "twice.s", fail=True)
+    run("--bench", "2", "twice.s", fail=True)
+    if metal and platform.machine() == "arm64":
+        (work / "mixed_main.c").write_text("int mixed_asm(void);int main(void){return mixed_asm()!=42;}")
+        subprocess.run(["clang", "mixed_main.c", "mixed.a", "-o", "mixed_main"], cwd=work, check=True)
+        subprocess.run(["./mixed_main"], cwd=work, check=True)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',

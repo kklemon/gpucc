@@ -134,9 +134,17 @@ def sweep(options, root, temp):
             out.parent.mkdir(parents=True, exist_ok=True)
             if out.exists() or src.with_suffix(".c") in files:
                 raise ValueError("duplicate assembly object " + str(out))
-            subprocess.run(["clang", "-target", "arm64-apple-macos11", "-fPIC",
-                            "-x", "assembler-with-cpp", *assembly[src], "-c", src, "-o", out],
-                           cwd=temp, check=True, timeout=120)
+            result = subprocess.check_output([*cc, "--check", *assembly[src], src, "-o", out],
+                                             cwd=temp, text=True, timeout=120)
+            stats = dict(x.split("=", 1) for x in result.split() if "=" in x)
+            if (stats["asm_inputs"] != "1" or stats["asm_external_tus"] != "1" or
+                    int(stats["functions"]) or int(stats["metal_submits"])):
+                raise AssertionError(result)
+            reference = subprocess.check_output(["clang", "-target", "arm64-apple-macos11", "-fPIC",
+                                                 "-x", "assembler-with-cpp", *assembly[src], "-c",
+                                                 src, "-o", "-"], cwd=temp, timeout=120)
+            if reference != out.read_bytes():
+                raise AssertionError("assembly mismatch in " + str(src))
         with ThreadPoolExecutor(options.jobs) as pool:
             list(pool.map(assemble, assembly))
         metrics["external_assembly_files"] = len(assembly)

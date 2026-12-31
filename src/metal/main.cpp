@@ -25,6 +25,7 @@
 #include "../gnu_ar.hpp"
 #include "compiler.hpp"
 #include "arm64.hpp"
+#include "arm64_macho.hpp"
 #include "daemon.hpp"
 #include "preprocess.hpp"
 extern char** environ;
@@ -39,18 +40,25 @@ namespace fs = std::filesystem;
 constexpr auto close_file = [](FILE* f){ fclose(f); };
 using File = std::unique_ptr<FILE, decltype(close_file)>;
 
-string preprocess(const string& name, const std::vector<string>& cpp, string& diagnostics, bool arm64) {
-    // Use clang -E here. Never pass filenames through a shell.
+string clang_input(const string& name, const std::vector<string>& cpp, string& diagnostics,
+                   bool arm64, bool assembly = false) {
+    // Clang only preprocesses C. Standalone assembler sources use the
+    // integrated assembler, with preprocessing for uppercase .S.
+    // Never pass filenames through a shell.
     // Match gpucc's user-space feature set. In particular, GCC/Clang feature
     // tests otherwise enable unsupported glibc binary128 declarations and
     // __atomic_* builtins in libraries such as SQLite. Clang also
     // advertises SIMD intrinsics that gpucc's scalar front end lacks.
-    std::vector<const char*> args{"clang", "-target", arm64 ? "arm64-apple-macos11" : "x86_64-unknown-linux-gnu",
-        "-E", "-P", "-std=gnu99", "-x", "c"};
+    std::vector<const char*> args{"clang", "-target", arm64 ? "arm64-apple-macos11" : "x86_64-unknown-linux-gnu"};
+    if (assembly) {
+        args.insert(args.end(), {"-c", "-fPIC", "-Qunused-arguments", "-x",
+            fs::path(name).extension() == ".S" ? "assembler-with-cpp" : "assembler", "-o", "-"});
+    } else args.insert(args.end(), {"-E", "-P", "-std=gnu99", "-x", "c"});
     if (!arm64) args.insert(args.end(), {"-Wno-builtin-macro-redefined",
         "-U__GNUC__", "-U__clang__", "-U__clang_major__", "-U__has_extension",
         "-U__has_builtin", "-U__SSE2__", "-U__SSE__", "-U__MMX__"});
-    for (auto& s : cpp) args.push_back(s.c_str());
+    for (auto& s : cpp)
+        if (!assembly || s.rfind("-I",0) == 0 || s.rfind("-D",0) == 0) args.push_back(s.c_str());
     args.insert(args.end(), {"--", name.c_str(), nullptr});
     int fd[2];
     // Do not let a concurrent clang inherit this pipe's write end and
@@ -106,7 +114,7 @@ string preprocess(const string& name, const std::vector<string>& cpp, string& di
         if (diagnostics.size() >= (4 << 20)) break;
     }
     if (n < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
-        throw runtime_error("preprocessing failed for " + name);
+        throw runtime_error((assembly ? "assembly failed for " : "preprocessing failed for ") + name);
     return result;
 }
 
@@ -124,7 +132,7 @@ const NativeTarget& darwin_target(const string& standard) {
         // A Linux host's system headers do not implement the Darwin ABI.
         options.emplace_back("-nostdinc");
 #endif
-        env.macros = preprocess("/dev/null",options,diagnostics,true);
+        env.macros = clang_input("/dev/null",options,diagnostics,true);
         if (env.macros.find("#define __arm64__ 1") == string::npos ||
             env.macros.find("#define __APPLE__ 1") == string::npos)
             throw runtime_error("expected ARM64 Darwin predefined macros");
@@ -431,7 +439,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
                         p.replay = prefix.get();
                         in.replay[i] = std::move(prefix);
                     }
-                } else sources[i] = preprocess(files[i], cpp, messages[k], arm64);
+                } else sources[i] = clang_input(files[i], cpp, messages[k], arm64);
                 sizes[i] = sources[i].size();
             } catch (...) {
                 failures[k] = std::current_exception();
@@ -989,7 +997,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
-                         "Default --target=x86_64-linux (ELF). --target=arm64-darwin (Mach-O) supports scalar C, data, control flow and direct calls.\n"
+                         "Default --target=x86_64-linux (ELF). --target=arm64-darwin emits native Mach-O objects.\n"
+                         "Darwin .s and .S inputs use Clang's assembler. Uppercase .S also runs its preprocessor.\n"
                          "Darwin preprocessing accepts -std=gnu99 (default), -std=gnu11 or -std=gnu17.\n"
                          "--arm-gpu-limit N sends ARM64 definitions over N tokens to CPU workers (N >= 48).\n"
                          "--bench skips object writes.\n";
@@ -1062,6 +1071,24 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
 
     const size_t n = files.size() * copies;
     jobs = std::min<size_t>(jobs, n);
+    // Leave C indices dense so the pipeline and both retained slots see
+    // only C sources. Restore command-line order before publication.
+    struct AsmInput { size_t index; string name; };
+    std::vector<AsmInput> assembly;
+    if (arm64) {
+        size_t kept = 0;
+        for (size_t i = 0; i < files.size(); ++i) {
+            auto ext = fs::path(files[i]).extension();
+            if (ext == ".s" || ext == ".S") {
+                if (!codegen || repeat) throw runtime_error("assembly inputs require an object build");
+                assembly.push_back({i,std::move(files[i])});
+            } else {
+                if (i != kept) files[kept] = std::move(files[i]);
+                ++kept;
+            }
+        }
+        files.resize(kept);
+    }
     // Keep each translation unit intact. The limit applies to input bytes,
     // while Batch::layout checks the expanded length of every batch.
     const size_t target = size_t(pipeline_mib) << 20;
@@ -1130,6 +1157,38 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         cache_started = false;
     }
     times.setup += ms(start, begin);
+    double asm_ms = 0;
+    if (!assembly.empty()) {
+        auto start_asm = Clock::now();
+        objects.resize(n);
+        size_t pending = assembly.size(), c = files.size();
+        for (size_t i = n; i && pending; --i) {
+            if (assembly[pending-1].index == i-1) --pending;
+            else objects[i-1] = std::move(objects[--c]);
+        }
+        std::vector<string> messages(assembly.size());
+        std::vector<std::exception_ptr> failures(assembly.size());
+        workers.reserve(std::min<size_t>({jobs, assembly.size(), 8}));
+        workers.run(assembly.size(), [&](size_t j) {
+            try {
+                const auto& file = assembly[j];
+                auto data = clang_input(file.name,cpp,messages[j],true,true);
+                auto& object = objects[file.index];
+                object.assign(data.begin(),data.end());
+                MachReader reader{object};
+                if (reader.word(0) != 0xfeedfacf || reader.word(4) != 0x0100000c || reader.word(12) != 1)
+                    throw runtime_error("expected ARM64 Mach-O object for " + file.name);
+            } catch (...) {
+                failures[j] = std::current_exception();
+            }
+        });
+        for (size_t j = 0; j < assembly.size(); ++j) {
+            if (diagnostics.size() < (4 << 20))
+                diagnostics.append(messages[j], 0, (4 << 20) - diagnostics.size());
+            if (failures[j]) std::rethrow_exception(failures[j]);
+        }
+        asm_ms = ms(start_asm, Clock::now());
+    }
     const auto compiled = Clock::now();
     if (!archive.empty()) {
         publish_archive(archive, outputs, objects, arm64);
@@ -1161,7 +1220,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         }
     }
     double write_ms = ms(compiled, Clock::now());
-    size_t functions = 0, assembled = 0, external = 0, shared = 0, shared_tokens = 0, state_hits = 0;
+    size_t functions = 0, assembled = 0, external = assembly.size(), shared = 0, shared_tokens = 0, state_hits = 0;
     for (auto c : counts) {
         functions += c.functions;
         assembled += c.assembled;
@@ -1175,9 +1234,14 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     snprintf(line, sizeof(line), "%s jobs=%u units=%zu bytes=%zu tokens=%zu samples=%zu gpu_ms=%.3f front_ms=%.3f "
            "front_MB/s=%.2f total_ms=%.3f MB/s=%.2f setup_ms=%.3f wall_ms=%.3f metal_allocs=%zu gpu_functions=%zu functions=%zu asm_functions=%zu asm_external_tus=%zu lower_ms=%.3f write_ms=%.3f%s\n",
            metal ? "metal" : "cpu", jobs, n, times.bytes, times.tokens, size_t(repeat ? repeat : 1),
-           times.device, times.lex, 1000*mb/times.lex, times.totals, 1000*mb/times.totals,
-           times.setup, ms(start,Clock::now()), times.allocations, arm64 ? times.gpu_parsed : metal && !host_codegen ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check ? " verified" : "");
+           times.device, times.lex, times.lex ? 1000*mb/times.lex : 0.0,
+           times.totals+asm_ms, (times.totals+asm_ms) ? 1000*mb/(times.totals+asm_ms) : 0.0,
+           times.setup, ms(start,Clock::now()), times.allocations, arm64 ? times.gpu_parsed : metal && !host_codegen ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check && !batches.empty() ? " verified" : "");
     result = line;
+    if (!assembly.empty()) {
+        snprintf(line, sizeof(line), " asm_inputs=%zu asm_ms=%.3f", assembly.size(), asm_ms);
+        result.insert(result.size()-1, line);
+    }
     if (arm64) result.insert(result.size()-1, " target=arm64-darwin gpu_parsed=" +
                              std::to_string(times.gpu_parsed) +
                              " gpu_parse_tokens=" + std::to_string(times.gpu_parse_tokens) +
