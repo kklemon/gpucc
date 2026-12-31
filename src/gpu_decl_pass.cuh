@@ -4163,6 +4163,20 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
                 cur.pos++; inner_parens++;
             }
         }
+        if (had_amp && cur.kind() == TK_STR) {  // &"abc"[1]
+            uint32_t esz = str_lit_elem_size(cur), slen = 0;
+            res.has_reloc = true;
+            res.reloc_target = emit_string_to_rodata(cur, env, slen);
+            res.reloc_tkind = REL_RODATA;
+            while (inner_parens > 0 && cur.match(TK_RPAREN)) inner_parens--;
+            if (cur.match(TK_LBRACK)) {
+                res.ival = parse_const_expr(cur, env, depth + 1) * (int64_t)esz;
+                cur.match(TK_RBRACK);
+            }
+            while (inner_parens > 0 && cur.match(TK_RPAREN)) inner_parens--;
+            while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
+            return res;
+        }
         if (cur.kind() == TK_IDENT) {
             int32_t sid = -1;
             if (ltabs) {
@@ -4190,7 +4204,15 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
                         uint32_t esz = (env.types[ctid].kind == TY_ARRAY || env.types[ctid].kind == TY_PTR) ? env.types[env.types[ctid].base].size : 1;
                         if (env.types[ctid].kind == TY_ARRAY || env.types[ctid].kind == TY_PTR) ctid = env.types[ctid].base;
                         add += idx * (int64_t)esz;
-                    } else if (cur.match(TK_DOT) && cur.kind() == TK_IDENT) {
+                    } else if (inner_parens > 0 && env.types[ctid].kind == TY_ARRAY && (cur.kind() == TK_PLUS || cur.kind() == TK_MINUS)) {
+                        // &((arr + 1)->field)
+                        bool neg = (cur.kind() == TK_MINUS);
+                        cur.pos++;
+                        int64_t n = parse_const_expr(cur, env, depth + 1) * (int64_t)env.types[env.types[ctid].base].size;
+                        add += neg ? -n : n;
+                    } else if (cur.kind(1) == TK_IDENT &&
+                               (cur.match(TK_DOT) || (cur.kind() == TK_ARROW && env.types[ctid].kind == TY_ARRAY))) {
+                        if (cur.match(TK_ARROW)) ctid = env.types[ctid].base;
                         ensure_type_complete(env, cur.ts, ctid, cur.dscr, 0);
                         FieldRec f{}; uint32_t ex = 0;
                         if (tu_find_field(env, cur.ts->d_src, ctid, cur.tok_val(), cur.tok_str(), cur.tok_len(), f, ex)) {
