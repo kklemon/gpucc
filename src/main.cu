@@ -810,7 +810,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         auto tw_s1 = std::chrono::high_resolution_clock::now();
 
         CompileProfile wp{};
-        gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
+        gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.compile_flags);
         auto tw_s2 = std::chrono::high_resolution_clock::now();
 
         std::vector<std::string> wave_names(w_count);

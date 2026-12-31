@@ -419,12 +419,13 @@ __device__ __forceinline__ uint32_t find_chunk_safe_start(
     return n;
 }
 
-// Value of a character constant. 'ab' packs its bytes, as GCC does.
-__device__ __noinline__ uint64_t parse_char_token(const char* s, uint32_t len, uint16_t flags) {
+// Value of a character constant. 'ab' packs its bytes, as GCC does. A single one has the value of a `char`.
+__device__ __noinline__ uint64_t parse_char_token(const char* s, uint32_t len, uint16_t flags, bool signed_char) {
     StrUnitReader rd(s, len, flags, (flags & TF_WIDE) ? 4u : 1u);
     uint64_t ch = 0;
-    uint32_t u = 0;
-    while (rd.next(u)) ch = (flags & TF_WIDE) ? (uint64_t)u : ((ch << 8) | (uint64_t)(u & 0xFFu));
+    uint32_t u = 0, n = 0;
+    for (; rd.next(u); n++) ch = (flags & TF_WIDE) ? (uint64_t)u : ((ch << 8) | (uint64_t)(u & 0xFFu));
+    if (n == 1 && signed_char && !(flags & (TF_WIDE | TF_STR_U8))) return (uint64_t)(int64_t)(int8_t)ch;
     return ch;
 }
 
@@ -462,7 +463,7 @@ __device__ __forceinline__ void lex_classify_and_store_one(
         d_flags[gidx] = nf;
         d_val[gidx]   = nv;
     } else if (k == TK_CHAR) {
-        uint64_t ch = parse_char_token(src + off, len, fl);
+        uint64_t ch = parse_char_token(src + off, len, fl, true);
         d_kind[gidx]  = TK_CHAR;
         d_flags[gidx] = fl;
         d_val[gidx]   = ch;
@@ -923,7 +924,8 @@ __global__ void k_lex_classify_tokens(
     const uint32_t* __restrict__ d_len,
     uint64_t* __restrict__ d_val,
     uint16_t* __restrict__ d_flags,
-    uint32_t total_tokens)
+    uint32_t total_tokens,
+    bool signed_char)
 {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_tokens) return;
@@ -962,7 +964,7 @@ __global__ void k_lex_classify_tokens(
         d_val[tid] = nv;
         if (nf != 0) d_flags[tid] = nf;
     } else {
-        d_val[tid] = parse_char_token(s, len, d_flags[tid]);
+        d_val[tid] = parse_char_token(s, len, d_flags[tid], signed_char);
     }
 }
 
@@ -1014,7 +1016,7 @@ inline void lex_release_cache() { g_lex_cache.release_all(); }
 inline void run_gpu_data_parallel_lexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
-    double& out_dfa_ms, double& out_tok_ms)
+    double& out_dfa_ms, double& out_tok_ms, bool signed_char = true)
 {
     GpuLexCache& L = g_lex_cache;
     L.init_events();
@@ -1088,7 +1090,7 @@ inline void run_gpu_data_parallel_lexer(
                                                 ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
-        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens);
+        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, signed_char);
     } else if (tr_lex) {
         cudaEventRecord(el_e);
     }

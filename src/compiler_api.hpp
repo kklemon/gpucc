@@ -162,13 +162,13 @@ void gpu_run_frontend(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id, uint32_t compile_flags);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
     TuDesc* d_pch_tus, uint32_t num_pchs,
     TokenStreamSoA& pch_ts,
-    double& out_ms);
+    double& out_ms, uint32_t compile_flags);
 
 void gpu_pp_refresh_pch_states(
     const GpuVfs& vfs,

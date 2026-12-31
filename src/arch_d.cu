@@ -5018,7 +5018,7 @@ void gpu_build_multi_pch(
     CUDA_CHECK(cudaMemcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, cudaMemcpyHostToDevice));
 
     double fe_ms = 0.0;
-    gpu_run_frontend_pchs(vfs, d_ptus, K, out_pch.pch_ts, fe_ms);
+    gpu_run_frontend_pchs(vfs, d_ptus, K, out_pch.pch_ts, fe_ms, compile_flags);
 
     // Single-slab VRAM allocation for ALL K PCH TuEnvs (per-PCH token average + compact K>=8 sizing!)
     auto ta0 = std::chrono::high_resolution_clock::now();
