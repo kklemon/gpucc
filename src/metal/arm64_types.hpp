@@ -17,7 +17,7 @@ enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FN_TYPE = 1u<<20, ARM_FUNCTION = 
 // parameter. The lane determines the access width from the operand.
 enum : uint32_t {
     ARM_INTRINSIC = 32768, ARM_ASSUME = ARM_INTRINSIC, ARM_ROL32, ARM_ROL64, ARM_ROR32, ARM_ROR64,
-    ARM_INFL, ARM_FABSF, ARM_FABS, ARM_PARITY, ARM_PARITY64,
+    ARM_INFL, ARM_FABSF, ARM_FABS, ARM_PARITY, ARM_PARITY64, ARM_LOCK_FREE,
     ARM_NEON, ARM_VLD = ARM_NEON, ARM_VST, ARM_VLD_LIST, ARM_VST_LIST, ARM_VLD_DUP, ARM_VLD_LANE, ARM_VST_LANE,
     ARM_VDUP, ARM_VBSL, ARM_VHIGH, ARM_VLOW, ARM_VCOMBINE, ARM_VGET, ARM_VSET,
     ARM_VREINTERPRET, ARM_VSHRN, ARM_VRSHRN, ARM_VQSHRN, ARM_VQRSHRN, ARM_VQSHRUN, ARM_VQRSHRUN,
@@ -64,10 +64,12 @@ struct ArmRecord {
     // descriptor. Incomplete tags refer to the unit's zero sentinel.
     uint32_t first_field;
 };
-// Reserve these two layouts only in units that spell a 128-bit type.
-// They use the regular two-word aggregate ABI with scalar arithmetic.
+// In units with wide integers reserve two more layout identities for
+// their atomic variants. Check the numeric marker before treating a user
+// record with the same index in another unit as an atomic integer.
 enum : uint32_t { ARM_I128 = ARM_RECORD, ARM_U128 = ARM_RECORD+1,
-                  ARM_CF32 = ARM_RECORD+2, ARM_CF64 = ARM_RECORD+3 };
+                  ARM_CF32 = ARM_RECORD+2, ARM_CF64 = ARM_RECORD+3,
+                  ARM_ATOMIC_I128 = ARM_RECORD+4, ARM_ATOMIC_U128 = ARM_RECORD+5, ARM_SCALAR_LAYOUTS = 6 };
 enum : uint32_t { ARM_INTEGER_PAIR = 1, ARM_COMPLEX_PAIR = 2 };
 inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_RECORD_LIMIT; }
 // Keep _Atomic through address formation and remove it on lvalue conversion.
@@ -87,8 +89,8 @@ inline uint32_t arm_unqualified(uint32_t t) {
         return t-ARM_ATOMIC_RECORD+ARM_RECORD+ARM_RECORD_LIMIT;
     return t;
 }
-inline bool arm_atomic_object(uint32_t t) { return arm_unqualified(t) != t; }
 inline uint32_t arm_qualify_atomic(uint32_t t) {
+    if (t == ARM_I128 || t == ARM_U128) return t+(ARM_ATOMIC_I128-ARM_I128);
     if (t < ARM_VOID) return ARM_ATOMIC_BASE+t;
     if (t >= ARM_PTR && t < ARM_PTR+ARM_ATOMIC_STRIDE) return ARM_ATOMIC_POINTER+t-ARM_PTR;
     if (t >= ARM_RECORD+ARM_RECORD_LIMIT && t < ARM_RECORD+2*ARM_RECORD_LIMIT)

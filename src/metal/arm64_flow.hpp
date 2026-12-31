@@ -193,6 +193,13 @@ struct ArmFlowParser {
         }
         return false;
     }
+    uint32_t value_type(uint32_t t) const {
+        if ((t == ARM_ATOMIC_I128 || t == ARM_ATOMIC_U128) &&
+            records[t-ARM_RECORD].numeric == ARM_INTEGER_PAIR)
+            return t-(ARM_ATOMIC_I128-ARM_I128);
+        return arm_unqualified(t);
+    }
+    bool atomic_object(uint32_t t) const { return value_type(t) != t; }
     bool read(uint32_t i) {
         auto v = p.values[i];
         uint32_t t = v.type & ARM_TYPE_MASK;
@@ -202,7 +209,7 @@ struct ArmFlowParser {
             p.values[i].type = arm_pointer_to(t);
         } else if (v.type & ARM_LVALUE) {
             p.values[i].type = t;
-            if (arm_atomic_object(t)) return !v.bits && implicit_atomic(i,t,ARM_LOAD);
+            if (atomic_object(t)) return !v.bits && implicit_atomic(i,t,ARM_LOAD);
             if (arm_record(t)) return true;
             if (v.bits) {
                 p.values[i].bits = 0;
@@ -493,7 +500,7 @@ struct ArmFlowParser {
         if (!p.depth) return false;
         uint32_t i = p.depth-1, r = 8+i;
         uint32_t t = p.values[i].type & ARM_TYPE_MASK;
-        if (arm_atomic_object(t))
+        if (atomic_object(t))
             return (p.values[i].type & ARM_LVALUE) && !p.values[i].bits && p.immediate(1,ARM_INT) &&
                    implicit_atomic(i,t,op == TK_INC ? ARM_ADD : ARM_SUB,postfix);
         if (integer128(t)) return pair_increment(i,t,op == TK_INC,postfix);
@@ -535,7 +542,7 @@ struct ArmFlowParser {
             if (n == 2) p.values[i+1] = {r+1,mark.signature};
             p.depth += n;
         }
-        if (arm_atomic_object(mark.signature)) {
+        if (atomic_object(mark.signature)) {
             uint32_t kind = op == TK_ASSIGN ? ARM_STORE : op == TK_ADD_ASSIGN ? ARM_ADD :
                             op == TK_SUB_ASSIGN ? ARM_SUB : op == TK_AND_ASSIGN ? ARM_AND :
                             op == TK_OR_ASSIGN ? ARM_OR : op == TK_XOR_ASSIGN ? ARM_XOR : 0;
@@ -1295,7 +1302,7 @@ struct ArmFlowParser {
                 uint32_t t = p.values[p.depth-1].type & ARM_TYPE_MASK;
                 uint32_t bits = p.values[p.depth-1].bits;
                 marks[p.top] = Mark{0, p.depth-1, t, bits};
-                if (op != TK_ASSIGN && !arm_atomic_object(t)) {
+                if (op != TK_ASSIGN && !atomic_object(t)) {
                     uint32_t reg = 8+p.depth;
                     if (integer128(t) || complex_type(t) || vector_type(t)) {
                         if (!p.emit(0xaa0003e0u | ((reg-1) << 16) | reg)) return false;
@@ -1727,12 +1734,12 @@ struct ArmFlowParser {
                     if (!zero_frame(off,(extent()-off)/8)) return false;
                     continue;
                 }
-                if (integer128(type)) {
+                if (integer128(value_type(type))) {
                     bool braces = p.take(TK_LBRACE);
                     if (count && !braces) return false;
                     uint32_t n = 0;
                     do {
-                        if (n == (count ? count : 1) || !expression() || !coerce(0,type) ||
+                        if (n == (count ? count : 1) || !expression() || !coerce(0,value_type(type)) ||
                             !frame_address(17,off+n*16) || !copy_value(type,17,8)) return false;
                         p.depth = 0;
                         ++n;
@@ -1785,7 +1792,7 @@ struct ArmFlowParser {
                 }
                 uint32_t i = 0;
                 while (!count || p.peek() != TK_RBRACE) {
-                    if ((count && !array_index(i,count)) || !expression() || !coerce(0, arm_unqualified(type)) ||
+                    if ((count && !array_index(i,count)) || !expression() || !coerce(0, value_type(type)) ||
                         !memory(true, type, 8, 19, off + i*arm_size(type))) return false;
                     p.depth = 0;
                     ++i;

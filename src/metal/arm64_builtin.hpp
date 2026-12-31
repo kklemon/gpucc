@@ -242,6 +242,25 @@ __attribute__((noinline)) bool stack_builtin(uint32_t i, uint8_t op) {
 
 bool special_value(Mark m) {
     uint32_t i = m.base;
+    if (m.signature == ARM_LOCK_FREE) {
+        if (p.depth != i+1 || !read(i) || p.values[i].type >= ARM_VOID) return false;
+        uint32_t r = 8+i;
+        // Clang recognizes constant native widths including 16 bytes.
+        // For a runtime width use Darwin's compiler-rt query, which
+        // can report a smaller set than the target-specific compiler.
+        if (p.used == m.site+1 && (p.words[m.site] & 0x7fe0001fu) == (0x52800000u | r)) {
+            uint32_t n = (p.words[m.site] >> 5) & 65535;
+            if (n && n <= 16 && !(n & (n-1))) {
+                --p.used;
+                --p.depth;
+                return p.immediate(1,ARM_BOOL);
+            }
+        }
+        if (!coerce(i,ARM_ULONG) || !p.emit(0xaa0003e0u | (r << 16)) ||
+            !p.emit(0xaa1f03e1u) || !numeric_call(12,i)) return false;
+        p.values[i] = {r,ARM_BOOL};
+        return p.emit(0x2a0003e0u | r);
+    }
     if (m.signature == ARM_ASSUME) {
         if (p.depth != i+1 || !read(i) || arm_record(p.values[i].type)) return false;
         // Assumptions are hints, and their arguments are unevaluated.

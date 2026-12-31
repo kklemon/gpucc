@@ -589,6 +589,7 @@ static uint16_t special_builtin(std::string_view key) {
     key.remove_prefix(legacy ? 7 : c11 ? 13 : 9);
     uint16_t flags = ARM_ATOMIC | (legacy ? ARM_SYNC : c11 ? ARM_C11 : 0);
     if (c11) {
+        if (key == "is_lock_free") return ARM_LOCK_FREE;
         if (key == "init") return flags | ARM_INIT | ARM_STORE;
         if (key == "load") return flags | ARM_LOAD;
         if (key == "store") return flags | ARM_STORE;
@@ -753,19 +754,23 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             at = token+1;
         }
     }
+    // In a unit using _Atomic alone, leave the potential unqualified
+    // wide type IDs empty so _Atomic(struct T) cannot alias an integer.
     if (wide) {
-        records.resize(2);
-        for (auto& layout : records) {
+        records.resize(ARM_SCALAR_LAYOUTS);
+        for (uint32_t t : {ARM_I128, ARM_U128}) {
+            auto& layout = records[t-ARM_RECORD];
             layout.size = layout.align = 16;
             layout.numeric = ARM_INTEGER_PAIR;
             layout.count = 1;
             layout.first_field = fields.size();
             fields.push_back({uint32_t(wide-ts.d_kind),ARM_ULONG,0,0});
+            records[arm_qualify_atomic(t)-ARM_RECORD] = layout;
         }
-    }
+    } else if (aliases.count("_Atomic")) records.resize(2);
     auto cx = static_cast<const uint8_t*>(memchr(ts.d_kind+start,TK_COMPLEX,end-start));
     if (cx) {
-        records.resize(4);
+        if (!wide) records.resize(4);
         for (uint32_t t : {ARM_CF32,ARM_CF64}) {
             auto& layout = records[t-ARM_RECORD];
             layout.hfa = t == ARM_CF32 ? ARM_FLOAT : ARM_DOUBLE;
@@ -1941,7 +1946,9 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
         bool active = false;
         if (wide) {
             auto pair = [](uint32_t t) {
-                return t >= ARM_RECORD && (t-ARM_RECORD)%ARM_RECORD_LIMIT < 2;
+                if (t < ARM_RECORD) return false;
+                uint32_t base = (t-ARM_RECORD)%ARM_RECORD_LIMIT;
+                return base < 2 || base == ARM_ATOMIC_I128-ARM_RECORD || base == ARM_ATOMIC_U128-ARM_RECORD;
             };
             for (const auto& item : aliases) active |= pair(item.second.type);
             for (const auto& g : globals) active |= pair(g.type);
@@ -2258,7 +2265,7 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
     constexpr std::string_view helpers[] = {
         "__floattisf","__floattidf","__floatuntisf","__floatuntidf",
         "__fixsfti","__fixdfti","__fixunssfti","__fixunsdfti",
-        "__mulsc3","__muldc3","__divsc3","__divdc3"
+        "__mulsc3","__muldc3","__divsc3","__divdc3","__atomic_is_lock_free"
     };
     uint32_t runtime[std::size(helpers)] = {};
     for (const auto& def : definitions) {

@@ -90,18 +90,80 @@ __attribute__((noinline)) bool atomic_rmw(uint32_t code, uint32_t i, uint32_t t,
     return !(code & ARM_AFTER) || p.emit(sf | combine | (src << 16) | (r << 5) | r);
 }
 
+// Apple Silicon uses aligned LDP/STP for 16-byte atomic transfers (LSE2).
+// CASP takes even/odd register pairs. Keep the expected value in x0:x1,
+// the operand in x2:x3, the original bits in x4:x5 and the update in x6:x7.
+__attribute__((noinline)) bool pair_atomic(uint32_t code, uint32_t i, uint32_t t,
+                                          uint32_t order, bool implicit) {
+    uint32_t kind = code & ARM_ATOMIC_KIND, r = 8+i, addr = r << 5;
+    bool sync = code & ARM_SYNC;
+    if (kind == ARM_LOAD) {
+        if ((order > 2 && order != 5) || !p.emit(0xa9400400u | addr) ||
+            (order && !p.emit(order == 5 ? 0xd5033bbfu : 0xd50339bfu))) return false;
+    } else if (kind == ARM_STORE || kind == ARM_CLEAR) {
+        if ((kind == ARM_CLEAR && !sync) || (order && order != 3 && order != 5)) return false;
+        if (kind == ARM_STORE && !pair_load(i+1,0)) return false;
+        if ((order && !p.emit(0xd5033bbfu)) ||
+            !p.emit((kind == ARM_CLEAR ? 0xa9007c1fu : 0xa9000400u) | addr) ||
+            (order == 5 && !p.emit(0xd5033bbfu))) return false;
+        if (!implicit) {
+            p.depth = i+1;
+            p.values[i] = {r,ARM_VOID};
+            return true;
+        }
+    } else {
+        uint32_t casp = 0x48207c00u | addr | ((order && order != 3) ? 0x00400000u : 0) |
+                        (order >= 3 ? 0x8000u : 0);
+        bool compare = kind == ARM_CAS || kind == ARM_CAS_VALUE;
+        if (compare) {
+            if (sync) {
+                if (!pair_load(i+1,0)) return false;
+            } else if (p.values[i+1].type != arm_pointer_to(t) ||
+                       !p.emit(0xa9400400u | ((r+1) << 5))) return false;
+            if (!pair_load(i+2,2)) return false;
+        } else if (kind == ARM_TEST_SET || !pair_load(i+1,2) || !p.emit(0xa9400400u | addr)) return false;
+        uint32_t loop = p.used;
+        if (!p.emit(0xaa0003e4u) || !p.emit(0xaa0103e5u)) return false;
+        if (kind == ARM_ADD || kind == ARM_SUB) {
+            uint32_t sub = kind == ARM_SUB ? 0x40000000u : 0;
+            if (!p.emit(sub | 0xab020006u) || !p.emit(sub | 0x9a030027u)) return false;
+        } else if (kind >= ARM_AND && kind <= ARM_NAND) {
+            uint32_t op = kind == ARM_OR ? 0xaa000000u : kind == ARM_XOR ? 0xca000000u : 0x8a000000u;
+            if (!p.emit(op | 0x20006u) || !p.emit(op | 0x30027u)) return false;
+            if (kind == ARM_NAND && (!p.emit(0xaa2603e6u) || !p.emit(0xaa2703e7u))) return false;
+        } else if (!compare && kind != ARM_SWAP) return false;
+        if (!p.emit(casp | (compare || kind == ARM_SWAP ? 2u : 6u)) ||
+            !p.emit(0xeb04001fu) || !p.emit(0xfa450020u)) return false;
+        if (kind == ARM_CAS) {
+            if (!sync && (!p.emit(0x54000040u) || !p.emit(0xa9000400u | ((r+1) << 5)))) return false;
+            p.depth = i+1;
+            p.values[i] = {r,ARM_BOOL};
+            return p.emit(0x1a9f17e0u | r);
+        }
+        // A failed CASP supplies the newly observed bits for the next
+        // attempt. Explicit compare-exchange performs only one attempt.
+        if (!compare && !p.emit(0x54000001u | (((loop-p.used) & 0x7ffffu) << 5))) return false;
+        if ((code & ARM_AFTER) && (!p.emit(0xaa0603e0u) || !p.emit(0xaa0703e1u))) return false;
+    }
+    // read(i) may be loading the left operand after the right operand
+    // has already been evaluated. Preserve the higher expression slots.
+    if (kind != ARM_LOAD) p.depth = i+1;
+    return pair_result(i,t);
+}
+
 __attribute__((noinline)) bool atomic_access(uint32_t code, uint32_t i) {
     uint32_t ptr = p.values[i].type, kind = code & ARM_ATOMIC_KIND;
     if (ptr < ARM_PTR || arm_callback(ptr) || arm_record(ptr)) return false;
     uint32_t t = arm_pointee(ptr), r = 8+i;
     bool sync = code & ARM_SYNC;
     if (code & ARM_C11) {
-        if (!arm_atomic_object(t)) return false;
-        t = arm_unqualified(t);
-    } else if (arm_atomic_object(t)) return false;
-    if (arm_fp(t) || t == ARM_VOID || arm_record(t)) return false;
+        if (!atomic_object(t)) return false;
+        t = value_type(t);
+    } else if (atomic_object(t)) return false;
+    bool wide = integer128(t);
+    if (arm_fp(t) || t == ARM_VOID || (arm_record(t) && !wide)) return false;
     if ((kind == ARM_TEST_SET || (kind == ARM_CLEAR && !sync)) && arm_size(t) != 1) return false;
-    if (kind >= ARM_ADD && (t == ARM_BOOL || (t >= ARM_PTR && kind != ARM_ADD && kind != ARM_SUB))) return false;
+    if (kind >= ARM_ADD && (t == ARM_BOOL || (t >= ARM_PTR && !wide && kind != ARM_ADD && kind != ARM_SUB))) return false;
     uint32_t order = kind == ARM_CLEAR ? 3u : 5u;
     if (code & ARM_INIT) order = 0;
     else if (!sync) {
@@ -114,6 +176,7 @@ __attribute__((noinline)) bool atomic_access(uint32_t code, uint32_t i) {
         }
     }
     if (!p.take(TK_RPAREN)) return false;
+    if (wide) return pair_atomic(code,i,t,order,false);
     bool acquire = order && order != 3, release = order >= 3;
     uint32_t bytes = arm_size(t), width = bytes == 8 ? 3u : bytes == 4 ? 2u : bytes == 2 ? 1u : 0u;
     uint32_t access = (width << 30) | (r << 5), result = t;
@@ -142,7 +205,11 @@ __attribute__((noinline)) bool atomic_access(uint32_t code, uint32_t i) {
 // Implicit accesses to C11 atomic lvalues are sequentially
 // consistent. Read-modify-write expressions must issue one LSE operation.
 __attribute__((noinline)) bool implicit_atomic(uint32_t i, uint32_t t, uint32_t op, bool postfix = false) {
-    t = arm_unqualified(t);
+    t = value_type(t);
+    if (integer128(t)) {
+        uint32_t code = op | ((postfix || op == ARM_STORE || op == ARM_LOAD) ? 0u : uint32_t(ARM_AFTER));
+        return pair_atomic(code,i,t,5,true);
+    }
     uint32_t bytes = arm_size(t), width = bytes == 8 ? 3u : bytes == 4 ? 2u : bytes == 2 ? 1u : 0u;
     uint32_t r = i+8, access = (width << 30) | (r << 5);
     if (op == ARM_LOAD) {

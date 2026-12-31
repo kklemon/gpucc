@@ -20,7 +20,7 @@ bool pair_result(uint32_t i, uint32_t t) {
 }
 
 __attribute__((noinline)) bool numeric_call(uint32_t helper, uint32_t live_regs) {
-    if (!job->extra_sites || p.out->calls >= job->targets+job->bindings+job->extra_sites) return false;
+    if (p.out->calls >= job->targets+job->bindings+job->extra_sites) return false;
     uint32_t n = (live_regs+1) & ~1u;
     for (uint32_t j = 0; j < n; j += 2)
         if (!p.emit(0xa9bf03e0u | ((9+j) << 10) | (8+j))) return false;

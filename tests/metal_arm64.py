@@ -4608,6 +4608,146 @@ with tempfile.TemporaryDirectory() as d:
             subprocess.run(["clang", "wide_ref.o", "wide_checks.o", "-o", "wide_checks"], cwd=work, check=True)
             subprocess.run(["./wide_checks"], cwd=work, check=True, timeout=20)
 
+    # Compare 128-bit LSE operations with Apple Clang and exercise retry
+    # paths under contention. Both halves must come from the same store.
+    atom_pairs = """
+        typedef unsigned __int128 U;
+        typedef _Atomic(U) A;
+        static A local = 17;
+        U local_init(void) {
+            _Atomic(__int128) v = -7;
+            local = 21;
+            return ++v + local++;
+        }
+        U load(A *p) { return *p; }
+        void store(A *p, U x) { *p = x; }
+        U bump(A *p, U x) { return *p += x; }
+        U swap(A *p, U x) { return __c11_atomic_exchange(p,x,4); }
+        int compare(A *p, U *expected, U next) {
+            return __c11_atomic_compare_exchange_strong(p,expected,next,5,2);
+        }
+        U operations(A *p, U x) {
+            __c11_atomic_init(p,x);
+            U a = (*p)++;
+            U b = --*p;
+            U c = (*p ^= x >> 8);
+            U d = (*p &= x);
+            U e = (*p |= x);
+            return a+b+c+d+e+(*p -= 11);
+        }
+        U legacy(U *p, U x) {
+            U a = __sync_lock_test_and_set(p,x);
+            U b = __sync_val_compare_and_swap(p,a,5);
+            U c = __sync_bool_compare_and_swap(p,x,6);
+            __sync_lock_release(p);
+            return a+b+c;
+        }
+        U plain(U *p, U x) {
+            __atomic_store_n(p,x,3);
+            U a = __atomic_load_n(p,2);
+            U b = __atomic_exchange_n(p,x>>1,0);
+            U c = __atomic_compare_exchange_n(p,&a,x,0,4,2);
+            return a+b+c+__atomic_load_n(p,0);
+        }
+    """
+    atom_names = ["local_init", "load", "store", "bump", "swap", "compare", "operations", "legacy", "plain"]
+    atom_rmw = []
+    for op in ("add", "sub", "and", "or", "xor", "nand"):
+        for name in ("fetch_" + op, op + "_fetch"):
+            atom_names.append(name)
+            atom_pairs += f"U {name}(U *p,U v){{return __atomic_{name}(p,v,5);}}\n"
+            atom_rmw.append(f"if ({name}(&a,x) != ref_{name}(&b,x) || a!=b) return 11;")
+    (work / "atomic_pair.c").write_text(atom_pairs)
+    if metal and platform.machine() == "arm64":
+        import re
+        ref_pairs = re.sub(r"\b(" + "|".join(atom_names) + r")\(", r"ref_\1(", atom_pairs)
+        decls = re.sub(r"\{[^{}]*\}", ";", atom_pairs).replace("static A local = 17;", "")
+        (work / "pair_main.c").write_text(ref_pairs + decls + r"""
+            #include <pthread.h>
+            static A counter, image;
+            static void *worker(void *arg) {
+                for (unsigned k=0;k<50000;++k) {
+                    U step=((U)1<<64)+1;
+                    if ((unsigned long)arg & 1) bump(&counter,step);
+                    else ref_bump(&counter,step);
+                    unsigned long tag = k+((unsigned long)arg<<32);
+                    U bits = ((U)tag<<64) | ~tag;
+                    if ((unsigned long)arg & 2) store(&image,bits);
+                    else ref_store(&image,bits);
+                    U read = ((unsigned long)arg & 1) ? load(&image) : ref_load(&image);
+                    if ((unsigned long)(read>>64) != ~(unsigned long)read) return (void*)1;
+                }
+                return 0;
+            }
+            int main(void) {
+                if (local_init()!=15 || ref_local_init()!=15) return 1;
+                U x = 1;
+                A cell, ref;
+                for (unsigned i=0; i<4096; ++i) {
+                    x = x*6364136223846793005UL + 1442695040888963407UL;
+                    U a=~x, b=a;
+                    store(&cell,a);
+                    if (ref_load(&cell)!=a || swap(&cell,x)!=a || load(&cell)!=x) return 2;
+                    U expected = ~x;
+                    if (compare(&cell,&expected,a) || expected!=x) return 3;
+                    if (!compare(&cell,&expected,a) || expected!=x || load(&cell)!=a) return 4;
+                    if (operations(&cell,x)!=ref_operations(&ref,x) || cell!=ref) return 5;
+                    if (legacy(&a,x)!=ref_legacy(&b,x) || a!=b || a) return 6;
+                    if (plain(&a,x)!=ref_plain(&b,x) || a!=b) return 7;
+        """ + "\n".join(atom_rmw) + r"""
+                }
+                pthread_t threads[8];
+                for (unsigned long i=0;i<8;i++)
+                    if (pthread_create(threads+i,0,worker,(void*)i)) return 8;
+                for (int i=0;i<8;i++) {
+                    void *result;
+                    if (pthread_join(threads[i],&result) || result) return 9;
+                }
+                return load(&counter) == ((U)400000<<64)+400000 ? 0 : 10;
+            }
+        """)
+        subprocess.run(["clang", "-O2", "-c", "pair_main.c"], cwd=work, check=True)
+    for mode in ([[], ["--native-pp"]] if metal else [[]]):
+        stats = run("--check", *mode, "atomic_pair.c")
+        assert int(stats["gpu_parsed"]) == (len(atom_names) if metal else 0)
+        if metal and platform.machine() == "arm64":
+            subprocess.run(["clang", "pair_main.o", "atomic_pair.o", "-o", "pairs"], cwd=work, check=True)
+            subprocess.run(["./pairs"], cwd=work, check=True, timeout=20)
+
+    if metal and platform.machine() == "arm64":
+        # SDK macros use sizeof(*p) for the lock-free query. Clang handles
+        # that differently from a runtime query through compiler-rt.
+        (work / "atomic_sdk.c").write_text("""
+            #include <stdatomic.h>
+            typedef unsigned __int128 U;
+            typedef _Atomic(U) A;
+            static A a;
+            int runtime(unsigned long n) { return 100 + __c11_atomic_is_lock_free(n); }
+            int reference(unsigned long);
+            int main(void) {
+                atomic_init(&a,2);
+                if (!atomic_is_lock_free(&a)) return 1;
+                U top = ((U)1<<100)|99;
+                if (atomic_fetch_add_explicit(&a,top,memory_order_acq_rel)!=2 ||
+                    atomic_load(&a)!=top+2) return 2;
+                U expected=top;
+                if (atomic_compare_exchange_strong(&a,&expected,3) || expected!=top+2) return 3;
+                if (!atomic_compare_exchange_strong(&a,&expected,5)) return 4;
+                for (int i=0;i<=32;++i) if (runtime(i)!=reference(i)) return 5;
+                return atomic_exchange(&a,13)!=5 || a!=13;
+            }
+        """)
+        (work / "reference.c").write_text("""
+            int reference(unsigned long n) { return 100 + __c11_atomic_is_lock_free(n); }
+        """)
+        subprocess.run(["clang", "-O2", "-c", "reference.c"], cwd=work, check=True)
+        subprocess.run(["clang", "atomic_sdk.c", "reference.o", "-o", "sdk_ref"], cwd=work, check=True)
+        subprocess.run(["./sdk_ref"], cwd=work, check=True, timeout=10)
+        for mode in ([], ["--native-pp"]):
+            stats = run("--check", *mode, "atomic_sdk.c", "reference.o", "-o", "atomic_sdk")
+            assert int(stats["gpu_parsed"]) == int(stats["functions"]) == 2
+            subprocess.run(["./atomic_sdk"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4746,6 +4886,8 @@ with tempfile.TemporaryDirectory() as d:
                 "double f(void){return 1.0f32xx;}",
                 "int f(__int128 x,float *p){return __builtin_sub_overflow(x,2,p);}",
                 "int f(float x,__int128 *p){return __builtin_mul_overflow(x,2,p);}",
+                "unsigned __int128 f(unsigned __int128 *p){return __atomic_load_n(p,3);}",
+                "int f(__int128 *p){return __atomic_test_and_set(p,5);}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

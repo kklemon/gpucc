@@ -180,7 +180,7 @@ __attribute__((noinline)) bool statement_end(ARM_THREAD bool& operand) {
             }
             if (slot >= live) return false;
             auto v = locals[slot];
-            if (!coerce(i,arm_unqualified(v.type))) return false;
+            if (!coerce(i,value_type(v.type))) return false;
             if (arm_record(v.type)) {
                 if (!frame_address(17,v.offset) || !copy_value(v.type,17,8+i)) return false;
             } else if (!memory(true,v.type,8+i,19,v.offset)) return false;
