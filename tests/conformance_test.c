@@ -112,6 +112,44 @@ static unsigned aligned_data[8] = { 1 };
 static char pad2;
 static unsigned aligned_bss[8];
 
+// Attributes work also after a glibc header
+struct __attribute__((packed)) packed { char c; int i; };
+struct aligned { char c; } __attribute__((aligned(32)));
+static int startup;
+static void __attribute__((constructor)) init_last(void) { startup = startup * 10 + 3; }
+__attribute__((constructor(102))) static void init_second(void) { startup = startup * 10 + 2; }
+static __attribute__((constructor(101))) void init_first(void) { startup = 1; }
+static const int listed[2] __attribute__((section("test_list"), used)) = { 4, 5 };
+extern const int __start_test_list[], __stop_test_list[];
+
+// Zero-width and unnamed bit-fields do not align the struct
+struct zero_width { char c; int : 0; char d; };
+
+// The right operand is evaluated first
+static unsigned both = 2;
+static unsigned set_high(void) { both |= 128; return 1; }
+
+static int calls;
+static int *counted(void) { calls++; return &calls; }
+
+static int range(long v) {
+    switch (v) {
+    case -5: return 1;
+    case 0 ... 1000: return 2;
+    case 5000 ... 9999999: return 3;
+    default: return 0;
+    }
+}
+
+static int unsigned_range(unsigned long long v) {
+    switch (v) { case 1000000000000000000ULL ... 9999999999999999999ULL: return 1; case 9 ... 3: return 2; }
+    return 0;
+}
+
+static struct text texts[3] = { { "a", 1 }, { "b", 2 }, { "c", 3 } };
+static int *second_n = &((texts + 1)->n), *first_n = &texts->n;
+static const char *tail = &"xyz"[1];
+
 int main(void) {
     // va_arg of a struct in registers, then on the stack
     struct mixed m = { 1, 2.5 };
@@ -137,6 +175,22 @@ int main(void) {
     CHECK(sizeof "\u20ac" == 4 && (u8"\u00e9"[0] & 255) == 0xc3 && U'\U0001F600' == 0x1f600);
     char high = '\377';
     CHECK(high == '\377' && '\377' == -1);
+    CHECK(sizeof(struct packed) == 5 && sizeof(struct aligned) == 32 && startup == 123);
+    CHECK(__stop_test_list - __start_test_list == 2 && __start_test_list[1] == 5 && listed[0] == 4);
+    CHECK(sizeof(struct zero_width) == 5);
+    both |= set_high();
+    CHECK(both == 131);
+    double half = 1; int whole = 7; half /= 2; whole *= 1.5; whole -= half;
+    CHECK(half == 0.5 && whole == 9);
+    __asm__("" : "+r"(*counted()));
+    CHECK(calls == 1);
+    CHECK(range(-5) == 1 && range(-1) == 0 && range(0) == 2 && range(1000) == 2 && range(1001) == 0);
+    CHECK(range(5000) == 3 && range(9999999) == 3 && range(10000000) == 0);
+    CHECK(unsigned_range(1000000000000000000ULL) == 1 && unsigned_range(9999999999999999999ULL) == 1);
+    CHECK(unsigned_range(0) == 0 && unsigned_range(5) == 0 && unsigned_range(-1) == 0);
+    CHECK(*first_n == 1 && *second_n == 2 && *tail == 'y');
+    float big = 1.01f * __FLT_MAX__;
+    CHECK(__builtin_isinff(big) && __builtin_isnormal(1.0) && !__builtin_isnormal(0.0) && __INT64_MAX__ == __LONG_MAX__);
     CHECK("\x{41}"[0] == 'A' && "\o{101}"[0] == 'A' && 0o52 == 42);
 
     CHECK(branch == 2);
