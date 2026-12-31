@@ -3246,6 +3246,98 @@ with tempfile.TemporaryDirectory() as d:
     assert int(stats["gpu_declarations"]) == (2 if metal else 0)
     assert int(stats["gpu_declaration_tokens"]) == (8 if metal else 0)
 
+    # GNU statement expressions keep the surrounding register and
+    # operator stacks while binding names in a fresh local scope.
+    statements = r"""
+        typedef struct { long a,b; } Pair;
+        long bump(long);
+        long combine(long,long,long,long,long,long,long,long,long);
+        long statements(long x,long y) {
+            long n = 7;
+            long k = 19 + __extension__ ({
+                __auto_type a = bump(x);
+                __typeof__(bump(y)) b = y;
+                a += ({ long a = 2; b+a; });
+                a > b ? a : b;
+            });
+            ({ long *p = &n; *p += x; });
+            long m = ({ long n; n = y; ({ __auto_type q = n+2; q; })+n; });
+            long t = x && ({ __typeof__(x) c = y; c += bump(n); c; });
+            return combine(k, n, m, t, ({ long i=x; i++, i; }), y, x, n,
+                           ({ __typeof__(long) tmp = x; tmp += bump(m); tmp; }));
+        }
+        long record_stmt(Pair p) {
+            return ({ Pair t=p; t.a+=2; t; }).a+({ __auto_type t=p; t.b-=3; t; }).b;
+        }
+        double fp_stmt(double x, double y) {
+            return x + ({ __auto_type a=y; a*=0.5; a+x; });
+        }
+        long control_stmt(long x) {
+            return 7*x + ({
+                long sum = 0;
+                int i = 0;
+                while (i < 19) {
+                    i++;
+                    if (i==(x&7)) continue;
+                    if (i>(x&15)+3) break;
+                    if ((i+x)&1) {
+                        long sum = bump(i);
+                        if (sum&2) i++;
+                    } else if (x>0) sum+=bump(i);
+                    else sum-=i;
+                    sum += ({ int j=i; if (x<0) j++; j; });
+                }
+                if (x==5) sum+=17; else if (x==7) sum=14;
+                sum;
+            });
+        }
+        long short_stmt(long x) {
+            int i = 1;
+            ({;});
+            ({ int q = 4; i += q; (void)i; });
+            return x ? ({ long n = 77; n+i; }) : ({ x-5; });
+        }
+    """
+    (work / "statements.i").write_text(statements)
+    run("--cpu", "statements.i")
+    stmt_obj = (work / "statements.o").read_bytes()
+    stats = run("--check", "statements.i")
+    assert int(stats["gpu_parsed"]) == (5 if metal else 0)
+    assert (work / "statements.o").read_bytes() == stmt_obj
+    if metal and platform.machine() == "arm64":
+        refs = ["statements", "record_stmt", "fp_stmt", "short_stmt", "control_stmt"]
+        (work / "stmt_ref.c").write_text("".join(f"#define {f} ref_{f}\n" for f in refs)+statements)
+        (work / "stmt_main.c").write_text(r"""
+            typedef struct { long a,b; } Pair;
+            long statements(long,long), ref_statements(long,long);
+            long control_stmt(long), ref_control_stmt(long);
+            long record_stmt(Pair), ref_record_stmt(Pair), short_stmt(long), ref_short_stmt(long);
+            double fp_stmt(double,double), ref_fp_stmt(double,double);
+            static int calls;
+            long bump(long x) { ++calls; return 3*x-1; }
+            long combine(long a,long b,long c,long d,long e,long f,long g,long h,long i) {
+                return a+b*3-c*7+d*17-e*5+f+g-h*2+i;
+            }
+            int main(void) {
+                for (long i=-1024; i<=1024; i++) {
+                    long y=17-i*5;
+                    calls=0;
+                    long a=statements(i,y);
+                    if (calls!=2+(i!=0)) return 1;
+                    calls=0;
+                    if (a!=ref_statements(i,y) || calls!=2+(i!=0)) return 2;
+                    Pair p = { i, y };
+                    if (record_stmt(p)!=ref_record_stmt(p)) return 3;
+                    if (fp_stmt(i,y)!=ref_fp_stmt(i,y)) return 4;
+                    if (short_stmt(i)!=ref_short_stmt(i)) return 5;
+                    if (control_stmt(i)!=ref_control_stmt(i)) return 6;
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O1", "-std=gnu17", "stmt_ref.c", "stmt_main.c", "statements.o",
+                        "-o", "stmt_test"], cwd=work, check=True)
+        subprocess.run(["./stmt_test"], cwd=work, check=True, timeout=20)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -3330,6 +3422,10 @@ with tempfile.TemporaryDirectory() as d:
                 "typedef float V __attribute__((vector_size(16))); V f(V a){return a%a;}",
                 "typedef int V __attribute__((vector_size(8))); typedef int W __attribute__((vector_size(16))); V f(W a){return (V)a;}",
                 "typedef int V __attribute__((vector_size(8))); V f(V a){return a+(int*)0;}",
+                "int f(void){return ({int a=1; a});}",
+                "int f(void){return ({int a=1; int a=2; a;});}",
+                "int f(void){return ({int a=1; a;})+a;}",
+                "int f(void){return ({int a=1;});}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

@@ -20,7 +20,7 @@ $(OUT)/%.o: $(SRC)/%.cpp | $(OUT)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/metal.o: $(SRC)/metal.mm | $(OUT)
 	$(CXX) $(CXXFLAGS) -fobjc-arc -MMD -MP -c $< -o $@
-$(OUT)/lexer.metallib: $(SRC)/lexer.metal $(SRC)/index.metal $(SRC)/preprocess.metal $(SRC)/preprocess.hpp $(SRC)/codegen.metal $(SRC)/selection.hpp $(SRC)/arm64.hpp $(SRC)/arm64_record.hpp $(SRC)/arm64_asm.hpp $(SRC)/arm64_builtin.hpp $(SRC)/arm64_neon.hpp $(SRC)/arm64_int128.hpp $(SRC)/arm64_atomic.hpp $(SRC)/arm64_fp.hpp $(SRC)/arm64_flow.hpp $(SRC)/arm64_types.hpp $(SRC)/arm64_decl.hpp src/gpu_x86_enc.cuh src/gpu_ir.cuh src/gpu_types.cuh src/common.cuh src/gpu_lexer.cuh | $(OUT)
+$(OUT)/lexer.metallib: $(SRC)/lexer.metal $(SRC)/index.metal $(SRC)/preprocess.metal $(SRC)/preprocess.hpp $(SRC)/codegen.metal $(SRC)/selection.hpp $(SRC)/arm64.hpp $(SRC)/arm64_record.hpp $(SRC)/arm64_asm.hpp $(SRC)/arm64_builtin.hpp $(SRC)/arm64_neon.hpp $(SRC)/arm64_int128.hpp $(SRC)/arm64_atomic.hpp $(SRC)/arm64_fp.hpp $(SRC)/arm64_flow.hpp $(SRC)/arm64_stmt.hpp $(SRC)/arm64_types.hpp $(SRC)/arm64_decl.hpp src/gpu_x86_enc.cuh src/gpu_ir.cuh src/gpu_types.cuh src/common.cuh src/gpu_lexer.cuh | $(OUT)
 	xcrun metal -std=metal3.1 -Wno-c++17-extensions -c $< -o $(OUT)/lexer.air
 	xcrun metallib $(OUT)/lexer.air -o $@
 -include $(OBJECTS:.o=.d)

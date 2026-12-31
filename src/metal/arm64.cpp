@@ -1577,7 +1577,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 if (arm_bits_builtin(op) || arm_overflow_builtin(op) || op == TK_GENERIC || op == TK_BUILTIN_TYPES_COMPAT ||
                     (plain_char == ARM_UCHAR && (op == TK_CHAR ||
                      (op == PENDING_LITERAL && ts.d_src[ts.d_off[k]] == '\''))) || op == TK_BUILTIN_OFFSETOF || op == TK_BUILTIN_INF || op == TK_BUILTIN_NAN ||
-                    op == TK_INC || op == TK_DEC || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE || op == TK_BUILTIN_EXPECT ||
+                    op == TK_EXTENSION || op == TK_LBRACE || op == TK_INC || op == TK_DEC || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE || op == TK_BUILTIN_EXPECT ||
                     (op >= TK_ASSIGN && op <= TK_OR_ASSIGN) ||
                     (op >= TK_BUILTIN_BSWAP16 && op <= TK_BUILTIN_BSWAP64) ||
                     op == TK_BUILTIN_RET_ADDR || op == TK_BUILTIN_FRAME_ADDR || op == TK_BUILTIN_ALLOCA ||

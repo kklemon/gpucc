@@ -444,7 +444,7 @@ struct ArmFlowParser {
         return p.take(TK_RPAREN);
     }
 
-    // The 64K token limit bounds conditional branch spans to under 1 MiB.
+    // The instruction limit keeps conditional branch spans below 1 MiB.
     uint32_t branch(uint32_t from, uint32_t to) const {
         return 0x14000000u | ((to-from) & 0x03ffffffu);
     }
@@ -573,11 +573,11 @@ struct ArmFlowParser {
         p.words[skip] = branch(skip, p.used);
         return true;
     }
-    enum : uint8_t { extent_op = 241, builtin_op, atomic_op, address, indirect, cast, measure };
+    enum : uint8_t { stmt_test = 238, stmt_op, stmt_type, extent_op, builtin_op, atomic_op, address, indirect, cast, measure };
     bool boundary() const {
         if (!p.top) return true;
         uint8_t op = p.ops[p.top-1];
-        return op == extent_op || op == builtin_op || op == TK_BUILTIN_ALLOCA || op == TK_BUILTIN_PREFETCH || op == TK_BUILTIN_EXTRACT_RET ||
+        return op == stmt_test || op == stmt_op || op == stmt_type || op == extent_op || op == builtin_op || op == TK_BUILTIN_ALLOCA || op == TK_BUILTIN_PREFETCH || op == TK_BUILTIN_EXTRACT_RET ||
                op == atomic_op || arm_overflow_builtin(op) || op == TK_GENERIC || op == TK_BUILTIN_CHOOSE_EXPR ||
                op == TK_LBRACE || op == TK_LPAREN || op == TK_IDENT || op == TK_LBRACK || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE || op == TK_BUILTIN_EXPECT;
     }
@@ -730,6 +730,8 @@ struct ArmFlowParser {
                p.emit(0x7200023fu) && p.emit(0x9a801200u | (r << 16) | r);
     }
 
+    #include "arm64_stmt.hpp"
+
     // Repeated inlining at every statement site made Metal pipeline
     // compilation take seconds even for the smallest native program.
     __attribute__((noinline)) bool expression(bool discard = false, uint32_t initializer = no_site,
@@ -737,8 +739,30 @@ struct ArmFlowParser {
         uint32_t base = p.depth, floor = p.top;
         bool operand = true;
         if (initializer != no_site && !start_record(locals[initializer].type, initializer, delta)) return false;
-        while (p.pos < p.end && p.peek() != TK_SEMI) {
+        uint32_t blocks = 0;
+        while (p.pos < p.end && (blocks || p.peek() != TK_SEMI)) {
             uint8_t op = p.peek();
+            if (operand && op == TK_EXTENSION) { ++p.pos; continue; }
+            if (blocks && operand && p.top > floor && p.ops[p.top-1] == stmt_op &&
+                marks[p.top-1].first == stmt_start) {
+                if (!statement_item(operand)) return false;
+                if (!operand) --blocks;
+                continue;
+            }
+            if (op == TK_SEMI) {
+                while (p.top > floor && !boundary()) if (!reduce()) return false;
+                if (p.top == floor || p.ops[p.top-1] != stmt_op || !statement_end(operand)) return false;
+                if (!operand) --blocks;
+                continue;
+            }
+            if (operand && op == TK_LPAREN && p.pos+1 < p.end && p.kind[p.pos+1] == TK_LBRACE) {
+                if (p.top == ARM_OPERATORS || p.depth == 8) return false;
+                p.pos += 2;
+                marks[p.top] = Mark{level,p.depth,live,stmt_start};
+                p.ops[p.top++] = stmt_op;
+                ++blocks;
+                continue;
+            }
             if (operand && op == TK_LBRACE && p.top > floor && p.ops[p.top-1] == TK_LBRACE) {
                 auto m = marks[p.top-1];
                 if (m.signature & ARM_ARRAY) {
@@ -791,6 +815,32 @@ struct ArmFlowParser {
                 while (p.top > floor && !boundary()) if (!reduce()) return false;
                 if (p.top == floor) break;
                 uint8_t group = p.ops[p.top-1];
+                if (group == stmt_test) {
+                    uint32_t i = marks[p.top-1].base;
+                    if (!level || p.depth != i+1 || !read(i) || !truth(i)) return false;
+                    --p.depth;
+                    if (p.take(TK_COMMA)) { operand = true; continue; }
+                    if (!p.take(TK_RPAREN)) return false;
+                    --p.top;
+                    stack[level-1].exit = p.used;
+                    if (!p.emit((arm_wide(p.values[i].type) ? 0xb4000000u : 0x34000000u) |
+                                (8+i))) return false;
+                    operand = true;
+                    continue;
+                }
+                if (group == stmt_type) {
+                    if (!finish_statement_type()) return false;
+                    operand = true;
+                    continue;
+                }
+                if (group == stmt_op) {
+                    if (op != TK_COMMA || marks[p.top-1].first != no_site ||
+                        p.depth != marks[p.top-1].base+1) return false;
+                    --p.depth;
+                    ++p.pos;
+                    operand = true;
+                    continue;
+                }
                 if (group == TK_GENERIC) {
                     auto mark = marks[--p.top];
                     if (p.depth != mark.base+1 || !read(mark.base) || !p.take(TK_COMMA)) return false;
