@@ -1419,10 +1419,16 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     label.host_tags = &tags;
                     label.pos = k+1;
                     label.end = j;
-                    uint64_t v;
-                    if (!integer_expr(label,v) || label.peek() != TK_COLON)
+                    uint64_t lo, hi;
+                    if (!integer_expr(label,lo))
                         throw runtime_error("unsupported ARM64 case expression at byte " + std::to_string(ts.d_off[k]));
-                    refs.push_back({k,ARM_CASE,uint32_t(v),uint32_t(v>>32)});
+                    hi = lo;
+                    if ((label.take(TK_ELLIPSIS) && !integer_expr(label,hi)) || label.peek() != TK_COLON)
+                        throw runtime_error("invalid ARM64 case range at byte " + std::to_string(ts.d_off[k]));
+                    // The second endpoint also records the outer colon. A
+                    // conditional expression can contain an earlier one.
+                    refs.push_back({k,ARM_CASE,uint32_t(lo),uint32_t(lo>>32)});
+                    refs.push_back({label.pos,ARM_CASE,uint32_t(hi),uint32_t(hi>>32)});
                     k = label.pos;
                     continue;
                 }

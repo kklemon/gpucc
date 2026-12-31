@@ -61,6 +61,7 @@ __attribute__((noinline)) bool finish_statement_test() {
         c.start = p.used;
         c.continues = t;
         c.first_case = ncases;
+        c.first_range = ranges;
         return p.emit(0);
     }
     if (!truth(i)) return false;
@@ -219,6 +220,7 @@ __attribute__((noinline)) bool statement_end(ARM_THREAD bool& operand) {
             p.words[c.start] = branch(c.start,c.exit == no_site ? p.used : c.exit);
             patch_chain(c.breaks,p.used);
             ncases = c.first_case;
+            ranges = c.first_range;
         } else if (c.kind == TK_DO) {
             if (!p.take(TK_WHILE) || !p.take(TK_LPAREN)) return false;
             ++level;

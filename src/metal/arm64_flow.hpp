@@ -40,7 +40,7 @@ struct ArmFlowParser {
         uint32_t kind, scope, start, exit, breaks, continues;
         bool entry;
         uint32_t first_case;
-        uint32_t known, fixups, entries;
+        uint32_t known, fixups, entries, first_range;
     };
     enum : uint32_t { control_limit = 48 };
     Control stack[control_limit];
@@ -48,7 +48,7 @@ struct ArmFlowParser {
     struct Label { uint32_t name, addr, chain; };
     Label labels[ARM_LABELS];
     uint64_t cases[ARM_CASES];
-    uint32_t nlabels, ncases;
+    uint32_t nlabels, ncases, ranges;
     bool falls, has_vla, has_label_values, indirect_jump;
 
     ArmFlowParser(ARM_DEVICE const char* src, ARM_DEVICE const uint8_t* kind,
@@ -1910,6 +1910,7 @@ struct ArmFlowParser {
         stack[level-1].start = p.used;
         stack[level-1].continues = t;
         stack[level-1].first_case = ncases;
+        stack[level-1].first_range = ranges;
         p.depth = 0;
         falls = false;
         return p.emit(0);
@@ -1931,38 +1932,70 @@ struct ArmFlowParser {
         } else {
             uint32_t key = p.pos-1;
             while (binding < job->bindings && refs[binding].token < key) ++binding;
-            ArmNumber number{0, ARM_INVALID};
+            uint64_t value, last;
             if (binding < job->bindings && refs[binding].token == key && refs[binding].index == ARM_CASE) {
-                auto item = refs[binding++];
-                number = ArmNumber{(uint64_t(item.upper) << 32) | item.type, ARM_LONG};
-                while (p.pos+1 < p.end && p.kind[p.pos+1] != TK_COLON) ++p.pos;
+                auto lo = refs[binding++];
+                if (binding == job->bindings || refs[binding].index != ARM_CASE) return false;
+                auto hi = refs[binding++];
+                value = (uint64_t(lo.upper) << 32) | lo.type;
+                last = (uint64_t(hi.upper) << 32) | hi.type;
+                p.pos = hi.token;
             } else if (p.peek() == TK_IDENT) {
                 while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
                 if (binding == job->bindings || refs[binding].token != p.pos ||
                     refs[binding].index != ARM_ENUM) return false;
                 auto item = refs[binding++];
-                uint64_t value = item.upper;
+                value = item.upper;
                 if (item.type == ARM_INT && value > 0x7fffffffu) value -= 0x100000000ull;
-                number = ArmNumber{value,item.type};
+                last = value;
+                ++p.pos;
             } else {
                 if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != PENDING_LITERAL) return false;
-                number = arm_number(p.src+p.off[p.pos], p.len[p.pos],p.plain_char);
+                auto number = arm_number(p.src+p.off[p.pos], p.len[p.pos],p.plain_char);
+                if (number.type == ARM_INVALID) return false;
+                value = last = number.value;
+                ++p.pos;
             }
-            if (number.type == ARM_INVALID || ncases == ARM_CASES) return false;
-            ++p.pos;
-            uint64_t value = number.value;
-            if (!arm_wide(c.continues) || number.type == ARM_UINT) value = uint32_t(value);
+
+            // Convert endpoints to the promoted selector type before checking
+            // ordering and overlap. Flip the sign bit to use unsigned order.
+            bool wide = arm_wide(c.continues);
+            if (!wide) {
+                value = uint32_t(value);
+                last = uint32_t(last);
+            }
+            uint64_t bias = (c.continues & 1) ? 0 : uint64_t(1) << (wide ? 63 : 31);
+            uint64_t low = value ^ bias, high = last ^ bias;
+            if (high < low || ncases == ranges) return false;
+            // Grow individual cases from one end, pairs from the other.
+            // No extra per-lane storage is needed for the ordinary case.
             for (uint32_t i = c.first_case; i < ncases; ++i)
-                if (cases[i] == value) return false;
-            cases[ncases++] = value;
+                if (cases[i]-low <= high-low) return false;
+            for (uint32_t i = ranges; i < c.first_range; i += 2)
+                if (high >= cases[i] && low <= cases[i+1]) return false;
+            if (low == high) cases[ncases++] = low;
+            else {
+                if (ranges-ncases < 2) return false;
+                cases[--ranges] = high;
+                cases[--ranges] = low;
+            }
+
             uint32_t skip = p.used;
             if (!p.emit(0)) return false;
             p.words[c.start] = branch(c.start, p.used);
-            uint32_t sf = arm_wide(c.continues) ? 0x80000000u : 0;
-            uint32_t reg = base+9;
-            if (!p.immediate_reg(value,c.continues,reg) ||
-                !p.emit(sf | 0x6b00001fu | (reg << 16) | ((base+8) << 5)) ||
-                !p.emit(0x54000040u)) return false;
+            uint32_t sf = wide ? 0x80000000u : 0;
+            uint32_t reg = base+9, selector = base+8;
+            if (!p.immediate_reg(value,c.continues,reg)) return false;
+            if (low != high) {
+                // Unsigned (selector - value) <= span works across zero
+                // and at both integer limits, without changing the selector.
+                if (!p.emit(sf | 0x4b000000u | (reg << 16) | (selector << 5) | reg) ||
+                    !p.immediate_reg(high-low,c.continues,17)) return false;
+                selector = reg;
+                reg = 17;
+            }
+            if (!p.emit(sf | 0x6b00001fu | (reg << 16) | (selector << 5)) ||
+                !p.emit(low == high ? 0x54000040u : 0x54000049u)) return false;
             c.start = p.used;
             if (!p.emit(0)) return false;
             p.words[skip] = branch(skip, p.used);
@@ -2094,6 +2127,7 @@ struct ArmFlowParser {
                 patch_chain(c.breaks, p.used);
                 falls = c.entry && (falls || c.exit == no_site || c.breaks);
                 ncases = c.first_case;
+                ranges = c.first_range;
             } else {
                 if (c.kind == TK_DO) {
                     patch_chain(c.continues, p.used);
@@ -2126,6 +2160,7 @@ struct ArmFlowParser {
         frame_align = 16;
         level = high = target = staged = binding = join = entries = 0;
         live = ncases = nlabels = 0;
+        ranges = ARM_CASES;
         falls = true;
         has_vla = has_label_values = indirect_jump = false;
         if (!p.emit(0xa9bf7bfdu) || !p.emit(0x910003fdu) || !p.emit(0xf81f0ff3u) ||

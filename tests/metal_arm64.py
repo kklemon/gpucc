@@ -4247,6 +4247,85 @@ with tempfile.TemporaryDirectory() as d:
             assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) > 0
             subprocess.run(["./wchar"], cwd=work, check=True, timeout=10)
 
+    # Case ranges are inclusive after conversion to the promoted selector.
+    # Compare at the endpoints, across zero and in nested statement expressions.
+    case_text = r"""
+        enum { B = 5, E = 12 };
+        int dispatch(int x) {
+            int n = 0;
+            switch (x) {
+                case (-2147483647-1) ... -65537: return 1;
+                case -400 ... -350: n += 8;
+                case -7 ... B-1: n += 10; break;
+                default: n += 21; break;
+                case B ... (2 ? E : 20):
+                    switch(x) {
+                        case 6 ... 8: n += 120; break;
+                        case 10: n += 121; break;
+                        default: n += 122;
+                    }
+                    break;
+                case (1 ? 14 : 13): return 15;
+                case 'a' ... 'z': return x-32;
+                case 2147483640 ... 2147483647: return 2;
+            }
+            return n;
+        }
+        int large_signed(long x) {
+            switch(x) {
+                case (-9223372036854775807L-1) ... -5000000000L: return 1;
+                case -10 ... 9999999999L: return 2;
+                case 10000000001L ... 9223372036854775807L: return 3;
+                default: return 4;
+            }
+        }
+        int large_unsigned(unsigned long x) {
+            switch(x) {
+                case 0 ... 1: return 10;
+                case 0xfffffffffffff000UL ... 0xffffffffffffffffUL: return 11;
+                case 0x100000000UL ... 0x8000000000000000UL: return 12;
+                default: return 13;
+            }
+        }
+        int expr_range(unsigned x) {
+            return 9 + ({ int result=2; switch(x) {
+                case 4 ... 19: result=15; break;
+                case 0xfffffffcU ... 0xffffffffU: result=23; break;
+                default: result=99;
+            } result; });
+        }
+    """
+    (work / "ranges.i").write_text(case_text)
+    run("--cpu","ranges.i")
+    range_cpu = (work / "ranges.o").read_bytes()
+    stats = run("--check","ranges.i")
+    assert range_cpu == (work / "ranges.o").read_bytes()
+    assert stats["functions"] == "4" and int(stats["gpu_parsed"]) == (4 if metal else 0)
+    if metal and platform.machine() == "arm64":
+        names = ["dispatch","large_signed","large_unsigned","expr_range"]
+        (work / "ranges_ref.c").write_text(
+            "".join("#define %s ref_%s\n" % (f,f) for f in names) + case_text +
+            "".join("#undef %s\n" % f for f in names) + """
+            int dispatch(int), large_signed(long), large_unsigned(unsigned long), expr_range(unsigned);
+            int main(void) {
+                static const unsigned long offsets[] = {0, 1UL<<31, 1UL<<32, 1UL<<63,
+                                                       -5000000000UL, 10000000000UL, -65537UL};
+                for(unsigned j=0;j<sizeof(offsets)/sizeof(*offsets);j++)
+                    for(int i=-8192;i<8192;i++) {
+                        unsigned long x = offsets[j]+i;
+                        if(dispatch(x)!=ref_dispatch(x)) return 1;
+                        if(large_signed(x)!=ref_large_signed(x)) return 2;
+                        if(large_unsigned(x)!=ref_large_unsigned(x)) return 3;
+                        if(expr_range(x)!=ref_expr_range(x)) return 4;
+                    }
+                return 0;
+            }
+        """)
+        subprocess.run(["clang", "-O2", "ranges_ref.c", "ranges.o", "-o", "ranges"], cwd=work, check=True)
+        subprocess.run(["./ranges"], cwd=work, check=True, timeout=10)
+        print("GNU switch ranges",stats["gpu_parsed"],"GPU functions,",
+              stats["gpu_parse_tokens"],"tokens, 114688 inputs passed")
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4370,6 +4449,12 @@ with tempfile.TemporaryDirectory() as d:
                 r"int a=u'\U0001f600';", r"int a=U'\ud800';", r"int a=L'\x100000000';",
                 r'int f(){int x[2]=L"abc"; return x[0];}',
                 r'int f(){char x[2]=u"x"; return x[0];}',
+                "void f(int x){switch(x){case -3 ... 2:case 0:break;}}",
+                "void f(int x){switch(x){case 5:case 1 ... 9:break;}}",
+                "void f(int x){switch(x){case 2 ... 6:case 6 ... 14:break;}}",
+                "void f(int x){switch(x){case -4 ... 6:case -2 ... 1:break;}}",
+                "void f(int x){switch(x){case 1 ... 2:case -4 ... 5:break;}}",
+                "void f(unsigned x){switch(x){case 0xffffffffU:case -2 ... -1:break;}}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",
