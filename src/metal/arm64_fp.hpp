@@ -1,12 +1,12 @@
 // Included in ArmEmitter. Keep scalar FP bits in the same expression
 // registers as integers. v16 and v17 are volatile scratch registers. The
 // Metal compiler only emits instructions, so doubles need no GPU FP64.
-static uint32_t fp_size(uint32_t t) { return t == ARM_DOUBLE ? 0x00400000u : 0; }
+static uint32_t fp_size(uint32_t t) { return t == ARM_DOUBLE ? 0x00400000u : t == ARM_HALF ? 0x00c00000u : 0; }
 bool to_fp(uint32_t t, uint32_t gpr, uint32_t fp) {
-    return emit((t == ARM_DOUBLE ? 0x9e670000u : 0x1e270000u) | (gpr << 5) | fp);
+    return emit((t == ARM_DOUBLE ? 0x9e670000u : t == ARM_HALF ? 0x1ee70000u : 0x1e270000u) | (gpr << 5) | fp);
 }
 bool from_fp(uint32_t t, uint32_t fp, uint32_t gpr) {
-    return emit((t == ARM_DOUBLE ? 0x9e660000u : 0x1e260000u) | (fp << 5) | gpr);
+    return emit((t == ARM_DOUBLE ? 0x9e660000u : t == ARM_HALF ? 0x1ee60000u : 0x1e260000u) | (fp << 5) | gpr);
 }
 bool fp_test(Value v, bool invert) {
     return to_fp(v.type, v.reg, 16) && emit(0x1e202208u | fp_size(v.type)) &&
@@ -17,8 +17,10 @@ bool fp_convert(Value v, uint32_t to) {
     if (to == ARM_BOOL) return fp_test(v, false);
     if (arm_fp(v.type)) {
         if (!to_fp(v.type, v.reg, 16)) return false;
-        if (arm_fp(to))
-            return emit(to == ARM_DOUBLE ? 0x1e22c210u : 0x1e624210u) && from_fp(to, 16, v.reg);
+        if (arm_fp(to)) {
+            uint32_t op = to == ARM_HALF ? 0x1e23c210u : to == ARM_DOUBLE ? 0x1e22c210u : 0x1e224210u;
+            return emit(op | fp_size(v.type)) && from_fp(to, 16, v.reg);
+        }
         uint32_t op = arm_wide(to) ? 0x9e380200u : 0x1e380200u; // fcvtzs/u
         if (!emit(op | fp_size(v.type) | ((to & 1) << 16) | v.reg)) return false;
         if (arm_size(to) >= 4) return true;

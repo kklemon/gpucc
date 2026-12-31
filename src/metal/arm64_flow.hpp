@@ -249,7 +249,7 @@ struct ArmFlowParser {
         uint32_t i = staged - mark.first;
         if (i >= type.arity && !type.variadic) return false;
         uint32_t t = i < type.arity ? type.args[i] : arm_promote(p.values[mark.base].type);
-        if (i >= type.arity && t == ARM_FLOAT) t = ARM_DOUBLE;
+        if (i >= type.arity && (t == ARM_FLOAT || t == ARM_HALF)) t = ARM_DOUBLE;
         if (!coerce(mark.base,t)) return false;
         uint32_t offset = temporary_base(), end = offset+staged_size(t);
         if (end <= offset || end > frame_limit) return false;
@@ -409,6 +409,8 @@ struct ArmFlowParser {
         } else if (op == TK_BUILTIN_VA_ARG) {
             if (!p.take(TK_COMMA)) return false;
             type = arm_pointer(p, arm_specifier(p));
+            bool half_arg = type == ARM_HALF;
+            if (half_arg) type = ARM_DOUBLE;
             if (type == ARM_INVALID || type == ARM_VOID || type == ARM_FLOAT || arm_size(type) < 4)
                 return false;
             bool direct = arm_record(type) && !by_address(type);
@@ -418,6 +420,11 @@ struct ArmFlowParser {
                 (!p.emit(0x91003c00u | (r << 5) | r) || !p.emit(0x927cec00u | (r << 5) | r))) return false;
             if (!p.emit(0x91000010u | (bytes << 10) | (r << 5)) ||
                 !memory(true,ARM_LONG,16,19,offset) || (!direct && !memory(false,type,r,r))) return false;
+            if (half_arg) {
+                if (!p.to_fp(ARM_DOUBLE,r,16) || !p.emit(0x1e63c210u) || !p.from_fp(ARM_HALF,16,r))
+                    return false;
+                type = ARM_HALF;
+            }
         } else if (op == TK_BUILTIN_VA_COPY) {
             if (!p.take(TK_COMMA) || p.peek() != TK_IDENT) return false;
             uint32_t j = lookup(p.pos++);
@@ -1230,6 +1237,7 @@ struct ArmFlowParser {
             if (p.peek() == TK_SEMI) return true;
         }
         do {
+            if (!p.parameter_attributes()) return false;
             uint32_t type = arm_pointer(p, base);
             uint32_t after = 0;
             if (p.peek() == TK_LPAREN) {
@@ -1741,6 +1749,8 @@ struct ArmFlowParser {
                 if (!p.take(TK_SEMI) || !epilogue()) return false;
                 p.depth = 0;
                 falls = false;
+            } else if (k == TK_ATTRIBUTE && p.pos+3 < p.end && (p.len[p.pos+3] == 6 || p.len[p.pos+3] == 10)) {
+                if (!p.parameter_attributes() || !declaration(live) || !p.take(TK_SEMI)) return false;
             } else if (k == TK_ATTRIBUTE || k == TK_TYPEDEF || k == TK_STATIC_ASSERT) {
                 while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
                 if (binding == job->bindings || refs[binding].token != p.pos ||

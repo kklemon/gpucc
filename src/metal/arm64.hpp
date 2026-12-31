@@ -83,7 +83,7 @@ struct ArmEmitter {
             auto* names = tagged ? host_tags : host_aliases;
             if (!names) return ARM_INVALID;
             auto it = names->find({src + off[id], len[id]});
-            if (it == names->end() || it->second.declared >= id) return ARM_INVALID;
+            if (it == names->end() || (it->second.declared >= id && it->first != "_Float16")) return ARM_INVALID;
             return alignment ? it->second.alignment : it->second.type;
         }
 #endif
@@ -321,9 +321,13 @@ struct ArmEmitter {
 
     bool function_type(bool prototype, uint32_t base = ARM_INVALID) {
         if (base == ARM_INVALID) base = arm_specifier(*this);
-        if (take(TK_ATTRIBUTE)) {
-            if (!take(TK_LPAREN) || !take(TK_LPAREN) || peek() != TK_IDENT ||
-                len[pos] != 8) return false;
+        while (take(TK_ATTRIBUTE)) {
+            if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
+            if (take(TK_CONST)) {
+                if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+                continue;
+            }
+            if (peek() != TK_IDENT || len[pos] != 8) return false;
             ARM_DEVICE const char* a = src+off[pos++];
             bool known = (a[2]=='r' && a[3]=='e' && a[4]=='t' && a[5]=='u' && a[6]=='r' && a[7]=='n') ||
                          (a[2]=='i' && a[3]=='n' && a[4]=='l' && a[5]=='i' && a[6]=='n' && a[7]=='e');
@@ -349,13 +353,15 @@ struct ArmEmitter {
             if (!take(TK_LPAREN) || !take(TK_LPAREN) || peek() != TK_IDENT) return false;
             ARM_DEVICE const char* c = src+off[pos];
             uint32_t n = len[pos++];
-            if (n == 12 && c[0] == '_' && c[1] == '_' && c[10] == '_' && c[11] == '_') {
+            if (n >= 4 && c[0] == '_' && c[1] == '_' && c[n-2] == '_' && c[n-1] == '_') {
                 n -= 4;
                 c += 2;
             }
-            if (n != 8 || c[0] != 'n' || c[1] != 'o' || c[2] != 'e' || c[3] != 's' ||
-                c[4] != 'c' || c[5] != 'a' || c[6] != 'p' || c[7] != 'e' ||
-                !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+            bool escape = n == 8 && c[0]=='n' && c[1]=='o' && c[2]=='e' && c[3]=='s' &&
+                          c[4]=='c' && c[5]=='a' && c[6]=='p' && c[7]=='e';
+            bool unused = n == 6 && c[0]=='u' && c[1]=='n' && c[2]=='u' && c[3]=='s' &&
+                          c[4]=='e' && c[5]=='d';
+            if ((!escape && !unused) || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
         }
         return true;
     }

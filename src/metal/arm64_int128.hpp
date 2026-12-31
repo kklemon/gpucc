@@ -47,6 +47,7 @@ __attribute__((noinline)) bool coerce(uint32_t i, uint32_t to) {
     uint32_t from = p.values[i].type, r = 8+i;
     if (from == to || to == ARM_VOID) return p.convert(i,to);
     if (integer128(to)) {
+        if (from == ARM_HALF && !p.convert(i,ARM_FLOAT)) return false;
         if (arm_fp(from)) return pair_float(i,to);
         if (integer128(from)) {
             p.values[i].type = to;
@@ -57,6 +58,7 @@ __attribute__((noinline)) bool coerce(uint32_t i, uint32_t to) {
     if (integer128(from)) {
         // Narrowing can happen while other ABI registers already contain
         // outgoing arguments. Use only this value's register and x16.
+        if (to == ARM_HALF) return pair_float(i,ARM_FLOAT) && p.convert(i,to);
         if (arm_fp(to)) return pair_float(i,to);
         if (arm_record(to)) return false;
         if (to == ARM_BOOL && !memory(false,ARM_LONG,16,r,8)) return false;

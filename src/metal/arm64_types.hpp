@@ -5,7 +5,7 @@
 enum : uint32_t {
     ARM_INT = 0, ARM_UINT, ARM_LONG, ARM_ULONG, ARM_LLONG, ARM_ULLONG,
     ARM_SHORT, ARM_USHORT, ARM_SCHAR, ARM_UCHAR, ARM_CHAR, ARM_BOOL,
-    ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 16383,
+    ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_HALF, ARM_PTR = 16, ARM_INVALID = 16383,
     ARM_TYPE_MASK = 16383, ARM_LVALUE = 16384, ARM_ARRAY = 32768,
     ARM_SUBARRAY = 65536, ARM_TRAILING = 131072
 };
@@ -57,14 +57,14 @@ inline bool arm_deeper(uint32_t t) {
     uint32_t limit = t >= ARM_RECORD ? uint32_t(ARM_INVALID) : t >= ARM_CALLBACK ? ARM_RECORD : ARM_CALLBACK;
     return t < limit-arm_step(t);
 }
-inline bool arm_fp(uint32_t t) { return t == ARM_FLOAT || t == ARM_DOUBLE; }
+inline bool arm_fp(uint32_t t) { return t >= ARM_FLOAT && t <= ARM_HALF; }
 inline bool arm_wide(uint32_t t) {
     return t == ARM_DOUBLE || t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
 }
 inline uint32_t arm_size(uint32_t t) {
     if (t == ARM_VOID) return 0;
     if (arm_wide(t)) return 8;
-    return t == ARM_FLOAT || t <= ARM_UINT ? 4 : (t <= ARM_USHORT ? 2 : 1);
+    return t == ARM_FLOAT || t <= ARM_UINT ? 4 : (t <= ARM_USHORT || t == ARM_HALF ? 2 : 1);
 }
 inline uint32_t arm_hfa_width(uint32_t t) {
     return t == ARM_QREG ? 16u : t == ARM_DREG ? 8u : arm_size(t);
@@ -73,7 +73,9 @@ inline uint32_t arm_promote(uint32_t t) {
     return t >= ARM_SHORT && t < ARM_VOID ? uint32_t(ARM_INT) : t;
 }
 inline uint32_t arm_common(uint32_t a, uint32_t b) {
-    if (arm_fp(a) || arm_fp(b)) return a == ARM_DOUBLE || b == ARM_DOUBLE ? ARM_DOUBLE : ARM_FLOAT;
+    if (a == ARM_DOUBLE || b == ARM_DOUBLE) return ARM_DOUBLE;
+    if (a == ARM_FLOAT || b == ARM_FLOAT) return ARM_FLOAT;
+    if (a == ARM_HALF || b == ARM_HALF) return ARM_HALF;
     a = arm_promote(a);
     b = arm_promote(b);
     if (arm_wide(a) != arm_wide(b)) return arm_wide(a) ? a : b;

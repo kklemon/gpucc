@@ -2408,6 +2408,133 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","aggregate_ref.c",*objs,"-o","aggregate"],cwd=work,check=True)
         subprocess.run([work / "aggregate"],cwd=work,check=True,timeout=10)
 
+    # Half precision in registers, aggregates, packed stack slots and varargs.
+    half = r"""
+        typedef _Float16 H;
+        typedef struct Pair { H x,y; } Pair;
+        static const H bias = 0.25;
+        float widen(unsigned short bits) {
+            union { H value; unsigned short bits; } u;
+            u.bits=bits;
+            return u.value;
+        }
+        H narrow(double x){return (H)x;}
+        H calculate(H x,H y,int n) {
+            H a=x+y,b=x-y;
+            return (a*b)/(H)n;
+        }
+        int test_half(H x){return (x<0)+2*(x==x)+4*(!x);}
+        H many(H a,H b,H c,H d,H e,H f,H g,H h,H i,H j) {
+            return a+b+c+d+e+f+g+h+i+j;
+        }
+        Pair other_pair(Pair);
+        Pair pass_pair(Pair p) {
+            Pair q=other_pair(p);
+            q.x+=bias;
+            q.y++;
+            return q;
+        }
+        H var_half(int n,...) {
+            __builtin_va_list ap;
+            __builtin_va_start(ap,n);
+            H sum=0;
+            while(n--) sum+=__builtin_va_arg(ap,H);
+            __builtin_va_end(ap);
+            return sum;
+        }
+        H other_var(int,...);
+        H to_other(H x,H y){return other_var(2,x,y);}
+    """
+    (work / "half.i").write_text(half)
+    run("--cpu","half.i")
+    half_expected = (work / "half.o").read_bytes()
+    stats = run("--check","half.i")
+    assert stats["functions"] == "8"
+    if metal:
+        assert stats["gpu_parsed"] == "8"
+    assert (work / "half.o").read_bytes() == half_expected
+    if metal and platform.machine() == "arm64":
+        (work / "half_main.c").write_text(r"""
+            typedef _Float16 H;
+            typedef struct Pair { H x,y; } Pair;
+            extern float widen(unsigned short);
+            extern H narrow(double),calculate(H,H,int),many(H,H,H,H,H,H,H,H,H,H);
+            extern int test_half(H);
+            extern Pair pass_pair(Pair);
+            extern H var_half(int,...),to_other(H,H);
+            Pair other_pair(Pair p) { return (Pair){p.y,p.x}; }
+            H other_var(int n,...) {
+                __builtin_va_list ap;
+                __builtin_va_start(ap,n);
+                H x=__builtin_va_arg(ap,H),y=__builtin_va_arg(ap,H);
+                __builtin_va_end(ap);
+                return x-y;
+            }
+            int main(void) {
+                union { H value; unsigned short bits; } u, v;
+                union { float value; unsigned bits; } a,b;
+                for (int i=0;i<65536;i++) {
+                    u.bits=i;
+                    a.value=u.value;
+                    b.value=widen(i);
+                    if(a.bits!=b.bits) return 1;
+                    if(test_half(u.value)!=((u.value<0)+2*(u.value==u.value)+4*(!u.value))) return 2;
+                    if((i&0x7c00)!=0x7c00) {
+                        v.value=narrow(a.value);
+                        if(v.bits!=i) return 3;
+                    }
+                    double d=(i-20000)*0.00000203125;
+                    H x=(H)d,y=(H)(d*11.01);
+                    H c=x+y,e=x-y;
+                    if(calculate(x,y,3)!=(H)((c*e)/(H)3)) return 4;
+                    if(narrow(d)!=x) return 5;
+                }
+                Pair p=pass_pair((Pair){-2,0.5});
+                if(p.x!=0.75 || p.y!=-1) return 6;
+                if(many(1,2,3,4,5,6,7,8,9,10)!=55) return 7;
+                if(var_half(2,(H)1.5,(H)2.25)!=3.75 || to_other(2.5,0.5)!=2) return 8;
+            }
+        """)
+        subprocess.run(["clang","-O1","-ffp-contract=off","half_main.c","half.o","-o","half"],
+                       cwd=work,check=True)
+        subprocess.run([work / "half"],cwd=work,check=True,timeout=10)
+
+    # Forward tags in function signatures, packed tags and sparse tables.
+    (work / "layout.i").write_text(r"""
+        struct Item;
+        struct Item *fetch(int);
+        typedef struct Item { char prefix; int v; } Item;
+        struct Packet { char tag; unsigned int x; } __attribute__((packed)) __attribute__((may_alias));
+        struct Aligned { char c; int __attribute__((aligned(16))) n; };
+        enum Keys { First=1, Second=First+1, Last=Second+2 };
+        static const int indexes[] = {[Second+1]=5, [First ... Second]=4, [Second]=3};
+        static Item items[] = {[Last]={1,6},[0 ... First]={2,7},[First]={3,8}};
+        static const struct Row { const int *ptr; int key; } rows[] = {
+            [Second]={&indexes[2],3},[First]={&indexes[1],4},[Second]={&indexes[3],5}
+        };
+        static int __attribute__((aligned(16))) table[sizeof(items)/sizeof(*items)];
+        struct Item *fetch(int n){return &items[n];}
+        static inline int __attribute__((const)) square(int x) { return x*x; }
+        int check_layout(__attribute__((unused)) int ignored) {
+            int a, __attribute__((unused)) b;
+            __attribute__((unused)) unsigned n;
+            a = square(4);
+            if (sizeof(struct Packet)!=5 || sizeof(struct Aligned)!=32) return 1;
+            if (sizeof(table)!=20 || sizeof(indexes)!=16 || sizeof(rows)!=48) return 2;
+            if (fetch(0)->v!=7 || fetch(1)->v!=8 || fetch(3)->v || fetch(4)->v!=6) return 3;
+            if (*rows[1].ptr!=4 || *rows[2].ptr!=5 || indexes[2]!=3) return 4;
+            return a-16;
+        }
+    """)
+    run("--cpu","layout.i")
+    layout = (work / "layout.o").read_bytes()
+    run("--check","layout.i")
+    assert layout == (work / "layout.o").read_bytes()
+    if metal and platform.machine() == "arm64":
+        (work / "layout_main.c").write_text("int check_layout(int); int main(){return check_layout(99);}")
+        subprocess.run(["clang","layout_main.c","layout.o","-o","layout"],cwd=work,check=True)
+        subprocess.run([work / "layout"],cwd=work,check=True,timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -2456,6 +2583,8 @@ with tempfile.TemporaryDirectory() as d:
                 'void f(long *p){asm("ldr x4,[%0],#256":"+r"(p)::"x4");}',
                 "struct T{int x:2;}; struct T a; int *p=&a.x;",
                 "struct T{int x;}; struct T a; int *p=&a.y;",
+                'int a[2]={[1 ... 3]=2};',
+                'int a[]={[4 ... 1]=2};',
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

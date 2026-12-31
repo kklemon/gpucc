@@ -554,6 +554,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         }
     };
     uint32_t start = td.tok_start, end = start + td.tok_count - 1;
+    if (std::string_view(ts.d_src+td.pp_off,td.pp_len).find("_Float16") != std::string_view::npos)
+        aliases.emplace("_Float16",ArmAlias{ARM_HALF,0});
     auto wide = static_cast<const uint8_t*>(memchr(ts.d_kind+start,TK_INT128,end-start));
     if (!wide) {
         const auto* at = ts.d_kind+start;
@@ -598,6 +600,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         ArmParser q{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
         q.host_aliases = &aliases;
         q.host_tags = &tags;
+        q.file_objects = true;
         q.plain_char = plain_char;
         q.pos = at+2;
         q.end = ts.d_match[at+1];
@@ -735,11 +738,21 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             uint32_t open = head+1;
             if (record && open < j && ts.d_kind[open] == TK_IDENT) ++open;
             bool body = record && open < j && ts.d_kind[open] == TK_LBRACE;
+            uint32_t after = body ? ts.d_match[open]+1 : j, record_pack = pack;
+            // GNU trailing tag attributes apply to the layout itself.
+            while (after+5 < j && ts.d_kind[after] == TK_ATTRIBUTE &&
+                   ts.d_kind[after+1] == TK_LPAREN && ts.d_match[after+1] == after+5 &&
+                   ts.d_kind[after+2] == TK_LPAREN && ts.d_match[after+2] == after+4) {
+                auto attr = spelling(ts,after+3);
+                if (attr == "packed" || attr == "__packed__") record_pack = 1;
+                else if (attr != "may_alias" && attr != "__may_alias__") break;
+                after += 6;
+            }
             if (head < j && ts.d_kind[head] == TK_ENUM && !function && !initializer && (alias || tag_only(ts,head,j))) {
                 enumeration(ts, head, j, alias);
-            } else if (body && ((alias && ts.d_match[open]+2 == j && ts.d_kind[j-1] == TK_IDENT) ||
-                         (!alias && ts.d_match[open]+1 == j))) {
-                sources.emplace(head, Tag{head, open, ts.d_match[open]+1, pack, alias ? j-1 : UINT32_MAX});
+            } else if (body && ((alias && after+1 == j && ts.d_kind[j-1] == TK_IDENT) ||
+                         (!alias && after == j))) {
+                sources.emplace(head, Tag{head, open, ts.d_match[open]+1, record_pack, alias ? j-1 : UINT32_MAX});
                 if (open == head+2 && !layouts.emplace(spelling(ts,head+1), head).second)
                     throw runtime_error("duplicate ARM64 record tag");
                 if (alias && !alias_records.emplace(spelling(ts,j-1), head).second)
@@ -773,7 +786,18 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 if (!attrs.alias.empty() || referenced(start,j+1))
                     declare(ts, start, j+1, UINT32_MAX, local || (inlined && !ext));
             } else if (tagged && !initializer && tag_only(ts, start, j)) {
-                // No storage for a forward tag declaration.
+                // A pointer in an intervening prototype must retain the
+                // same identity when a later declaration completes the tag.
+                if (record && head+2 == j && ts.d_kind[head+1] == TK_IDENT) {
+                    auto key = spelling(ts,head+1);
+                    if (!layouts.count(key) && !tags.count(key)) {
+                        if (records.size() == ARM_RECORD_LIMIT) throw runtime_error("ARM64 tag limit exceeded");
+                        uint32_t index = records.size();
+                        opaque.emplace(key,index);
+                        records.emplace_back();
+                        tags.emplace(key,ArmAlias{ARM_RECORD+index,head+1});
+                    }
+                }
             } else if (ext && !initializer &&
                        (tagged || (ts.d_kind[start] == TK_IDENT && !aliases.count(spelling(ts, start)) &&
                                     !alias_records.count(spelling(ts,start))))) {
