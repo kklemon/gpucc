@@ -5365,6 +5365,47 @@ struct FuncCompilerT {
         }
     }
 
+    // Initializes the members of `tid` from a list whose braces were left out (C99 6.7.8p20). With
+    // have_tid != TID_VOID the first scalar was already evaluated: it is in RAX / XMM0, of that type.
+    __device__ __noinline__ void gen_elided_init(uint32_t tid, int32_t rbp_off, uint32_t have_tid, int depth) {
+        if (depth > 128) return;
+        const TypeRec& t = env->types[tid];
+        bool is_arr = (t.kind == TY_ARRAY);
+        uint32_t n = is_arr ? t.array_len : (t.kind == TY_UNION && t.members_count > 0) ? 1u : t.members_count;
+        for (uint32_t i = 0; i < n; i++) {
+            if (i > 0) {
+                uint8_t nk = cur.kind(1);
+                if (cur.kind() != TK_COMMA || nk == TK_RBRACE || nk == TK_DOT || nk == TK_LBRACK) return;
+                cur.pos++;
+            }
+            uint32_t mt = t.base, bo = 0, bw = 0;
+            int32_t moff = rbp_off;
+            if (is_arr) {
+                moff += (int32_t)(i * env->types[mt].size);
+            } else {
+                const FieldRec& f = env->fields[t.members_start + i];
+                mt = f.type_id; moff += (int32_t)f.offset; bo = f.bit_offset; bw = f.bit_width;
+            }
+            uint8_t mk = env->types[mt].kind;
+            bool have = (i == 0 && have_tid != TID_VOID);
+            if (have && (mk == TY_ARRAY || mk == TY_STRUCT || mk == TY_UNION)) {
+                gen_elided_init(mt, moff, have_tid, depth + 1);
+            } else if (have || bw > 0) {
+                uint32_t vt = have_tid;
+                if (!have) { ExprVal ev = gen_assign(depth + 1); vt = ty_decay(*env, ev.type_id); }
+                emit_cast(vt, mt);
+                if (bw > 0) {
+                    a.lea(RCX, RBP, moff, env->types[mt].size);
+                    emit_bitfield_store(mt, RCX, (uint8_t)bo, (uint8_t)bw);
+                } else {
+                    emit_store(mt, RBP, moff);
+                }
+            } else {
+                gen_local_init(mt, moff, true, depth + 1);
+            }
+        }
+    }
+
     __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
         if (depth > 128) return;
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
@@ -5575,9 +5616,19 @@ struct FuncCompilerT {
             return;
         }
 
+        // A member aggregate without its own braces takes as many initializers from the list as it has members
+        if (zero_done && (t.kind == TY_ARRAY || ((t.kind == TY_STRUCT || t.kind == TY_UNION) && cur.kind() == TK_STR))) {
+            gen_elided_init(tid, base_rbp_off, TID_VOID, depth + 1);
+            return;
+        }
+
         // Scalar or struct copy initialization
         ExprVal ev = gen_assign(depth + 1);
         uint32_t etid = ty_decay(*env, ev.type_id);
+        if (zero_done && (t.kind == TY_STRUCT || t.kind == TY_UNION) && !ty_is_agg(env->types[etid])) {
+            gen_elided_init(tid, base_rbp_off, etid, depth + 1);
+            return;
+        }
         if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) emit_cast(etid, tid);
         emit_store(tid, RBP, base_rbp_off);
     }
