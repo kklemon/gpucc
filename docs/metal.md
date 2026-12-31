@@ -79,12 +79,12 @@ cd ../..
 
 ### Supported C subset
 
-* The native path uses Darwin LP64. It accepts signed and unsigned integer types through `long long`, `_Bool`, `float`, `double`, Darwin `long double`, pointers, fixed-size arrays and `void` functions. It supports casts, `sizeof`, pointer arithmetic, indexing, character constants and narrow string literals.
-* Functions can have internal or external linkage. Direct calls can reference an earlier definition, the current function or a prototype. Mixed integer and FP arguments use independent register banks. The caller packs overflow parameters at their natural alignment and passes unnamed arguments on the stack in eight-byte slots. Variadic functions can use the `__builtin_va_*` operations on a local `__builtin_va_list`.
-* Expressions include arithmetic, bitwise operations, shifts, comparisons, short-circuit logic, conditional expressions, prefix and postfix increment and decrement, assignments, compound assignments and the three `__builtin_bswap` widths.
-* Statements include scoped declarations, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue` and explicit returns. Non-void functions must return on every path. The parser conservatively assumes loops can finish.
+* The native path uses Darwin LP64. It accepts signed and unsigned integer types through `long long`, `_Bool`, `float`, `double`, Darwin `long double`, pointers, file-scope scalar typedefs, fixed-size arrays, local variable-length arrays and `void` functions. It supports casts, `sizeof`, pointer arithmetic, indexing, character constants and narrow string literals.
+* Functions can have internal or external linkage. Direct calls can reference an earlier definition, the current function or a prototype. Mixed integer and FP arguments use independent register banks. The caller packs overflow parameters at their natural alignment and passes unnamed arguments on the stack in eight-byte slots. Variadic functions can use the `__builtin_va_*` operations on a local `__builtin_va_list`. Function pointer typedefs support indirect calls, callback parameters and tables of function addresses.
+* Expressions include arithmetic, bitwise operations, shifts, comparisons, short-circuit logic, conditional expressions, prefix and postfix increment and decrement, assignments, compound assignments the three `__builtin_bswap` widths and `__func__`.
+* Statements include scoped declarations, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue` labels and `goto`, braced `switch` statements with integer or character cases, static locals and explicit returns. The current parser rejects functions that combine labels with VLAs. Non-void functions must return on every path. The parser conservatively assumes loops can finish.
 * File-scope objects support extern declarations, static storage, scalar and array initializers, and relocatable addresses of earlier objects. The Mach-O writer emits text, constants, data, zero-fill storage, local and public symbols, imports, and branch, page, GOT and pointer relocations.
-* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. The native subset still lacks general SDK headers, typedefs, aggregates, indirect calls, switch, goto and VLAs. The driver has no Clang code generation fallback.
+* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. Aggregates, arbitrary declarators, inline assembly and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
 
 ### Execution and limits
 
@@ -107,7 +107,7 @@ To compare zlib 1.3.1 against Clang on an Apple Silicon machine, run the optiona
 python3 tests/metal_arm64_zlib.py build/metal/gpucc /path/to/zlib-1.3.1
 ```
 
-At `d209b6e` all five functions in `adler32.c` parsed on Metal. The resulting native code matched Clang on 12,669 lengths including block boundaries. This test supplies type aliases through preprocessing flags in place of the internal header. Clang builds the reference with the original header. The full Linux C99 and kernel tests exercise the x86-64 target separately.
+At `d31d280` the unmodified source and headers for `adler32.c` produced eight functions on the M3 Ultra. Metal parsed all five zlib functions and three static SDK helpers. The linked object matched the Clang reference for 12,669 input lengths, including block boundaries. The earlier `d209b6e` test supplied type aliases in place of the internal header. The Linux C99 and kernel tests exercise the x86-64 target separately.
 
 ### ARM64 measurements
 
