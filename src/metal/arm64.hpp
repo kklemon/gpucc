@@ -133,6 +133,7 @@ struct ArmEmitter {
         if (v.type == ARM_VOID || to == ARM_INVALID) return false;
         values[i].type = to;
         if (v.type == to || to == ARM_VOID) return true;
+        if (arm_callback(v.type) && arm_callback(to)) return false;
         if (Output::typed && (arm_fp(v.type) || arm_fp(to))) return fp_convert(v, to);
         uint32_t rr = (v.reg << 5) | v.reg;
         if (to == ARM_BOOL)
@@ -244,6 +245,7 @@ struct ArmEmitter {
 
     bool pointer_math(uint8_t op, Value a, Value b) {
         uint32_t dst = 8 + depth-1;
+        if (arm_callback(a.type) || arm_callback(b.type)) return false;
         if (a.type < ARM_PTR) {
             if (op != TK_PLUS) return false;
             auto tmp = a; a = b; b = tmp;
@@ -269,6 +271,9 @@ struct ArmEmitter {
         if (result == ARM_INVALID || peek() != TK_IDENT) return false;
         proto.result = uint8_t(result);
         name = pos++;
+        return parameters(prototype);
+    }
+    bool parameters(bool prototype) {
         if (!take(TK_LPAREN)) return false;
         nargs = proto.variadic = 0;
         if (peek() == TK_VOID && pos+1 < end && kind[pos+1] == TK_RPAREN) ++pos;
@@ -288,7 +293,7 @@ struct ArmEmitter {
                 } else if (!prototype) return false;
                 if (take(TK_LBRACK)) {
                     if (peek() == TK_INT || peek() == PENDING_LITERAL) ++pos;
-                    if (!take(TK_RBRACK) || t >= 240) return false;
+                    if (!take(TK_RBRACK) || !arm_deeper(t)) return false;
                     t += ARM_PTR;
                 }
                 proto.args[nargs++] = uint8_t(t);
@@ -426,7 +431,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 32 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 40 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
 struct ArmPlan {
@@ -471,6 +476,8 @@ struct ArmUnit {
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0;
     ArmAliases aliases;
+    std::vector<ArmPrototype> callbacks;
+    uint32_t callback_type(const ArmPrototype&) const;
     std::unordered_map<std::string_view, ArmSignature> symbols;
     std::vector<Global> globals;
     std::vector<ArmBinding> refs;

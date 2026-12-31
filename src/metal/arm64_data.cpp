@@ -163,6 +163,11 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     uint64_t value = 0;
                     if (arm_fp(g.type)) {
                         value = real_constant(p, g.type);
+                    } else if (arm_callback(g.type) && (p.peek() == TK_IDENT || p.peek() == TK_AMP)) {
+                        p.take(TK_AMP);
+                        if (p.peek() != TK_IDENT || callback_type(resolve(ts, p.pos).type) != g.type)
+                            throw runtime_error("incompatible ARM64 callback initializer");
+                        g.addresses.push_back({at, ARM_FUNCTION | p.pos++});
                     } else if (g.type >= ARM_PTR && (p.peek() == TK_STR || p.peek() == TK_AMP || p.peek() == TK_IDENT)) {
                         uint32_t target;
                         if (p.peek() == TK_STR) {

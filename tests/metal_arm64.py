@@ -702,9 +702,60 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "sdk.o", "aliases.o", "-o", "sdk"], cwd=work, check=True)
         subprocess.run([work / "sdk"], cwd=work, check=True, timeout=10)
 
+    callbacks = """
+        typedef int (*binop)(int,int);
+        typedef double (*transform)(double,int);
+        static int add(int x,int y){return x+y;}
+        static int mul(int x,int y){return x*y;}
+        extern int diff(int,int);
+        extern int invoke_from_clang(binop,int,int);
+        static binop table[] = {add, &mul, diff};
+        int apply(binop fn,int a,int b){return fn(a,b);}
+        int dispatch(int i,int x,int y){return table[i](x,y);}
+        int combine(int x,int y){
+            binop fn = &add;
+            return x+(*fn)(mul(x,y),apply(diff,x,y))+invoke_from_clang(mul,x,y);
+        }
+        binop pick(int n){return n ? mul : diff;}
+        int nested(int a,int b){return pick(a>0)(a,b);}
+        double calc(transform f,double x){return f(x,2)+f(x+1,3);}
+    """
+    (work / "callbacks.c").write_text(callbacks)
+    run("--cpu", "callbacks.c")
+    cb = (work / "callbacks.o").read_bytes()
+    stats = run("--check", "callbacks.c")
+    assert int(stats["gpu_parsed"]) == (8 if metal else 0)
+    assert (work / "callbacks.o").read_bytes() == cb
+    if metal and platform.machine() == "arm64":
+        (work / "callback_main.c").write_text("""
+            typedef int (*binop)(int,int);
+            int diff(int x,int y){return x-y;}
+            int invoke_from_clang(binop f,int x,int y){return f(x,y);}
+            double bump(double a,int b){return (a+1)*b;}
+            int apply(binop,int,int),dispatch(int,int,int),combine(int,int),nested(int,int);
+            binop pick(int);
+            double calc(double (*)(double,int),double);
+            int main(void) {
+                for(int x=-2000;x<=2000;x++) {
+                    int y=42-x;
+                    if(apply(diff,x,y)!=x-y || dispatch(0,x,y)!=x+y) return 1;
+                    if(dispatch(1,x,y)!=x*y || dispatch(2,x,y)!=x-y) return 2;
+                    if(combine(x,y)!=x+x*y+(x-y)+x*y) return 3;
+                    if(pick(0)!=diff || pick(1)(x,y)!=x*y) return 4;
+                    if(nested(x,y)!=(x>0?x*y:x-y)) return 5;
+                    if(calc(bump,x)!=bump(x,2)+bump(x+1,3)) return 6;
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O2", "callback_main.c", "callbacks.o", "-o", "callbacks"],
+                       cwd=work, check=True)
+        subprocess.run([work / "callbacks"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "typedef int X; typedef unsigned X; X f(){return 1;}",
+    for bad in ["", "typedef int (*F)(int); int f(F g){return g(1,2);}",
+                "typedef int (*F)(int); int f(F g){return missing(1);}",
+                "typedef int (*F)(int); int f(double x){return x;} F g=f;", "typedef int X; typedef unsigned X; X f(){return 1;}",
                 "int x[3]={[3]=2};", "int x[] = {[-1]=2};", "int f(){return 1 ? 2;}", "int f(){return 1 : 2;}",
                 "int f(){return ++3;}", "int f(int a){return (a+1)=4;}", "int f(double x){return x&3;}", "double f(double x){return ~x;}",
                 "long f(double a,int *b){return a-b;}", "int f(int,...); int g(){return f();}",

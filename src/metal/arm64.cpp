@@ -25,10 +25,19 @@ static bool tag_only(const TokenStreamSoA& ts, uint32_t first, uint32_t end) {
     return i == end;
 }
 
+uint32_t ArmUnit::callback_type(const ArmPrototype& type) const {
+    for (size_t i = 0; i < callbacks.size(); ++i) {
+        auto& other = callbacks[i];
+        if (other.arity == type.arity && other.result == type.result && other.variadic == type.variadic &&
+            !memcmp(other.args, type.args, type.arity)) return ARM_CALLBACK + uint32_t(i);
+    }
+    return ARM_INVALID;
+}
+
 // A type declaration alone emits no storage. Retain supported aliases and
 // reject any use of an unrepresented type when its declarator is needed.
 void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end) {
-    ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    ArmEmitter<ArmFlowCode> p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.host_aliases = &aliases;
     p.pos = start;
     p.end = end;
@@ -36,8 +45,20 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
     if (base == ARM_INVALID) return;
     do {
         uint32_t t = arm_pointer(p, base);
+        bool pointer = p.take(TK_LPAREN);
+        if (pointer && !p.take(TK_STAR)) return;
         if (p.peek() != TK_IDENT || t == ARM_INVALID) return;
         uint32_t name = p.pos++;
+        if (pointer) {
+            p.proto.result = uint8_t(t);
+            if (!p.take(TK_RPAREN) || !p.parameters(true)) return;
+            t = callback_type(p.proto);
+            if (t == ARM_INVALID) {
+                if (callbacks.size() >= 16) throw runtime_error("ARM64 callback type limit exceeded");
+                t = ARM_CALLBACK+uint32_t(callbacks.size());
+                callbacks.push_back(p.proto);
+            }
+        }
         if (p.peek() != TK_COMMA && p.peek() != TK_SEMI) return;
         auto key = spelling(ts, name);
         auto result = aliases.emplace(key, ArmAlias{t, name});
@@ -120,6 +141,14 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             throw runtime_error("arm64-darwin requires directive-free C (use -E -P)");
     };
     bool need_types = false;
+    uint32_t declared = 0;
+    auto declare_pending = [&] {
+        while (declared < definitions.size()) {
+            auto& d = definitions[declared];
+            declare(ts, d.range.first, d.range.end, declared, d.local);
+            ++declared;
+        }
+    };
     uint32_t start = td.tok_start, end = start + td.tok_count - 1;
     while (start < end) {
         bool local = false, ext = false, inlined = false, attributed = false;
@@ -162,7 +191,10 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         }
         if (j == end) throw runtime_error("incomplete ARM64 declaration");
         else if (ts.d_kind[j] == TK_SEMI) {
-            if (alias) type_alias(ts, start+1, j+1);
+            if (alias) {
+                type_alias(ts, start+1, j+1);
+                if (!callbacks.empty()) declare_pending();
+            }
             else if (function) declare(ts, start, j+1, UINT32_MAX, local);
             else if (tagged && !initializer && tag_only(ts, start, j)) {
                 // Tag only, without an object declarator.
@@ -246,7 +278,18 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                         flow = true;
                     }
                 }
+                if (op == TK_IDENT && ts.d_kind[k+1] != TK_LPAREN && !callbacks.empty()) {
+                    auto found = symbols.find(spelling(ts, k));
+                    if (found != symbols.end()) {
+                        uint32_t t = callback_type(found->second.type);
+                        if (t != ARM_INVALID) {
+                            refs.push_back({k, ARM_FUNCTION | k, t, 0});
+                            flow = true;
+                        }
+                    }
+                }
                 if (op == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN) {
+                    if (!callbacks.empty() && !symbols.count(spelling(ts, k))) flow = true;
                     ++calls;
                     if (k != body+2 || ts.d_match[k+1]+2 != j) flow = true;
                 }
@@ -254,6 +297,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             need_types |= calls != 0;
             definitions.push_back({{start, j+1}, body, 0, flow, local, calls,
                                    ref_start, uint32_t(refs.size()-ref_start)});
+            if (!callbacks.empty()) declare_pending();
             if (flow) ++statements;
             else ++leaves;
             start = j+1;
@@ -266,10 +310,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     // needed to distinguish signed and unsigned results of nested calls.
     if (need_types || !symbols.empty() || !global_names.empty()) {
         symbols.reserve(definitions.size() + symbols.size());
-        for (size_t i = 0; i < definitions.size(); ++i) {
-            auto range = definitions[i].range;
-            declare(ts, range.first, range.end, i, definitions[i].local);
-        }
+        declare_pending();
         for (auto& pair : symbols) {
             auto& sig = pair.second;
             if (sig.symbol != UINT32_MAX) definitions[sig.symbol].local = sig.local;
@@ -287,6 +328,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
         }
     }
+    plan.targets = callbacks.size();
     if (statements) {
         for (const auto& def : definitions) {
             if (def.flow) plan.append({def.calls, def.bindings, def.capacity()});
@@ -297,6 +339,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
 void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
     size_t simple = first, wide = flow_first;
     ArmPlan cursor = base;
+    for (auto& type : callbacks) batch.signatures[cursor.targets++] = type;
     for (auto& def : definitions) {
         if (!def.flow) {
             def.index = simple++;
@@ -306,11 +349,16 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         def.index = wide++;
         auto& job = batch.flow[def.index];
         job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
-               uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity()};
+               uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity(),
+               uint32_t(base.targets), uint32_t(callbacks.size())};
         cursor.append({def.calls, def.bindings, def.capacity()});
         for (uint32_t i = 0; i < def.bindings; ++i) {
             auto ref = refs[def.refs+i];
-            if (ref.index != ARM_ALIAS && !arm_fp(ref.type) && globals[ref.index].section == MachImage::undefined) ref.index |= ARM_IMPORT;
+            if (ref.index != ARM_ALIAS && !arm_fp(ref.type)) {
+                bool ext = ref.index & ARM_FUNCTION ? resolve(ts, ref.token).symbol == UINT32_MAX
+                                                    : globals[ref.index].section == MachImage::undefined;
+                if (ext) ref.index |= ARM_IMPORT;
+            }
             batch.refs[job.first_ref+i] = ref;
         }
         if (!def.calls) continue;
@@ -318,7 +366,13 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         for (uint32_t k = def.body+1; k+1 < job.range.end; ++k) {
             if (ts.d_kind[k] != TK_IDENT || ts.d_kind[k+1] != TK_LPAREN) continue;
             if (n >= def.calls) throw runtime_error("unexpected ARM64 call");
-            batch.signatures[job.first_target+n++] = resolve(ts, k).type;
+            auto& dest = batch.signatures[job.first_target+n++];
+            if (!callbacks.empty() && !symbols.count(callee(ts, k))) {
+                // Only a typed local or global callback can satisfy this
+                // call. The GPU resolves the nearest lexical binding.
+                dest = {};
+                dest.result = ARM_INVALID;
+            } else dest = resolve(ts, k).type;
         }
         if (n != def.calls) throw runtime_error("invalid ARM64 call count");
     }
@@ -361,9 +415,20 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
         if (g.symbol == UINT32_MAX) g.symbol = image.add(g.name);
         return g.symbol;
     };
+    auto address_symbol = [&](uint32_t target) {
+        if (!(target & ARM_FUNCTION)) return object_symbol(globals.at(target));
+        uint32_t token = target & ~ARM_FUNCTION;
+        check_token(token);
+        auto& sig = resolve(ts, token);
+        if (sig.symbol == UINT32_MAX) {
+            if (sig.local) throw runtime_error("undefined ARM64 static callback");
+            sig.symbol = image.add(callee(ts, token));
+        }
+        return sig.symbol;
+    };
     for (const auto& g : globals) {
         for (auto addr : g.addresses) {
-            auto symbol = object_symbol(globals.at(addr.target));
+            auto symbol = address_symbol(addr.target);
             image.sections[g.section].fixups.push_back({g.offset+addr.offset, MachImage::address, symbol});
         }
     }
@@ -394,12 +459,11 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             auto site = sites[j];
             uint32_t word = site.word & ~ARM_DATA_SITE;
             if (site.word & ARM_DATA_SITE) {
-                auto& g = globals.at(site.token);
-                bool ext = g.section == MachImage::undefined;
+                uint32_t symbol = address_symbol(site.token);
+                bool ext = image.symbols.at(symbol).section == MachImage::undefined;
                 if (word+1 >= f.count || (words[word] & ~31u) != 0x90000000u ||
                     (words[word+1] & ~1023u) != (ext ? 0xf9400000u : 0x91000000u))
                     throw runtime_error("invalid ARM64 data relocation");
-                uint32_t symbol = object_symbol(g);
                 text.fixups.push_back({offset+word*4, ext ? MachImage::got : MachImage::page, symbol});
                 text.fixups.push_back({offset+word*4+4, ext ? MachImage::gotoff : MachImage::pageoff, symbol});
             } else {

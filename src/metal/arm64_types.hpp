@@ -8,10 +8,14 @@ enum : uint32_t {
     ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 255, ARM_LVALUE = 256
 };
 struct ArmBinding { uint32_t token, index, type, upper; };
-enum : uint32_t { ARM_ALIAS = 0x40000000u };
+enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128 };
 struct ArmPrototype {
     uint8_t arity, result, variadic, args[32];
 };
+// The upper half of the byte describes function pointers and additional
+// levels of indirection through them. Each TU interns matching signatures.
+inline bool arm_callback(uint32_t t) { return t >= ARM_CALLBACK && t < ARM_CALLBACK+ARM_PTR; }
+inline bool arm_deeper(uint32_t t) { return t < ARM_CALLBACK-ARM_PTR || (t >= ARM_CALLBACK && t < 239); }
 inline bool arm_fp(uint32_t t) { return t == ARM_FLOAT || t == ARM_DOUBLE; }
 inline bool arm_wide(uint32_t t) {
     return t == ARM_DOUBLE || t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
@@ -174,7 +178,7 @@ __attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
 template<class Parser>
 inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
     while (p.take(TK_STAR)) {
-        if (base >= 240) return ARM_INVALID;
+        if (!arm_deeper(base)) return ARM_INVALID;
         base += ARM_PTR;
         while (arm_qualifier(p.peek())) ++p.pos;
     }
