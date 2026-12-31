@@ -4,7 +4,7 @@
 // compact path. The host resolves direct call signatures in token order.
 // Results list instruction fixups in emission order. A data site covers a
 // pair of instructions, with an import going through the global offset table.
-enum : uint32_t { ARM_DATA_SITE = 0x80000000u, ARM_IMPORT = 0x80000000u };
+enum : uint32_t { ARM_DATA_SITE = 0x80000000u, ARM_LABEL_SITE = 0x40000000u, ARM_IMPORT = 0x80000000u };
 struct ArmFlowJob {
     ArmJob range;
     uint32_t targets, bindings;
@@ -28,11 +28,11 @@ struct ArmFlowParser {
     enum : uint32_t { slots = 32, dynamic_array = 0x20000u, static_storage = 0x10000u, no_site = 0xffffffffu };
     struct Local { uint32_t name, type, offset, count; };
     Local locals[slots];
-    uint32_t live, high, target, staged, binding;
+    uint32_t live, high, target, staged, binding, join;
     // Call and short-circuit operators use the corresponding slot in
     // p.ops. No recursion is needed for nested calls or parentheses.
     struct Mark { uint32_t site, base, signature, first; };
-    Mark marks[24];
+    Mark marks[ARM_OPERATORS];
     struct Control {
         uint32_t kind, scope, start, exit, breaks, continues;
         bool entry;
@@ -41,10 +41,10 @@ struct ArmFlowParser {
     Control stack[24];
     uint32_t level;
     struct Label { uint32_t name, addr, chain; };
-    Label labels[32];
-    uint64_t cases[64];
+    Label labels[ARM_LABELS];
+    uint64_t cases[ARM_CASES];
     uint32_t nlabels, ncases;
-    bool falls, has_vla;
+    bool falls, has_vla, has_label_values;
 
     ArmFlowParser(ARM_DEVICE const char* src, ARM_DEVICE const uint8_t* kind,
                   ARM_DEVICE const uint32_t* off, ARM_DEVICE const uint32_t* len,
@@ -82,7 +82,7 @@ struct ArmFlowParser {
     }
     bool bind(uint32_t name, uint32_t type, uint32_t count) {
         if (type == ARM_INVALID || type == ARM_VOID || live == slots || count > 4000) return false;
-        if (arm_record(type) && (type-ARM_RECORD >= job->records || uint64_t(size_of(type))*(count ? count : 1u) > 4000)) return false;
+        if (arm_record(type) && (type-ARM_RECORD >= job->records || !size_of(type) || uint64_t(size_of(type))*(count ? count : 1u) > 4000)) return false;
         uint32_t start = extent();
         locals[live++] = Local{name, type, start, count};
         uint32_t bytes = extent();
@@ -106,12 +106,12 @@ struct ArmFlowParser {
         if (v.type & dynamic_array) {
             // The combination of an lvalue marker and an array bound
             // denotes a VLA descriptor. sizeof reads its saved byte count.
-            p.values[p.depth++] = {r, (v.type & 255) | ARM_LVALUE | ((slot+1) << 9)};
+            p.values[p.depth++] = {r, (v.type & ARM_TYPE_MASK) | ARM_LVALUE | ARM_ARRAY, slot+1};
             return memory(false, ARM_LONG, r, 19, v.offset);
         }
         // Delay lvalue-to-rvalue conversion until the consumer is known.
-        uint32_t t = v.type | (v.count ? v.count << 9 : uint32_t(ARM_LVALUE));
-        p.values[p.depth++] = {r, t};
+        uint32_t t = v.type | (v.count ? ARM_ARRAY : ARM_LVALUE);
+        p.values[p.depth++] = {r, t, v.count};
         return p.emit(0x91000260u | (v.offset << 10) | r);
     }
     bool global_value(uint32_t token) {
@@ -125,7 +125,7 @@ struct ArmFlowParser {
             if (arm_fp(ref.type)) return p.immediate((uint64_t(ref.upper) << 32) | ref.index, ref.type);
             if (p.out->calls >= job->targets+job->bindings || p.depth == 8) return false;
             uint32_t r = 8+p.depth;
-            p.values[p.depth++] = {r, ref.type};
+            p.values[p.depth++] = {r, ref.type, ref.upper};
             sites[p.out->calls++] = ArmCall{p.used | ARM_DATA_SITE, ref.index & ~ARM_IMPORT};
             uint32_t base = ref.index & ARM_IMPORT ? 0xf9400000u : 0x91000000u;
             return p.emit(0x90000000u | r) && p.emit(base | (r << 5) | r);
@@ -134,8 +134,9 @@ struct ArmFlowParser {
     }
     bool read(uint32_t i) {
         auto v = p.values[i];
-        uint32_t t = v.type & 255;
-        if (v.type >> 9) {
+        uint32_t t = v.type & ARM_TYPE_MASK;
+        if (v.type & ARM_ARRAY) {
+            p.values[i].bits = 0;
             if (!arm_deeper(t)) return false;
             p.values[i].type = arm_pointer_to(t);
         } else if (v.type & ARM_LVALUE) {
@@ -166,7 +167,8 @@ struct ArmFlowParser {
         if (arm_record(base) && !records[base-ARM_RECORD].count) {
             if (!records[base-ARM_RECORD].size) return false;
             auto f = records[base-ARM_RECORD].fields[0];
-            p.values[p.depth-1].type = f.type | ((f.bits & ~ARM_ARRAY_FIELD) << 9);
+            p.values[p.depth-1].type = f.type | ARM_ARRAY;
+            p.values[p.depth-1].bits = f.bits & ~ARM_ARRAY_FIELD;
         } else p.values[p.depth-1].type = base | ARM_LVALUE;
         return true;
     }
@@ -193,7 +195,12 @@ struct ArmFlowParser {
 
     bool stage_args(Mark mark) const {
         auto type = signatures[mark.signature];
-        return type.variadic || mark.base + type.arity > 8;
+        if (type.variadic || mark.base + type.arity > 8) return true;
+        if (mark.base + type.arity <= 5) return false;
+        // Preserve expression registers for later nontrivial arguments.
+        for (uint32_t i = 0; i < type.arity; ++i)
+            if (arm_record(type.args[i])) return false;
+        return true;
     }
     // Save an argument as soon as its expression is complete. Nested calls
     // start above these slots and pop their own arguments independently.
@@ -302,7 +309,7 @@ struct ArmFlowParser {
     bool begin_call(Mark mark) {
         if (!p.take(TK_LPAREN)) return false;
         if (p.take(TK_RPAREN)) return call(mark);
-        if (p.top == 24) return false;
+        if (p.top == ARM_OPERATORS) return false;
         marks[p.top] = mark;
         p.ops[p.top++] = TK_IDENT;
         return true;
@@ -312,6 +319,30 @@ struct ArmFlowParser {
         uint32_t t = p.values[p.depth-1].type;
         if (!arm_callback(t) || t-ARM_CALLBACK >= job->callbacks) return false;
         return begin_call(Mark{no_site, p.depth, job->first_callback+(t-ARM_CALLBACK), staged});
+    }
+
+    // Parse a cast to an unnamed function pointer. Match the declarator
+    // against the signatures already used by this translation unit.
+    __attribute__((noinline)) uint32_t callback_cast(uint32_t result) {
+        if (!p.take(TK_LPAREN) || !p.take(TK_STAR) || !p.take(TK_RPAREN) ||
+            !p.take(TK_LPAREN)) return ARM_INVALID;
+        uint64_t possible = ~uint64_t(0);
+        uint32_t arity = 0;
+        if (p.peek() == TK_VOID && p.pos+1 < p.end && p.kind[p.pos+1] == TK_RPAREN) ++p.pos;
+        else do {
+            auto t = arm_pointer(p,arm_specifier(p));
+            if (arity == 32 || t == ARM_VOID || t == ARM_INVALID) return ARM_INVALID;
+            for (uint32_t k = 0; k < job->callbacks; ++k)
+                if (signatures[job->first_callback+k].args[arity] != t) possible &= ~(uint64_t(1) << k);
+            ++arity;
+        } while (p.take(TK_COMMA));
+        if (!p.take(TK_RPAREN)) return ARM_INVALID;
+        for (uint32_t k = 0; k < job->callbacks; ++k) {
+            ARM_DEVICE const auto& signature = signatures[job->first_callback+k];
+            if ((possible & (uint64_t(1) << k)) && signature.result == result &&
+                signature.arity == arity && !signature.variadic) return ARM_CALLBACK+k;
+        }
+        return ARM_INVALID;
     }
 
     // Darwin va_list is a pointer to the next stack argument.
@@ -347,7 +378,7 @@ struct ArmFlowParser {
         return p.take(TK_RPAREN);
     }
 
-    // The 16K token limit bounds conditional branch spans to under 1 MiB.
+    // The 64K token limit bounds conditional branch spans to under 1 MiB.
     uint32_t branch(uint32_t from, uint32_t to) const {
         return 0x14000000u | ((to-from) & 0x03ffffffu);
     }
@@ -362,7 +393,7 @@ struct ArmFlowParser {
     __attribute__((noinline)) bool increment(uint8_t op, bool postfix) {
         if (!p.depth) return false;
         uint32_t i = p.depth-1, r = 8+i;
-        uint32_t t = p.values[i].type & 255;
+        uint32_t t = p.values[i].type & ARM_TYPE_MASK;
         if (p.values[i].bits || arm_record(t) || !(p.values[i].type & ARM_LVALUE) ||
             !p.emit(0xaa0003f1u | (r << 16)) || !memory(false, t, r, 17)) return false;
         if (postfix && !p.emit(0xaa0003f0u | (r << 16))) return false;
@@ -405,6 +436,11 @@ struct ArmFlowParser {
         auto mark = marks[--p.top];
         if (mark.base != i) return false;
         uint32_t a = mark.signature, b = p.values[i].type;
+        if (a == ARM_VOID || b == ARM_VOID) {
+            p.values[i].type = ARM_VOID;
+            p.words[mark.site] = branch(mark.site,p.used);
+            return true;
+        }
         uint32_t t = arm_common(a, b);
         if (a >= ARM_PTR || b >= ARM_PTR) {
             if (arm_fp(a) || arm_fp(b)) return false;
@@ -427,7 +463,7 @@ struct ArmFlowParser {
     bool boundary() const {
         if (!p.top) return true;
         uint8_t op = p.ops[p.top-1];
-        return op == TK_LBRACE || op == TK_LPAREN || op == TK_IDENT || op == TK_LBRACK || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE;
+        return op == TK_LBRACE || op == TK_LPAREN || op == TK_IDENT || op == TK_LBRACK || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE || op == TK_BUILTIN_EXPECT;
     }
     uint32_t rank_op(uint8_t op) const {
         if (op == TK_LOR) return 1;
@@ -447,32 +483,36 @@ struct ArmFlowParser {
             uint32_t t = p.values[i].type;
             if (p.values[i].bits) return false;
             if (arm_callback(t)) return true;
-            if (!(t & ARM_LVALUE) || !arm_deeper(t & 255)) return false;
-            p.values[i].type = arm_pointer_to(t & 255);
+            if (!(t & ARM_LVALUE) || !arm_deeper(t & ARM_TYPE_MASK)) return false;
+            p.values[i].type = arm_pointer_to(t & ARM_TYPE_MASK);
             return true;
         }
         if (op == measure) {
             auto mark = marks[--p.top];
             if (mark.base != i) return false;
             uint32_t t = p.values[i].type;
-            if (p.values[i].bits) return false;
-            uint32_t size = size_of(t & 255);
-            if ((t >> 9) == ARM_UNKNOWN_COUNT) return false;
-            if (t >> 9) size *= t >> 9;
+            uint32_t count = p.values[i].bits;
+            if ((count && !(t & ARM_ARRAY)) || count == ARM_UNKNOWN_COUNT) return false;
+            uint64_t size = size_of(t & ARM_TYPE_MASK);
+            if (t & ARM_ARRAY) size *= count;
             // sizeof does not execute its operand or introduce relocations.
             p.used = mark.site;
             p.out->calls = mark.signature;
-            if ((t & ARM_LVALUE) && (t >> 9)) {
-                uint32_t slot = (t >> 9)-1;
+            if ((t & ARM_LVALUE) && (t & ARM_ARRAY)) {
+                uint32_t slot = count-1;
                 p.values[i] = {8+i, ARM_ULONG};
                 return slot < live && memory(false, ARM_LONG, 8+i, 19, locals[slot].offset+16);
             }
             --p.depth;
             return size && p.immediate(size, ARM_ULONG);
         }
-        if (!read(i)) return false;
+        if (!(op == TK_COLON && p.values[i].type == ARM_VOID) && !read(i)) return false;
         if (assignment(op)) return assign(op);
-        if (op == TK_COLON) return conditional(i);
+        if (op == TK_COLON) {
+            if (!conditional(i)) return false;
+            join = p.used;
+            return true;
+        }
         if (swap_op(op)) {
             --p.top;
             uint32_t t = op == TK_BUILTIN_BSWAP16 ? ARM_USHORT :
@@ -501,13 +541,16 @@ struct ArmFlowParser {
         uint32_t i = mark.base;
         if (!close) {
             uint32_t t = p.values[i].type;
-            marks[n].first = ((t & ARM_LVALUE) || (t >> 9) == ARM_UNKNOWN_COUNT) ? 0 : (t >> 9) * size_of(t & 255);
+            uint32_t count = p.values[i].bits;
+            uint32_t bytes = ((t & (ARM_LVALUE | ARM_TRAILING)) || !(t & ARM_ARRAY) || count == ARM_UNKNOWN_COUNT)
+                           ? 0 : count * size_of(t & ARM_TYPE_MASK);
+            marks[n].first = bytes | (t & ARM_SUBARRAY ? uint32_t(ARM_ARRAY_FIELD) : 0u);
             p.used = mark.site;
             p.out->calls = mark.signature;
             --p.depth;
             return true;
         }
-        if (mark.first) {
+        if (mark.first && !(mark.first & ARM_ARRAY_FIELD)) {
             p.used = mark.site;
             p.out->calls = mark.signature;
             --p.depth;
@@ -515,7 +558,15 @@ struct ArmFlowParser {
         }
         if (!read(i) || !p.convert(i, ARM_UINT)) return false;
         p.values[i].type = ARM_ULONG;
-        return p.emit(0x721f001fu | ((8+i) << 5)) && p.emit(0xda9f13e0u | (8+i));
+        uint32_t r = 8+i;
+        if (mark.first && !p.emit(0xaa0003f1u | (r << 16))) return false;
+        if (!p.emit(0x721f001fu | (r << 5)) || !p.emit(0xda9f13e0u | r)) return false;
+        if (!mark.first) return true;
+        // Only modes 1 and 3 measure the closest subobject.
+        uint32_t bytes = mark.first & ~ARM_ARRAY_FIELD;
+        return p.emit(0xd2800010u | ((bytes & 65535) << 5)) &&
+               (bytes < 65536 || p.emit(0xf2a00010u | ((bytes >> 16) << 5))) &&
+               p.emit(0x7200023fu) && p.emit(0x9a801200u | (r << 16) | r);
     }
 
     // Repeated inlining at every statement site made Metal pipeline
@@ -535,7 +586,7 @@ struct ArmFlowParser {
                 while (p.top > floor && !boundary()) if (!reduce()) return false;
                 if (p.top == floor || p.ops[p.top-1] != TK_QUEST) return false;
                 auto mark = marks[p.top-1];
-                if (p.depth != mark.base+1 || !read(mark.base)) return false;
+                if (p.depth != mark.base+1 || (p.values[mark.base].type != ARM_VOID && !read(mark.base))) return false;
                 --p.depth;
                 p.ops[p.top-1] = TK_COLON;
                 marks[p.top-1] = Mark{p.used, mark.base, p.values[mark.base].type, 0};
@@ -550,6 +601,19 @@ struct ArmFlowParser {
                 while (p.top > floor && !boundary()) if (!reduce()) return false;
                 if (p.top == floor) break;
                 uint8_t group = p.ops[p.top-1];
+                if (group == TK_BUILTIN_EXPECT) {
+                    // The prediction hint does not change the value of
+                    // the first argument, converted to Darwin long.
+                    auto mark = marks[--p.top];
+                    if (p.depth != mark.base+1 || !read(mark.base) || !p.convert(mark.base, ARM_LONG) ||
+                        !p.take(TK_COMMA)) return false;
+                    p.take(TK_MINUS);
+                    if (p.peek() != TK_INT && p.peek() != PENDING_LITERAL) return false;
+                    auto hint = arm_number(p.src+p.off[p.pos],p.len[p.pos]);
+                    ++p.pos;
+                    if (hint.type == ARM_INVALID || !p.take(TK_RPAREN)) return false;
+                    continue;
+                }
                 if (group == TK_LBRACE) {
                     if (op != TK_COMMA && op != TK_RBRACE) return false;
                     ++p.pos;
@@ -580,8 +644,47 @@ struct ArmFlowParser {
                 continue;
             }
             uint32_t id = p.pos++;
-            if (operand && op == TK_BUILTIN_OBJ_SIZE) {
-                if (!p.take(TK_LPAREN) || p.top == 24) return false;
+            if (operand && op == TK_BUILTIN_OFFSETOF) {
+                if (!p.take(TK_LPAREN)) return false;
+                uint32_t t = arm_specifier(p), offset = 0;
+                if (!p.take(TK_COMMA)) return false;
+                do {
+                    if (p.peek() != TK_IDENT) return false;
+                    auto index = member_index(t,p.pos++);
+                    if (index == no_site) return false;
+                    auto f = records[t-ARM_RECORD].fields[index];
+                    if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) return false;
+                    offset += f.offset;
+                    t = f.type;
+                    if (p.take(TK_LBRACK)) {
+                        if (!(f.bits & ARM_ARRAY_FIELD) || (p.peek() != TK_INT && p.peek() != PENDING_LITERAL))
+                            return false;
+                        auto at = arm_number(p.src+p.off[p.pos],p.len[p.pos]);
+                        ++p.pos;
+                        if (at.type == ARM_INVALID || at.value > (f.bits & ~ARM_ARRAY_FIELD) ||
+                            !p.take(TK_RBRACK)) return false;
+                        offset += uint32_t(at.value)*size_of(t);
+                    } else if (f.bits && p.peek() == TK_DOT) return false;
+                } while (p.take(TK_DOT));
+                if (!p.take(TK_RPAREN) || !p.immediate(offset,ARM_ULONG)) return false;
+                operand = false;
+                continue;
+            }
+            if (operand && (op == TK_BUILTIN_INF || op == TK_BUILTIN_NAN)) {
+                bool single = p.len[id] == 14;
+                uint64_t bits = single ? 0x7f800000ull : 0x7ff0000000000000ull;
+                if (!p.take(TK_LPAREN)) return false;
+                if (op == TK_BUILTIN_NAN) {
+                    if (p.peek() != TK_STR || p.len[p.pos] != 2) return false;
+                    ++p.pos;
+                    bits |= single ? 0x400000ull : 0x8000000000000ull;
+                }
+                if (!p.take(TK_RPAREN) || !p.immediate(bits,single ? ARM_FLOAT : ARM_DOUBLE)) return false;
+                operand = false;
+                continue;
+            }
+            if (operand && (op == TK_BUILTIN_OBJ_SIZE || op == TK_BUILTIN_EXPECT)) {
+                if (!p.take(TK_LPAREN) || p.top == ARM_OPERATORS) return false;
                 marks[p.top] = Mark{p.used, p.depth, p.out->calls, no_site};
                 p.ops[p.top++] = op;
                 continue;
@@ -628,12 +731,13 @@ struct ArmFlowParser {
                 else if (op == TK_SIZEOF || (op == TK_LPAREN && p.type_at(p.pos))) {
                     bool size = op == TK_SIZEOF;
                     if (size && (p.peek() != TK_LPAREN || p.pos+1 >= p.end || !p.type_at(p.pos+1))) {
-                        if (p.top == 24) return false;
+                        if (p.top == ARM_OPERATORS) return false;
                         marks[p.top] = Mark{p.used, p.depth, p.out->calls};
                         op = measure;
                     } else {
                         if (size) ++p.pos;
                         uint32_t t = arm_pointer(p, arm_specifier(p));
+                        if (p.peek() == TK_LPAREN && t != ARM_INVALID) t = callback_cast(t);
                         if (t == ARM_INVALID || !p.take(TK_RPAREN)) return false;
                         if (size) {
                             if (!size_of(t) || !p.immediate(size_of(t), ARM_ULONG)) return false;
@@ -644,7 +748,7 @@ struct ArmFlowParser {
                             if (!start_record(t, no_site)) return false;
                             continue;
                         }
-                        if (p.top == 24) return false;
+                        if (p.top == ARM_OPERATORS) return false;
                         marks[p.top] = Mark{0, 0, t};
                         op = cast;
                     }
@@ -673,11 +777,11 @@ struct ArmFlowParser {
                 }
                 operand = true;
             }
-            if (p.top == 24) return false;
+            if (p.top == ARM_OPERATORS) return false;
             if (assignment(op)) {
                 if (p.depth <= base || p.depth == 8 || !(p.values[p.depth-1].type & ARM_LVALUE))
                     return false;
-                uint32_t t = p.values[p.depth-1].type & 255;
+                uint32_t t = p.values[p.depth-1].type & ARM_TYPE_MASK;
                 uint32_t bits = p.values[p.depth-1].bits;
                 marks[p.top] = Mark{0, p.depth-1, t, bits};
                 if (op != TK_ASSIGN) {
@@ -726,6 +830,15 @@ struct ArmFlowParser {
     __attribute__((noinline)) bool declaration(uint32_t scope) {
         p.take(TK_REGISTER);
         uint32_t base = arm_specifier(p);
+        if (arm_record(base) && p.take(TK_LBRACE)) {
+            uint32_t braces = 1;
+            while (braces && p.pos < p.end) {
+                uint8_t k = p.kind[p.pos++];
+                if (k == TK_LBRACE) ++braces;
+                if (k == TK_RBRACE) --braces;
+            }
+            return !braces && p.peek() == TK_SEMI;
+        }
         do {
             uint32_t type = arm_pointer(p, base);
             if (p.peek() != TK_IDENT || p.len[p.pos] > 128) return false;
@@ -826,6 +939,10 @@ struct ArmFlowParser {
         if (past <= p.pos || past > p.end) return false;
         while (binding < job->bindings && refs[binding].token < past) {
             auto ref = refs[binding++];
+            if (ref.index == ARM_LABEL) {
+                has_label_values = true;
+                continue;
+            }
             auto old = lookup(ref.token);
             if (ref.upper != past || (old < live && old >= scope) || live == slots) return false;
             uint32_t next = extent();
@@ -843,7 +960,7 @@ struct ArmFlowParser {
         if (!p.take(jump ? TK_SEMI : TK_COLON)) return false;
         while (i < nlabels && !p.same(labels[i].name, id)) ++i;
         if (i == nlabels) {
-            if (nlabels == 32) return false;
+            if (nlabels == ARM_LABELS) return false;
             labels[nlabels++] = Label{id, no_site, 0};
         }
         if (jump) {
@@ -856,6 +973,20 @@ struct ArmFlowParser {
             labels[i].addr = p.used;
             patch_chain(labels[i].chain, p.used);
             falls = true;
+        }
+        return true;
+    }
+
+    // GNU labels-as-values refer to the containing function. Record
+    // instruction offsets after forward and backward labels are resolved.
+    __attribute__((noinline)) bool label_values() {
+        for (uint32_t k = 0; k < job->bindings; ++k) {
+            auto ref = refs[k];
+            if (ref.index != ARM_LABEL) continue;
+            uint32_t n = 0;
+            while (n < nlabels && !p.same(ref.token,labels[n].name)) ++n;
+            if (n == nlabels || p.out->calls >= job->targets+job->bindings) return false;
+            sites[p.out->calls++] = {labels[n].addr | ARM_LABEL_SITE,ref.token};
         }
         return true;
     }
@@ -885,10 +1016,14 @@ struct ArmFlowParser {
             if (c.exit != no_site) return false;
             c.exit = p.used;
         } else {
-            bool negative = p.take(TK_MINUS);
-            if (!negative) p.take(TK_PLUS);
+            uint32_t key = p.pos-1;
+            while (binding < job->bindings && refs[binding].token < key) ++binding;
             ArmNumber number{0, ARM_INVALID};
-            if (p.peek() == TK_IDENT) {
+            if (binding < job->bindings && refs[binding].token == key && refs[binding].index == ARM_CASE) {
+                auto item = refs[binding++];
+                number = ArmNumber{(uint64_t(item.upper) << 32) | item.type, ARM_LONG};
+                while (p.pos+1 < p.end && p.kind[p.pos+1] != TK_COLON) ++p.pos;
+            } else if (p.peek() == TK_IDENT) {
                 while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
                 if (binding == job->bindings || refs[binding].token != p.pos ||
                     refs[binding].index != ARM_ENUM) return false;
@@ -898,9 +1033,9 @@ struct ArmFlowParser {
                 if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != PENDING_LITERAL) return false;
                 number = arm_number(p.src+p.off[p.pos], p.len[p.pos]);
             }
-            if (number.type == ARM_INVALID || ncases == 64) return false;
+            if (number.type == ARM_INVALID || ncases == ARM_CASES) return false;
             ++p.pos;
-            uint64_t value = negative ? 0-number.value : number.value;
+            uint64_t value = number.value;
             if (!arm_wide(c.continues) || number.type == ARM_UINT) value = uint32_t(value);
             for (uint32_t i = c.first_case; i < ncases; ++i)
                 if (cases[i] == value) return false;
@@ -933,14 +1068,20 @@ struct ArmFlowParser {
     // directly. The encoded CSINC condition is the inverse of cc.
     uint32_t condition(bool nonzero) {
         auto word = p.words[p.used-1];
-        if ((word & 0xffff0fffu) == 0x1a9f07e8u) {
+        // A ternary branch may already target the next instruction.
+        // Removing cset there would skip this test for its true arm.
+        if (p.used != join && (word & 0xffff0fffu) == 0x1a9f07e8u) {
             --p.used;
             return 0x54000000u | (((word >> 12) & 15u) ^ uint32_t(nonzero));
         }
         return (arm_wide(p.values[0].type) ? 0x80000000u : 0u) | (nonzero ? 0x35000008u : 0x34000008u);
     }
     bool test(uint32_t end_token) {
-        if (!expression() || !truth(0) || !p.take(end_token)) return false;
+        do {
+            if (!expression(true)) return false;
+            if (p.peek() == TK_COMMA) p.depth = 0;
+        } while (p.take(TK_COMMA));
+        if (p.values[0].type == ARM_VOID || !truth(0) || !p.take(end_token)) return false;
         p.depth = 0;
         uint32_t word = condition(false);
         stack[level-1].exit = p.used;
@@ -1025,7 +1166,7 @@ struct ArmFlowParser {
                     if (c.exit != no_site) patch_test(c.exit);
                 }
                 patch_chain(c.breaks, p.used);
-                falls = c.entry;
+                falls = c.entry && (c.kind != TK_FOR || c.exit != no_site || c.breaks);
             }
         }
         return true;
@@ -1036,11 +1177,11 @@ struct ArmFlowParser {
                p.emit(0xa8c17bfdu) && p.emit(0xd65f03c0u);
     }
     bool parse() {
-        if (!p.signature(job->range, 16384)) return false;
-        level = high = target = staged = binding = 0;
+        if (!p.signature(job->range, ARM_BODY_TOKENS)) return false;
+        level = high = target = staged = binding = join = 0;
         live = ncases = nlabels = 0;
         falls = true;
-        has_vla = false;
+        has_vla = has_label_values = false;
         if (!p.emit(0xa9bf7bfdu) || !p.emit(0x910003fdu) || !p.emit(0xf81f0ff3u) ||
             !p.emit(0xd10003ffu) || !p.emit(0x910003f3u)) return false;
         if (by_address(p.proto.result) && !memory(true, ARM_LONG, 8, 19)) return false;
@@ -1100,7 +1241,12 @@ struct ArmFlowParser {
             } else if (p.take(TK_ASM)) {
                 if (!assembly() || !p.take(TK_SEMI)) return false;
             } else if (p.take(TK_GOTO)) {
-                if (!label(true)) return false;
+                if (p.take(TK_STAR)) {
+                    if (!expression() || p.values[0].type != ARM_PTR+ARM_VOID ||
+                        !p.take(TK_SEMI) || !p.emit(0xd61f0100u)) return false; // br x8
+                    p.depth = 0;
+                    falls = false;
+                } else if (!label(true)) return false;
             } else if (p.take(TK_STATIC)) {
                 if (stack[level-1].kind != TK_LBRACE || !local_statics(stack[level-1].scope)) return false;
             } else if (p.take(TK_BREAK) || p.take(TK_CONTINUE)) {
@@ -1113,6 +1259,7 @@ struct ArmFlowParser {
         }
         // Keep SP 16-byte aligned at every call.
         for (uint32_t i = 0; i < nlabels; ++i) if (labels[i].addr == no_site) return false;
+        if (has_label_values && !label_values()) return false;
         if (high > 4080 || staged || (has_vla && nlabels)) return false;
         p.words[3] |= ((high+15) & ~15u) << 10;
         if (falls && (p.proto.result != ARM_VOID || !epilogue())) return false;

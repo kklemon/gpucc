@@ -55,7 +55,7 @@ struct ArmEmitter {
     ArmPrototype proto{};
     struct Value { uint32_t reg, type, bits; };
     Value values[8];
-    uint8_t ops[24];
+    uint8_t ops[Output::typed ? ARM_OPERATORS : 24];
     enum : uint8_t { neg = 253, plus = 254 };
 
     ArmEmitter(ARM_DEVICE const char* source, ARM_DEVICE const uint8_t* kinds,
@@ -291,11 +291,20 @@ struct ArmEmitter {
 
     bool function_type(bool prototype, uint32_t base = ARM_INVALID) {
         if (base == ARM_INVALID) base = arm_specifier(*this);
+        if (take(TK_ATTRIBUTE)) {
+            if (!take(TK_LPAREN) || !take(TK_LPAREN) || peek() != TK_IDENT ||
+                len[pos] != 8) return false;
+            ARM_DEVICE const char* a = src+off[pos++];
+            if (a[0]!='n' || a[1]!='o' || a[2]!='r' || a[3]!='e' || a[4]!='t' ||
+                a[5]!='u' || a[6]!='r' || a[7]!='n' || !take(TK_RPAREN) || !take(TK_RPAREN))
+                return false;
+        }
         uint32_t result = arm_pointer(*this, base);
+        bool grouped = take(TK_LPAREN);
         if (result == ARM_INVALID || peek() != TK_IDENT) return false;
-        proto.result = uint8_t(result);
+        proto.result = uint16_t(result);
         name = pos++;
-        return parameters(prototype);
+        return (!grouped || take(TK_RPAREN)) && parameters(prototype);
     }
     bool parameters(bool prototype) {
         if (!take(TK_LPAREN)) return false;
@@ -311,6 +320,11 @@ struct ArmEmitter {
                 if (nargs == (Output::typed ? 32u : 8u)) return false;
                 uint32_t t = arm_pointer(*this, arm_specifier(*this));
                 if (t == ARM_INVALID || t == ARM_VOID) return false;
+                if (layouts && arm_record(t) && !layouts[t-ARM_RECORD].count) {
+                    auto row = layouts[t-ARM_RECORD].fields[0];
+                    if (!row.bits || !arm_deeper(row.type)) return false;
+                    t = arm_pointer_to(row.type);
+                }
                 if (peek() == TK_IDENT) {
                     if (len[pos] > 128 || (!prototype && lookup(pos) != nargs)) return false;
                     args[nargs] = pos++;
@@ -320,7 +334,7 @@ struct ArmEmitter {
                     if (!take(TK_RBRACK) || !arm_deeper(t)) return false;
                     t = arm_pointer_to(t);
                 }
-                proto.args[nargs++] = uint8_t(t);
+                proto.args[nargs++] = uint16_t(t);
             } while (take(TK_COMMA));
         }
         proto.arity = uint8_t(nargs);
@@ -506,15 +520,17 @@ struct ArmUnit {
     struct Tag { uint32_t first, open, end, pack, alias, type = ARM_INVALID; };
     std::unordered_map<uint32_t, Tag> sources;
     std::unordered_map<std::string_view, uint32_t> layouts, alias_records;
-    std::unordered_multimap<std::string_view, uint32_t> forward_aliases;
     std::unordered_map<std::string_view, uint32_t> opaque;
     struct Incomplete { uint32_t record, field, token; };
     std::vector<Incomplete> incomplete;
     std::vector<ArmRecord> records;
+    uint32_t row_type(ArmParser&, uint32_t);
     uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
     std::vector<ArmPrototype> callbacks;
     uint32_t callback_type(const ArmPrototype&) const;
+    uint32_t intern_callback(const ArmPrototype&);
+    bool callback_prototype(ArmEmitter<ArmFlowCode>&, uint32_t);
     std::unordered_map<std::string_view, ArmSignature> symbols;
     std::vector<Global> globals;
     std::vector<ArmBinding> refs;
@@ -524,9 +540,11 @@ struct ArmUnit {
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
 private:
     void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local);
+    bool integer_expr(ArmParser&, uint64_t&, unsigned = 1, unsigned = 0, uint32_t* = nullptr) const;
     void enumeration(const TokenStreamSoA&, uint32_t, uint32_t, bool);
     void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
-    void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false);
+    void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false,
+                  uint32_t type = ARM_INVALID, uint32_t past = 0);
     uint32_t string_literal(const TokenStreamSoA&, uint32_t&, uint32_t);
     ArmSignature& resolve(const TokenStreamSoA&, uint32_t token);
 };

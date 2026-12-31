@@ -1056,9 +1056,92 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "-O2", "tables_main.c", "tables.o", "-o", "tables"], cwd=work, check=True)
         subprocess.run([work / "tables"], cwd=work, check=True, timeout=10)
 
+    # Match GNU C dispatch, callback declarators and bounds queries
+    # against the platform compiler. In particular a ternary can jump
+    # directly to a branch consuming the false arm's final comparison.
+    (work / "dispatch.c").write_text("""
+        typedef struct Object Object;
+        typedef unsigned char Row[sizeof(unsigned)*2];
+        struct Object { int n; Row row; unsigned digits[2][3]; char data[1]; };
+        typedef enum { A=3, B=1<<4 } Mode;
+        static const struct { int value; } keys[(int)A] = {{1},{(int)~0u},{-7/2}};
+        extern int (*choose(int, int (*)(int)))(int);
+        static int step(int x) { return x*7; }
+        int callback_factory(int x) {
+            if (choose(0,(int (*)(int))0)) return 999;
+            return choose(1,step)(x);
+        }
+        int dispatch(int k, int x) {
+            static void *const jumps[] = {&&first, &&second, &&last, &&first};
+            if ((unsigned)k >= 4) return -1;
+            goto *jumps[k];
+            first: return x+keys[0].value;
+            second: return x+keys[1].value;
+            last: return x+keys[2].value;
+        }
+        int select_value(int c, int x, int y) {
+            if (c ? x!=0 : y>4) return 7;
+            return -2;
+        }
+        int modes(Mode k) {
+            struct Inner { char c; long v; };
+            switch(k) {
+            case ((1 << 4) | A): return __builtin_offsetof(struct Inner,v);
+            case (B+1): return 22;
+            default: return __builtin_expect(k<0,0) ? -1 : 0;
+            }
+        }
+        unsigned long bounds(Object *obj) {
+            if (__builtin_object_size(obj->data,0)!=~0ul ||
+                __builtin_object_size(obj->row,1)!=8 ||
+                __builtin_object_size(obj->row,0)!=~0ul) return 0;
+            return sizeof(obj->digits[1]) + __builtin_offsetof(Object,digits[1]) +
+                   sizeof(obj->data)+obj->digits[1][2];
+        }
+        double infinity(void) { return __builtin_huge_val(); }
+    """)
+    run("--cpu", "dispatch.c")
+    dispatch = (work / "dispatch.o").read_bytes()
+    stats = run("--check", "dispatch.c")
+    assert (work / "dispatch.o").read_bytes() == dispatch
+    assert int(stats["gpu_parsed"]) == (7 if metal else 0)
+    if metal and platform.machine() == "arm64":
+        (work / "dispatch_main.c").write_text("""
+            #include <stddef.h>
+            #include <math.h>
+            typedef struct Object {
+                int n; unsigned char row[8]; unsigned digits[2][3]; char data[1];
+            } Object;
+            int (*choose(int c, int (*f)(int)))(int) { return c?f:0; }
+            int callback_factory(int), dispatch(int,int), modes(int), select_value(int,int,int);
+            unsigned long bounds(Object *);
+            double infinity(void);
+            int main(void) {
+                Object o={0};
+                o.digits[1][2]=723;
+                if(bounds(&o)!=sizeof o.digits[1]+offsetof(Object,digits[1])+724) return 1;
+                for(int i=-50;i<=50;i++) {
+                    if(callback_factory(i)!=i*7) return 2;
+                    for(int k=0;k<4;k++) {
+                        int diff[]={1,-1,-3,1};
+                        if(dispatch(k,i)!=i+diff[k]) return 3;
+                        if(select_value(k,i,i+2)!=((k?i!=0:i+2>4)?7:-2)) return 4;
+                    }
+                }
+                if (modes(19)!=8 || modes(17)!=22 || modes(-3)!=-1) return 5;
+                if (infinity()!=INFINITY) return 6;
+            }
+        """)
+        subprocess.run(["clang", "-O2", "dispatch_main.c", "dispatch.o", "-o", "dispatch"],
+                       cwd=work, check=True)
+        subprocess.run([work / "dispatch"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int a[][2]={{1,2,3}};", "int a[][0]={{}};", "extern int a[]; int f(){return sizeof(a);}",
+    for bad in ["", "int f(){static void *p=&&missing;goto *p;}",
+                "void f(int x){goto *x;}", "int f(){return __builtin_expect(1);}",
+                "int f(int x){switch(x){case (1<<1): case 2: return x;}return 0;}",
+                "int v[1<<32];", "int v[4/0];", "int a[][2]={{1,2,3}};", "int a[][0]={{}};", "extern int a[]; int f(){return sizeof(a);}",
                 "typedef struct O *P; int f(P p){return p->missing;}",
                 'void f(int v){asm("rev %x0, %x1":"=r"(v):"r"(v));}',
                 'void f(int v){asm("crc32b %w0, %w1, %w0":"+r"(v):"r"(v));}',
@@ -1102,8 +1185,8 @@ with tempfile.TemporaryDirectory() as d:
                 "extern int f(int); int g(int f){return f(1);}",
                 "extern int f(int); int g(void){return f(());}",
                 "long long long f(){return 0;}", "int f(){return 1 + ;}",
-                "int f(){return " + "(" * 26 + "1" + ")" * 26 + ";}",
-                "int f(){return " + "+".join(["1"]*8200) + ";}",
+                "int f(){return " + "(" * 50 + "1" + ")" * 50 + ";}",
+                "int f(){return " + "+".join(["1"]*33000) + ";}",
                 *("int f(){return " + val + ";}" for val in
                   ["x", "08", "42garbage", "0x10000000000000000U", "1Ll", "1UU", "$4", "1.0junk"])]:
         (work / "bad.i").write_text(bad)

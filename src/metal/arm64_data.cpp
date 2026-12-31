@@ -62,45 +62,97 @@ static uint64_t real_constant(ArmParser& p, uint32_t type) {
 // Constant extents and enumerators are part of file-scope type layout.
 // Keep their evaluation bounded, with explicit overflow checks before
 // converting an element count to a byte span.
-static bool integer_expr(ArmParser& p, uint64_t& value, unsigned minimum = 1, unsigned depth = 0) {
+static uint64_t normalize(uint64_t value, uint32_t type) {
+    if (type == ARM_BOOL) return value != 0;
+    uint32_t bits = 8*arm_size(type);
+    if (bits >= 64) return value;
+    uint64_t sign = 1ull << (bits-1);
+    value &= 2*sign-1;
+    return (type & 1) ? value : (value ^ sign)-sign;
+}
+
+bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
+                           unsigned depth, uint32_t* result) const {
     if (depth > 32) return false;
-    if (p.take(TK_LPAREN)) {
-        if (!integer_expr(p, value, 1, depth+1) || !p.take(TK_RPAREN)) return false;
-    } else if (p.peek() == TK_TILDE || p.peek() == TK_MINUS || p.peek() == TK_PLUS) {
+    uint32_t t = ARM_INT;
+    if (p.take(TK_SIZEOF)) {
+        if (!p.take(TK_LPAREN)) return false;
+        uint32_t arg = arm_pointer(p,arm_specifier(p));
+        if (arg == ARM_INVALID || arg == ARM_VOID || !p.take(TK_RPAREN)) return false;
+        value = arm_record(arg) ? records.at(arg-ARM_RECORD).size : arm_size(arg);
+        t = ARM_ULONG;
+        if (!value) return false;
+    } else if (p.take(TK_LPAREN)) {
+        if (p.type_at(p.pos)) {
+            t = arm_pointer(p,arm_specifier(p));
+            if (t == ARM_INVALID || arm_fp(t) || arm_record(t) || t == ARM_VOID || !p.take(TK_RPAREN) ||
+                !integer_expr(p,value,9,depth+1)) return false;
+        } else if (!integer_expr(p,value,1,depth+1,&t) || !p.take(TK_RPAREN)) return false;
+    } else if (p.peek() == TK_TILDE || p.peek() == TK_MINUS || p.peek() == TK_PLUS || p.peek() == TK_BANG) {
         auto sign = p.kind[p.pos++];
-        if (!integer_expr(p, value, 9, depth+1)) return false;
+        if (!integer_expr(p,value,9,depth+1,&t) || t >= ARM_PTR) return false;
+        t = arm_promote(t);
         if (sign == TK_TILDE) value = ~value;
         if (sign == TK_MINUS) value = 0-value;
+        if (sign == TK_BANG) { value = !value; t = ARM_INT; }
+    } else if (p.peek() == TK_IDENT) {
+        auto it = enumerators.find({p.src+p.off[p.pos], p.len[p.pos]});
+        if (it == enumerators.end()) return false;
+        value = it->second;
+        ++p.pos;
     } else {
         if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != PENDING_LITERAL) return false;
         uint32_t id = p.pos++;
         auto literal = arm_number(p.src+p.off[id], p.len[id]);
         if (literal.type == ARM_INVALID) return false;
         value = literal.value;
+        t = literal.type;
     }
+    value = normalize(value,t);
     while (p.precedence(p.peek()) >= minimum) {
         auto op = p.kind[p.pos++];
         uint64_t rhs;
-        if (!integer_expr(p, rhs, p.precedence(op)+1, depth+1)) return false;
+        uint32_t other;
+        if (!integer_expr(p,rhs,p.precedence(op)+1,depth+1,&other) ||
+            t >= ARM_PTR || other >= ARM_PTR) return false;
+        bool shift = op == TK_SHL || op == TK_SHR;
+        t = shift ? arm_promote(t) : arm_common(t,other);
+        value = normalize(value,t);
+        if (!shift) rhs = normalize(rhs,t);
+        if (shift && rhs >= 8*arm_size(t)) return false;
+        bool uns = t & 1;
         switch (op) {
             case TK_PLUS: value += rhs; break;
             case TK_MINUS: value -= rhs; break;
             case TK_STAR: value *= rhs; break;
-            case TK_SLASH: if (!rhs) return false; value /= rhs; break;
-            case TK_PERCENT: if (!rhs) return false; value %= rhs; break;
-            case TK_SHL: if (rhs >= 64) return false; value <<= rhs; break;
-            case TK_SHR: if (rhs >= 64) return false; value >>= rhs; break;
+            case TK_SLASH: case TK_PERCENT:
+                if (!rhs || (!uns && value == (1ull << 63) && rhs == UINT64_MAX)) return false;
+                if (uns) value = op == TK_SLASH ? value/rhs : value%rhs;
+                else value = op == TK_SLASH ? int64_t(value)/int64_t(rhs) : int64_t(value)%int64_t(rhs);
+                break;
+            case TK_SHL: value <<= rhs; break;
+            case TK_SHR: value = uns ? value >> rhs : uint64_t(int64_t(value) >> rhs); break;
             case TK_AMP: value &= rhs; break;
             case TK_PIPE: value |= rhs; break;
             case TK_CARET: value ^= rhs; break;
+            case TK_EQ: value = value == rhs; t = ARM_INT; break;
+            case TK_NE: value = value != rhs; t = ARM_INT; break;
+            case TK_LT: value = uns ? value < rhs : int64_t(value) < int64_t(rhs); t = ARM_INT; break;
+            case TK_LE: value = uns ? value <= rhs : int64_t(value) <= int64_t(rhs); t = ARM_INT; break;
+            case TK_GT: value = uns ? value > rhs : int64_t(value) > int64_t(rhs); t = ARM_INT; break;
+            case TK_GE: value = uns ? value >= rhs : int64_t(value) >= int64_t(rhs); t = ARM_INT; break;
             default: return false;
         }
+        value = normalize(value,t);
     }
+    if (result) *result = t;
     return true;
 }
 
 void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end, bool alias) {
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.host_aliases = &aliases;
+    p.host_tags = &tags;
     p.pos = first+1;
     p.end = end;
     p.take(TK_IDENT);
@@ -138,9 +190,33 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
     return type;
 }
 
+uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type) {
+    // Intern row layouts. An array row has no named fields, and
+    // decays to its element pointer only after the outer subscript.
+    uint64_t columns;
+    uint32_t size = arm_record(type) ? records.at(type-ARM_RECORD).size : arm_size(type);
+    if (!integer_expr(p,columns) || !columns || !size || columns > (1u<<20)/size ||
+        !p.take(TK_RBRACK)) return ARM_INVALID;
+    uint32_t bits = ARM_ARRAY_FIELD | uint32_t(columns);
+    size_t i = 0;
+    for (; i < records.size(); ++i) {
+        auto& r = records[i];
+        if (!r.count && r.fields[0].type == type && r.fields[0].bits == bits) break;
+    }
+    if (i == records.size()) {
+        if (i >= ARM_RECORD_LIMIT) throw runtime_error("ARM64 record limit exceeded");
+        ArmRecord row{};
+        row.size = uint32_t(columns)*size;
+        row.align = arm_record(type) ? records.at(type-ARM_RECORD).align : size;
+        row.fields[0] = {0,type,0,bits};
+        records.push_back(row);
+    }
+    return ARM_RECORD+uint32_t(i);
+}
+
 uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned depth) {
     if (range.type != ARM_INVALID) return range.type;
-    if (depth >= ARM_RECORD_LIMIT) return ARM_INVALID;
+    if (depth >= 32) return ARM_INVALID;
     auto prior = opaque.end();
     if (range.open == range.first+2) {
         uint32_t id = range.first+1;
@@ -163,10 +239,12 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
         while (arm_qualifier(p.peek())) ++p.pos;
         uint32_t spec = p.pos;
         bool tagged = p.peek() == TK_STRUCT || p.peek() == TK_UNION;
-        if (tagged && p.pos+1 < p.end && p.kind[p.pos+1] == TK_LBRACE) {
-            auto end = ts.d_match[p.pos+1]+1;
-            if (end <= p.pos+1 || end >= p.end) return ARM_INVALID;
-            Tag nested{p.pos,p.pos+1,end,range.pack,UINT32_MAX};
+        uint32_t open = p.pos+1;
+        if (open < p.end && p.kind[open] == TK_IDENT) ++open;
+        if (tagged && open < p.end && p.kind[open] == TK_LBRACE) {
+            auto end = ts.d_match[open]+1;
+            if (end <= open || end >= p.end) return ARM_INVALID;
+            Tag nested{p.pos,open,end,range.pack,UINT32_MAX};
             base = build_layout(ts,nested,depth+1);
             p.pos = end;
         } else if (tagged && p.pos+2 < p.end && p.kind[p.pos+1] == TK_IDENT) {
@@ -197,15 +275,10 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
                 signature.host_tags = &tags;
                 signature.pos = p.pos;
                 signature.end = p.end;
-                signature.proto.result = uint8_t(type);
+                signature.proto.result = uint16_t(type);
                 if (!signature.parameters(true)) return ARM_INVALID;
                 p.pos = signature.pos;
-                type = callback_type(signature.proto);
-                if (type == ARM_INVALID) {
-                    if (callbacks.size() == 16) return ARM_INVALID;
-                    type = ARM_CALLBACK+uint32_t(callbacks.size());
-                    callbacks.push_back(signature.proto);
-                }
+                type = intern_callback(signature.proto);
             }
             if (type == ARM_VOID) return ARM_INVALID;
             uint32_t size = arm_record(type) ? records[type-ARM_RECORD].size : arm_size(type);
@@ -215,10 +288,22 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             uint32_t unit = 8*align;
             if (overlay) cursor = 0;
             uint32_t bits = 0, offset = 0;
+            if (arm_record(type) && !records[type-ARM_RECORD].count && p.peek() != TK_LBRACK) {
+                auto field = records[type-ARM_RECORD].fields[0];
+                bits = field.bits;
+                type = field.type;
+                homogeneous = false;
+            }
             if (p.take(TK_LBRACK)) {
                 uint64_t elements;
                 if (!integer_expr(p, elements) || !p.take(TK_RBRACK) || !elements ||
                     elements > (1u<<20)/size || name == UINT32_MAX) return ARM_INVALID;
+                if (p.take(TK_LBRACK)) {
+                    type = row_type(p,type);
+                    if (type == ARM_INVALID) return ARM_INVALID;
+                    size = records[type-ARM_RECORD].size;
+                    if (elements > (1u<<20)/size) return ARM_INVALID;
+                }
                 cursor = (cursor+unit-1) & ~(unit-1);
                 offset = cursor/8;
                 cursor += uint32_t(elements)*size*8;
@@ -329,16 +414,17 @@ static uint64_t constant(ArmParser& p) {
 
 // File-scope objects are laid out once per translation unit. Keep references
 // as object indices until tentative definitions and imports have been resolved.
-void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, bool local, bool ext, bool block) {
+void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, bool local, bool ext, bool block,
+                       uint32_t type, uint32_t past) {
     ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.host_aliases = &aliases;
     p.host_tags = &tags;
     for (uint32_t k = start; k < end && ts.d_kind[k] != TK_ASSIGN; ++k) {
         if (ts.d_kind[k] == TK_IDENT) record_type(ts, k);
     }
-    p.pos = start;
+    p.pos = past ? past : start;
     p.end = end;
-    uint32_t base = arm_specifier(p);
+    uint32_t base = past ? type : arm_specifier(p);
     bool immutable = false;
     for (uint32_t k = start; k < p.pos; ++k) immutable |= p.kind[k] == TK_CONST;
     do {
@@ -359,7 +445,13 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             p.pos = ts.d_match[p.pos]+1;
         }
         bool array = p.take(TK_LBRACK);
-        if (array) {
+        if (!array && arm_record(g.type) && !records[g.type-ARM_RECORD].count) {
+            auto f = records[g.type-ARM_RECORD].fields[0];
+            if (!f.bits) throw runtime_error("incomplete ARM64 object " + g.name);
+            g.count = f.bits & ~ARM_ARRAY_FIELD;
+            g.type = f.type;
+            array = true;
+        } else if (array) {
             if (p.peek() != TK_RBRACK) {
                 uint64_t count;
                 if (!integer_expr(p,count) || !count || count >= ARM_UNKNOWN_COUNT) throw runtime_error("invalid ARM64 array bound");
@@ -368,27 +460,8 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             if (!p.take(TK_RBRACK)) throw runtime_error("expected ] after ARM64 array bound");
         }
         if (array && p.take(TK_LBRACK)) {
-            // Intern row layouts. An array row has no named fields, and
-            // decays to its element pointer only after the outer subscript.
-            uint64_t columns;
-            uint32_t size = arm_record(g.type) ? records.at(g.type-ARM_RECORD).size : arm_size(g.type);
-            if (!integer_expr(p,columns) || !columns || !size || columns > (1u<<20)/size ||
-                !p.take(TK_RBRACK)) throw runtime_error("invalid ARM64 array row");
-            uint32_t bits = ARM_ARRAY_FIELD | uint32_t(columns);
-            size_t i = 0;
-            for (; i < records.size(); ++i) {
-                auto& r = records[i];
-                if (!r.count && r.fields[0].type == g.type && r.fields[0].bits == bits) break;
-            }
-            if (i == records.size()) {
-                if (i >= ARM_RECORD_LIMIT) throw runtime_error("ARM64 record limit exceeded");
-                ArmRecord row{};
-                row.size = uint32_t(columns)*size;
-                row.align = arm_record(g.type) ? records.at(g.type-ARM_RECORD).align : size;
-                row.fields[0] = {0,g.type,0,bits};
-                records.push_back(row);
-            }
-            g.type = ARM_RECORD+uint32_t(i);
+            g.type = row_type(p,g.type);
+            if (g.type == ARM_INVALID) throw runtime_error("invalid ARM64 array row");
         }
         bool record = arm_record(g.type);
         uint32_t stride = record ? records.at(g.type-ARM_RECORD).size : arm_size(g.type);
@@ -401,12 +474,16 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             };
             auto scalar = [&](uint32_t type, uint32_t at) {
                 uint64_t value = 0;
-                if (type >= ARM_PTR && p.take(TK_LPAREN)) {
+                if (type >= ARM_PTR && p.peek() == TK_LPAREN && p.type_at(p.pos+1)) {
+                    ++p.pos;
                     uint32_t cast = arm_pointer(p, arm_specifier(p));
                     if (cast == ARM_INVALID || cast < ARM_PTR || !p.take(TK_RPAREN))
                         throw runtime_error("invalid pointer initializer cast");
                 }
-                if (arm_fp(type)) {
+                if (block && type == ARM_VOID+ARM_PTR && p.take(TK_LAND)) {
+                    if (p.peek() != TK_IDENT) throw runtime_error("expected ARM64 label name");
+                    g.addresses.push_back({at, ARM_LABEL_VALUE | p.pos++});
+                } else if (arm_fp(type)) {
                     value = real_constant(p, type);
                 } else if (arm_callback(type) && (p.peek() == TK_IDENT || p.peek() == TK_AMP)) {
                     p.take(TK_AMP);
@@ -435,7 +512,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         value += constant(p) * element_size(globals[target].type);
                     g.addresses.push_back({at, target});
                 } else {
-                    if (!integer_expr(p,value)) throw runtime_error("invalid ARM64 constant initializer");
+                    if (!integer_expr(p,value)) throw runtime_error("invalid ARM64 constant initializer at byte " + std::to_string(p.off[p.pos]));
                     if (type == ARM_BOOL) value = value != 0;
                 }
                 return value;
@@ -454,6 +531,14 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         self(self,t,at+i*element_size(t),0);
                     } else {
                         auto& rec = records.at(t-ARM_RECORD);
+                        if (!rec.count) {
+                            auto f = rec.fields[0];
+                            if (i >= (f.bits & ~ARM_ARRAY_FIELD)) throw runtime_error("excess ARM64 row initializer");
+                            self(self,f.type,at+i*element_size(f.type),0);
+                            ++i;
+                            if (!p.take(TK_COMMA)) break;
+                            continue;
+                        }
                         if (i >= rec.count) throw runtime_error("excess ARM64 record initializer");
                         auto f = rec.fields[i];
                         if (f.bits && !(f.bits & ARM_ARRAY_FIELD))
@@ -521,8 +606,13 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         if (block) {
             // Token indices include backend-specific batch padding.
             g.name += ".static." + std::to_string(globals.size());
-            uint32_t t = g.type | (g.count ? g.count << 9 : uint32_t(ARM_LVALUE));
+            uint32_t t = g.type | (g.count ? ARM_ARRAY : ARM_LVALUE);
             refs.push_back({id, uint32_t(globals.size()), t, end});
+            auto first = refs.size();
+            for (auto address : g.addresses)
+                if (address.target & ARM_LABEL_VALUE)
+                    refs.push_back({address.target & ~ARM_LABEL_VALUE, ARM_LABEL, 0, end});
+            std::sort(refs.begin()+first,refs.end(),[](ArmBinding a,ArmBinding b){return a.token < b.token;});
             globals.push_back(std::move(g));
             continue;
         }

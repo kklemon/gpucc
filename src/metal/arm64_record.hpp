@@ -50,14 +50,19 @@ bool member(bool arrow) {
     uint32_t i = p.depth-1;
     if (arrow && !dereference()) return false;
     uint32_t t = p.values[i].type;
-    if (t >> 9) return false;
-    uint32_t index = member_index(t & 255, p.pos++);
+    if (t & ARM_ARRAY) return false;
+    uint32_t index = member_index(t & ARM_TYPE_MASK, p.pos++);
     if (index == no_site) return false;
-    auto f = records[(t & 255)-ARM_RECORD].fields[index];
+    ARM_DEVICE const auto& layout = records[(t & ARM_TYPE_MASK)-ARM_RECORD];
+    auto f = layout.fields[index];
     uint32_t reg = 8+i;
-    if (f.bits & ARM_ARRAY_FIELD)
-        p.values[i] = {reg, f.type | ((f.bits & ~ARM_ARRAY_FIELD) << 9)};
-    else p.values[i] = {reg, f.type | ARM_LVALUE, f.bits};
+    if (f.bits & ARM_ARRAY_FIELD) {
+        // A final [1] member can be the start of variable-sized storage.
+        // sizeof retains the declared size, object_size needs provenance.
+        uint32_t count = f.bits & ~ARM_ARRAY_FIELD;
+        uint32_t flags = count == 1 && index+1 == layout.count ? ARM_TRAILING : ARM_SUBARRAY;
+        p.values[i] = {reg, f.type | ARM_ARRAY | flags, count};
+    } else p.values[i] = {reg, f.type | ARM_LVALUE, f.bits};
     uint32_t add = 0x91000000u | (reg << 5) | reg;
     if (f.offset >= 4096 && !p.emit(add | 0x400000u | ((f.offset >> 12) << 10))) return false;
     return !(f.offset & 4095) || p.emit(add | ((f.offset & 4095) << 10));
@@ -92,7 +97,7 @@ bool designator(uint32_t n) {
     return true;
 }
 bool start_record(uint32_t type, uint32_t slot) {
-    if (p.top == 24 || !p.take(TK_LBRACE) || !arm_record(type)) return false;
+    if (p.top == ARM_OPERATORS || !p.take(TK_LBRACE) || !arm_record(type)) return false;
     if (slot == no_site) {
         slot = live;
         if (staged || !bind(no_site, type, 0)) return false;

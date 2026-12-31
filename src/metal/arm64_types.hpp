@@ -5,16 +5,21 @@
 enum : uint32_t {
     ARM_INT = 0, ARM_UINT, ARM_LONG, ARM_ULONG, ARM_LLONG, ARM_ULLONG,
     ARM_SHORT, ARM_USHORT, ARM_SCHAR, ARM_UCHAR, ARM_CHAR, ARM_BOOL,
-    ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 255, ARM_LVALUE = 256
+    ARM_VOID, ARM_FLOAT, ARM_DOUBLE, ARM_PTR = 16, ARM_INVALID = 4095,
+    ARM_TYPE_MASK = 4095, ARM_LVALUE = 4096, ARM_ARRAY = 8192,
+    ARM_SUBARRAY = 16384, ARM_TRAILING = 32768
 };
+enum : uint32_t { ARM_BODY_TOKENS = 65536, ARM_OPERATORS = 48, ARM_CASES = 128, ARM_LABELS = 128 };
 struct ArmBinding { uint32_t token, index, type, upper; };
-enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128, ARM_RECORD = 160 };
+enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128,
+                  ARM_CALLBACK_LIMIT = 64, ARM_RECORD = 512, ARM_RECORD_LIMIT = 256 };
 struct ArmPrototype {
-    uint8_t arity, result, variadic, args[32];
+    uint16_t arity, result, variadic, args[32];
 };
-// The upper half of the byte describes function pointers and additional
-// levels of indirection through them. Each TU interns matching signatures.
-enum : uint32_t { ARM_ENUM = 0xfffffffeu, ARM_ARRAY_FIELD = 0x80000000u, ARM_UNKNOWN_COUNT = (1u<<23)-1 };
+// Reserve separate ranges for scalars, callbacks and records. Each
+// translation unit interns its own signatures and layout indices.
+enum : uint32_t { ARM_ENUM = 0xfffffffeu, ARM_CASE = 0xfffffffdu,
+                  ARM_LABEL = 0xfffffffcu, ARM_LABEL_VALUE = 0x80000000u, ARM_ARRAY_FIELD = 0x80000000u, ARM_UNKNOWN_COUNT = (1u<<23)-1 };
 struct ArmField {
     uint32_t name, type, offset, bits;
 };
@@ -22,13 +27,17 @@ struct ArmRecord {
     uint32_t size, align, count, hfa;
     ArmField fields[64];
 };
-// A record reference has a five-bit layout index. Leave 255 invalid.
-enum : uint32_t { ARM_RECORD_LIMIT = 32 };
 inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_RECORD_LIMIT; }
-inline uint32_t arm_pointee(uint32_t t) { return t-(t >= ARM_RECORD ? uint32_t(ARM_RECORD_LIMIT) : uint32_t(ARM_PTR)); }
-inline uint32_t arm_pointer_to(uint32_t t) { return t+(t >= ARM_RECORD ? uint32_t(ARM_RECORD_LIMIT) : uint32_t(ARM_PTR)); }
-inline bool arm_callback(uint32_t t) { return t >= ARM_CALLBACK && t < ARM_CALLBACK+ARM_PTR; }
-inline bool arm_deeper(uint32_t t) { return t < ARM_CALLBACK-ARM_PTR || arm_callback(t) || (t >= ARM_RECORD && t < ARM_INVALID-ARM_RECORD_LIMIT); }
+inline uint32_t arm_step(uint32_t t) {
+    return t >= ARM_RECORD ? ARM_RECORD_LIMIT : t >= ARM_CALLBACK ? ARM_CALLBACK_LIMIT : uint32_t(ARM_PTR);
+}
+inline uint32_t arm_pointee(uint32_t t) { return t-arm_step(t); }
+inline uint32_t arm_pointer_to(uint32_t t) { return t+arm_step(t); }
+inline bool arm_callback(uint32_t t) { return t >= ARM_CALLBACK && t < ARM_CALLBACK+ARM_CALLBACK_LIMIT; }
+inline bool arm_deeper(uint32_t t) {
+    uint32_t limit = t >= ARM_RECORD ? uint32_t(ARM_INVALID) : t >= ARM_CALLBACK ? ARM_RECORD : ARM_CALLBACK;
+    return t < limit-arm_step(t);
+}
 inline bool arm_fp(uint32_t t) { return t == ARM_FLOAT || t == ARM_DOUBLE; }
 inline bool arm_wide(uint32_t t) {
     return t == ARM_DOUBLE || t >= ARM_PTR || (t >= ARM_LONG && t <= ARM_ULLONG);
