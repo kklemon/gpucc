@@ -49,6 +49,19 @@ __attribute__((noinline)) bool atomic_rmw(uint32_t code, uint32_t i, uint32_t t,
     if (kind == ARM_TEST_SET) {
         if (!p.emit(0x52800030u)) return false; // mov w16,#1
         src = 16;
+    } else if (t >= ARM_PTR && kind != ARM_SWAP) {
+        // C11 fetch and ordinary pointer expressions count elements.
+        // GNU __atomic and __sync use byte offsets even on typed pointers.
+        if ((kind != ARM_ADD && kind != ARM_SUB) || p.values[i+1].type >= ARM_VOID ||
+            !p.convert(i+1,ARM_LONG)) return false;
+        if (code & ARM_C11) {
+            uint32_t stride = size_of(arm_pointee(t));
+            if (!stride) return false;
+            if (stride != 1 &&
+                (!p.emit(0xd2800010u | ((stride & 65535) << 5)) ||
+                 (stride > 65535 && !p.emit(0xf2a00010u | ((stride >> 16) << 5))) ||
+                 !p.emit(0x9b107c00u | (src << 5) | src))) return false;
+        }
     } else if (!p.convert(i+1,t)) return false;
     if (kind == ARM_NAND) {
         // NAND has no LSE opcode. Retry the exclusive sequence until
@@ -126,7 +139,7 @@ __attribute__((noinline)) bool atomic_access(uint32_t code, uint32_t i) {
 }
 
 
-// Implicit accesses to C11 atomic integer lvalues are sequentially
+// Implicit accesses to C11 atomic lvalues are sequentially
 // consistent. Read-modify-write expressions must issue one LSE operation.
 __attribute__((noinline)) bool implicit_atomic(uint32_t i, uint32_t t, uint32_t op, bool postfix = false) {
     t = arm_unqualified(t);
@@ -138,7 +151,7 @@ __attribute__((noinline)) bool implicit_atomic(uint32_t i, uint32_t t, uint32_t 
         if (!p.convert(i+1,t) || !p.emit(0x089ffc00u | access | (r+1)) ||
             !p.emit(0xaa0003e0u | ((r+1) << 16) | r)) return false;
     } else {
-        if (t == ARM_BOOL || !atomic_rmw(op | (postfix ? 0u : uint32_t(ARM_AFTER)),i,t,access,true,true))
+        if (t == ARM_BOOL || !atomic_rmw(op | ARM_C11 | (postfix ? 0u : uint32_t(ARM_AFTER)),i,t,access,true,true))
             return false;
     }
     if (op != ARM_LOAD) p.depth = i+1;

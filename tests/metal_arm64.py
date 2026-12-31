@@ -3525,6 +3525,115 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "mixed_main.c", "mixed.a", "-o", "mixed_main"], cwd=work, check=True)
         subprocess.run(["./mixed_main"], cwd=work, check=True)
 
+    # C11 pointer atomics use element strides. GNU operations use bytes.
+    (work / "atomic_pointer.i").write_text("""
+        struct Cell { int values[3]; };
+        typedef _Atomic(struct Cell *) Cursor;
+        typedef int * _Atomic AtomicIntPtr;
+        static int storage[128];
+        static _Atomic(int *) current = storage+64;
+        int pointer_steps(int n) {
+            int *base=storage+64;
+            AtomicIntPtr local=base;
+            if (local++!=base || ++local!=base+2 || local--!=base+2 || --local!=base) return 1;
+            if ((local+=n)!=base+n || (local-=n)!=base) return 2;
+            if (__c11_atomic_fetch_add(&current,n,5)!=base || current!=base+n) return 3;
+            if (__c11_atomic_fetch_sub(&current,n,3)!=base+n || current!=base) return 4;
+            int *expected=base-1;
+            if (__c11_atomic_compare_exchange_strong(&current,&expected,base+1,5,5) || expected!=base) return 5;
+            if (!__c11_atomic_compare_exchange_strong(&current,&expected,base+1,5,5)) return 6;
+            if (__c11_atomic_exchange(&current,base,4)!=base+1) return 7;
+            int *plain=base;
+            if (__atomic_add_fetch(&plain,4,5)!=base+1 || __sync_fetch_and_sub(&plain,4)!=base+1 || plain!=base)
+                return 8;
+            return 0;
+        }
+        int move_cells(Cursor *p, struct Cell *start, long n) {
+            __c11_atomic_init(p,start);
+            if (__c11_atomic_fetch_add(p,n,0)!=start || *p!=start+n) return 9;
+            if ((*p)++!=start+n || --*p!=start+n) return 10;
+            if ((*p-=n)!=start) return 11;
+            __c11_atomic_store(p,start+n,3);
+            return __c11_atomic_load(p,2)->values[1];
+        }
+        int pointer_spellings(int * _Atomic *p, _Atomic(int *) *q, int *base) {
+            *p=base;
+            *q=*p+1;
+            return **q;
+        }
+        typedef int *Ptr;
+        Ptr pointer_typedef(_Atomic(Ptr) *p, Ptr value) { return *p=value; }
+        struct Pair { _Atomic(int **) row; _Atomic(void *) payload; };
+        int nested(struct Pair *s, int **row) {
+            s->row=row;
+            s->payload=0;
+            if (__c11_atomic_exchange(&s->payload,row,5)!=0 || s->payload!=row) return -1;
+            return **++s->row;
+        }
+    """)
+    run("--cpu", "atomic_pointer.i")
+    pointer_blob = (work / "atomic_pointer.o").read_bytes()
+    stats = run("--check", "atomic_pointer.i")
+    assert (work / "atomic_pointer.o").read_bytes() == pointer_blob
+    assert int(stats["gpu_parsed"]) == (5 if metal else 0)
+    if metal and platform.machine() == "arm64":
+        (work / "atomic_cursor.c").write_text("""
+            #include <stdatomic.h>
+            struct Cell { int values[3]; };
+            struct Cell *reserve(_Atomic(struct Cell *) *p) {
+                return atomic_fetch_add_explicit(p,1,memory_order_acq_rel);
+            }
+        """)
+        (work / "cursor_main.c").write_text("""
+            #include <stdatomic.h>
+            #include <pthread.h>
+            struct Cell { int values[3]; };
+            struct Pair { _Atomic(int **) row; _Atomic(void *) payload; };
+            int pointer_steps(int);
+            int move_cells(_Atomic(struct Cell *) *,struct Cell *,long);
+            int pointer_spellings(int * _Atomic *, _Atomic(int *) *, int *);
+            int *pointer_typedef(int * _Atomic *, int *);
+            int nested(struct Pair *,int **);
+            struct Cell *reserve(_Atomic(struct Cell *) *);
+            static struct Cell cells[65536];
+            static _Atomic(struct Cell *) cursor;
+            static void *worker(void *unused) {
+                for(int i=0;i<8192;++i) {
+                    struct Cell *c=reserve(&cursor);
+                    if(c<cells || c>=cells+65536) return (void*)1;
+                    ++c->values[0];
+                }
+                return 0;
+            }
+            int main(void) {
+                for(int i=-63;i<=63;++i){
+                    cells[64+i].values[1]=i+101;
+                    if(pointer_steps(i) || move_cells(&cursor,cells+64,i)!=i+101 || cursor!=cells+64+i) return 1;
+                }
+                int a[2]={8,19}, *row[2]={a,a+1};
+                _Atomic(int *) p,q;
+                if(pointer_spellings(&p,&q,a)!=19 || p!=a || q!=a+1 || pointer_typedef(&q,a)!=a || q!=a) return 2;
+                struct Pair s;
+                if(nested(&s,row)!=19 || s.row!=row+1) return 3;
+                cursor=cells;
+                pthread_t threads[8];
+                for(int i=0;i<8;++i) if(pthread_create(threads+i,0,worker,0)) return 4;
+                for(int i=0;i<8;++i) {
+                    void *error;
+                    if(pthread_join(threads[i],&error) || error) return 5;
+                }
+                if (cursor!=cells+65536) return 6;
+                for(int i=0;i<65536;++i) if(cells[i].values[0]!=1) return 7;
+                return 0;
+            }
+        """)
+        for mode in ([], ["--native-pp"]):
+            stats = run("--check", *mode, "-std=gnu11", "atomic_cursor.c")
+            assert stats["functions"] == stats["gpu_parsed"] and int(stats["functions"]) > 0
+            subprocess.run(["clang", "-O1", "cursor_main.c", "atomic_pointer.o", "atomic_cursor.o",
+                            "-o", "cursor_test"], cwd=work, check=True)
+            subprocess.run(["./cursor_test"], cwd=work, check=True, timeout=15)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -3617,6 +3726,10 @@ with tempfile.TemporaryDirectory() as d:
                 'void f(int v){asm("cbnz %w0, 3b"::"r"(v));}',
                 'void f(int v){asm("cmp %w0,#0\\nb.zz 3f\\n3:"::"r"(v));}',
                 'void f(long v){asm("mrs %0, unknown_el0":"=r"(v));}',
+                "int f(_Atomic(int *) *p){return (*p|=2)!=0;}",
+                "int f(_Atomic(int *) *p){return (*p+=1.5)!=0;}",
+                "int f(_Atomic(int *) *p){return (*p+=*p)!=0;}",
+                "int f(_Atomic(void *) *p){return (*p)++!=0;}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

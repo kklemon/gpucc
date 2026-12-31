@@ -54,21 +54,43 @@ struct ArmRecord {
 // They use the regular two-word aggregate ABI with scalar arithmetic.
 enum : uint32_t { ARM_I128 = ARM_RECORD, ARM_U128 = ARM_RECORD+1 };
 inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_RECORD_LIMIT; }
-// The top part of the space below records stores C11 integer atomic
-// types and their pointers. Keep the qualifier until lvalue conversion.
-enum : uint32_t { ARM_ATOMIC_BASE = ARM_CALLBACK+7*ARM_CALLBACK_LIMIT, ARM_ATOMIC_SPEC = 1u<<21 };
-inline bool arm_atomic_object(uint32_t t) { return t >= ARM_ATOMIC_BASE && t < ARM_ATOMIC_BASE+ARM_VOID; }
-inline uint32_t arm_unqualified(uint32_t t) { return arm_atomic_object(t) ? t-ARM_ATOMIC_BASE : t; }
+// Keep _Atomic through address formation and remove it on lvalue conversion.
+// Distinguish a pointer to an atomic integer from an atomic pointer. Scalar
+// pointers use the last 256 codes below records. Pointers to record objects
+// retain their layout index in the high part of the record type range.
+enum : uint32_t {
+    ARM_ATOMIC_BASE = ARM_CALLBACK+7*ARM_CALLBACK_LIMIT, ARM_ATOMIC_SPEC = 1u<<21,
+    ARM_ATOMIC_POINTER = ARM_ATOMIC_BASE+128, ARM_ATOMIC_STRIDE = 64,
+    ARM_ATOMIC_RECORD = ARM_RECORD+9*ARM_RECORD_LIMIT
+};
+inline uint32_t arm_unqualified(uint32_t t) {
+    if (t >= ARM_ATOMIC_BASE && t < ARM_ATOMIC_BASE+ARM_VOID) return t-ARM_ATOMIC_BASE;
+    if (t >= ARM_ATOMIC_POINTER && t < ARM_ATOMIC_POINTER+ARM_ATOMIC_STRIDE)
+        return t-ARM_ATOMIC_POINTER+ARM_PTR;
+    if (t >= ARM_ATOMIC_RECORD && t < ARM_ATOMIC_RECORD+ARM_RECORD_LIMIT)
+        return t-ARM_ATOMIC_RECORD+ARM_RECORD+ARM_RECORD_LIMIT;
+    return t;
+}
+inline bool arm_atomic_object(uint32_t t) { return arm_unqualified(t) != t; }
+inline uint32_t arm_qualify_atomic(uint32_t t) {
+    if (t < ARM_VOID) return ARM_ATOMIC_BASE+t;
+    if (t >= ARM_PTR && t < ARM_PTR+ARM_ATOMIC_STRIDE) return ARM_ATOMIC_POINTER+t-ARM_PTR;
+    if (t >= ARM_RECORD+ARM_RECORD_LIMIT && t < ARM_RECORD+2*ARM_RECORD_LIMIT)
+        return ARM_ATOMIC_RECORD+t-ARM_RECORD-ARM_RECORD_LIMIT;
+    return ARM_INVALID;
+}
 inline uint32_t arm_step(uint32_t t) {
-    if (t >= ARM_ATOMIC_BASE && t < ARM_RECORD) return ARM_PTR;
+    if (t >= ARM_ATOMIC_BASE && t < ARM_RECORD)
+        return t >= ARM_ATOMIC_POINTER ? uint32_t(ARM_ATOMIC_STRIDE) : uint32_t(ARM_PTR);
     return t >= ARM_RECORD ? ARM_RECORD_LIMIT : t >= ARM_CALLBACK ? ARM_CALLBACK_LIMIT : uint32_t(ARM_PTR);
 }
 inline uint32_t arm_pointee(uint32_t t) { return t-arm_step(t); }
 inline uint32_t arm_pointer_to(uint32_t t) { return t+arm_step(t); }
 inline bool arm_callback(uint32_t t) { return t >= ARM_CALLBACK && t < ARM_CALLBACK+ARM_CALLBACK_LIMIT; }
 inline bool arm_deeper(uint32_t t) {
-    uint32_t limit = t >= ARM_RECORD ? uint32_t(ARM_INVALID) : t >= ARM_ATOMIC_BASE ? ARM_RECORD :
-                     t >= ARM_CALLBACK ? uint32_t(ARM_ATOMIC_BASE) : ARM_CALLBACK;
+    uint32_t limit = t >= ARM_ATOMIC_RECORD ? uint32_t(ARM_INVALID) : t >= ARM_RECORD ? uint32_t(ARM_ATOMIC_RECORD) :
+                     t >= ARM_ATOMIC_POINTER ? uint32_t(ARM_RECORD) : t >= ARM_ATOMIC_BASE ? uint32_t(ARM_ATOMIC_POINTER) :
+                     t >= ARM_CALLBACK ? uint32_t(ARM_ATOMIC_BASE) : uint32_t(ARM_CALLBACK);
     return t < limit-arm_step(t);
 }
 inline bool arm_fp(uint32_t t) { return t >= ARM_FLOAT && t <= ARM_HALF; }
@@ -284,16 +306,6 @@ __attribute__((noinline)) uint32_t arm_base_specifier(ARM_THREAD Parser& p) {
 }
 
 template<class Parser>
-inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
-    uint32_t t = arm_base_specifier(p);
-    if (t != ARM_ATOMIC_SPEC) return t;
-    bool grouped = p.take(TK_LPAREN);
-    t = arm_base_specifier(p);
-    if (t >= ARM_VOID || (grouped && !p.take(TK_RPAREN))) return ARM_INVALID;
-    return ARM_ATOMIC_BASE+t;
-}
-
-template<class Parser>
 inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
     // Function parameters adjust to pointers. An explicit first star
     // on a function typedef gives the very same callback type.
@@ -306,6 +318,11 @@ inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
             if (!arm_deeper(base)) return ARM_INVALID;
             base = arm_pointer_to(base);
         } else if (arm_qualifier(p.peek())) ++p.pos;
+        else if (p.peek() == TK_IDENT && p.len[p.pos] == 7 && p.alias_type(p.pos) == ARM_ATOMIC_SPEC) {
+            ++p.pos;
+            base = arm_qualify_atomic(base);
+            if (base == ARM_INVALID) return base;
+        }
 #ifndef GPUCC_METAL_SHADER
         else if (p.host_aliases && p.peek() == TK_IDENT && p.len[p.pos] >= 8 && p.src[p.off[p.pos]] == '_') {
             std::string_view name(p.src+p.off[p.pos],p.len[p.pos]);
@@ -316,4 +333,17 @@ inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
         else break;
     }
     return base;
+}
+
+template<class Parser>
+inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
+    uint32_t t = arm_base_specifier(p);
+    if (t != ARM_ATOMIC_SPEC) return t;
+    bool grouped = p.take(TK_LPAREN);
+    t = arm_base_specifier(p);
+    if (grouped) {
+        t = arm_pointer(p,t);
+        if (!p.take(TK_RPAREN)) return ARM_INVALID;
+    }
+    return arm_qualify_atomic(t);
 }

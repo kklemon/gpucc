@@ -315,8 +315,15 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
         if (attrs.unsupported || !attrs.section.empty() ||
             !attrs.alias.empty() || attrs.descriptor) return;
     }
-    for (uint32_t k = start; k < end; ++k)
-        if (ts.d_kind[k] == TK_IDENT && alias_records.count(spelling(ts,k))) record_type(ts,k);
+    // Resolve tags nested in type names, including _Atomic(struct T *).
+    // Otherwise the shared parser treats the pointer as opaque void *.
+    for (uint32_t k = start; k < end; ++k) {
+        if (ts.d_kind[k] != TK_IDENT) continue;
+        if (k > start && (ts.d_kind[k-1] == TK_STRUCT || ts.d_kind[k-1] == TK_UNION)) {
+            if (record_type(ts,k) == ARM_INVALID && k+1 < end && ts.d_kind[k+1] == TK_STAR &&
+                !layouts.count(spelling(ts,k))) reserve_tag(ts,k);
+        } else if (alias_records.count(spelling(ts,k))) record_type(ts,k);
+    }
     if ((p.peek() == TK_STRUCT || p.peek() == TK_UNION) && start+2 < end &&
         ts.d_kind[start+1] == TK_IDENT) {
         uint32_t type = record_type(ts, start+1);
