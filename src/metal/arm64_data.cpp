@@ -62,18 +62,35 @@ static uint64_t real_constant(ArmParser& p, uint32_t type) {
 // Constant extents and enumerators are part of file-scope type layout.
 // Keep their evaluation bounded, with explicit overflow checks before
 // converting an element count to a byte span.
-static uint64_t normalize(uint64_t value, uint32_t type) {
-    if (type == ARM_BOOL) return value != 0;
-    uint32_t bits = 8*arm_size(type);
-    if (bits >= 64) return value;
-    uint64_t sign = 1ull << (bits-1);
-    value &= 2*sign-1;
-    return (type & 1) ? value : (value ^ sign)-sign;
+bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum, unsigned depth) const {
+    Constant bits;
+    if (!integer_expr(p,bits,minimum,depth)) return false;
+    // Bounds and enumerators require a value representable in the host
+    // field. Preserve negative constants sign-extended to 64 bits.
+    if (bits > UINT64_MAX && bits < Constant(INT64_MIN)) return false;
+    value = uint64_t(bits);
+    return true;
 }
 
-bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
+bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
                            unsigned depth, uint32_t* result, bool evaluate) const {
     if (depth > 32) return false;
+    using Signed = __int128;
+    auto wide = [&](uint32_t t) {
+        return (t == ARM_I128 || t == ARM_U128) && records.at(t-ARM_RECORD).integer128;
+    };
+    auto scalar = [&](uint32_t t) { return t < ARM_PTR || wide(t); };
+    auto common = [&](uint32_t a, uint32_t b) {
+        if (wide(a) || wide(b)) return uint32_t(a == ARM_U128 || b == ARM_U128 ? ARM_U128 : ARM_I128);
+        return arm_common(a,b);
+    };
+    auto normalize = [&](Constant v, uint32_t t) {
+        if (t == ARM_BOOL) return Constant(v != 0);
+        if (wide(t)) return v;
+        Constant sign = Constant(1) << (8*arm_size(t)-1);
+        v &= 2*sign-1;
+        return (t & 1) || t >= ARM_PTR ? v : (v ^ sign)-sign;
+    };
     uint32_t t = ARM_INT;
     if (p.take(TK_SIZEOF) || p.take(TK_ALIGNOF)) {
         bool alignment = p.kind[p.pos-1] == TK_ALIGNOF;
@@ -120,12 +137,12 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
     } else if (p.take(TK_LPAREN)) {
         if (p.type_at(p.pos)) {
             t = arm_pointer(p,arm_specifier(p));
-            if (t == ARM_INVALID || arm_fp(t) || arm_record(t) || t == ARM_VOID || !p.take(TK_RPAREN) ||
+            if (t == ARM_INVALID || arm_fp(t) || (arm_record(t) && !wide(t)) || t == ARM_VOID || !p.take(TK_RPAREN) ||
                 !integer_expr(p,value,11,depth+1,nullptr,evaluate)) return false;
         } else if (!integer_expr(p,value,1,depth+1,&t,evaluate) || !p.take(TK_RPAREN)) return false;
     } else if (p.peek() == TK_TILDE || p.peek() == TK_MINUS || p.peek() == TK_PLUS || p.peek() == TK_BANG) {
         auto sign = p.kind[p.pos++];
-        if (!integer_expr(p,value,11,depth+1,&t,evaluate) || t >= ARM_PTR) return false;
+        if (!integer_expr(p,value,11,depth+1,&t,evaluate) || !scalar(t)) return false;
         t = arm_promote(t);
         if (sign == TK_TILDE) value = ~value;
         if (sign == TK_MINUS) value = 0-value;
@@ -152,19 +169,20 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
     };
     while (rank(p.peek()) >= minimum) {
         auto op = p.kind[p.pos++];
-        uint64_t rhs;
+        Constant rhs;
         uint32_t other;
         // Parse unselected operands for their types without executing
         // out-of-range shifts or a division by zero.
         bool right = evaluate && !(op == TK_LAND && !value) && !(op == TK_LOR && value);
         if (!integer_expr(p,rhs,rank(op)+1,depth+1,&other,right) ||
-            t >= ARM_PTR || other >= ARM_PTR) return false;
+            !scalar(t) || !scalar(other)) return false;
         bool shift = op == TK_SHL || op == TK_SHR;
-        t = shift ? arm_promote(t) : arm_common(t,other);
+        t = shift ? arm_promote(t) : common(t,other);
         value = normalize(value,t);
         if (!shift) rhs = normalize(rhs,t);
         if (!evaluate) rhs = 1;
-        if (shift && rhs >= 8*arm_size(t)) return false;
+        uint32_t width = wide(t) ? 128u : 8*arm_size(t);
+        if (shift && rhs >= width) return false;
         bool uns = t & 1;
         switch (op) {
             case TK_LAND: value = value && rhs; t = ARM_INT; break;
@@ -173,31 +191,31 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
             case TK_MINUS: value -= rhs; break;
             case TK_STAR: value *= rhs; break;
             case TK_SLASH: case TK_PERCENT:
-                if (!rhs || (!uns && value == (1ull << 63) && rhs == UINT64_MAX)) return false;
+                if (!rhs || (!uns && value == (Constant(0)-(Constant(1) << (width-1))) && rhs == ~Constant(0))) return false;
                 if (uns) value = op == TK_SLASH ? value/rhs : value%rhs;
-                else value = op == TK_SLASH ? int64_t(value)/int64_t(rhs) : int64_t(value)%int64_t(rhs);
+                else value = op == TK_SLASH ? Signed(value)/Signed(rhs) : Signed(value)%Signed(rhs);
                 break;
             case TK_SHL: value <<= rhs; break;
-            case TK_SHR: value = uns ? value >> rhs : uint64_t(int64_t(value) >> rhs); break;
+            case TK_SHR: value = uns ? value >> rhs : Constant(Signed(value) >> rhs); break;
             case TK_AMP: value &= rhs; break;
             case TK_PIPE: value |= rhs; break;
             case TK_CARET: value ^= rhs; break;
             case TK_EQ: value = value == rhs; t = ARM_INT; break;
             case TK_NE: value = value != rhs; t = ARM_INT; break;
-            case TK_LT: value = uns ? value < rhs : int64_t(value) < int64_t(rhs); t = ARM_INT; break;
-            case TK_LE: value = uns ? value <= rhs : int64_t(value) <= int64_t(rhs); t = ARM_INT; break;
-            case TK_GT: value = uns ? value > rhs : int64_t(value) > int64_t(rhs); t = ARM_INT; break;
-            case TK_GE: value = uns ? value >= rhs : int64_t(value) >= int64_t(rhs); t = ARM_INT; break;
+            case TK_LT: value = uns ? value < rhs : Signed(value) < Signed(rhs); t = ARM_INT; break;
+            case TK_LE: value = uns ? value <= rhs : Signed(value) <= Signed(rhs); t = ARM_INT; break;
+            case TK_GT: value = uns ? value > rhs : Signed(value) > Signed(rhs); t = ARM_INT; break;
+            case TK_GE: value = uns ? value >= rhs : Signed(value) >= Signed(rhs); t = ARM_INT; break;
             default: return false;
         }
         value = normalize(value,t);
     }
     if (minimum == 1 && p.take(TK_QUEST)) {
-        uint64_t yes, no;
+        Constant yes, no;
         uint32_t a, b;
         if (!integer_expr(p,yes,1,depth+1,&a,evaluate && value) || !p.take(TK_COLON) ||
-            !integer_expr(p,no,1,depth+1,&b,evaluate && !value) || a >= ARM_PTR || b >= ARM_PTR) return false;
-        t = arm_common(a,b);
+            !integer_expr(p,no,1,depth+1,&b,evaluate && !value) || !scalar(a) || !scalar(b)) return false;
+        t = common(a,b);
         value = normalize(value ? yes : no,t);
     }
     if (result) *result = t;
@@ -677,6 +695,17 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     if (data.size() == count+1) data.pop_back();
                     if (data.size() > count) throw runtime_error("excess ARM64 character array initializer");
                     memcpy(g.bytes.data()+at,data.data(),data.size());
+                    return;
+                }
+                if (!count && arm_record(t) && records[t-ARM_RECORD].integer128) {
+                    Constant v;
+                    bool braces = p.take(TK_LBRACE);
+                    if (!integer_expr(p,v)) throw runtime_error("expected ARM64 128-bit initializer");
+                    if (braces) {
+                        p.take(TK_COMMA);
+                        if (!p.take(TK_RBRACE)) throw runtime_error("excess ARM64 128-bit initializer");
+                    }
+                    memcpy(g.bytes.data()+at,&v,16);
                     return;
                 }
                 if (!count && !arm_record(t)) {

@@ -482,6 +482,15 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         }
     };
     uint32_t start = td.tok_start, end = start + td.tok_count - 1;
+    auto wide = static_cast<const uint8_t*>(memchr(ts.d_kind+start,TK_INT128,end-start));
+    if (wide) {
+        records.resize(2);
+        for (auto& layout : records) {
+            layout.size = layout.align = 16;
+            layout.integer128 = layout.count = 1;
+            layout.fields[0] = {uint32_t(wide-ts.d_kind),ARM_ULONG,0,0};
+        }
+    }
     // Avoid consuming layout slots on SDK prototypes that are never
     // referenced. Build this index lazily for units with record types.
     std::unordered_map<std::string_view,uint32_t> last_use;
@@ -512,7 +521,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         for (uint32_t h = q.pos; h < q.end; ++h)
             if (ts.d_kind[h] == TK_IDENT && ts.d_kind[h-1] != TK_DOT)
                 record_type(ts,h);
-        uint64_t value = 0;
+        Constant value = 0;
         bool test = ts.d_kind[at] == TK_STATIC_ASSERT;
         if (!test && q.type_at(q.pos)) {
             uint32_t t = arm_pointer(q,arm_specifier(q));
@@ -964,7 +973,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     query.host_tags = &tags;
                     query.pos = k+2;
                     query.end = close;
-                    uint64_t value = 0;
+                    Constant value = 0;
                     if (query.pos >= close) throw runtime_error("empty ARM64 constant query");
                     bool known = integer_expr(query,value);
                     if (op == TK_BUILTIN_CHOOSE_EXPR) {
@@ -1220,6 +1229,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             definitions.push_back({{start, j+1}, body, 0, flow, local, calls,
                                    ref_start, uint32_t(refs.size()-ref_start)});
             definitions.back().tls_uses = tls_uses;
+            definitions.back().integer128 = wide && memchr(ts.d_kind+start,TK_INT128,j-start);
             if (attributed) {
                 attributes.push_back(attrs);
                 definitions.back().attributes = uint32_t(attributes.size());
@@ -1288,8 +1298,26 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     plan.records = records.size();
     plan.targets = callbacks.size();
     if (statements) {
-        for (const auto& def : definitions) {
-            if (def.flow) plan.append({def.calls, def.bindings, def.capacity()});
+        // SDK headers mention 128-bit fields in otherwise unused tags.
+        // Reserve extra arithmetic words only for materialized wide types.
+        bool active = false;
+        if (wide) {
+            auto pair = [](uint32_t t) {
+                return t >= ARM_RECORD && (t-ARM_RECORD)%ARM_RECORD_LIMIT < 2;
+            };
+            for (const auto& item : aliases) active |= pair(item.second.type);
+            for (const auto& g : globals) active |= pair(g.type);
+            for (const auto& item : symbols) {
+                const auto& proto = item.second.type;
+                active |= pair(proto.result);
+                for (uint32_t i = 0; i < proto.arity; ++i) active |= pair(proto.args[i]);
+            }
+            for (const auto& layout : records)
+                for (uint32_t i = 0; i < layout.count; ++i) active |= pair(layout.fields[i].type);
+        }
+        for (auto& def : definitions) {
+            def.integer128 |= active;
+            if (def.flow) plan.append({def.calls, def.bindings+def.extra_sites(), def.capacity()});
         }
     }
 }
@@ -1312,8 +1340,8 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         auto& job = batch.flow[def.index];
         job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
                uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity(),
-               uint32_t(base.targets), uint32_t(callbacks.size()), uint32_t(base.records), uint32_t(records.size()), plain_char};
-        cursor.append({def.calls, def.bindings, def.capacity()});
+               uint32_t(base.targets), uint32_t(callbacks.size()), uint32_t(base.records), uint32_t(records.size()), plain_char, def.extra_sites()};
+        cursor.append({def.calls, def.bindings+def.extra_sites(), def.capacity()});
         for (uint32_t i = 0; i < def.bindings; ++i) {
             auto ref = refs[def.refs+i];
             if (ref.index != ARM_ALIAS && ref.index != ARM_ENUM && ref.index != ARM_CASE &&
@@ -1438,6 +1466,11 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
         }
         text.fixups.push_back({offset, MachImage::branch, sig.symbol});
     };
+    constexpr std::string_view helpers[] = {
+        "__floattisf","__floattidf","__floatuntisf","__floatuntidf",
+        "__fixsfti","__fixdfti","__fixunssfti","__fixunsdfti"
+    };
+    uint32_t runtime[8] = {};
     for (const auto& def : definitions) {
         auto symbol = image.symbols[&def-definitions.data()];
         auto& text = image.sections[symbol.section];
@@ -1458,6 +1491,15 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
                     throw runtime_error("invalid ARM64 label address");
                 uint32_t function = uint32_t(&def-definitions.data());
                 labels.emplace(site.token,LabelSite{function,4ull*at});
+                continue;
+            }
+            if (site.word & ARM_RUNTIME_SITE) {
+                uint32_t at = site.word & ~ARM_RUNTIME_SITE;
+                if (site.token >= 8 || at >= f.count || words[at] != 0x94000000u)
+                    throw runtime_error("invalid ARM64 conversion helper");
+                auto& index = runtime[site.token];
+                if (!index) index = 1+image.add(helpers[site.token]);
+                text.fixups.push_back({offset+4*at,MachImage::branch,index-1});
                 continue;
             }
             uint32_t word = site.word & ~ARM_DATA_SITE;

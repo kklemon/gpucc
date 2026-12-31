@@ -120,7 +120,7 @@ __attribute__((noinline)) bool record_element(bool last) {
     if (p.depth != m.base+1 || m.first >= rec.count || !read(m.base)) return false;
     auto f = rec.fields[m.first];
     uint32_t r = m.base+8;
-    if (!p.convert(m.base, f.type) || !frame_address(17, m.site+f.offset) ||
+    if (!coerce(m.base, f.type) || !frame_address(17, m.site+f.offset) ||
         !store_field(f.type, 17, r, f.bits)) return false;
     if (last) {
         --p.top;
@@ -139,8 +139,9 @@ uint32_t record_location(uint32_t t, ARM_THREAD Placement& loc, bool unnamed = f
     if (by_address(t)) return loc.next(ARM_LONG,unnamed);
     ARM_DEVICE const auto& rec = records[t-ARM_RECORD];
     uint32_t align = rec.hfa && !unnamed ? arm_hfa_width(rec.hfa) : 8u;
-    if (rec.align > align) align = rec.align;
     uint32_t count = (rec.size+align-1)/align;
+    uint32_t bytes = count*align;
+    if (rec.align > align) align = rec.align;
     if (!unnamed) {
         uint32_t first = rec.hfa ? loc.floating : loc.integer;
         bool fits = first+count <= 8;
@@ -149,7 +150,7 @@ uint32_t record_location(uint32_t t, ARM_THREAD Placement& loc, bool unnamed = f
         if (fits) return first;
     }
     uint32_t offset = (loc.bytes+align-1) & ~(align-1);
-    loc.bytes = offset+count*align;
+    loc.bytes = offset+bytes;
     return offset+8;
 }
 
@@ -208,7 +209,7 @@ __attribute__((noinline)) bool transfer_record(uint32_t t, uint32_t addr, ARM_TH
 }
 bool return_value() {
     uint32_t type = p.proto.result;
-    if (!p.convert(0, type)) return false;
+    if (!coerce(0, type)) return false;
     if (!arm_record(type)) return p.result_to_w0();
     if (by_address(type)) return memory(false, ARM_LONG, 17, 19) && copy_value(type, 17, 8);
     Placement loc{};

@@ -546,7 +546,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 52 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 56 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
 struct ArmPlan {
@@ -602,7 +602,13 @@ struct ArmUnit {
         uint32_t calls, refs, bindings;
         uint32_t attributes = 0, tls_uses = 0;
         uint32_t tokens() const { return range.end-range.first; }
-        uint32_t capacity() const { return 32 + 3*tokens() + 3*tls_uses; }
+        bool integer128 = false;
+        uint32_t extra_sites() const { return integer128 ? 2+tokens()/4 : 0; }
+        uint32_t capacity() const {
+            // Two-word arithmetic can include a signed division loop.
+            uint32_t words = (integer128 ? 64 + 10*tokens() : 32 + 3*tokens()) + 3*tls_uses;
+            return words < 262144u ? words : 262143u;
+        }
     };
     struct Global {
         std::string name;
@@ -650,7 +656,9 @@ struct ArmUnit {
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
 private:
     void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local);
-    bool integer_expr(ArmParser&, uint64_t&, unsigned = 1, unsigned = 0, uint32_t* = nullptr, bool = true) const;
+    using Constant = unsigned __int128;
+    bool integer_expr(ArmParser&, uint64_t&, unsigned = 1, unsigned = 0) const;
+    bool integer_expr(ArmParser&, Constant&, unsigned = 1, unsigned = 0, uint32_t* = nullptr, bool = true) const;
     void enumeration(const TokenStreamSoA&, uint32_t, uint32_t, bool);
     void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
     void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false,

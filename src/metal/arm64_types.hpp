@@ -39,9 +39,12 @@ struct ArmField {
 // marker outside the type namespace. Their width determines ABI placement.
 enum : uint32_t { ARM_DREG = 65536, ARM_QREG = 65537 };
 struct ArmRecord {
-    uint32_t size, align, count, hfa;
+    uint32_t size, align, count, hfa, integer128;
     ArmField fields[ARM_FIELDS];
 };
+// Reserve these two layouts only in units that spell a 128-bit type.
+// They use the regular two-word aggregate ABI with scalar arithmetic.
+enum : uint32_t { ARM_I128 = ARM_RECORD, ARM_U128 = ARM_RECORD+1 };
 inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_RECORD_LIMIT; }
 inline uint32_t arm_step(uint32_t t) {
     return t >= ARM_RECORD ? ARM_RECORD_LIMIT : t >= ARM_CALLBACK ? ARM_CALLBACK_LIMIT : uint32_t(ARM_PTR);
@@ -176,7 +179,7 @@ inline bool arm_qualifier(uint8_t k) {
     return k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT;
 }
 inline bool arm_type_start(uint8_t k) {
-    return k == TK_STRUCT || k == TK_UNION || k == TK_ENUM || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
+    return k == TK_INT128 || k == TK_STRUCT || k == TK_UNION || k == TK_ENUM || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_VA_LIST || k == TK_INT_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_VOID ||
            k == TK_SHORT || k == TK_LONG || k == TK_CHAR_KW || k == TK_BOOL || arm_qualifier(k);
 }
 
@@ -216,6 +219,11 @@ __attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
     }
     for (;;) {
         if (arm_qualifier(p.peek())) ++p.pos;
+        else if (!is_int && !is_char && !small && !longs && p.take(TK_INT128)) {
+            if (p.len[p.pos-1] == 11) uns = true; // __uint128_t
+            while (arm_qualifier(p.peek())) ++p.pos;
+            return uns ? ARM_U128 : ARM_I128;
+        }
         else if (!sign && !uns && p.take(TK_UNSIGNED)) uns = true;
         else if (!sign && !uns && p.take(TK_SIGNED)) sign = true;
         else if (!is_int && !is_char && p.take(TK_INT_KW)) is_int = true;

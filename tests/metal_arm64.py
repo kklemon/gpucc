@@ -2170,6 +2170,138 @@ with tempfile.TemporaryDirectory() as d:
             'void f(uint16x8_t a,uint8x8_t b,uint8x16_t c,int n){'+expr+';}')
         run("--check",neon,"badvec.c",fail=True)
 
+    # Signed and unsigned 128-bit integer arithmetic, including odd-register
+    # pairs, stack exhaustion, runtime conversions and variadic arguments.
+    wide_types = """
+        typedef unsigned __int128 U;
+        typedef __int128_t S;
+        typedef struct { int prefix; U value; long tail; } Wide;
+    """
+    wide_source = """
+        _Static_assert(sizeof(U)==16 && _Alignof(S)==16 && sizeof(Wide)==48,"128-bit layout");
+        _Static_assert(((U)1<<127) && ((U)-1>>124)==15, "high bits");
+        _Static_assert((S)-1 < 9ULL && ((S)-1 >> 100)==-1, "signed");
+        static S offsets[3]={-1,((S)1<<103)+3,37};
+        double wd(U a) {return a;}
+        double sd(S a) {return a;}
+        float wf(U a) {return a;}
+        float sf(S a) {return a;}
+        U du(double x) {return (U)x;}
+        S ds(double x) {return (S)x;}
+        U fu(float x) {return (U)x;}
+        S fs(float x) {return (S)x;}
+        double wfp(U x,S y,double a) {return (x+a) * (a-y);}
+        U wmul(U a, U b){ return a*b; }
+        U wmix(U a, U b){ return (a+b) ^ ((a-b) & ~b) ^ (-a | b); }
+        U wdiv(U a,U b){ return a/b; }
+        U wmod(U a,U b){ return a%b; }
+        S sdiv(S a,S b){ return a/b; }
+        S smod(S a,S b){ return a%b; }
+        U wleft(U a, unsigned n){ return a<<n; }
+        U wright(U a, unsigned n){ return a>>n; }
+        S sright(S a, unsigned n){ return a>>n; }
+        int wcmp(U a,U b){ return (a<b)+2*(a<=b)+4*(a==b)+8*(a>=b)+16*(a>b)+32*(a!=b); }
+        int scmp(S a,S b){ return (a<b)+2*(a<=b)+4*(a==b)+8*(a>=b)+16*(a>b)+32*(a!=b); }
+        unsigned long low(U x){ return (unsigned long)x; }
+        U widen(long x, unsigned y){ return (U)x * y + (x < 0 ? (U)y : -77); }
+        U high(unsigned long x,unsigned long y){return ((__uint128_t)x*y)>>64;}
+        int wbool(U a, S b){return !a+2*(_Bool)b+4*(a&&b)+8*(a||b);}
+        U wupdate(U *ptr,U b) {
+            U t[3]={*ptr,b};
+            U old=t[0]++;
+            t[1]-=17;
+            t[1]*=3;
+            *ptr=--t[1];
+            return t[0]+t[2]+old;
+        }
+        U woffset(U x, int i) {
+            __auto_type v=x+offsets[i];
+            return __builtin_choose_expr(((U)1<<76),v,0);
+        }
+        U odd(int k,U a,long m,U b,int n,U c){return k+a*m+b*n-c;}
+        U wvar(int k,...) {
+            __builtin_va_list p;
+            __builtin_va_start(p,k);
+            int tag=__builtin_va_arg(p,int);
+            U a=__builtin_va_arg(p,U);
+            U b=__builtin_va_arg(p,U);
+            __builtin_va_end(p);
+            return k+a*tag-b;
+        }
+        U codd(int,U,long,U,int,U);
+        U cwide(int,...);
+        U wide_call(U a,U b,U c) {return cwide(-5,3,codd(7,a,-9,b,42,c),a);}
+    """
+    (work / "wide.i").write_text(wide_types+wide_source)
+    run("--cpu","wide.i")
+    wide_obj = (work / "wide.o").read_bytes()
+    stats = run("--check","wide.i")
+    assert (work / "wide.o").read_bytes()==wide_obj
+    assert int(stats["gpu_parsed"]) == (29 if metal else 0)
+    if metal:
+        declarations = "\n".join(line.split("{")[0]+";" for line in wide_source.splitlines()
+                                 if "{" in line and line.startswith(("        U ","        S ",
+                                 "        int ","        unsigned long ","        float ","        double ")))
+        (work / "wide_ref.c").write_text(wide_types+declarations+"""
+            #include <stdarg.h>
+            #include <stdio.h>
+            U cwide(int k,...) {
+                va_list ap;
+                va_start(ap,k);
+                int tag=va_arg(ap,int);
+                U a=va_arg(ap,U),b=va_arg(ap,U);
+                va_end(ap);
+                return k+a*tag-b;
+            }
+            U codd(int k,U a,long m,U b,int n,U c) {return k+a*m+b*n-c;}
+            static unsigned long seed=613;
+            static unsigned long rnd(void) {return seed=seed*6364136223846793005ul+711ul;}
+            #define CHECK(x) do {if (!(x)) {fprintf(stderr,"input %d failed %s\\n",i,#x);return 1;}}while(0)
+            #define MASK(x,y) (((x)<(y))+2*((x)<=(y))+4*((x)==(y))+8*((x)>=(y))+16*((x)>(y))+32*((x)!=(y)))
+            int main(void) {
+                U top=(U)1<<127,mid=(U)1<<64;
+                U edge[]={0,1,2,mid-1,mid,mid+1,top-1,top,top+1,~(U)0};
+                for (int i=0;i<8192;++i) {
+                    unsigned long x=rnd(),y=rnd();
+                    U a=i<100?edge[i/10]:(U)x<<64|y;
+                    U b=i<100?edge[i%10]:(U)rnd()<<64;
+                    if (i>=100) b|=rnd();
+                    if (i>=100 && i%4==1) b=(unsigned)b;
+                    int n=i%128;
+                    S s=(S)a,t=(S)b;
+                    CHECK(wd(a)==(double)a && sd(s)==(double)s && sf(s)==(float)s);
+                    if (a<~(U)0-((U)1<<104)) CHECK(wf(a)==(float)a);
+                    double d=(double)(long)x*37117.0+0.75;
+                    float f=(float)y*0x1.2p35f;
+                    CHECK(du((double)f)==(U)(double)f && ds(d)==(S)d);
+                    CHECK(fu(f)==(U)f && fs((float)d)==(S)(float)d);
+                    CHECK(wfp(a,t,0.25)==((double)a+0.25)*(0.25-(double)t));
+                    CHECK(wmul(a,b)==a*b);
+                    CHECK(wmix(a,b)==((a+b)^((a-b)&~b)^(-a|b)));
+                    CHECK(wcmp(a,b)==MASK(a,b));
+                    CHECK(scmp(s,t)==MASK(s,t));
+                    CHECK(wleft(a,n)==a<<n && wright(a,n)==a>>n && sright(s,n)==s>>n);
+                    CHECK(wbool(a,t)==!a+2*(_Bool)t+4*(a&&t)+8*(a||t));
+                    if (b) {
+                        CHECK(wdiv(a,b)==a/b && wmod(a,b)==a%b);
+                        if (a!=top || t!=-1) CHECK(sdiv(s,t)==s/t && smod(s,t)==s%t);
+                    }
+                    CHECK(low(a)==(unsigned long)a);
+                    CHECK(high(x,y)==((U)x*y)>>64);
+                    CHECK(widen((long)x,(unsigned)y)==(U)(long)x*(unsigned)y+((long)x<0?(U)(unsigned)y:-77));
+                    U v=a;
+                    CHECK(wupdate(&v,b)==a+a+1 && v==(b-17)*3-1);
+                    CHECK(woffset(a,i%3)==a+(i%3==0?-1:i%3==1?((S)1<<103)+3:37));
+                    U c=(a^b)+5, val=codd(7,a,-9,b,42,c);
+                    CHECK(odd(7,a,-9,b,42,c)==val);
+                    CHECK(wvar(-5,3,a,b)==cwide(-5,3,a,b));
+                    CHECK(wide_call(a,b,c)==cwide(-5,3,val,a));
+                }
+            }
+        """)
+        subprocess.run(["clang","-O2","wide_ref.c","wide.o","-o","wide"],cwd=work,check=True)
+        subprocess.run([work / "wide"],cwd=work,check=True,timeout=15)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -2201,6 +2333,9 @@ with tempfile.TemporaryDirectory() as d:
                 "_Thread_local int f(){return 1;}",
                 'static __thread int bad __attribute__((section("custom")));',
                 "int f(void){ _Thread_local int i; return ++i; }",
+                "_Static_assert(((unsigned __int128)1 << 128),\"bad shift\"); int f(void){return 0;}",
+                "static __int128 x = 1/0; int f(void){return 0;}",
+                "__int128 f(__int128 a){ return a * (void*)0; }",
                 "int f(int x[3+]){return 0;}",
                 "int f(int n,int x[n++]){return n;}",
                 "int f(void){int x[1][2]={{1,2,3}}; return x[0][0];}",
