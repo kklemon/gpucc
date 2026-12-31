@@ -102,6 +102,7 @@ int scan(Chunk& c, size_t i) {
         } else if (is_ident_start_ch(ch)) {
             uint32_t start = i-1;
             while (i < s.size() && is_ident_cont_ch(s[i])) ++i;
+            if (pp_literal_prefix(s.data(),s.size(),start,i)) continue;
             uint32_t n = i-start;
             c.special |= pp_is_special_builtin(s.data()+start, n);
             c.ids.push_back({start, n, fnv1a_hash(s.data()+start, n)});

@@ -502,7 +502,11 @@ __device__ __forceinline__ uint32_t tokenize_range(
     LEX_DEVICE uint16_t* __restrict__ d_flags,
     uint32_t b_src_base = 0,
     LEX_DEVICE uint32_t* s_ol = nullptr,
-    LEX_DEVICE uint16_t* s_kf = nullptr)
+    LEX_DEVICE uint16_t* s_kf = nullptr
+#if defined(GPUCC_HOST_BACKEND) || defined(GPUCC_METAL_SHADER)
+    , bool unicode_literals = false
+#endif
+    )
 {
     uint32_t count = 0;
     uint32_t i = p_start;
@@ -591,6 +595,20 @@ __device__ __forceinline__ uint32_t tokenize_range(
             }
         }
 
+#if defined(GPUCC_HOST_BACKEND) || defined(GPUCC_METAL_SHADER)
+        // Only Darwin currently decodes UTF-16/32 and UTF-8 prefixes.
+        if (unicode_literals && (c == 'u' || c == 'U') && i+1 < n) {
+            char next = src[i+1];
+            if (next == '"' || next == '\'') {
+                flags = TF_WIDE;
+                ++i;
+                c = next;
+            } else if (c == 'u' && next == '8' && i+2 < n && src[i+2] == '"') {
+                i += 2;
+                c = '"';
+            }
+        }
+#endif
         if (c == '"') {
             kind = TK_STR;
             i++;

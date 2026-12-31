@@ -139,44 +139,58 @@ template<class F> static bool real_binary(uint8_t op, ScalarBits& lhs, ScalarBit
     return true;
 }
 
-// Count and emit the same UTF-8 bytes for universal character names.
-// Numeric byte escapes still bypass UTF-8 conversion.
-static uint32_t literal_bytes(const char* s, uint32_t n, Bytes* out = nullptr) {
-    uint32_t length = 0;
-    auto append = [&](uint32_t b) {
-        ++length;
-        if (out) out->push_back(uint8_t(b));
+// Resolve the encoding of the entire concatenation before decoding even
+// the first token. Count bytes for sizeof without creating a global object.
+static uint32_t decode_string(ArmParser& p, uint32_t& type, Bytes* out = nullptr) {
+    uint32_t first = p.pos;
+    char prefix = 0;
+    while (p.peek() == TK_STR) {
+        uint32_t id = p.pos++, n = p.len[id];
+        const char* s = p.src+p.off[id];
+        char tag = n && s[0] != '"' ? s[0] : 0;
+        if (n > 1 && tag == 'u' && s[1] == '8') tag = '8';
+        uint32_t skip = tag == '8' ? 2 : tag ? 1 : 0;
+        if (n < skip+2 || s[skip] != '"' || s[n-1] != '"') throw runtime_error("invalid ARM64 string");
+        if (!tag) continue;
+        if (prefix && prefix != tag) throw runtime_error("mixed ARM64 string encodings");
+        prefix = tag;
+    }
+    type = arm_prefix_type(prefix,p.plain_char);
+    uint32_t width = arm_size(type), length = 0;
+    auto append = [&](uint32_t unit) {
+        if (length+width >= (1u << 23)) throw runtime_error("ARM64 string too large");
+        if (out) for (uint32_t j = 0; j < width; ++j) out->push_back(uint8_t(unit >> (8*j)));
+        length += width;
     };
-    for (uint32_t i = 1; i < n-1;) {
-        if (s[i] != '\\' || (s[i+1] != 'u' && s[i+1] != 'U')) {
-            auto c = arm_byte(s,n-1,i);
-            if (c > 255) throw runtime_error("invalid escape in ARM64 string");
-            append(c);
-            continue;
-        }
-        uint32_t digits = s[i+1] == 'u' ? 4 : 8, c = 0;
-        i += 2;
-        if (i+digits >= n) throw runtime_error("incomplete universal character name");
-        for (uint32_t j = 0; j < digits; ++j) {
-            char v = s[i++];
-            uint32_t d = v >= '0' && v <= '9' ? v-'0' :
-                         v >= 'a' && v <= 'f' ? v-'a'+10 :
-                         v >= 'A' && v <= 'F' ? v-'A'+10 : 16;
-            if (d == 16) throw runtime_error("invalid universal character name");
-            c = (c << 4) | d;
-        }
-        if (c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff))
-            throw runtime_error("invalid Unicode scalar in ARM64 string");
-        if (c < 128) append(c);
-        else {
-            uint32_t shift = c < 0x800 ? 6 : c < 0x10000 ? 12 : 18;
-            append((shift == 6 ? 0xc0 : shift == 12 ? 0xe0 : 0xf0) | (c >> shift));
-            do {
-                shift -= 6;
-                append(0x80 | ((c >> shift) & 63));
-            } while (shift);
+    for (uint32_t id = first; id < p.pos; ++id) {
+        const char* s = p.src+p.off[id];
+        uint32_t end = p.len[id]-1;
+        for (uint32_t i = s[0] == '"' ? 1 : prefix == '8' ? 3 : 2; i < end;) {
+            if (width == 1 && s[i] != '\\') {
+                append(uint8_t(s[i++]));
+                continue;
+            }
+            uint32_t c;
+            bool numeric;
+            if (!literal_character(s,end,i,c,numeric)) throw runtime_error("invalid ARM64 string character");
+            if (numeric) {
+                if (width < 4 && c >> (8*width)) throw runtime_error("ARM64 string escape out of range");
+                append(c);
+            } else if (width == 2 && c >= 0x10000) {
+                c -= 0x10000;
+                append(0xd800 | (c >> 10));
+                append(0xdc00 | (c & 1023));
+            } else if (width == 1 && c >= 128) {
+                uint32_t shift = c < 0x800 ? 6 : c < 0x10000 ? 12 : 18;
+                append((shift == 6 ? 0xc0 : shift == 12 ? 0xe0 : 0xf0) | (c >> shift));
+                do {
+                    shift -= 6;
+                    append(0x80 | ((c >> shift) & 63));
+                } while (shift);
+            } else append(c);
         }
     }
+    append(0);
     return length;
 }
 
@@ -227,15 +241,9 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
         bool alignment = p.kind[p.pos-1] == TK_ALIGNOF;
         if (!p.take(TK_LPAREN)) return false;
         if (p.peek() == TK_STR) {
-            // Adjacent narrow literals share a single trailing zero.
-            value = 1;
-            while (p.peek() == TK_STR) {
-                uint32_t id = p.pos++, n = p.len[id];
-                const char* s = p.src+p.off[id];
-                if (n < 2 || s[0] != '"' || s[n-1] != '"') return false;
-                value += literal_bytes(s,n);
-            }
-            if (alignment) value = 1;
+            uint32_t element;
+            value = decode_string(p,element);
+            if (alignment) value = arm_size(element);
         } else if (p.file_objects && !p.type_at(p.pos)) {
             bool deref = p.take(TK_STAR);
             uint32_t grouped = 0;
@@ -830,16 +838,13 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     return range.type;
 }
 
-static Bytes string_bytes(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end) {
+static Bytes string_bytes(ArmParser& p, uint32_t element, uint32_t count = 0) {
     Bytes bytes;
-    while (pos < end && ts.d_kind[pos] == TK_STR) {
-        const char* s = ts.d_src + ts.d_off[pos];
-        uint32_t n = ts.d_len[pos++];
-        if (n < 2 || s[0] != '"' || s[n-1] != '"') throw runtime_error("expected a narrow string");
-        literal_bytes(s,n,&bytes);
-    }
-    bytes.push_back(0);
-    if (bytes.size() >= (1u << 23)) throw runtime_error("ARM64 string too large");
+    uint32_t type;
+    decode_string(p,type,&bytes);
+    uint32_t width = arm_size(type);
+    if (width != arm_size(element)) throw runtime_error("incompatible ARM64 string initializer");
+    if (count && bytes.size()/width == count+1) bytes.resize(bytes.size()-width);
     return bytes;
 }
 
@@ -847,7 +852,11 @@ uint32_t ArmUnit::file_assembly(const TokenStreamSoA& ts, uint32_t i, uint32_t e
     if (i+3 >= end || ts.d_kind[i+1] != TK_LPAREN || ts.d_kind[i+2] != TK_STR)
         throw runtime_error("expected file-scope ARM64 assembly string");
     i += 2;
-    auto bytes = string_bytes(ts,i,end);
+    ArmParser p{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+    p.pos = i;
+    p.end = end;
+    auto bytes = string_bytes(p,ARM_CHAR);
+    i = p.pos;
     if (i+1 >= end || ts.d_kind[i] != TK_RPAREN || ts.d_kind[i+1] != TK_SEMI ||
         memchr(bytes.data(),0,bytes.size()-1)) throw runtime_error("invalid ARM64 file assembly");
     assembly.append(reinterpret_cast<const char*>(bytes.data()),bytes.size()-1);
@@ -859,9 +868,13 @@ uint32_t ArmUnit::string_literal(const TokenStreamSoA& ts, uint32_t& pos, uint32
     uint32_t index = globals.size();
     Global g{};
     g.name = ".str." + std::to_string(index);
-    g.bytes = string_bytes(ts, pos, end);
-    g.type = plain_char;
-    g.count = g.bytes.size();
+    ArmParser p{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+    p.pos = pos;
+    p.end = end;
+    p.plain_char = plain_char;
+    decode_string(p,g.type,&g.bytes);
+    pos = p.pos;
+    g.count = g.bytes.size()/arm_size(g.type);
     g.section = MachImage::constants;
     g.local = g.initialized = true;
     globals.push_back(std::move(g));
@@ -1103,6 +1116,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     uint32_t target, pointed = plain_char;
                     if (p.peek() == TK_STR) {
                         target = string_literal(ts, p.pos, p.end);
+                        pointed = globals[target].type;
                     } else {
                         bool address = p.take(TK_AMP);
                         if (p.peek() != TK_IDENT) throw runtime_error("invalid address initializer");
@@ -1162,15 +1176,14 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     t = row.type;
                 }
                 bool wrapped = p.peek() == TK_LBRACE && p.pos+1 < p.end && p.kind[p.pos+1] == TK_STR;
-                if (count && t >= ARM_SCHAR && t <= ARM_CHAR && (p.peek() == TK_STR || wrapped)) {
+                if (count && arm_char_array(t) && (p.peek() == TK_STR || wrapped)) {
                     if (wrapped) ++p.pos;
-                    auto data = string_bytes(ts,p.pos,p.end);
+                    auto data = string_bytes(p,t,count);
                     if (wrapped) {
                         p.take(TK_COMMA);
                         if (!p.take(TK_RBRACE)) throw runtime_error("excess ARM64 string initializer");
                     }
-                    if (data.size() == count+1) data.pop_back();
-                    if (data.size() > count) throw runtime_error("excess ARM64 character array initializer");
+                    if (data.size()/arm_size(t) > count) throw runtime_error("excess ARM64 character array initializer");
                     memcpy(g.bytes.data()+at,data.data(),data.size());
                     return;
                 }
@@ -1286,9 +1299,8 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 if (!p.take(TK_RBRACE)) throw runtime_error("unterminated aggregate initializer");
             };
             bool braces = (!record || array) && p.take(TK_LBRACE);
-            if (array && p.peek() == TK_STR && g.type >= ARM_SCHAR && g.type <= ARM_CHAR) {
-                g.bytes = string_bytes(ts, p.pos, p.end);
-                if (g.count && g.count+1 == g.bytes.size()) g.bytes.pop_back();
+            if (array && p.peek() == TK_STR && arm_char_array(g.type)) {
+                g.bytes = string_bytes(p,g.type,g.count);
                 if (braces) p.take(TK_COMMA);
             } else {
                 if (array && !braces) throw runtime_error("expected array initializer for " + g.name);

@@ -4143,6 +4143,110 @@ with tempfile.TemporaryDirectory() as d:
             print("ARM64 inline assembly", stats["pp"], stats["gpu_parsed"], "GPU functions,",
                   stats["gpu_parse_tokens"], "tokens, 65536 comparisons passed")
 
+    # Darwin wide and Unicode strings use sizes in code units, including
+    # mixed ordinary/prefixed tokens, exact fits and embedded zeros.
+    units = [0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xfffe, 0xffff,
+             0x10000, 0x1f304, 0x10ffff]
+    sample = random.Random(2202)
+    while len(units) < 512:
+        c = sample.randrange(0xa0, 0x110000)
+        if not 0xd800 <= c <= 0xdfff:
+            units.append(c)
+    escaped = "".join(chr(v) if v < 160 or i % 2 == 0 else "\\U%08x" % v for i,v in enumerate(units))
+    literal_source = r"""
+        #define L 98
+        #define U 45
+        #define u 32
+        #define u8 67
+        #define WRAP(u) (u'a' + (u))
+        #if L'🎂' != 0x1f382 || U'\U0001f600' != 0x1f600 || u'語' != 0x8a9e || WRAP(1) != 98
+        #error incorrect character in conditional
+        #endif
+        static int wide[] = L"𝄞" "\n\u00ef" L"!🎂";
+        static const unsigned *at = U"Zéro" + 1;
+        static unsigned short halfwords[][4] = {u"a🎂", {u"🥖OK"}};
+        struct Words { int text[3]; unsigned short pair[2]; };
+        static struct Words words = {L"abc", u"\U0001d11e"};
+        static unsigned utf32[] = U"SEQUENCE";
+        static unsigned short utf16[] = u"SEQUENCE";
+        static char utf8[] = u8"SEQUENCE";
+        _Static_assert(sizeof(wide) == 24 && sizeof(u"𝄞!") == 8, "unit sizes");
+        _Static_assert(sizeof("a" U"é") == 12 && sizeof(L"🙂") == 8, "UTF-32");
+        _Static_assert(u'\u1234' == 0x1234 && L'🎂' == 0x1f382 && U'😀' == 0x1f600, "chars");
+        unsigned glyph(int i) {
+            unsigned short local[] = {u"\u00e9\x1234" "𝄞"};
+            int grid[2][4] = {L"αβ", {L"cd\0🎵"}};
+            unsigned tail[3] = U"Z\x12345!";
+            return wide[i%6] + local[i%5] + grid[i%2][i%4] + halfwords[i%2][i%4]
+                 + at[i%4] + words.text[i%3] + words.pair[i%2] + tail[i%3];
+        }
+        int fourcc(void) { return 'M3UL'; }
+        unsigned constants(void) {
+            return WRAP(42) + L'\U0001f601' + u'雪' + U'🎵' + u'\xFFFF' + sizeof(u'語') + sizeof(U'語');
+        }
+        unsigned lengths(void) {
+            return sizeof(u"🙂") + sizeof(u8"🙂") + sizeof("A" L"🎵") + sizeof(wide) + sizeof(at[0]);
+        }
+        unsigned width_at(int i) { return L"\u3000\U0001F331"[i%3] + u"A🙂"[i%4]; }
+        unsigned sequence(unsigned *out) {
+            unsigned n=0;
+            for (unsigned i=0; i<sizeof(utf8); ++i) out[n++]=(unsigned char)utf8[i];
+            for (unsigned i=0; i<sizeof(utf16)/2; ++i) out[n++]=utf16[i];
+            for (unsigned i=0; i<sizeof(utf32)/4; ++i) out[n++]=utf32[i];
+            return n;
+        }
+    """.replace("SEQUENCE", escaped)
+    (work / "unicode.c").write_text(literal_source)
+    if metal and platform.machine() == "arm64":
+        names = "glyph fourcc constants lengths width_at sequence".split()
+        (work / "unicode_ref.c").write_text(
+            "".join("#define %s ref_%s\n" % (f,f) for f in names) + literal_source +
+            "".join("#undef %s\n" % f for f in names) + """
+            unsigned glyph(int), constants(void), lengths(void), width_at(int), sequence(unsigned *);
+            int fourcc(void);
+            int main(void) {
+                if (fourcc()!=ref_fourcc() || constants()!=ref_constants() || lengths()!=ref_lengths()) return 1;
+                for(int i=0;i<120;i++) if(glyph(i)!=ref_glyph(i) || width_at(i)!=ref_width_at(i)) return 2;
+                unsigned a[4096], b[4096];
+                unsigned n = sequence(a);
+                if(n!=ref_sequence(b)) return 3;
+                for(unsigned i=0;i<n;++i) if(a[i]!=b[i]) return 4;
+                return 0;
+            }
+        """)
+        subprocess.run(["clang", "-std=gnu17", "-O2", "-Wno-string-plus-int", "-c", "unicode_ref.c"], cwd=work, check=True)
+    for mode in ([], ["--native-pp"]):
+        run("--cpu","-std=gnu17",*mode,"unicode.c")
+        unicode_cpu = (work / "unicode.o").read_bytes()
+        stats = run("--check","-std=gnu17",*mode,"unicode.c")
+        assert (work / "unicode.o").read_bytes() == unicode_cpu
+        assert stats["functions"] == "6" and int(stats["gpu_parsed"]) == (6 if metal else 0)
+        if metal and platform.machine() == "arm64":
+            subprocess.run(["clang", "unicode_ref.o","unicode.o","-o","unicode"], cwd=work, check=True)
+            subprocess.run(["./unicode"], cwd=work, check=True, timeout=10)
+            print("Unicode",stats["pp"],stats["gpu_parsed"],"GPU functions,",
+                  stats["gpu_parse_tokens"],"tokens, 512 Unicode scalars passed")
+
+    if metal and platform.machine() == "arm64":
+        (work / "wchar.c").write_text(r"""
+            #include <wchar.h>
+            #include <wctype.h>
+            #include <stdio.h>
+            #include <locale.h>
+            int main(void) {
+                const wchar_t *text=L"hé🙂!";
+                wchar_t copy[64];
+                if (!setlocale(LC_CTYPE,"en_US.UTF-8")) return 1;
+                if (wcslen(text)!=4 || wcslen(wcscpy(copy,text))!=4) return 2;
+                if (swprintf(copy,64,L"%ls/%lc",text,towupper(L'é'))!=6) return 3;
+                return wcscmp(copy,L"hé🙂!/É") != 0;
+            }
+        """)
+        for mode in ([], ["--native-pp"]):
+            stats = run("--check","-std=gnu17",*mode,"wchar.c","-o","wchar")
+            assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) > 0
+            subprocess.run(["./wchar"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4261,6 +4365,11 @@ with tempfile.TemporaryDirectory() as d:
                 'void f(int a){asm("cmp %w1,#0":"=@cczz"(a):"r"(a));}',
                 'void f(int a){asm("nop":"=@cceq"(a));}',
                 'void f(int a){asm("cmp %w0,#0":"=@ccne"(a));}',
+                r'int a[]=u"wrong width";', r'unsigned short a[]=u"\x10000";',
+                r'int a[]=L"a" U"b";', r'char a[]=u8"hi" L"!";',
+                r"int a=u'\U0001f600';", r"int a=U'\ud800';", r"int a=L'\x100000000';",
+                r'int f(){int x[2]=L"abc"; return x[0];}',
+                r'int f(){char x[2]=u"x"; return x[0];}',
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

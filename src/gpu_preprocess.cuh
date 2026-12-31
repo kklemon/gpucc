@@ -1007,6 +1007,18 @@ __device__ __forceinline__ bool pp_is_special_builtin_mut(const char* s, uint32_
     return false;
 }
 
+#ifdef GPUCC_HOST_BACKEND
+// A literal prefix belongs to the quoted preprocessing token, even
+// when its spelling is also a macro name or a macro parameter.
+inline bool pp_literal_prefix(const char* s, uint32_t size, uint32_t first, uint32_t past) {
+    if (past >= size) return false;
+    if (past == first+1)
+        return (s[first] == 'L' || s[first] == 'u' || s[first] == 'U') &&
+               (s[past] == '"' || s[past] == '\'');
+    return past == first+2 && s[first] == 'u' && s[first+1] == '8' && s[past] == '"';
+}
+#endif
+
 // Fast numeric-literal-aware + Bloom-filtered check whether a slice needs macro expansion!
 template <bool TRACK_MUT = false>
 __device__ __forceinline__ bool pp_slice_needs_expand(
@@ -1462,6 +1474,9 @@ __device__ __noinline__ void pp_substitute_and_expand(
             } else {
                 while (j < blen && is_ident_cont_ch((unsigned char)body[j])) j++;
             }
+#ifdef GPUCC_HOST_BACKEND
+            if (pidx >= 0 && pp_literal_prefix(body,blen,i,j)) pidx = -1;
+#endif
             bool np = false;
             if (has_hash) {
                 uint32_t q = j;
@@ -1829,6 +1844,11 @@ __device__ __noinline__ void pp_expand_buffer(
             uint32_t ilen = j - i;
             const char* id = in + i;
 #ifdef GPUCC_HOST_BACKEND
+            if (pp_literal_prefix(in,in_len,i,j)) {
+                out.puts(id,ilen);
+                i = j;
+                continue;
+            }
             cur_line = ctx.gcc_locations && depth ? line_no : ctx.physical_line(id, cur_line);
 #endif
 
@@ -4226,6 +4246,20 @@ struct PpIfVal {
     bool    is_u;
 };
 
+#ifdef GPUCC_HOST_BACKEND
+#include "metal/literal.hpp"
+inline bool pp_prefixed_character(const char* s, uint32_t n, uint32_t& p, PpIfVal& result) {
+    if (p+1 >= n || s[p+1] != '\'' || (s[p] != 'L' && s[p] != 'u' && s[p] != 'U')) return false;
+    uint32_t pos = p+2, value;
+    bool numeric;
+    if (!gpucc::literal_character(s,n,pos,value,numeric) || pos >= n || s[pos] != '\'' ||
+        (s[p] == 'u' && value > 65535)) throw std::runtime_error("invalid wide character in conditional");
+    result = s[p] == 'L' ? PpIfVal{int32_t(value),false} : PpIfVal{value,true};
+    p = pos+1;
+    return true;
+}
+#endif
+
 struct PpIfParser {
     const char*        s;
     uint32_t           n;
@@ -4260,6 +4294,10 @@ struct PpIfParser {
             if (p < n && s[p] == ')') p++;
             return v;
         }
+#ifdef GPUCC_HOST_BACKEND
+        PpIfVal wide;
+        if (pp_prefixed_character(s,n,p,wide)) return wide;
+#endif
         if (s[p] == '\'') {
             p++; int64_t cv = 0;
             while (p < n && s[p] != '\'') {
@@ -4783,6 +4821,14 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                 expect_val = false;
                 continue;
             }
+#ifdef GPUCC_HOST_BACKEND
+            PpIfVal wide;
+            if (pp_prefixed_character(s,n,p,wide)) {
+                if (!push_val(wide.val,wide.is_u)) return false;
+                expect_val = false;
+                continue;
+            }
+#endif
             if (c == '\'') {
                 p++; int64_t cv = 0;
                 while (p < n && s[p] != '\'') {

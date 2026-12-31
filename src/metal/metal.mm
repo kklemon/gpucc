@@ -445,6 +445,8 @@ struct MetalBackend::Impl {
                 dispatch(enc, reservePrefix, views.size()*REPLAY_WIDTH, {ppSkips, positions.input(), starts, ol});
             }
             if (!fuse) [enc setBytes:&t.src_size length:4 atIndex:3];
+            uint32_t unicode = batch.unicode_literals;
+            [enc setBytes:&unicode length:4 atIndex:6];
             dispatch(enc, count, tokens.sizes[0], {src, ranges, tokens.input(), length, ol, starts});
             scan(enc, tokens);
             if (t.d_match && !stats.prefetch)
@@ -453,6 +455,7 @@ struct MetalBackend::Impl {
                 armDeclarations = pipeline(@"arm_declarations");
             auto encode_output = [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setBytes:&t.cap_tokens length:4 atIndex:12];
+                [enc setBytes:&unicode length:4 atIndex:11];
                 dispatch(enc, compact, tokens.sizes[0]*COMPACT_LANES,
                          {src, ranges, tokens.input(), length, kind, off, len, flags, ol, val, tokens.total()});
                 if (t.d_match) {

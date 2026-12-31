@@ -159,6 +159,7 @@ kernel void count_tokens(device const char* src [[buffer(0)]],
                          constant uint& n [[buffer(3)]],
                          device uint* ol [[buffer(4)]],
                          device const uint* starts [[buffer(5)]],
+                         constant uint& unicode [[buffer(6)]],
                          uint i [[thread_position_in_grid]]) {
     uint a = starts[i];
     if (a & replay) {
@@ -180,8 +181,8 @@ kernel void count_tokens(device const char* src [[buffer(0)]],
     // Dense tiles still return their full count. Compact re-lexes those
     // tiles and intervals too long for 8-bit positions.
     counts[i] = b-a <= 255
-        ? tokenize_range<true, false, TILE_TOKENS>(src, n, a, b, i*TILE_TOKENS, nullptr, nullptr, nullptr, nullptr, nullptr, a, ol)
-        : tokenize_range<false>(src, n, a, b, 0, nullptr, nullptr, nullptr, nullptr, nullptr);
+        ? tokenize_range<true, false, TILE_TOKENS>(src, n, a, b, i*TILE_TOKENS, nullptr, nullptr, nullptr, nullptr, nullptr, a, ol, nullptr, unicode)
+        : tokenize_range<false>(src, n, a, b, 0, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, unicode);
 }
 
 // Exclusive scan in 256-thread groups. Each group writes one carry to
@@ -248,6 +249,7 @@ kernel void compact(device const char* src [[buffer(0)]],
                     device const uint* ol [[buffer(8)]],
                     device ulong* val [[buffer(9)]],
                     device const uint* total [[buffer(10)]],
+                    constant uint& unicode [[buffer(11)]],
                     constant uint& capacity [[buffer(12)]],
                     uint tid [[thread_position_in_grid]]) {
     if (*total > capacity) return;
@@ -269,7 +271,7 @@ kernel void compact(device const char* src [[buffer(0)]],
         // One lane writes and classifies the fallback tile. Other tiles
         // in this SIMD group may still be using the packed path.
         if (lane) return;
-        tokenize_range<true>(src, n, r.x, r.y, base, kind, off, len, nullptr, flags);
+        tokenize_range<true>(src, n, r.x, r.y, base, kind, off, len, nullptr, flags, 0, nullptr, nullptr, unicode);
     }
     for (uint j = base + lane; j < end; j += fallback ? 1 : COMPACT_LANES) {
         uint pos, length;

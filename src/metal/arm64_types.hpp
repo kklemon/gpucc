@@ -131,39 +131,17 @@ struct ArmNumber {
     uint32_t type;
 };
 
-// A single narrow character or escape, shared by the device parser and
-// the host's static initializer reader. Return 256 on malformed input.
+inline bool arm_char_array(uint32_t t) {
+    return (t >= ARM_SCHAR && t <= ARM_CHAR) || t == ARM_INT || t == ARM_UINT || t == ARM_USHORT;
+}
+inline uint32_t arm_prefix_type(char prefix, uint32_t plain_char) {
+    return prefix == 'L' ? ARM_INT : prefix == 'U' ? ARM_UINT : prefix == 'u' ? ARM_USHORT : plain_char;
+}
+
 inline uint32_t arm_byte(ARM_DEVICE const char* s, uint32_t n, ARM_THREAD uint32_t& i) {
-    if (i >= n) return 256;
-    uint32_t c = uint8_t(s[i++]);
-    if (c != '\\') return c;
-    if (i >= n) return 256;
-    c = uint8_t(s[i++]);
-    switch (c) {
-        case '\\': case '"': case '\'': case '?': return c;
-        case 'a': return 7;
-        case 'b': return 8;
-        case 'f': return 12;
-        case 'n': return 10;
-        case 'r': return 13;
-        case 't': return 9;
-        case 'v': return 11;
-    }
-    bool hex = c == 'x';
-    if (!hex && (c < '0' || c > '7')) return 256;
-    if (!hex) --i;
-    uint32_t start = i, v = 0;
-    while (i < n && (hex || i-start < 3)) {
-        char a = s[i];
-        uint32_t digit = a >= '0' && a <= '9' ? a-'0' :
-                         a >= 'a' && a <= 'f' ? a-'a'+10 :
-                         a >= 'A' && a <= 'F' ? a-'A'+10 : 16;
-        if (digit >= (hex ? 16u : 8u)) break;
-        v = (v << (hex ? 4 : 3)) | digit;
-        if (v > 255) return 256;
-        ++i;
-    }
-    return i == start ? 256 : v;
+    uint32_t c;
+    bool numeric;
+    return literal_character(s,n,i,c,numeric) && c < 256 ? c : 256;
 }
 
 // Integer suffixes can be in either order, but the two Ls must match.
@@ -171,10 +149,26 @@ inline uint32_t arm_byte(ARM_DEVICE const char* s, uint32_t n, ARM_THREAD uint32
 inline ArmNumber arm_number(ARM_DEVICE const char* s, uint32_t n, uint32_t plain_char = ARM_CHAR) {
     ArmNumber bad{0, ARM_INVALID};
     if (!n || n > 70) return bad;
-    if (s[0] == '\'') {
-        uint32_t i = 1, v = arm_byte(s, n-1, i);
-        if (i != n-1 || v > 255 || s[n-1] != '\'') return bad;
-        return {plain_char != ARM_UCHAR && v > 127 ? uint64_t(v)-256 : uint64_t(v), ARM_INT};
+    if (s[0] == '\'' || (n > 1 && s[1] == '\'' && (s[0] == 'L' || s[0] == 'u' || s[0] == 'U'))) {
+        if (s[n-1] != '\'') return bad;
+        uint32_t i = s[0] == '\'' ? 1 : 2, v;
+        bool numeric;
+        if (!literal_character(s,n-1,i,v,numeric)) return bad;
+        if (s[0] != '\'') {
+            uint32_t type = arm_prefix_type(s[0],plain_char);
+            if (i != n-1 || (type == ARM_USHORT && v > 65535)) return bad;
+            return {v,type};
+        }
+        if (v > (numeric ? 255u : 127u)) return bad;
+        if (i == n-1)
+            return {plain_char != ARM_UCHAR && v > 127 ? uint64_t(v)-256 : uint64_t(v), ARM_INT};
+        // Darwin multi-character constants pack bytes most significant first.
+        for (uint32_t k = 1; i < n-1; ++k) {
+            uint32_t part;
+            if (k == 4 || !literal_character(s,n-1,i,part,numeric) || part > (numeric ? 255u : 127u)) return bad;
+            v = (v << 8) | part;
+        }
+        return {v,ARM_INT};
     }
     uint32_t i = 0, base = 10;
     if (n > 1 && s[0] == '0') {

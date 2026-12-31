@@ -1624,6 +1624,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     op == TK_BUILTIN_EXTRACT_RET || op == TK_BUILTIN_PREFETCH || op == TK_ALIGNOF ||
                     op == TK_LAND || op == TK_LOR || op == TK_LBRACK || op == TK_SIZEOF ||
                     arm_type_start(op) || (op == TK_SEMI && k+1 != j)) flow = true;
+                if ((op == TK_CHAR || op == PENDING_LITERAL) && ts.d_src[ts.d_off[k]] == 'u') flow = true;
                 if (!flow && (op == TK_INT || op == PENDING_LITERAL)) {
                     char c = ts.d_src[ts.d_off[k]+ts.d_len[k]-1];
                     if (ts.d_len[k] >= 10 || c == 'l' || c == 'L') flow = true;
@@ -1661,7 +1662,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 if (op == TK_STR) {
                     uint32_t token = k;
                     auto index = string_literal(ts, k, j);
-                    refs.push_back({token, index, plain_char | ARM_ARRAY, globals[index].count});
+                    refs.push_back({token, index, globals[index].type | ARM_ARRAY, globals[index].count});
                     --k;
                     flow = true;
                 } else if (op == TK_IDENT && !global_names.empty()) {

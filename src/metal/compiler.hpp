@@ -63,6 +63,7 @@ struct UnitIR {
 
 // Backends fill the same SoA. A host worker may leave gaps between TUs.
 struct Batch {
+    bool unicode_literals = false;
     TokenStreamSoA ts{};
     std::vector<TuDesc> units;
     std::vector<char> source;

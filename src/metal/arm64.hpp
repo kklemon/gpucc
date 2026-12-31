@@ -9,6 +9,9 @@
 #include "compiler.hpp"
 #include "preprocess.hpp"
 #include <unordered_map>
+#endif
+#include "literal.hpp"
+#ifndef GPUCC_METAL_SHADER
 #define ARM_DEVICE
 #define ARM_THREAD
 namespace gpucc {

@@ -100,7 +100,7 @@ void Batch::lex_cpu(size_t i, uint32_t bytes, uint32_t tokens) {
     uint32_t start = td.tok_start = td.pp_off;
     uint32_t end = start + td.pp_len + 1;
     td.tok_count = tokens + tokenize_range<true>(ts.d_src, end, start+bytes, end, start+tokens,
-        ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags);
+        ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, 0, nullptr, nullptr, unicode_literals);
     for (uint32_t j = start+tokens; j < start + td.tok_count; ++j) {
         ts.d_val[j] = 0;
         lex_classify_and_store_one(ts.d_src, j, ts.d_kind[j], ts.d_flags[j], ts.d_off[j],
@@ -152,6 +152,7 @@ void Batch::index_tokens(size_t i, uint32_t tokens) {
 void Batch::verify(size_t i) const {
     auto& td = units[i];
     Batch ref;
+    ref.unicode_literals = unicode_literals;
     ref.layout({td.pp_len}, 1);
     ref.host_storage();
     memcpy(ref.ts.d_src, ts.d_src + td.pp_off, td.pp_len);

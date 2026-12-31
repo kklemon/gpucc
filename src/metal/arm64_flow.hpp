@@ -1405,12 +1405,14 @@ struct ArmFlowParser {
     }
     // Copy into the already zeroed local array. An exact fit may omit
     // the terminator. The binding includes all adjacent string tokens.
-    __attribute__((noinline)) bool string_initializer(uint32_t off, uint32_t count) {
+    __attribute__((noinline)) bool string_initializer(uint32_t off, uint32_t count, uint32_t t) {
         if (!global_value(p.pos++)) return false;
         while (p.take(TK_STR)) {}
         uint32_t n = p.values[0].bits;
-        if (!n || n > count+1) return false;
+        uint32_t width = arm_size(t);
+        if (!n || n > count+1 || arm_size(p.values[0].type & ARM_TYPE_MASK) != width) return false;
         if (n > count) --n;
+        n *= width;
         p.depth = 0;
         return frame_address(9,off) && frame_count(10,n) &&
                p.emit(0x3840150bu) && p.emit(0x3800152bu) &&
@@ -1448,10 +1450,10 @@ struct ArmFlowParser {
                     ++depth;
                     continue;
                 }
-                if (p.peek() == TK_STR && t >= ARM_SCHAR && t <= ARM_CHAR) {
+                if (p.peek() == TK_STR && arm_char_array(t)) {
                     uint32_t width = widths[dimensions-2];
                     if (next % width || next+width > ends[depth] ||
-                        !string_initializer(v.offset+next,width)) return false;
+                        !string_initializer(v.offset+next*arm_size(t),width,t)) return false;
                     next += width;
                 } else {
                     if (!expression() || !coerce(0,t) ||
@@ -1633,7 +1635,7 @@ struct ArmFlowParser {
                     count = bound.type;
                     p.pos = bound.upper;
                 } else if (p.pos+2 < p.end && p.peek() == TK_RBRACK && p.kind[p.pos+1] == TK_ASSIGN &&
-                    type >= ARM_SCHAR && type <= ARM_CHAR &&
+                    arm_char_array(type) &&
                     (p.kind[p.pos+2] == TK_STR || (p.kind[p.pos+2] == TK_LBRACE &&
                      p.pos+3 < p.end && p.kind[p.pos+3] == TK_STR))) {
                     uint32_t literal = p.pos+2+uint32_t(p.kind[p.pos+2] == TK_LBRACE);
@@ -1750,8 +1752,8 @@ struct ArmFlowParser {
                     if (!wrapped || !row_initializer(slot)) return false;
                     continue;
                 }
-                if (count && type >= ARM_SCHAR && type <= ARM_CHAR && p.peek() == TK_STR) {
-                    if (!string_initializer(off,count)) return false;
+                if (count && arm_char_array(type) && p.peek() == TK_STR) {
+                    if (!string_initializer(off,count,type)) return false;
                     if (wrapped) {
                         p.take(TK_COMMA);
                         if (!p.take(TK_RBRACE)) return false;

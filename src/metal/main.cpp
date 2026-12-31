@@ -402,6 +402,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
 #endif
     in.pp_ms = ms(pp_start, Clock::now());
     if (metal && !gpu.pp_fused) in.replay.clear();
+    b.unicode_literals = arm64;
     b.layout(sizes, copies);
     if (!lex_only && !metal) {
         if (b.match.size() < b.ts.cap_tokens) b.match.resize(b.ts.cap_tokens);
