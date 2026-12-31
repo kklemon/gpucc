@@ -1,5 +1,5 @@
 #pragma once
-#include <cuda_runtime.h>
+#include "gpu_backend.cuh"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>

@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
     }
 
     cudaFree(0); // warm up CUDA driver context
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152)); // recursive macro expansion, as in main.cu
     auto t0 = std::chrono::high_resolution_clock::now();
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
