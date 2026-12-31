@@ -1610,6 +1610,111 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work, check=True)
         subprocess.run([work / "asm_main"], cwd=work, check=True, timeout=10)
 
+    # Compare GNU atomic updates and the previous and new values with
+    # Clang across memory orders, all integer widths and both signednesses.
+    updates, declarations, checks = [], [], []
+    for ty in ["signed char", "unsigned char", "short", "unsigned short",
+               "int", "unsigned", "long", "unsigned long"]:
+        calls = []
+        for order, op in enumerate(["add", "sub", "or", "xor", "and", "nand"]):
+            calls.extend([f"__atomic_fetch_{op}(p,v,{order})", f"__atomic_{op}_fetch(p,v,{5-order})",
+                          f"__sync_fetch_and_{op}(p,v)", f"__sync_{op}_and_fetch(p,v)"])
+        calls += ["__atomic_exchange_n(p,v,4)", "__sync_lock_test_and_set(p,v)",
+                  "__sync_bool_compare_and_swap(p,*e,v)", "__sync_val_compare_and_swap(p,*e,v)",
+                  "__atomic_compare_exchange_n(p,e,v,0,5,5)", "__atomic_compare_exchange_n(p,e,v,1,3,0)"]
+        for call in calls:
+            name = "update_" + str(len(updates))
+            prototype = f"long {name}({ty} *p, {ty} v, {ty} *e)"
+            declarations.append(prototype + ";")
+            updates.append(prototype + " { return " + call + "; }")
+            checks.append(f"""
+                {{
+                    {ty} a=x, b=x, old=y, e=k%2 ? x : y, f=e;
+                    long actual = {name}(&a,old,&e);
+                    long expected = ref_{name}(&b,old,&f);
+                    if (a!=b || e!=f || actual!=expected) {{
+                        fprintf(stderr,"{name} failed on input %u\\n",k);
+                        return 1;
+                    }}
+                }}
+            """)
+    extra = """
+        void *exchange_ptr(void **p, void *v) { return __atomic_exchange_n(p,v,4); }
+        int cas_ptr(void **p, void **e, void *v) { return __atomic_compare_exchange_n(p,e,v,0,4,2); }
+        int set_flag(unsigned char *p) { return __atomic_test_and_set(p,2); }
+        void reset_flag(unsigned char *p) { __atomic_clear(p,3); }
+        void release(unsigned *p) { __sync_lock_release(p); }
+        unsigned long attempt(unsigned long *p) {
+            unsigned long old = __atomic_load_n(p,0);
+            while (!__atomic_compare_exchange_n(p,&old,old+1,0,4,2)) {}
+            return old;
+        }
+        unsigned long increment(unsigned long *p) {
+            __atomic_signal_fence(5);
+            __atomic_thread_fence(2);
+            return __atomic_fetch_add(p,1,0);
+        }
+    """
+    (work / "atomic.i").write_text("\n".join(updates) + extra)
+    run("--cpu", "atomic.i")
+    atomic_object = (work / "atomic.o").read_bytes()
+    stats = run("--check", "atomic.i")
+    assert int(stats["functions"]) == len(updates)+7
+    assert int(stats["gpu_parsed"]) == (len(updates)+7 if metal else 0)
+    assert (work / "atomic.o").read_bytes() == atomic_object
+    if metal and platform.machine() == "arm64":
+        (work / "atomic_main.c").write_text("""
+            #include <pthread.h>
+            #include <stdio.h>
+            void *exchange_ptr(void **,void *);
+            int cas_ptr(void **,void **,void *);
+            int set_flag(unsigned char *);
+            void reset_flag(unsigned char *);
+            void release(unsigned *);
+            unsigned long attempt(unsigned long *),increment(unsigned long *);
+            static unsigned long A,B;
+            static void *worker(void *ctx) {
+                unsigned long *sums = ctx;
+                for (int i=0;i<25000;i++) {
+                    sums[0] += attempt(&A);
+                    sums[1] += increment(&B);
+                }
+                return 0;
+            }
+        """ + "\n".join(declarations) + "\n" + "\n".join(updates).replace("long update_", "long ref_update_") + """
+            int main(void) {
+                unsigned long x = 0;
+                for(unsigned k=0;k<1024;k++) {
+                    unsigned long y=x*6364136223846793005UL+77;
+        """ + "\n".join(checks) + """
+                    x=y;
+                }
+                unsigned char flag=0;
+                if (set_flag(&flag) || !set_flag(&flag) || flag!=1) return 2;
+                reset_flag(&flag);
+                unsigned lock=42;
+                release(&lock);
+                if (flag || lock) return 3;
+                void *p=&lock,*e=0;
+                if (exchange_ptr(&p,&flag)!=&lock || p!=&flag) return 4;
+                if (cas_ptr(&p,&e,&x) || e!=&flag || p!=&flag) return 5;
+                if (!cas_ptr(&p,&e,&x) || p!=&x || e!=&flag) return 6;
+                pthread_t threads[8];
+                unsigned long results[8][2]={0},a=0,b=0;
+                for(int i=0;i<8;i++)
+                    if (pthread_create(&threads[i],0,worker,results[i])) return 7;
+                for(int i=0;i<8;i++) {
+                    if (pthread_join(threads[i],0)) return 8;
+                    a+=results[i][0];
+                    b+=results[i][1];
+                }
+                if (A!=200000 || B!=A || a!=A*(A-1)/2 || b!=a) return 9;
+            }
+        """)
+        subprocess.run(["clang","-O1","-Wno-sync-fetch-and-nand-semantics-changed","atomic_main.c","atomic.o",
+                        "-o","atomic_main"],cwd=work, check=True)
+        subprocess.run([work / "atomic_main"], cwd=work, check=True, timeout=15)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -1619,6 +1724,12 @@ with tempfile.TemporaryDirectory() as d:
                 'void f(int x){asm("add %w0,%w0,#1":"=r"(x));}',
                 'void f(char v,int x){asm("str %w1,%0":"=m"(v):"r"(x));}',
                 'void f(int x){asm("mov %w0,#1": "r"(x));}',
+                "int f(int *x){return __atomic_fetch_add(x,2,6);}",
+                "int f(int *x){return __atomic_compare_exchange_n(x,x,2,0,5,3);}",
+                "int f(int *x){return __atomic_compare_exchange_n(x,x,2,0,3,2);}",
+                "int f(int *x){return __atomic_compare_exchange_n(x,1,2,0,5,2);}",
+                "int f(float *x){return __atomic_fetch_or(x,1,0);}",
+                "int f(int *x){return __sync_fetch_and_xor(x);}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

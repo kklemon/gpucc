@@ -322,6 +322,48 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
 
 // Darwin's fortified headers declare the checked libc entry points, then
 // call them using the corresponding builtin spelling. Preserve the check.
+// Builtins are tagged in the normal call signature stream. Keep recognition
+// on the host and infer operand types and addresses in the function parser.
+static uint16_t atomic_builtin(std::string_view key) {
+    if (key.size() < 8 || key[0] != '_' || key[1] != '_') return 0;
+    bool legacy = key.substr(0,7) == "__sync_";
+    if (!legacy && key.substr(0,9) != "__atomic_") return 0;
+    key.remove_prefix(legacy ? 7 : 9);
+    uint16_t flags = ARM_ATOMIC | (legacy ? ARM_SYNC : 0);
+    if (legacy) {
+        if (key == "synchronize") return flags | ARM_FENCE;
+        if (key == "lock_test_and_set") return flags | ARM_SWAP;
+        if (key == "lock_release") return flags | ARM_CLEAR;
+        if (key == "bool_compare_and_swap") return flags | ARM_CAS;
+        if (key == "val_compare_and_swap") return flags | ARM_CAS_VALUE;
+    } else {
+        if (key == "load_n") return flags | ARM_LOAD;
+        if (key == "store_n") return flags | ARM_STORE;
+        if (key == "exchange_n") return flags | ARM_SWAP;
+        if (key == "compare_exchange_n") return flags | ARM_CAS;
+        if (key == "test_and_set") return flags | ARM_TEST_SET;
+        if (key == "clear") return flags | ARM_CLEAR;
+        if (key == "thread_fence") return flags | ARM_FENCE;
+        if (key == "signal_fence") return flags | ARM_SIGNAL_FENCE;
+    }
+    auto fetch = legacy ? "fetch_and_" : "fetch_";
+    auto after = legacy ? "_and_fetch" : "_fetch";
+    size_t n = legacy ? 10 : 6;
+    if (key.size() <= n) return 0;
+    if (key.substr(0,n) == fetch) key.remove_prefix(n);
+    else if (key.substr(key.size()-n) == after) {
+        key.remove_suffix(n);
+        flags |= ARM_AFTER;
+    } else return 0;
+    if (key == "add") return flags | ARM_ADD;
+    if (key == "sub") return flags | ARM_SUB;
+    if (key == "and") return flags | ARM_AND;
+    if (key == "or") return flags | ARM_OR;
+    if (key == "xor") return flags | ARM_XOR;
+    if (key == "nand") return flags | ARM_NAND;
+    return 0;
+}
+
 static std::string_view callee(const TokenStreamSoA& ts, uint32_t token) {
     auto name = spelling(ts, token);
     if (arm_memory_builtin(ts.d_kind[token])) name.remove_prefix(10);
@@ -941,11 +983,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     call_tokens.push_back(k);
                     ++calls;
                 } else if (op == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN && ts.d_kind[k-1] != TK_DOT && ts.d_kind[k-1] != TK_ARROW) {
-                    if (ts.d_src[ts.d_off[k]] == '_') {
-                        auto key = spelling(ts,k);
-                        if (key == "__atomic_load_n" || key == "__atomic_store_n" ||
-                            key == "__sync_synchronize") flow = true;
-                    }
+                    if (atomic_builtin(spelling(ts,k))) flow = true;
                     // Some SDK macros emit checked memory operations directly
                     // without declaring the libc entry point in the header.
                     if (ts.d_len[k] >= 20 && ts.d_src[ts.d_off[k]] == '_') {
@@ -1086,10 +1124,9 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
             uint32_t k = call_tokens.at(first_call+n);
             auto& dest = batch.signatures[job.first_target+n];
             auto key = callee(ts,k);
-            if (key == "__atomic_load_n" || key == "__atomic_store_n" || key == "__sync_synchronize") {
+            if (auto atomic = atomic_builtin(key)) {
                 dest = {};
-                dest.result = key == "__atomic_load_n" ? ARM_ATOMIC_LOAD :
-                              key == "__atomic_store_n" ? ARM_ATOMIC_STORE : ARM_FENCE;
+                dest.result = atomic;
             } else if (!callbacks.empty() && !symbols.count(key)) {
                 // Only a typed local or global callback can satisfy this
                 // call. The GPU resolves the nearest lexical binding.

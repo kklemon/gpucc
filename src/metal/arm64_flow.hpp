@@ -511,11 +511,11 @@ struct ArmFlowParser {
         p.words[skip] = branch(skip, p.used);
         return true;
     }
-    enum : uint8_t { load_op = 243, store_op, address, indirect, cast, measure };
+    enum : uint8_t { atomic_op = 243, address, indirect, cast, measure };
     bool boundary() const {
         if (!p.top) return true;
         uint8_t op = p.ops[p.top-1];
-        return op == load_op || op == store_op || arm_overflow_builtin(op) || op == TK_GENERIC || op == TK_BUILTIN_CHOOSE_EXPR ||
+        return op == atomic_op || arm_overflow_builtin(op) || op == TK_GENERIC || op == TK_BUILTIN_CHOOSE_EXPR ||
                op == TK_LBRACE || op == TK_LPAREN || op == TK_IDENT || op == TK_LBRACK || op == TK_QUEST || op == TK_BUILTIN_OBJ_SIZE || op == TK_BUILTIN_EXPECT;
     }
     uint32_t rank_op(uint8_t op) const {
@@ -709,13 +709,14 @@ struct ArmFlowParser {
                     if (p.depth != mark.base+1 || p.pos != mark.signature || !skip_to(mark.site)) return false;
                     continue;
                 }
-                if (group == load_op || group == store_op) {
-                    uint32_t i = marks[p.top-1].base;
-                    if (group == store_op && p.depth == i+1) {
-                        if (!read(i) || !p.take(TK_COMMA)) return false;
+                if (group == atomic_op) {
+                    auto mark = marks[p.top-1];
+                    if (p.depth <= mark.base || !read(p.depth-1)) return false;
+                    if (p.depth < mark.base+mark.first) {
+                        if (!p.take(TK_COMMA)) return false;
                         operand = true;
                     } else {
-                        if (!atomic_access(group == store_op,i)) return false;
+                        if (!atomic_access(mark.signature,mark.base)) return false;
                         --p.top;
                     }
                     continue;
@@ -877,17 +878,19 @@ struct ArmFlowParser {
                     uint32_t sig = job->first_target+target++;
                     auto slot = lookup(id);
                     uint32_t result = signatures[sig].result;
-                    if (result == ARM_FENCE) {
-                        if (!p.take(TK_LPAREN) || !p.take(TK_RPAREN) || !p.emit(0xd5033bbfu)) return false;
-                        p.values[p.depth] = {8+p.depth,ARM_VOID};
-                        ++p.depth;
-                        operand = false;
-                        continue;
-                    }
-                    if (result == ARM_ATOMIC_LOAD || result == ARM_ATOMIC_STORE) {
-                        if (!p.take(TK_LPAREN) || p.top == ARM_OPERATORS) return false;
-                        marks[p.top] = Mark{0,p.depth};
-                        p.ops[p.top++] = result == ARM_ATOMIC_LOAD ? load_op : store_op;
+                    if (result & ARM_ATOMIC) {
+                        if (!p.take(TK_LPAREN)) return false;
+                        uint32_t kind = result & ARM_ATOMIC_KIND;
+                        if (kind == ARM_FENCE || kind == ARM_SIGNAL_FENCE) {
+                            if (!atomic_fence(result)) return false;
+                            operand = false;
+                        } else {
+                            if (p.top == ARM_OPERATORS) return false;
+                            uint32_t n = kind == ARM_LOAD || kind == ARM_CLEAR || kind == ARM_TEST_SET ? 1 :
+                                         kind == ARM_CAS || kind == ARM_CAS_VALUE ? 3 : 2;
+                            marks[p.top] = Mark{0,p.depth,result,n};
+                            p.ops[p.top++] = atomic_op;
+                        }
                         continue;
                     }
                     if (slot != live || result == ARM_INVALID) {

@@ -15,7 +15,11 @@ enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLB
                   ARM_CALLBACK_LIMIT = 512, ARM_RECORD = 4096, ARM_RECORD_LIMIT = 1024, ARM_FIELDS = 320 };
 // These result codes identify operations with a polymorphic pointer
 // parameter. The lane determines the access width from the operand.
-enum : uint32_t { ARM_ATOMIC_LOAD = ARM_INVALID+1, ARM_ATOMIC_STORE, ARM_FENCE };
+enum : uint32_t {
+    ARM_ATOMIC = ARM_INVALID+1, ARM_SYNC = 128, ARM_AFTER = 64, ARM_ATOMIC_KIND = 63,
+    ARM_LOAD = 1, ARM_STORE, ARM_SWAP, ARM_TEST_SET, ARM_CLEAR, ARM_CAS, ARM_CAS_VALUE,
+    ARM_FENCE, ARM_SIGNAL_FENCE, ARM_ADD, ARM_SUB, ARM_AND, ARM_OR, ARM_XOR, ARM_NAND
+};
 struct ArmPrototype {
     uint16_t arity, result, variadic, args[32];
 };

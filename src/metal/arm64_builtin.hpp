@@ -122,30 +122,4 @@ __attribute__((noinline)) bool selection(bool generic, uint32_t selector) {
     return chosen != no_site && skip_to(chosen);
 }
 
-// Naturally aligned integer and pointer atomics. Acquire/release instructions
-// also implement sequentially consistent loads and stores on AArch64.
-__attribute__((noinline)) bool atomic_access(bool store, uint32_t i) {
-    if (p.depth != i+1+uint32_t(store) || !read(p.depth-1) || !p.take(TK_COMMA) ||
-        (p.peek() != TK_INT && p.peek() != PENDING_LITERAL)) return false;
-    auto order = arm_number(p.src+p.off[p.pos],p.len[p.pos]);
-    ++p.pos;
-    if (order.type == ARM_INVALID || !p.take(TK_RPAREN)) return false;
-    if (order.value != 0 && order.value != 5 &&
-        (store ? order.value != 3 : (order.value != 1 && order.value != 2))) return false;
-    uint32_t ptr = p.values[i].type;
-    if (ptr < ARM_PTR || arm_callback(ptr) || arm_record(ptr)) return false;
-    uint32_t t = arm_pointee(ptr), addr = 8+i, reg = addr+uint32_t(store);
-    if (t == ARM_VOID || arm_record(t) || arm_fp(t) || (store && !p.convert(i+1,t))) return false;
-    uint32_t size = arm_size(t);
-    if (!order.value) {
-        if (!memory(store,t,reg,addr)) return false;
-    } else {
-        uint32_t width = size == 8 ? 3u : size == 4 ? 2u : size == 2 ? 1u : 0u;
-        if (!p.emit((store ? 0x089ffc00u : 0x08dffc00u) | (width << 30) | (addr << 5) | reg)) return false;
-        if (!store && size < 4 && !(t & 1) &&
-            !p.emit(0x13000000u | ((size*8-1) << 10) | (addr << 5) | addr)) return false;
-    }
-    p.depth = i+1;
-    p.values[i] = {addr,store ? uint32_t(ARM_VOID) : t};
-    return true;
-}
+#include "arm64_atomic.hpp"

@@ -1,0 +1,130 @@
+// Inside ArmFlowParser. Apple Silicon implements the AArch64 Large System
+// Extensions. Operate on naturally aligned integer and pointer objects.
+// Memory orders 0..5 are relaxed, consume, acquire, release, acq_rel, seq_cst.
+bool atomic_constant(ARM_THREAD uint32_t& value, uint32_t limit = 5) {
+    if (p.peek() != TK_INT && p.peek() != PENDING_LITERAL) return false;
+    auto c = arm_number(p.src+p.off[p.pos],p.len[p.pos]);
+    ++p.pos;
+    if (c.type == ARM_INVALID || c.value > limit) return false;
+    value = uint32_t(c.value);
+    return true;
+}
+
+bool atomic_fence(uint32_t code) {
+    uint32_t order = 5;
+    if (!(code & ARM_SYNC) && !atomic_constant(order)) return false;
+    if (!p.take(TK_RPAREN)) return false;
+    // No instruction scheduling across builtin calls. A signal fence
+    // only orders compiler operations, a thread fence also orders the CPU.
+    if (order && (code & ARM_ATOMIC_KIND) == ARM_FENCE &&
+        !p.emit(order <= 2 ? 0xd50339bfu : 0xd5033bbfu)) return false;
+    p.values[p.depth] = {8+p.depth,ARM_VOID};
+    ++p.depth;
+    return true;
+}
+
+// CAS returns the old value in the expected register. Preserve the
+// original bits to determine success and write back *expected only on
+// failure. Use strong CAS even when a spurious failure would be allowed.
+__attribute__((noinline)) bool atomic_compare(uint32_t code, uint32_t i, uint32_t t,
+                                              uint32_t access, bool acquire, bool release) {
+    bool sync = code & ARM_SYNC;
+    uint32_t r = 8+i, expected = r+1, desired = r+2, bytes = arm_size(t);
+    uint32_t sf = bytes == 8 ? 0x80000000u : 0;
+    if (!p.convert(i+2,t)) return false;
+    if (sync) {
+        if (!p.convert(i+1,t)) return false;
+        if (bytes < 4) {
+            if (!p.emit(0x53000010u | ((bytes*8-1) << 10) | (expected << 5))) return false;
+        } else if (!p.emit(sf | 0x2a0003f0u | (expected << 16))) return false;
+    } else {
+        if (p.values[i+1].type != arm_pointer_to(t) ||
+            !memory(false,bytes < 4 ? t|1u : t,16,expected)) return false;
+    }
+    if (!p.emit(sf | 0x2a1003f1u) ||
+        !p.emit(0x08b07c00u | access | (acquire ? 0x00400000u : 0u) |
+                (release ? 0x8000u : 0u) | desired)) return false;
+    if ((code & ARM_ATOMIC_KIND) == ARM_CAS_VALUE)
+        return p.emit(sf | 0x2a1003e0u | r);
+    if (!p.emit(sf | 0x6b11021fu)) return false; // cmp w16,w17
+    if (!sync && (!p.emit(0x54000040u) || !memory(true,t,16,expected))) return false;
+    return p.emit(0x1a9f17e0u | r); // cset wN,eq
+}
+
+__attribute__((noinline)) bool atomic_rmw(uint32_t code, uint32_t i, uint32_t t,
+                                          uint32_t access, bool acquire, bool release) {
+    uint32_t kind = code & ARM_ATOMIC_KIND, r = 8+i, src = r+1;
+    uint32_t sf = arm_wide(t) ? 0x80000000u : 0;
+    if (kind == ARM_TEST_SET) {
+        if (!p.emit(0x52800030u)) return false; // mov w16,#1
+        src = 16;
+    } else if (!p.convert(i+1,t)) return false;
+    if (kind == ARM_NAND) {
+        // NAND has no LSE opcode. Retry the exclusive sequence until
+        // STXR succeeds. Argument registers are free after the prologue.
+        return p.emit(0x085f7c10u | access | (acquire ? 0x8000u : 0u)) &&
+               p.emit(sf | 0x0a000211u | (src << 16)) && p.emit(sf | 0x2a3103f1u) &&
+               p.emit(0x08077c11u | access | (release ? 0x8000u : 0u)) &&
+               p.emit(0x35ffff87u) && // cbnz w7,.-16
+               p.emit(sf | 0x2a0003e0u | ((code & ARM_AFTER ? 17u : 16u) << 16) | r);
+    }
+    uint32_t op = 0, combine = 0x0b000000u;
+    if (kind == ARM_SUB || kind == ARM_AND) {
+        // LDADD with a negated value, or LDCLR with a complemented mask.
+        if (!p.emit(sf | (kind == ARM_SUB ? 0x4b0003f0u : 0x2a2003f0u) | (src << 16))) return false;
+        src = 16;
+    }
+    if (kind == ARM_AND) { op = 1; combine = 0x0a200000u; }
+    else if (kind == ARM_XOR) { op = 2; combine = 0x4a000000u; }
+    else if (kind == ARM_OR) { op = 3; combine = 0x2a000000u; }
+    else if (kind == ARM_SWAP || kind == ARM_TEST_SET) op = 8;
+    else if (kind != ARM_ADD && kind != ARM_SUB) return false;
+    if (!p.emit(0x38200000u | access | (acquire ? 0x00800000u : 0u) |
+                (release ? 0x00400000u : 0u) | (src << 16) | (op << 12) | r)) return false;
+    if (kind == ARM_TEST_SET)
+        return p.emit(0x7100001fu | (r << 5)) && p.emit(0x1a9f07e0u | r);
+    return !(code & ARM_AFTER) || p.emit(sf | combine | (src << 16) | (r << 5) | r);
+}
+
+__attribute__((noinline)) bool atomic_access(uint32_t code, uint32_t i) {
+    uint32_t ptr = p.values[i].type, kind = code & ARM_ATOMIC_KIND;
+    if (ptr < ARM_PTR || arm_callback(ptr) || arm_record(ptr)) return false;
+    uint32_t t = arm_pointee(ptr), r = 8+i;
+    bool sync = code & ARM_SYNC;
+    if (arm_fp(t) || t == ARM_VOID || arm_record(t)) return false;
+    if ((kind == ARM_TEST_SET || (kind == ARM_CLEAR && !sync)) && arm_size(t) != 1) return false;
+    if (kind >= ARM_ADD && (t == ARM_BOOL || (t >= ARM_PTR && kind != ARM_ADD && kind != ARM_SUB))) return false;
+    uint32_t order = kind == ARM_CLEAR ? 3u : 5u;
+    if (!sync) {
+        uint32_t weak, failure;
+        if (kind == ARM_CAS && (!p.take(TK_COMMA) || !atomic_constant(weak,1))) return false;
+        if (!p.take(TK_COMMA) || !atomic_constant(order)) return false;
+        if (kind == ARM_CAS) {
+            if (!p.take(TK_COMMA) || !atomic_constant(failure) || failure == 3 || failure == 4 ||
+                failure > order || (order == 3 && failure)) return false;
+        }
+    }
+    if (!p.take(TK_RPAREN)) return false;
+    bool acquire = order && order != 3, release = order >= 3;
+    uint32_t bytes = arm_size(t), width = bytes == 8 ? 3u : bytes == 4 ? 2u : bytes == 2 ? 1u : 0u;
+    uint32_t access = (width << 30) | (r << 5), result = t;
+    bool store = kind == ARM_STORE || kind == ARM_CLEAR;
+    if (store || kind == ARM_LOAD) {
+        if (order && order != 5 && (store ? order != 3 : order > 2)) return false;
+        if (kind == ARM_STORE && !p.convert(i+1,t)) return false;
+        uint32_t reg = kind == ARM_CLEAR ? 31u : store ? r+1 : r;
+        if (order) {
+            if (!p.emit((store ? 0x089ffc00u : 0x08dffc00u) | access | reg)) return false;
+        } else if (!memory(store,t,reg,r)) return false;
+        if (store) result = ARM_VOID;
+    } else if (kind == ARM_CAS || kind == ARM_CAS_VALUE) {
+        if (!atomic_compare(code,i,t,access,acquire,release)) return false;
+        if (kind == ARM_CAS) result = ARM_BOOL;
+    } else {
+        if (!atomic_rmw(code,i,t,access,acquire,release)) return false;
+        if (kind == ARM_TEST_SET) result = ARM_BOOL;
+    }
+    p.depth = i+1;
+    p.values[i] = {r,bytes < 4 && result != ARM_VOID && result != ARM_BOOL ? uint32_t(ARM_INT) : result};
+    return result == ARM_VOID || p.convert(i,result);
+}
