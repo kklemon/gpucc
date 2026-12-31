@@ -4555,6 +4555,59 @@ with tempfile.TemporaryDirectory() as d:
                             "-o", "gnu_floats"], cwd=work, check=True)
             subprocess.run(["./gnu_floats"], cwd=work, check=True, timeout=10)
 
+    # Check the stored bits as well as the flag for mixed-width arithmetic.
+    wide_cases, wide_checks, wide_protos = [], [], []
+    operands = ("long", "unsigned long", "__int128", "unsigned __int128")
+    for a in operands:
+        for b in operands:
+            for out in ("signed char", "unsigned char", "int", "unsigned", *operands):
+                if "128" not in a+b+out:
+                    continue
+                for op in ("add", "sub", "mul"):
+                    name = f"wide_over_{len(wide_cases)}"
+                    sig = f"int {name}({a} a, {b} b, {out} *p)"
+                    wide_protos.append(sig + ";\n")
+                    wide_cases.append(f"{sig} {{return 7 + __builtin_{op}_overflow(a,b,p);}}\n")
+                    wide_checks.append(f"""
+                        {{ {out} actual, wanted;
+                           int flag = {name}(x,y,&actual);
+                           int ref = __builtin_{op}_overflow(({a})x,({b})y,&wanted);
+                           if (flag != 7 + ref || actual != wanted) {{
+                               fprintf(stderr, "{name} failed at %u\\n", i);
+                               return 1;
+                           }}
+                        }}""")
+    (work / "wide_checks.c").write_text("".join(wide_cases))
+    if metal and platform.machine() == "arm64":
+        (work / "wide_ref.c").write_text("".join(wide_protos) + r"""
+            #include <stdio.h>
+            typedef unsigned __int128 U;
+            static unsigned long state = 157;
+            static unsigned long next(void) {
+                state = state * 6364136223846793005UL + 1442695040888963407UL;
+                return state;
+            }
+            int main(void) {
+                U top = (U)1<<127, mid = (U)1<<64;
+                U edge[] = {0,1,2,3,127,128,255,256,~(U)0,-(U)2,top,top-1,top+1,
+                            mid,mid-1,mid+1,mid/2,mid/2-1,-mid,-mid/2,0x7fffffff,0x80000000};
+                unsigned n = sizeof edge / sizeof edge[0];
+                for (unsigned i=0;i<4096;++i) {
+                    U x=next(), y=next();
+                    x |= (U)next()<<64;
+                    y |= (U)next()<<64;
+                    if (i<n*n) { x=edge[i/n]; y=edge[i%n]; }
+                    else if (i%3==0) { x>>=64; y>>=64; }
+                    else if (i%3==1) y=edge[i%n];
+        """ + "".join(wide_checks) + "\n}}\n")
+        subprocess.run(["clang", "-O1", "-c", "wide_ref.c"], cwd=work, check=True)
+    for mode in ([[], ["--native-pp"]] if metal else [[]]):
+        stats = run("--check", *mode, "wide_checks.c")
+        assert int(stats["gpu_parsed"]) == (len(wide_cases) if metal else 0)
+        if metal and platform.machine() == "arm64":
+            subprocess.run(["clang", "wide_ref.o", "wide_checks.o", "-o", "wide_checks"], cwd=work, check=True)
+            subprocess.run(["./wide_checks"], cwd=work, check=True, timeout=20)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4691,6 +4744,8 @@ with tempfile.TemporaryDirectory() as d:
                 "__attribute__((constructor)) int a=7;",
                 "double f(void){return 0.5f33;}",
                 "double f(void){return 1.0f32xx;}",
+                "int f(__int128 x,float *p){return __builtin_sub_overflow(x,2,p);}",
+                "int f(float x,__int128 *p){return __builtin_mul_overflow(x,2,p);}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

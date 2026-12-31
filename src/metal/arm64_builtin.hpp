@@ -16,15 +16,57 @@ bool bit_count(uint8_t op, uint32_t i) {
     return p.emit(sf | 0x5ac01000u | rr) && (!ffs || p.emit(0x1a8007e0u | (r << 16) | r));
 }
 
+// Inputs in x0:x1 and x2:x3 are extended independently by pair_load.
+// Keep the full result in x4..x7 so narrowing works for any combination
+// of signedness, even when both inputs are wider than the output.
+__attribute__((noinline)) bool pair_overflow(uint8_t op, uint32_t i, uint32_t t) {
+    bool ua = p.values[i].type & 1, ub = p.values[i+1].type & 1;
+    if (!pair_load(i,0) || !pair_load(i+1,2)) return false;
+    if (op == TK_BUILTIN_MUL_OVF) {
+        // Low and high products, then the two cross products with carry.
+        if (!p.emit(0x9b027c04u) || !p.emit(0x9bc27c05u) ||
+            !p.emit(0x9b037c26u) || !p.emit(0x9bc37c27u)) return false;
+        for (uint32_t j = 0; j < 2; ++j)
+            if (!p.emit(j ? 0x9b027c30u : 0x9b037c10u) || !p.emit(j ? 0x9bc27c31u : 0x9bc37c11u) ||
+                !p.emit(0xab1000a5u) || !p.emit(0xba1100c6u) || !p.emit(0x9a1f00e7u)) return false;
+        // Each negative operand contributes minus the other operand to
+        // the upper 128 bits. Mask it with the sign, without branching.
+        if (!ua && (!p.emit(0x8a81fc50u) || !p.emit(0x8a81fc71u) ||
+                    !p.emit(0xeb1000c6u) || !p.emit(0xda1100e7u))) return false;
+        if (!ub && (!p.emit(0x8a83fc10u) || !p.emit(0x8a83fc31u) ||
+                    !p.emit(0xeb1000c6u) || !p.emit(0xda1100e7u))) return false;
+    } else {
+        uint32_t sub = op == TK_BUILTIN_SUB_OVF ? 0x40000000u : 0;
+        if (!p.emit(ua ? 0xaa1f03e6u : 0x937ffc26u) || !p.emit(ub ? 0xaa1f03e7u : 0x937ffc67u) ||
+            !p.emit(sub | 0xab020004u) || !p.emit(sub | 0xba030025u) ||
+            !p.emit(sub | 0x9a0700c6u) || !p.emit(0x937ffcc7u)) return false;
+    }
+    // Compare discarded bits with the sign or zero extension of the
+    // stored result. CCMP propagates a mismatch through the remaining words.
+    uint32_t dst = 10+i;
+    if (integer128(t)) {
+        if (!p.emit(0xa9001404u | (dst << 5)) || !p.emit((t & 1) ? 0xaa1f03e0u : 0x937ffca0u) ||
+            !p.emit(0xeb0000dfu)) return false;
+    } else {
+        if (!memory(true,t,4,dst) ||
+            !p.emit(((t & 1) ? 0xd3400080u : 0x93400080u) | ((8*arm_size(t)-1) << 10)) ||
+            !p.emit(0xeb04001fu) || !p.emit((t & 1) ? 0xaa1f03e0u : 0x937ffc00u) ||
+            !p.emit(0xfa4000a0u) || !p.emit(0xfa4000c0u)) return false;
+    }
+    p.depth = i+1;
+    p.values[i] = {8+i,ARM_BOOL};
+    return p.emit(0xfa4000e0u) && p.emit(0x1a9f07e0u | (8+i));
+}
+
 // Compute the exact two-word result before comparing it with the extended
 // value stored through the third operand. Each input has its own signedness.
 __attribute__((noinline)) bool overflow(uint8_t op, uint32_t i) {
     if (p.depth != i+3 || !read(i+2)) return false;
-    uint32_t t = p.values[i+2].type;
-    if (t < ARM_PTR || t >= ARM_PTR+ARM_BOOL) return false;
-    t -= ARM_PTR;
+    uint32_t ptr = p.values[i+2].type, t = arm_pointee(ptr);
+    if ((ptr < ARM_PTR || ptr >= ARM_PTR+ARM_BOOL) && !integer128(t)) return false;
     uint32_t a = 8+i, b = a+1, dst = b+1;
     uint32_t ta = p.values[i].type, tb = p.values[i+1].type;
+    if (integer128(t) || integer128(ta) || integer128(tb)) return pair_overflow(op,i,t);
     if (ta >= ARM_VOID || tb >= ARM_VOID ||
         !p.convert(i,ARM_LONG) || !p.convert(i+1,ARM_LONG)) return false;
     uint32_t ab = (a << 5) | (b << 16);
