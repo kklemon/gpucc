@@ -971,6 +971,11 @@ with tempfile.TemporaryDirectory() as d:
         output = subprocess.check_output([work / "torture"], cwd=work, text=True, timeout=10)
         assert "39 PASSED, 0 FAILED" in output, output
         print("Darwin", output.strip(), "GPU functions", stats["gpu_parsed"])
+        pp = run("--check", "--native-pp", torture)
+        assert pp["pp"] == "native" and pp["gpu_parsed"] == pp["functions"]
+        assert pp["pp_fused"] == "1" and int(pp["pp_candidates"]) > 0
+        subprocess.run(["clang", "c99_torture.o", "-o", "native_torture"], cwd=work, check=True)
+        assert subprocess.check_output([work / "native_torture"], cwd=work, text=True, timeout=10) == output
 
     # Cross-unit addresses, table layouts, forward types and single
     # instruction GNU asm. Keep a prefix file in the second invocation
@@ -1265,6 +1270,11 @@ with tempfile.TemporaryDirectory() as d:
         output = subprocess.check_output([work / "features"], cwd=work, text=True, timeout=10)
         assert "KERNEL FEATURES TEST: ALL PASSED" in output, output
         print("Darwin", output.strip(), "GPU functions", stats["gpu_parsed"])
+        pp = run("--check", "--native-pp", "-funsigned-char", suite)
+        assert pp["pp"] == "native" and pp["gpu_parsed"] == pp["functions"]
+        assert pp["pp_fused"] == "1" and int(pp["pp_candidates"]) > 0
+        subprocess.run(["clang", "kernel_features_test.o", "-o", "native_suite"], cwd=work, check=True)
+        assert subprocess.check_output([work / "native_suite"], cwd=work, text=True, timeout=10) == output
 
     # Exercise signatures and casts past the first 64 interned types.
     more = "".join(f"typedef int (*F{i})(" + ",".join(
@@ -1939,15 +1949,69 @@ with tempfile.TemporaryDirectory() as d:
         (work / "bad.i").write_text(bad)
         run(*inputs, "bad.i", fail=True)
         assert not (work / "bad.o").exists()
-    for opts in (["-mcmodel=kernel"], ["--native-pp"], ["--kernel-manifest", "wrong"],
+    for opts in (["-mcmodel=kernel"], ["--kernel-manifest", "wrong"],
                  ["-mno-sse"], ["--emit-archive", "x.a"]):
         run("expressions.i", *opts, fail=True)
+
+    # Target defaults, quoted includes, object and function macros, and
+    # mixed .c/.i jobs. Compare the object to independent Clang preprocessing.
+    (work / "inc").mkdir()
+    (work / "inc" / "target.h").write_text("""
+        #pragma once
+        #if !defined(__arm64__) || !defined(__APPLE__) || !defined(__MACH__)
+        #error missing target macros
+        #endif
+        #if defined(__linux__) || defined(__x86_64__) || __SIZEOF_LONG_DOUBLE__ != 8
+        #error incompatible target
+        #endif
+        #if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ != 110000
+        #error wrong deployment target
+        #endif
+        #ifndef __CHAR_UNSIGNED__
+        #error wrong plain char
+        #endif
+        #define JOIN(a,b) a ## b
+        #define OFFSET 9
+        #define DELTA(x) ((x)+SCALE)
+    """)
+    (work / "native.c").write_text("""
+        #include <target.h>
+        #include <target.h>
+        int JOIN(foo,bar)(int x) { return DELTA(x) + __SIZEOF_POINTER__ + OFFSET; }
+        int extra(int y) { return __SIZEOF_LONG_DOUBLE__ + y + SCALE; }
+    """)
+    opts = ["-Iinc","-DSCALE=17","-funsigned-char","native.c","expressions.i"]
+    run("--cpu",*opts)
+    raw = (work / "native.o").read_bytes()
+    for backend in ("--cpu", "--metal") if metal else ("--cpu",):
+        pp = run(backend,"--check","--native-pp",*opts)
+        assert pp["pp"] == "native" and int(pp["pp_candidates"]) > 0
+        if backend == "--metal":
+            # The host fills the .i slice between preprocessing and lexing.
+            assert pp["gpu_parsed"] == pp["functions"] and pp["pp_fused"] == "0"
+            assert pp["metal_submits"] == "3"
+        assert (work / "native.o").read_bytes() == raw
 
     # Retained buffers and native mode must not leak into the default target.
     env = dict(os.environ, GPUCC_DAEMON_SOCK=str(work / "native.sock"), GPUCC_DAEMON_BIN=str(exe))
     def request(*args):
         return subprocess.check_output([exe.with_name("gpucc-client"), *args], cwd=work, env=env, timeout=90)
     try:
+        request(target, "--check", "--native-pp", *opts)
+        assert (work / "native.o").read_bytes() == raw
+        (work / "target.c").write_text("""
+            #if defined(__linux__) && defined(__x86_64__) && !defined(__APPLE__)
+            int platform(void) { return 1; }
+            #elif defined(__APPLE__) && defined(__arm64__) && !defined(__linux__)
+            int platform(void) { return 2; }
+            #else
+            #error mixed target
+            #endif
+        """)
+        request("--native-pp","--check","target.c")
+        assert (work / "target.o").read_bytes().startswith(b"\x7fELF")
+        request(target,"--native-pp","--check","target.c")
+        assert (work / "target.o").read_bytes()[:4] == b"\xcf\xfa\xed\xfe"
         request(target, "--check", "flow.c")
         assert (work / "flow.o").read_bytes() == obj
         request(target, "--check", *inputs)

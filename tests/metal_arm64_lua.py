@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 
-if len(sys.argv) != 3 or sys.platform != "darwin" or platform.machine() != "arm64":
-    raise SystemExit("usage on Apple Silicon: metal_arm64_lua.py GPUCC LUA_SOURCE_DIR")
+pp = sys.argv[3:]
+if len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or sys.platform != "darwin" or platform.machine() != "arm64":
+    raise SystemExit("usage on Apple Silicon: metal_arm64_lua.py GPUCC LUA_SOURCE_DIR [--native-pp]")
 
 cc = Path(sys.argv[1]).resolve()
 root = Path(sys.argv[2]).resolve()
@@ -29,12 +30,14 @@ def run(*argv, cwd, timeout=90):
 
 
 def compile_checked(work, files, *opts):
-    run(cc, target, "--cpu", *opts, *files, cwd=work)
+    run(cc, target, *pp, "--cpu", *opts, *files, cwd=work)
     outputs = [work / (f.stem+".o") for f in files]
     expected = [obj.read_bytes() for obj in outputs]
-    report = run(cc, target, "--check", *opts, *files, cwd=work).decode()
+    report = run(cc, target, *pp, "--check", *opts, *files, cwd=work).decode()
     print(report, end="", flush=True)
     stats = dict(x.split("=", 1) for x in report.split() if "=" in x)
+    if pp:
+        assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert int(stats["units"]) == len(files)
     assert stats["functions"] == stats["gpu_parsed"] and int(stats["functions"]) > 0
     for obj, want in zip(outputs, expected):

@@ -15,6 +15,7 @@
 #include <numeric>
 #include <unordered_map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <spawn.h>
@@ -107,6 +108,46 @@ string preprocess(const string& name, const std::vector<string>& cpp, string& di
     if (n < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
         throw runtime_error("preprocessing failed for " + name);
     return result;
+}
+
+// Ask the installed toolchain for the Darwin target environment once
+// per process. The query has no source input. Subsequent native requests
+// resolve includes and expand macros without spawning a process per TU.
+const NativeTarget& darwin_target() {
+    static const NativeTarget target = [] {
+        NativeTarget env;
+        string diagnostics;
+        std::vector<string> options{"-dM"};
+#ifdef __APPLE__
+        options.emplace_back("-v");
+#else
+        // A Linux host's system headers do not implement the Darwin ABI.
+        options.emplace_back("-nostdinc");
+#endif
+        env.macros = preprocess("/dev/null",options,diagnostics,true);
+        if (env.macros.find("#define __arm64__ 1") == string::npos ||
+            env.macros.find("#define __APPLE__ 1") == string::npos)
+            throw runtime_error("expected ARM64 Darwin predefined macros");
+        // Feature tests must describe this compiler's implementation.
+        env.macros +=
+            "#define __has_include(x) 0\n#define __has_include_next(x) 0\n"
+            "#define __has_feature(x) 0\n#define __has_extension(x) 0\n"
+            "#define __has_attribute(x) 0\n#define __has_builtin(x) 0\n"
+            "#define __has_warning(x) 0\n#define __has_c_attribute(x) 0\n"
+            "#define _Pragma(x)\n";
+#ifdef __APPLE__
+        std::istringstream lines(diagnostics);
+        string line;
+        while (std::getline(lines,line) && line != "#include <...> search starts here:") {}
+        while (std::getline(lines,line) && !line.empty() && line[0] == ' ') {
+            if (line.find(" (framework directory)") == string::npos)
+                env.system_dirs.push_back(line.substr(1));
+        }
+        if (env.system_dirs.empty()) throw runtime_error("cannot discover Darwin SDK header paths");
+#endif
+        return env;
+    }();
+    return target;
 }
 
 // Reuse compiler scratch across benchmark iterations. Jobs own disjoint TUs.
@@ -326,7 +367,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         if (use_native && !cache_started) {
             cache_started = true;
             size_t budget = session.daemon && plan_mib > 0 ? size_t(plan_mib) << 20 : 0;
-            cache.begin(cpp, kernel_root, profile, check, budget);
+            cache.begin(cpp, kernel_root, profile, check, budget, arm64 ? &darwin_target() : nullptr);
             if (!manifest.empty()) {
                 size_t mib = token_mib < 0 ? 512 : token_mib;
                 session.declarations.begin(session.daemon ? mib << 20 : 0,
@@ -888,8 +929,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);
         else files.push_back(arg);
     }
-    if (arm64 && (native || !manifest.empty() || !archive.empty() || (flags & (CF_KERNEL_MODEL | CF_NO_SSE))))
-        throw runtime_error("arm64-darwin does not support --native-pp, kernel options, -mno-sse or GNU archives");
+    if (arm64 && (!manifest.empty() || !archive.empty() || (flags & (CF_KERNEL_MODEL | CF_NO_SSE))))
+        throw runtime_error("arm64-darwin does not support kernel options, -mno-sse or GNU archives");
     if (!manifest.empty()) {
         if (!files.empty() || !out.empty() || repeat || lex_only || index_only || kernel_batch > 512)
             throw runtime_error("--kernel-manifest requires object build, no other inputs or -o, batch <= 512");

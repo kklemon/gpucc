@@ -33,7 +33,7 @@ The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can conn
 * `--metal` is the macOS default. `--host-codegen` retains Metal lexing and indexing and uses the host emitter. `--cpu` uses the scalar lexer, host indexing and the host emitter. Use `-j N` to limit the number of CPU workers.
 * Use `.i` files for preprocessed C with comments removed and lines spliced, as produced by normal `-E` or `-E -P`. Preserve the file extension. Avoid `-C` and `-CC`.
 * For `.c`, the driver defaults to Clang for preprocessing, targeting Linux x86-64. It suppresses feature probes for unsupported compiler builtins and SIMD intrinsics. Up to eight preprocessors run concurrently, bounded by `-j`. Use `-I` and `-D` for local headers and defines. macOS doesn't ship Linux system headers. For glibc projects, supply a Linux header tree or preprocess on Linux.
-* Use `--native-pp` to preprocess raw C in process and reuse parsed headers in the daemon. Supply all include paths explicitly. See [Native preprocessing](#native-preprocessing) for coverage.
+* Use `--native-pp` to preprocess raw C in process and reuse parsed headers in the daemon. Supply Linux include paths explicitly. See [Native preprocessing](#native-preprocessing) for coverage.
 * Use `--kernel-manifest FILE` for a [configured Linux tree](#native-kernel-build). It selects native preprocessing, kernel code generation and directory-qualified object names. Set `--kernel-token-mib N` to adjust the daemon’s [header token cache](#reusing-header-tokens). For warm builds, the daemon can also retain [preprocessing plans](#reusing-preprocessing-plans) and [kernel compiler state](#reusing-kernel-compiler-state).
 * With multiple explicit inputs, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
 * `--emit-archive FILE.a` writes an [indexed static library](#indexed-archive-output) in place of loose ELF objects.
@@ -89,7 +89,7 @@ cd ../..
 * File-scope objects support extern declarations, static storage, integer enumerators, scalar and aggregate initializers, two-dimensional arrays and relocatable addresses of earlier objects and functions. The Mach-O writer emits text, constants, data, zero-fill storage, local and public symbols, imports, and branch, page, GOT and pointer relocations. It supports regular custom sections (a single name or `segment,section`), aligned objects and functions, weak definitions, retained symbols and function aliases. Static initializers can use nested field designators and array ranges.
 * Metal parses GNU inline assembly templates up to 384 bytes with up to eight local integer, pointer, memory or immediate operands. Templates can use named and numbered operands, matching input constraints, early clobber outputs, `%w`, `%x`, `%c`, and `memory` and `cc` clobbers. Supported instructions include integer arithmetic, bitwise operations, shifts, rotates, bit reversal, CRC32, loads, stores and barriers. Separate instructions with newlines. Darwin treats a semicolon as a line comment. Unrecognized instructions or constraints fail compilation.
 * File-scope assembly uses Clang's integrated assembler once per translation unit. The host merges the resulting Mach-O sections, symbols and relocations with the generated C code. Use Darwin names including the leading underscore for C symbols. The merger accepts regular sections and `__DATA,__bss`, branch, page, GOT and absolute pointer relocations. Other section types and relocation kinds are unsupported. `asm_external_tus` counts these invocations. Assembly labels are excluded from `gpu_parsed`.
-* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. General aggregate declarations, arbitrary declarators and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
+* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. Add `--native-pp` for [in-process Darwin preprocessing](#in-process-preprocessing-on-darwin). Kernel mode and indexed GNU archives target Linux only. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. General aggregate declarations, arbitrary declarators and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
 
 ### Execution and limits
 
@@ -139,6 +139,27 @@ python3 tests/metal_arm64_sqlite.py build/metal/gpucc /path/to/sqlite-amalgamati
 At `da944fe` Metal parsed all 3,120 functions in the original engine and shell, including header helpers. The two Mach-O objects matched the CPU parser byte for byte. All four combinations of gpucc and Clang objects produced identical output on a 10,000-row workload with callbacks, regular expressions and multiple output formats. CSV import and cross-reading the resulting databases also passed.
 
 A second fixture inserts 30,000 rows and exercises write-ahead logging, savepoints, joins, generated columns, window functions, JSON, indexed queries, floating-point conversions and `VACUUM`. The two complete builds produced identical output and byte-identical 1,327,104-byte databases. Both integrity checks passed. This fixture covers a subset of the SQLite API.
+
+### In-process preprocessing on Darwin
+
+Use `--target=arm64-darwin --native-pp` with raw C. Once per process, gpucc queries Clang with empty input for Darwin's predefined macros and, on macOS, its system include directories. The daemon reuses those settings. Project sources and headers go through gpucc's [native preprocessor](#native-preprocessing). On Linux, provide target headers with `-I`. Framework searches and full Clang feature detection are unsupported. Feature probes such as `__has_builtin` conservatively report zero, so headers may select different implementations. Without `--native-pp`, Clang preprocesses each source.
+
+Append `--native-pp` to the zlib, Lua or SQLite test commands above to exercise this path. Both preprocessing modes passed the runtime comparisons against independent Clang builds, including Lua bytecode and SQLite database contents. The C99 and kernel feature tests also passed with both modes.
+
+The following M3 Ultra measurements include client requests and fresh object writes. Each entry is the median in milliseconds for seven consecutive warm daemon requests with 32 workers, after a checked build and untimed warmup. Each request reads the complete original sources. The last two columns use native preprocessing. The host parser column uses Metal for preprocessing and lexing. Cold pipeline startup and SDK discovery are excluded.
+
+| Workload | Functions parsed on Metal | Clang preprocessing + Metal | Native preprocessing + Metal | Host parser | CPU only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| zlib 1.3.1, 15 files | 194/194 | 116.748 | 48.831 | 11.297 | 10.520 |
+| Lua 5.4.7, 34 files | 1,171/1,171 | 291.558 | 162.868 | 14.675 | 14.678 |
+| SQLite 3.47.2, 2 files | 3,120/3,120 | 219.163 | 156.524 | 45.444 | 53.930 |
+
+The Metal runs fused preprocessing and lexing. They submitted 3,878, 2,947 and 13,222 candidate identifiers respectively for GPU macro lookup. These are candidates, including possible Bloom filter false positives. The host still handles directives, include resolution and complex macros. The GPU statement parser remains expensive on long functions.
+
+```sh
+python3 scripts/bench_metal.py /path/to/sqlite-amalgamation-3470200 \
+    --objects --sources --target=arm64-darwin --native-pp --jobs 32 --requests 7 --steady
+```
 
 ### ARM64 measurements
 

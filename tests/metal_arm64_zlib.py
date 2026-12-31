@@ -9,8 +9,9 @@ import subprocess
 import sys
 import tempfile
 
-if len(sys.argv) != 3 or sys.platform != "darwin" or platform.machine() != "arm64":
-    raise SystemExit("usage on Apple Silicon: metal_arm64_zlib.py GPUCC ZLIB_SOURCE_DIR")
+pp = sys.argv[3:]
+if len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or sys.platform != "darwin" or platform.machine() != "arm64":
+    raise SystemExit("usage on Apple Silicon: metal_arm64_zlib.py GPUCC ZLIB_SOURCE_DIR [--native-pp]")
 
 cc = Path(sys.argv[1]).resolve()
 root = Path(sys.argv[2]).resolve()
@@ -25,11 +26,13 @@ with tempfile.TemporaryDirectory() as directory:
     flags = ["-DZ_HAVE_UNISTD_H", "-I" + str(root)]
     sources = [root / (name+".c") for name in modules]
     objects = [name+".o" for name in modules]
-    run(cc, "--target=arm64-darwin", "--cpu", *flags, *sources)
+    run(cc, "--target=arm64-darwin", *pp, "--cpu", *flags, *sources)
     expected = [(work / obj).read_bytes() for obj in objects]
-    report = run(cc, "--target=arm64-darwin", "--check", *flags, *sources)
+    report = run(cc, "--target=arm64-darwin", *pp, "--check", *flags, *sources)
     print(report, end="")
     stats = dict(x.split("=", 1) for x in report.split() if "=" in x)
+    if pp:
+        assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert int(stats["units"]) == len(modules)
     assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) >= 140
     for obj, want in zip(objects, expected):
@@ -147,9 +150,11 @@ int main(void) {
     example = root / "test/example.c"
     run("clang", "-O2", *flags, example, *objects, "-o", "example-clang")
     expected = run(work / "example-clang")
-    report = run(cc, "--target=arm64-darwin", "--check", *flags, example)
+    report = run(cc, "--target=arm64-darwin", *pp, "--check", *flags, example)
     print(report, end="")
     stats = dict(x.split("=", 1) for x in report.split() if "=" in x)
+    if pp:
+        assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) > 0
     run("clang", "example.o", *objects, "-o", "example-gpucc")
     actual = run(work / "example-gpucc")

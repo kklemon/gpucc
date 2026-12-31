@@ -372,7 +372,8 @@ struct HeaderCache::Impl {
     vector<string> dirs;
     vector<Macro> defines;
     string root;
-    Source profile;
+    Source profile, darwin;
+    bool arm64 = false;
     vector<string> plan_options;
     std::weak_ptr<const Parsed> plan_profile;
     std::atomic<size_t> plan_hits{0}, plan_bytes{0};
@@ -469,13 +470,15 @@ size_t HeaderCache::plan_hits() const { return impl->plan_hits; }
 size_t HeaderCache::plan_bytes() const { return impl->plan_bytes; }
 
 void HeaderCache::begin(const vector<string>& options, const string& root, const string& profile,
-                        bool check, size_t plan_budget) {
+                        bool check, size_t plan_budget, const NativeTarget* target) {
     auto& cache = *impl;
     ++cache.generation;
     cache.headers = cache.hits = 0;
     cache.check = check;
     string base = (root.empty() ? fs::current_path() : fs::canonical(root)).string() + "/";
     cache.profile.reset();
+    cache.arm64 = target != nullptr;
+    if (target && !cache.darwin) cache.darwin = std::make_shared<Parsed>(target->macros);
     if (!profile.empty()) {
         if (!cache.pool) {
             void* ptr = nullptr;
@@ -521,6 +524,7 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
         } else if (arg == "-funsigned-char") cache.defines.emplace_back("__CHAR_UNSIGNED__ 1");
         else if (arg == "-mcmodel=kernel") cache.defines.emplace_back("__code_model_kernel__ 1");
     }
+    if (target) cache.dirs.insert(cache.dirs.end(),target->system_dirs.begin(),target->system_dirs.end());
 }
 
 bool HeaderCache::pending() const { return impl->pending; }
@@ -823,7 +827,7 @@ struct Unit {
             }
         }
         if (probe) return false;
-        throw runtime_error("header not found: " + string(arg) + " (supply -I for Linux headers)");
+        throw runtime_error("header not found: " + string(arg) + " (supply -I for headers)");
     }
 
     // Probe through the same search list as #include. Leave a bare
@@ -958,7 +962,7 @@ struct Unit {
             "#define __STDC__ 1\n#define __STDC_HOSTED__ 1\n#define __STDC_VERSION__ 199901L\n"
             "#define __has_include(x) 0\n#define __has_include_next(x) 0\n#define _Pragma(x)\n";
         static const Parsed defaults{string(builtins)};
-        for (auto& d : (cache.profile ? *cache.profile : defaults).macros) define(d);
+        for (auto& d : (cache.arm64 ? *cache.darwin : cache.profile ? *cache.profile : defaults).macros) define(d);
         // Don't publish clock-dependent expansions to other workers. Each
         // reader must observe these lookups, including token-pasted names.
         if (cache.have_clock) st.clock_begin = nd;

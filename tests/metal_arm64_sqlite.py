@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 
-if len(sys.argv) != 3 or sys.platform != "darwin" or platform.machine() != "arm64":
-    raise SystemExit("usage on Apple Silicon: metal_arm64_sqlite.py GPUCC SQLITE_AMALGAMATION_DIR")
+pp = sys.argv[3:]
+if len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or sys.platform != "darwin" or platform.machine() != "arm64":
+    raise SystemExit("usage on Apple Silicon: metal_arm64_sqlite.py GPUCC SQLITE_AMALGAMATION_DIR [--native-pp]")
 
 cc = Path(sys.argv[1]).resolve()
 root = Path(sys.argv[2]).resolve()
@@ -97,11 +98,13 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, HOME=tmp, LC_ALL="C")
     sources = [root / "sqlite3.c", root / "shell.c"]
     objects = [work / "sqlite3.o", work / "shell.o"]
-    run(cc, target, "--cpu", *sources)
+    run(cc, target, *pp, "--cpu", *sources)
     expected = [obj.read_bytes() for obj in objects]
-    report = run(cc, target, "--check", *sources).decode()
+    report = run(cc, target, *pp, "--check", *sources).decode()
     print(report, end="", flush=True)
     stats = dict(x.split("=", 1) for x in report.split() if "=" in x)
+    if pp:
+        assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert int(stats["functions"]) > 0 and stats["functions"] == stats["gpu_parsed"]
     assert int(stats["units"]) == 2 and [obj.read_bytes() for obj in objects] == expected
     # Cross-link the translation units to check both sides of their ABI.

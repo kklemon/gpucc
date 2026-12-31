@@ -66,8 +66,8 @@ if args.pipeline and (not args.objects or not (args.requests or args.emit) or ar
     parser.error("--pipeline needs --objects, --requests or --emit, and --mib below 1024")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
 if args.target:
-    if args.target == "arm64-darwin" and (args.kernel or args.native_pp or args.archive):
-        parser.error("arm64-darwin requires user-space inputs without native preprocessing or GNU archives")
+    if args.target == "arm64-darwin" and (args.kernel or args.archive):
+        parser.error("arm64-darwin requires user-space inputs without GNU archives")
     flags.append("--target=" + args.target)
 if args.archive:
     if not (args.kernel_manifest or args.pipeline):
@@ -173,6 +173,7 @@ def requests():
             allocated = 0
             setup = wall = pp = gpu_pp = gpu = wait = 0.0
             hits = headers = submissions = fused = 0
+            parsed = functions = candidates = 0
             stages = {}
             for group in groups:
                 cmd = [binary, *options, *extra, *group]
@@ -180,6 +181,9 @@ def requests():
                 if result.returncode:
                     raise RuntimeError(result.stderr or result.stdout or f"compiler exited {result.returncode}")
                 stats = dict(x.split("=", 1) for x in result.stdout.split() if "=" in x)
+                parsed += int(stats.get("gpu_parsed", 0))
+                functions += int(stats.get("functions", 0))
+                candidates += int(stats.get("pp_candidates", 0))
                 allocated += int(stats["metal_allocs"])
                 submissions += int(stats.get("metal_submits", 0))
                 wait += float(stats.get("metal_wait_ms", 0))
@@ -202,6 +206,10 @@ def requests():
                 details += f" batches={stats['batches']}"
             if args.native_pp:
                 details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
+            if args.target == "arm64-darwin" and args.objects:
+                details += f" gpu_parsed={parsed}/{functions}"
+                if args.native_pp:
+                    details += f" pp_candidates={candidates}"
             if args.kernel_manifest and "pp_expansions" in stats:
                 details += (f" reused={stats['pp_reused']}/{stats['pp_expansions']}"
                             f" reused_bytes={stats['pp_reused_bytes']}")

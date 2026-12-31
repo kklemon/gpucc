@@ -70,6 +70,11 @@ struct PpInput {
     const PpPlan& plan() const { return cached ? *cached : local; }
 };
 
+struct NativeTarget {
+    std::string macros;
+    std::vector<std::string> system_dirs;
+};
+
 class HeaderCache {
 public:
     struct Impl;
@@ -77,7 +82,7 @@ public:
     ~HeaderCache();
     using Parallel = std::function<void(size_t, std::function<void(size_t)>)>;
     void begin(const std::vector<std::string>& options, const std::string& root,
-               const std::string& profile, bool check, size_t plan_budget);
+               const std::string& profile, bool check, size_t plan_budget, const NativeTarget* target);
     bool pending() const;
     bool validate(const Parallel& parallel);
     bool warm() const;
