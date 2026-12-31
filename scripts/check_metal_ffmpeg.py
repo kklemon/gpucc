@@ -2,7 +2,7 @@
 """Measure ARM64 coverage of a configured, trusted FFmpeg 7.1 source tree.
 
 Inventory the C compile commands without running them. Use gpucc directly
-for every C input, including the ones that currently fail compilation.
+for every C input. Optionally keep the verified objects as static libraries.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -104,6 +104,30 @@ def sweep(options, root, temp):
     if options.report:
         options.report.write_text(json.dumps(dict(configured=len(files), compiled=counts,
                                                  metrics=metrics, failures=failures), indent=2) + "\n")
+    if options.archive_dir and not failures:
+        # A new directory avoids retaining stale members. Library subtrees
+        # may contain duplicate basenames, so give each member a unique name.
+        options.archive_dir.mkdir()
+        for lib in sorted(totals):
+            base = temp / lib
+            members = []
+            for src in files:
+                relative = src.relative_to(root)
+                if relative.parts[0] != lib:
+                    continue
+                obj = temp / relative.with_suffix(".o")
+                name = ".".join(obj.relative_to(base).parts)
+                if name in members:
+                    raise ValueError("duplicate archive member " + name)
+                if obj.parent != base:
+                    obj.rename(base / name)
+                members.append(name)
+            archive = options.archive_dir.resolve() / (lib + ".a")
+            subprocess.run(["ar", "rcs", archive, *members], cwd=base, check=True)
+            listing = subprocess.check_output(["ar", "t", archive], text=True)
+            actual = [name for name in listing.splitlines() if not name.startswith("__.SYMDEF")]
+            if sorted(actual) != sorted(members):
+                raise AssertionError("archive inventory mismatch for " + lib)
     return bool(failures)
 
 
@@ -113,10 +137,13 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("--native-pp", action="store_true")
     parser.add_argument("--report", type=Path, help="save counts and per-file diagnostics as JSON")
+    parser.add_argument("--archive-dir", type=Path, help="create a new directory of libraries on full success")
     parser.add_argument("-j", "--jobs", type=int, default=12)
     options = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("run on Apple Silicon")
+    if options.archive_dir and options.archive_dir.exists():
+        parser.error("choose a new archive directory")
     with tempfile.TemporaryDirectory() as directory:
         return int(sweep(options, options.source.resolve(), Path(directory)))
 

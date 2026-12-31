@@ -2965,6 +2965,87 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","-fblocks","params_driver.c","params.o","-o","params_test"],cwd=work,check=True)
         subprocess.run([work / "params_test"],cwd=work,check=True)
 
+    # Check full-width enum values, nested and incomplete row declarations,
+    # UTF-8 byte sizes, static relocations, and local initializer shapes.
+    (work / "tables2.i").write_text(r"""
+        enum Flags { HIGH_BIT = 0x80000000, ALL_BITS = 0xffffffffu };
+        enum { NEGATIVE = -1 };
+        typedef struct Nest Nest;
+        typedef union Group Group;
+        struct Parent { union Group { struct Nest { int x; int y; } child; long n; } u; };
+        _Static_assert(sizeof(Group)==8 && sizeof(Nest)==8, "nested forward tags");
+        typedef struct Point { int x,y; } Points[2*3];
+        struct Info { char text[8]; struct Nest rows[2]; };
+        struct Entry { char symbol[5]; struct Entry *next; };
+        static struct Entry table[]={{"\u266a", &table[1]}, {"\U0001f340", table}};
+        static const char glyph[2][4][5] = {
+            [1] = { [2]="\u00e1", [3]="\u266a" }, [0][0]="\U0001f340", [0][3]="ok"
+        };
+        _Static_assert(sizeof(table->symbol)==5 && sizeof("\u00e1\u266a\U0001f340")==10, "utf8");
+        _Static_assert(HIGH_BIT>0 && NEGATIVE<0 && ALL_BITS>0, "enum");
+        int read_row(int (*v)[3]) { return (*v)[2]; }
+        int (*row_reader(void))(int (*)[]) { return read_row; }
+        int tables2(int x) {
+            extern const int exported;
+            typedef struct Local { Nest n; } Local;
+            Local item = {{1,2}};
+            struct Info a={.text="hello",.rows={{1,2},{3,x}}};
+            struct Info b={"",{{0}}};
+            Points buf={0};
+            int n=0;
+            int *(ptrs[2])={&item.n.x,&buf[5].y};
+            __typeof__(n++) saved=x;
+            __typeof__(&a.rows[1]) second=&a.rows[1];
+            int row[3]={11,22,x};
+            typedef int Fixed[3];
+            unsigned char work[2*sizeof(row)+1];
+            if (sizeof(work)!=25 || sizeof(Points)!=48 || n!=0) return -1;
+            if (a.text[4]!='o' || a.text[6] || b.text[0] || b.rows[1].x) return -2;
+            if (table->next->next!=table || (unsigned char)table->symbol[2]!=0xaa) return -3;
+            if ((unsigned char)glyph[0][0][3]!=0x80 || glyph[0][3][1]!='k' ||
+                (unsigned char)glyph[1][2][1]!=0xa1 || glyph[1][3][3]) return -4;
+            if ((long)NEGATIVE!=-1 || (long)HIGH_BIT!=2147483648L) return -5;
+            if (x>=0) goto done;
+            return -6;
+        done:
+            return exported+*ptrs[0]+*ptrs[1]+second->y+saved+row_reader()(&row)+((Fixed){1,x,2})[1];
+        }
+        int unroll(int *d, int n) {
+            int count=(n+3)/4, i=0;
+            switch(n&3) do {
+                case 0: d[i++]=4;
+                case 3: d[i++]=3;
+                case 2: d[i++]=2;
+                case 1: d[i++]=1;
+            } while (--count);
+            return i;
+        }
+        int forever(int n) {
+            for (int i=0; 1; i++) if (i==n) return i+1;
+        }
+    """)
+    run("--cpu","tables2.i")
+    tables2 = (work / "tables2.o").read_bytes()
+    run("--check","tables2.i")
+    assert tables2 == (work / "tables2.o").read_bytes()
+    if metal and platform.machine() == "arm64":
+        (work / "tables2_driver.c").write_text("""
+            const int exported=81;
+            int tables2(int), unroll(int *,int), forever(int);
+            int main(void) {
+                for (int i=1;i<256;i++) {
+                    int d[256]={0};
+                    if (tables2(i)!=82+4*i) return 1;
+                    if (unroll(d,i)!=i || d[i]!=0) return 2;
+                    for (int j=0;j<i;j++) if (d[j]!=1+(i-j-1)%4) return 3;
+                    if (forever(i)!=i+1) return 4;
+                }
+                return 0;
+            }
+        """)
+        subprocess.run(["clang","tables2_driver.c","tables2.o","-o","tables2_test"],cwd=work,check=True)
+        subprocess.run([work / "tables2_test"],cwd=work,check=True,timeout=15)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -3039,6 +3120,12 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(int (*arr)[]){return sizeof *arr;}",
                 "int f(int (*arr)[]){return arr[1][2];}",
                 "struct Hooks {int (^block)(int);}; int f(struct Hooks h){return h.block(0);}",
+                r'char invalid[]="\ud800";', r'char invalid[]="\U00110000";',
+                r'char invalid[]="\u01ab\U0021";',
+                "int f(){ { extern int other; } return other; }",
+                "int f(){extern int x=4; return x;}",
+                "int f(int (*v)[5]); int (*bad(void))(int (*)[3]) { return f; }",
+                "struct A{char txt[2];};int f(){struct A a={\"bad\"};return a.txt[1];}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",
@@ -3093,14 +3180,14 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(int x){return x;} int g(int a){return 1+f(a,2);}",
                 "int f(){return 0;} int g(){int f=1; return f()+2;}",
                 "int f(){" + "{ "*24 + "return 0;" + "}"*25,
-                "int f(){" + "".join(f"int a{i}=0;" for i in range(97)) + "return 0;}",
+                "int f(){" + "".join(f"int a{i}=0;" for i in range(257)) + "return 0;}",
                 "extern int f(int); int g(void){return f();}",
                 "extern int f(int); int g(void){return f(1,2);}",
                 "extern int f(int); int g(int f){return f(1);}",
                 "extern int f(int); int g(void){return f(());}",
                 "long long long f(){return 0;}", "int f(){return 1 + ;}",
                 "int f(){return " + "(" * 50 + "1" + ")" * 50 + ";}",
-                "int f(){return " + "+".join(["1"]*33000) + ";}",
+                "int f(){return " + "+".join(["1"]*66000) + ";}",
                 *("int f(){return " + val + ";}" for val in
                   ["x", "08", "42garbage", "0x10000000000000000U", "1Ll", "1UU", "$4", "1.0junk"])]:
         (work / "bad.i").write_text(bad)
@@ -3169,7 +3256,7 @@ with tempfile.TemporaryDirectory() as d:
     if metal:
         assert only_host["metal_submits"] == "1"
     run("--arm-gpu-limit","47","mixed_jobs.i",fail=True)
-    run("--arm-gpu-limit","65537","mixed_jobs.i",fail=True)
+    run("--arm-gpu-limit","131073","mixed_jobs.i",fail=True)
     run("--arm-gpu-limit","128","--lex-only","mixed_jobs.i",fail=True)
 
     # Target defaults, quoted includes, object and function macros, and

@@ -418,9 +418,10 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
         reserve_tag(ts,start+1);
     if (prototype && !sources.empty()) {
         for (uint32_t i = start; i+1 < end; ++i) {
-            if ((ts.d_kind[i] == TK_STRUCT || ts.d_kind[i] == TK_UNION) && ts.d_kind[i+1] == TK_IDENT)
-                record_type(ts, i+1);
-            else if (ts.d_kind[i] == TK_IDENT && alias_records.count(spelling(ts,i)))
+            if ((ts.d_kind[i] == TK_STRUCT || ts.d_kind[i] == TK_UNION) && ts.d_kind[i+1] == TK_IDENT) {
+                if (record_type(ts,i+1) == ARM_INVALID && i+2 < end && ts.d_kind[i+2] == TK_STAR &&
+                    !layouts.count(spelling(ts,i+1))) reserve_tag(ts,i+1);
+            } else if (ts.d_kind[i] == TK_IDENT && alias_records.count(spelling(ts,i)))
                 record_type(ts, i);
         }
     }
@@ -911,23 +912,51 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 else if (attr != "may_alias" && attr != "__may_alias__") break;
                 after += 6;
             }
+            bool array_alias = alias && body && after+1 < j && ts.d_kind[after] == TK_IDENT &&
+                               ts.d_kind[after+1] == TK_LBRACK;
             if (head < j && ts.d_kind[head] == TK_ENUM && !function && !initializer && (alias || tag_only(ts,head,j))) {
                 enumeration(ts, head, j, alias);
-            } else if (body && ((alias && after+1 == j && ts.d_kind[j-1] == TK_IDENT) ||
+            } else if (body && (array_alias || (alias && after+1 == j && ts.d_kind[j-1] == TK_IDENT) ||
                          (!alias && after == j))) {
                 // Enumerators declared inside a file-scope record are in
                 // scope outside it, even before the first use of the tag.
-                for (uint32_t e = open+1; e < ts.d_match[open]; ++e)
+                std::vector<uint32_t> completions;
+                for (uint32_t e = open+1; e < ts.d_match[open]; ++e) {
                     if (ts.d_kind[e] == TK_ENUM && ts.d_kind[e+1] == TK_LBRACE)
                         enumeration(ts,e,ts.d_match[e+1]+1,false);
-                sources.emplace(head, Tag{head, open, ts.d_match[open]+1, record_pack, alias ? j-1 : UINT32_MAX});
+                    // File-scope tags declared inside a member list can
+                    // also be used without ever referring to the outer tag.
+                    if ((ts.d_kind[e] == TK_STRUCT || ts.d_kind[e] == TK_UNION) &&
+                        e+2 < ts.d_match[open] && ts.d_kind[e+1] == TK_IDENT && ts.d_kind[e+2] == TK_LBRACE) {
+                        sources.emplace(e, Tag{e,e+2,ts.d_match[e+2]+1,record_pack,UINT32_MAX});
+                        if (!layouts.emplace(spelling(ts,e+1),e).second)
+                            throw runtime_error("duplicate nested ARM64 record tag");
+                        if (opaque.count(spelling(ts,e+1))) completions.push_back(e);
+                    }
+                }
+                sources.emplace(head, Tag{head, open, ts.d_match[open]+1, record_pack, alias && !array_alias ? j-1 : UINT32_MAX});
                 if (open == head+2 && !layouts.emplace(spelling(ts,head+1), head).second)
                     throw runtime_error("duplicate ARM64 record tag");
-                if (alias && !alias_records.emplace(spelling(ts,j-1), head).second)
+                // Register every nested tag before completing any layout.
+                // A forward-declared union may itself contain forward tags.
+                for (auto entry : completions) build_layout(ts,sources.at(entry));
+                if (array_alias) {
+                    auto t = build_layout(ts,sources.at(head));
+                    ArmParser bounds{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                    bounds.plain_char = plain_char;
+                    bounds.host_aliases = &aliases;
+                    bounds.host_tags = &tags;
+                    bounds.pos = after+2;
+                    bounds.end = j;
+                    if (t != ARM_INVALID) t = row_type(bounds,t);
+                    if (t == ARM_INVALID || bounds.pos != j ||
+                        !aliases.emplace(spelling(ts,after),ArmAlias{t,after,tag_attrs.align}).second)
+                        throw runtime_error("invalid ARM64 record array typedef");
+                } else if (alias && !alias_records.emplace(spelling(ts,j-1), head).second)
                     throw runtime_error("duplicate ARM64 record typedef");
                 if (open == head+2 && opaque.count(spelling(ts,head+1)))
                     build_layout(ts,sources.at(head));
-                if (alias && tag_attrs.align && build_layout(ts,sources.at(head)) != ARM_INVALID)
+                if (alias && !array_alias && tag_attrs.align && build_layout(ts,sources.at(head)) != ARM_INVALID)
                     aliases.at(spelling(ts,j-1)).alignment = tag_attrs.align;
             } else if (body && !alias && !function && !tag_only(ts,head,j)) {
                 // A file-scope definition with a declarator completes the
@@ -1007,7 +1036,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             // A plain C99 inline body supplies a copy for its own unit.
             // Exporting each SDK inline would create duplicate definitions.
             if (inlined && !ext) local = true;
-            if (j+1-start > ARM_BODY_TOKENS) throw runtime_error("ARM64 function exceeds 65536 tokens");
+            if (j+1-start > ARM_BODY_TOKENS)
+                throw runtime_error("ARM64 function exceeds " + std::to_string(ARM_BODY_TOKENS) + " tokens");
             // Route before submission. Both kernels share one command
             // buffer, with no CPU readback between parsing passes.
             // Statement jobs reserve three words per token plus the frame.
@@ -1066,7 +1096,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
             struct Static { std::string_view name; ArmBinding ref; uint32_t end; };
             std::vector<Static> statics;
-            struct SavedEnum { std::string_view name; uint32_t end, value; bool existed; };
+            struct SavedEnum { std::string_view name; uint32_t end; uint64_t value; bool existed; };
             std::vector<SavedEnum> saved;
             auto restore_enums = [&](uint32_t pos) {
                 while (!saved.empty() && saved.back().end <= pos) {
@@ -1148,13 +1178,39 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                             !attr.section.empty() || !attr.alias.empty())
                             throw runtime_error("unsupported ARM64 local typedef attributes");
                     }
-                    uint32_t t = arm_pointer(decl,arm_specifier(decl)), name = UINT32_MAX;
-                    if (t != ARM_INVALID && decl.peek() == TK_LPAREN) t = callback_object(decl,t,name,0);
-                    else if (decl.peek() == TK_IDENT) name = decl.pos++;
-                    if (t == ARM_INVALID || name == UINT32_MAX || decl.peek() != TK_SEMI)
-                        throw runtime_error("unsupported ARM64 local typedef at byte " + std::to_string(ts.d_off[k]));
                     uint32_t scope = k;
                     while (scope > body && (ts.d_kind[scope] != TK_LBRACE || ts.d_match[scope] < k)) --scope;
+                    uint32_t open = decl.pos+1;
+                    if (open < j && ts.d_kind[open] == TK_IDENT) ++open;
+                    uint32_t t, name = UINT32_MAX;
+                    if ((decl.peek() == TK_STRUCT || decl.peek() == TK_UNION) &&
+                        open < j && ts.d_kind[open] == TK_LBRACE && ts.d_match[open] > open && ts.d_match[open] < j) {
+                        Tag layout{decl.pos,open,ts.d_match[open]+1,pack,UINT32_MAX};
+                        if (open == decl.pos+2) {
+                            auto key = spelling(ts,open-1);
+                            auto prior = tags.extract(key);
+                            t = build_layout(ts,layout);
+                            tags.erase(key);
+                            if (prior) tags.insert(std::move(prior));
+                            local_tags.push_back({key,t,ts.d_match[scope]});
+                        } else t = build_layout(ts,layout);
+                        decl.pos = layout.end;
+                    } else t = arm_specifier(decl);
+                    t = arm_pointer(decl,t);
+                    if (t != ARM_INVALID && decl.peek() == TK_LPAREN) t = callback_object(decl,t,name,0);
+                    else if (decl.peek() == TK_IDENT) name = decl.pos++;
+                    if (t != ARM_INVALID && decl.take(TK_LBRACK)) {
+                        ArmParser bounds{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                        bounds.plain_char = plain_char;
+                        bounds.host_aliases = &aliases;
+                        bounds.host_tags = &tags;
+                        bounds.pos = decl.pos;
+                        bounds.end = j;
+                        t = row_type(bounds,t);
+                        decl.pos = bounds.pos;
+                    }
+                    if (t == ARM_INVALID || name == UINT32_MAX || decl.peek() != TK_SEMI)
+                        throw runtime_error("unsupported ARM64 local typedef at byte " + std::to_string(ts.d_off[k]));
                     local_aliases.push_back({spelling(ts,name),t,ts.d_match[scope],attr.align});
                     refs.push_back({k,ARM_EVAL,0,decl.pos});
                     k = decl.pos-1;
@@ -1225,12 +1281,12 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                             if (e.peek() != TK_IDENT) throw runtime_error("invalid ARM64 enumerator");
                             auto name = spelling(ts,e.pos++);
                             if ((e.take(TK_ASSIGN) && !integer_expr(e,value)) ||
-                                (value > 0x7fffffffu && value < 0xffffffff80000000ull))
+                                (value > 0xffffffffu && value < 0xffffffff80000000ull))
                                 throw runtime_error("invalid ARM64 enumerator value");
                             auto old = enumerators.find(name);
                             saved.push_back({name,ts.d_match[scope],old == enumerators.end() ? 0u : old->second,
                                              old != enumerators.end()});
-                            enumerators[name] = uint32_t(value++);
+                            enumerators[name] = value++;
                         } while (e.take(TK_COMMA) && e.pos < close);
                         if (e.pos != close) throw runtime_error("unsupported ARM64 enumerator");
                         refs.push_back({k,ARM_EVAL,0,close+1});
@@ -1363,6 +1419,30 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     flow = true;
                     continue;
                 }
+                if (op == TK_EXTERN) {
+                    // Share the Mach-O import with any later file-scope
+                    // declaration. Only the block binding is visible now.
+                    uint32_t scope = k, begin = k+1;
+                    while (scope > body && (ts.d_kind[scope] != TK_LBRACE || ts.d_match[scope] < k)) --scope;
+                    while (k < ts.d_match[scope] && ts.d_kind[k] != TK_SEMI) {
+                        if (ts.d_kind[k] == TK_COMMA || ts.d_kind[k] == TK_ASSIGN) break;
+                        ++k;
+                    }
+                    if (k <= begin || k >= ts.d_match[scope] || ts.d_kind[k] != TK_SEMI ||
+                        ts.d_kind[k-1] != TK_IDENT) throw runtime_error("unsupported block extern declaration");
+                    auto name = spelling(ts,k-1);
+                    auto old = global_names.find(name);
+                    bool scoped = old == global_names.end() || globals[old->second].block_import;
+                    variable(ts,begin,k+1,false,true,false,ARM_INVALID,0,{});
+                    auto found = global_names.find(name);
+                    if (found == global_names.end()) throw runtime_error("expected block extern object");
+                    auto& g = globals[found->second];
+                    g.block_import = scoped;
+                    refs.push_back({k-1,found->second,g.type | (g.count ? ARM_ARRAY : ARM_LVALUE),k+1});
+                    statics.push_back({name,refs.back(),ts.d_match[scope]});
+                    flow = true;
+                    continue;
+                }
                 if (op == TK_STATIC || op == TK_THREAD) {
                     // The device manages lexical scopes. Record each use of
                     // static storage here so it has a relocation slot, even
@@ -1490,7 +1570,9 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 if (op == TK_IDENT && !enumerators.empty()) {
                     auto e = enumerators.find(spelling(ts,k));
                     if (e != enumerators.end()) {
-                        refs.push_back({k, ARM_ENUM, ARM_INT, e->second});
+                        auto value = e->second;
+                        bool uns = value > 0x7fffffffu && value <= 0xffffffffu;
+                        refs.push_back({k, ARM_ENUM, uns ? ARM_UINT : ARM_INT, uint32_t(value)});
                         flow = true;
                         continue;
                     }
@@ -1516,7 +1598,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     flow = true;
                 } else if (op == TK_IDENT && !global_names.empty()) {
                     auto found = global_names.find(spelling(ts, k));
-                    if (found != global_names.end()) {
+                    if (found != global_names.end() && !globals[found->second].block_import) {
                         auto& g = globals[found->second];
                         tls_uses += g.attrs.tls;
                         auto t = g.type | (g.count ? ARM_ARRAY : ARM_LVALUE);

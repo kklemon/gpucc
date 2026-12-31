@@ -668,6 +668,7 @@ struct ArmUnit {
         Bytes bytes;
         struct Address { uint32_t offset, target; };
         std::vector<Address> addresses;
+        bool block_import = false;
     };
     std::vector<Definition> definitions;
     std::string assembly;
@@ -679,7 +680,8 @@ struct ArmUnit {
     size_t first = 0, flow_first = 0, host_first = 0;
     size_t definition_tokens = 0, host_tokens = 0, host_statements = 0;
     ArmAliases aliases, tags;
-    std::unordered_map<std::string_view, uint32_t> enumerators;
+    // Preserve whether the high bit was a negative int or a positive unsigned int.
+    std::unordered_map<std::string_view, uint64_t> enumerators;
     struct Tag { uint32_t first, open, end, pack, alias, type = ARM_INVALID; };
     std::unordered_map<uint32_t, Tag> sources;
     std::unordered_map<std::string_view, uint32_t> layouts, alias_records;

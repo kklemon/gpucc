@@ -46,6 +46,26 @@ __attribute__((noinline)) bool pair_float(uint32_t i, uint32_t to) {
 __attribute__((noinline)) bool coerce(uint32_t i, uint32_t to) {
     uint32_t from = p.values[i].type, r = 8+i;
     if (from == to || to == ARM_VOID) return p.convert(i,to);
+    // An unspecified array bound in a callback prototype is compatible
+    // with a completed row of the same element type. Two different fixed
+    // bounds, or differences elsewhere in the signature, still conflict.
+    if (arm_callback(from) && arm_callback(to)) {
+        ARM_DEVICE const auto& a = signatures[job->first_callback+from-ARM_CALLBACK];
+        ARM_DEVICE const auto& b = signatures[job->first_callback+to-ARM_CALLBACK];
+        if (a.arity != b.arity || a.variadic != b.variadic || a.result != b.result) return false;
+        for (uint32_t n = 0; n < a.arity; ++n) {
+            if (a.args[n] == b.args[n]) continue;
+            uint32_t x = arm_pointee(a.args[n]), y = arm_pointee(b.args[n]);
+            if (!arm_record(x) || !arm_record(y)) return false;
+            ARM_DEVICE const auto& u = records[x-ARM_RECORD];
+            ARM_DEVICE const auto& v = records[y-ARM_RECORD];
+            if (u.count || v.count || u.fields[0].type != v.fields[0].type ||
+                !(u.fields[0].bits & v.fields[0].bits & ARM_ARRAY_FIELD) ||
+                (u.size && v.size)) return false;
+        }
+        p.values[i].type = to;
+        return true;
+    }
     if (integer128(to)) {
         if (from == ARM_HALF && !p.convert(i,ARM_FLOAT)) return false;
         if (arm_fp(from)) return pair_float(i,to);

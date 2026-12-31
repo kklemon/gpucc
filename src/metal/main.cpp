@@ -976,7 +976,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         cpp.push_back(standard);
     }
     if (arm_limit && (!arm64 || arm_limit > ARM_BODY_TOKENS || lex_only || index_only))
-        throw runtime_error("--arm-gpu-limit requires arm64-darwin object compilation and at most 65536 tokens");
+        throw runtime_error("--arm-gpu-limit requires arm64-darwin object compilation and at most " +
+                            std::to_string(ARM_BODY_TOKENS) + " tokens");
     if (arm64 && (!manifest.empty() || (flags & (CF_KERNEL_MODEL | CF_NO_SSE))))
         throw runtime_error("arm64-darwin does not support kernel options or -mno-sse");
     if (!manifest.empty()) {

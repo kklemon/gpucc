@@ -89,6 +89,47 @@ template<class F> static bool real_binary(uint8_t op, ScalarBits& lhs, ScalarBit
     return true;
 }
 
+// Count and emit the same UTF-8 bytes for universal character names.
+// Numeric byte escapes still bypass UTF-8 conversion.
+static uint32_t literal_bytes(const char* s, uint32_t n, Bytes* out = nullptr) {
+    uint32_t length = 0;
+    auto append = [&](uint32_t b) {
+        ++length;
+        if (out) out->push_back(uint8_t(b));
+    };
+    for (uint32_t i = 1; i < n-1;) {
+        if (s[i] != '\\' || (s[i+1] != 'u' && s[i+1] != 'U')) {
+            auto c = arm_byte(s,n-1,i);
+            if (c > 255) throw runtime_error("invalid escape in ARM64 string");
+            append(c);
+            continue;
+        }
+        uint32_t digits = s[i+1] == 'u' ? 4 : 8, c = 0;
+        i += 2;
+        if (i+digits >= n) throw runtime_error("incomplete universal character name");
+        for (uint32_t j = 0; j < digits; ++j) {
+            char v = s[i++];
+            uint32_t d = v >= '0' && v <= '9' ? v-'0' :
+                         v >= 'a' && v <= 'f' ? v-'a'+10 :
+                         v >= 'A' && v <= 'F' ? v-'A'+10 : 16;
+            if (d == 16) throw runtime_error("invalid universal character name");
+            c = (c << 4) | d;
+        }
+        if (c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff))
+            throw runtime_error("invalid Unicode scalar in ARM64 string");
+        if (c < 128) append(c);
+        else {
+            uint32_t shift = c < 0x800 ? 6 : c < 0x10000 ? 12 : 18;
+            append((shift == 6 ? 0xc0 : shift == 12 ? 0xe0 : 0xf0) | (c >> shift));
+            do {
+                shift -= 6;
+                append(0x80 | ((c >> shift) & 63));
+            } while (shift);
+        }
+    }
+    return length;
+}
+
 // Constant extents and enumerators are part of file-scope type layout.
 // Keep their evaluation bounded, with explicit overflow checks before
 // converting an element count to a byte span.
@@ -133,8 +174,7 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
                 uint32_t id = p.pos++, n = p.len[id];
                 const char* s = p.src+p.off[id];
                 if (n < 2 || s[0] != '"' || s[n-1] != '"') return false;
-                for (uint32_t i = 1; i < n-1; ++value)
-                    if (arm_byte(s,n-1,i) > 255) return false;
+                value += literal_bytes(s,n);
             }
             if (alignment) value = 1;
         } else if (p.file_objects && !p.type_at(p.pos)) {
@@ -168,9 +208,28 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
             }
             // Array length macros can parenthesize the array name and
             // subscript separately, as in sizeof(((table))[0]).
-            while (grouped || deref || p.peek() == TK_LBRACK) {
+            while (grouped || deref || p.peek() == TK_LBRACK || p.peek() == TK_DOT || p.peek() == TK_ARROW) {
                 if (grouped && p.take(TK_RPAREN)) {
                     --grouped;
+                    continue;
+                }
+                if (!deref && (p.peek() == TK_DOT || p.peek() == TK_ARROW)) {
+                    if (p.take(TK_ARROW)) {
+                        if (count) count = 0;
+                        else if (arg >= ARM_PTR && !arm_record(arg) && !arm_callback(arg)) arg = arm_pointee(arg);
+                        else return false;
+                    } else ++p.pos;
+                    if (count || !arm_record(arg) || p.peek() != TK_IDENT) return false;
+                    const auto& record = records.at(arg-ARM_RECORD);
+                    uint32_t i = 0;
+                    while (i < record.count && !p.same(record.fields[i].name,p.pos)) ++i;
+                    if (i == record.count) return false;
+                    auto f = record.fields[i];
+                    if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) return false;
+                    arg = f.type;
+                    count = f.bits & ~ARM_ARRAY_FIELD;
+                    alignment_override = 0;
+                    ++p.pos;
                     continue;
                 }
                 if (!deref) {
@@ -261,6 +320,7 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
         auto it = enumerators.find({p.src+p.off[p.pos], p.len[p.pos]});
         if (it == enumerators.end()) return false;
         value = it->second;
+        if (value > 0x7fffffffu && value <= 0xffffffffu) t = ARM_UINT;
         ++p.pos;
     } else {
         if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != TK_FLOAT && p.peek() != PENDING_LITERAL)
@@ -372,11 +432,11 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
                    (spelling(p.pos+3) == "availability" || spelling(p.pos+3) == "deprecated"))
                 p.pos = ts.d_match[p.pos+1]+1;
             if ((p.take(TK_ASSIGN) && !integer_expr(p,value)) ||
-                (value > 0x7fffffffu && value < 0xffffffff80000000ull)) {
+                (value > 0xffffffffu && value < 0xffffffff80000000ull)) {
                 for (auto key : added) enumerators.erase(key);
                 return;
             }
-            if (!enumerators.emplace(name,uint32_t(value++)).second)
+            if (!enumerators.emplace(name,value++).second)
                 throw runtime_error("duplicate ARM64 enumerator");
             added.push_back(name);
         } while (p.take(TK_COMMA) && p.peek() != TK_RBRACE);
@@ -489,7 +549,8 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             auto end = ts.d_match[open]+1;
             if (end <= open || end >= p.end) return ARM_INVALID;
             Tag nested{p.pos,open,end,range.pack,UINT32_MAX};
-            base = build_layout(ts,nested,depth+1);
+            auto found = sources.find(p.pos);
+            base = build_layout(ts,found == sources.end() ? nested : found->second,depth+1);
             p.pos = end;
         } else if (tagged && p.pos+2 < p.end && p.kind[p.pos+1] == TK_IDENT) {
             base = record_type(ts, p.pos+1);
@@ -687,11 +748,7 @@ static Bytes string_bytes(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end)
         const char* s = ts.d_src + ts.d_off[pos];
         uint32_t n = ts.d_len[pos++];
         if (n < 2 || s[0] != '"' || s[n-1] != '"') throw runtime_error("expected a narrow string");
-        for (uint32_t i = 1; i < n-1;) {
-            uint32_t c = arm_byte(s, n-1, i);
-            if (c > 255) throw runtime_error("invalid escape in ARM64 string");
-            bytes.push_back(uint8_t(c));
-        }
+        literal_bytes(s,n,&bytes);
     }
     bytes.push_back(0);
     if (bytes.size() >= (1u << 23)) throw runtime_error("ARM64 string too large");
@@ -859,6 +916,14 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         g.initialized = p.take(TK_ASSIGN);
         g.section = ext ? MachImage::undefined : MachImage::bss;
         if (g.initialized) {
+            // The name already has scope in its own initializer. Reserve
+            // a stable relocation target even if string literals follow.
+            if (!block && global_names.emplace(key,uint32_t(globals.size())).second) {
+                globals.push_back(g);
+                auto& pending = globals.back();
+                pending.initialized = false;
+                if (array && !g.count) pending.count = ARM_UNKNOWN_COUNT;
+            }
             g.section = immutable && (g.type < ARM_PTR || record) ? MachImage::constants : MachImage::data;
             auto element_size = [&](uint32_t t) {
                 return arm_record(t) ? records.at(t-ARM_RECORD).size : arm_size(t);
@@ -997,7 +1062,13 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 if (grouped_name && !p.take(TK_RPAREN)) throw runtime_error("invalid ARM64 grouped address");
                 return value;
             };
-            auto init = [&](auto& self, Global& g, uint32_t t, uint32_t at, uint32_t count) -> void {
+            auto init = [&](auto& self, Global& g, uint32_t t, uint32_t at, uint32_t count,
+                            bool suffix = false) -> void {
+                if (!count && arm_record(t) && !records[t-ARM_RECORD].count) {
+                    auto row = records[t-ARM_RECORD].fields[0];
+                    count = row.bits & ~ARM_ARRAY_FIELD;
+                    t = row.type;
+                }
                 bool wrapped = p.peek() == TK_LBRACE && p.pos+1 < p.end && p.kind[p.pos+1] == TK_STR;
                 if (count && t >= ARM_SCHAR && t <= ARM_CHAR && (p.peek() == TK_STR || wrapped)) {
                     if (wrapped) ++p.pos;
@@ -1023,11 +1094,16 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     return;
                 }
                 if (!count && !arm_record(t)) {
+                    bool braces = p.take(TK_LBRACE);
                     auto v = scalar(self,g,t,at);
+                    if (braces) {
+                        p.take(TK_COMMA);
+                        if (!p.take(TK_RBRACE)) throw runtime_error("excess scalar initializer");
+                    }
                     memcpy(g.bytes.data()+at,&v,arm_size(t));
                     return;
                 }
-                if (!p.take(TK_LBRACE)) throw runtime_error("expected aggregate initializer for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
+                if (!suffix && !p.take(TK_LBRACE)) throw runtime_error("expected aggregate initializer for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
                 uint32_t next = 0;
                 while (p.peek() != TK_RBRACE) {
                     uint32_t type = t, base = at, length = count;
@@ -1103,6 +1179,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                             memcpy(g.bytes.data()+dest,&value,width);
                         } else self(self,g,type,dest,length);
                     }
+                    if (suffix) return;
                     if (!p.take(TK_COMMA)) break;
                 }
                 if (!p.take(TK_RBRACE)) throw runtime_error("unterminated aggregate initializer");
@@ -1117,19 +1194,22 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 uint64_t next = 0;
                 do {
                     uint64_t first = next, last = next;
+                    bool suffix = false;
                     if (array && p.take(TK_LBRACK)) {
                         if (!integer_expr(p,first)) throw runtime_error("invalid array index for " + g.name);
                         last = first;
                         if (p.take(TK_ELLIPSIS) && (!integer_expr(p,last) || last < first))
                             throw runtime_error("invalid array range for " + g.name);
-                        if (!p.take(TK_RBRACK) || !p.take(TK_ASSIGN))
+                        if (!p.take(TK_RBRACK)) throw runtime_error("missing ] for " + g.name);
+                        suffix = record && (p.peek() == TK_LBRACK || p.peek() == TK_DOT);
+                        if (!suffix && !p.take(TK_ASSIGN))
                             throw runtime_error("invalid array designator for " + g.name);
                     }
                     if (!stride || last >= ARM_UNKNOWN_COUNT || (g.count && last >= g.count) ||
                         last >= (1u<<27)/stride) throw runtime_error("excess initializer for " + g.name);
                     next = last+1;
                     uint32_t at = uint32_t(first)*stride, past = uint32_t(next)*stride;
-                    if (at < g.bytes.size()) {
+                    if (!suffix && at < g.bytes.size()) {
                         // Later designators replace the entire subobject,
                         // including any previously emitted relocations.
                         auto& a = g.addresses;
@@ -1144,8 +1224,8 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         p.pos = start;
                         if (record && !records[g.type-ARM_RECORD].count) {
                             auto row = records[g.type-ARM_RECORD].fields[0];
-                            init(init,g,row.type,at,row.bits & ~ARM_ARRAY_FIELD);
-                        } else init(init,g,g.type,at,0);
+                            init(init,g,row.type,at,row.bits & ~ARM_ARRAY_FIELD,suffix);
+                        } else init(init,g,g.type,at,0,suffix);
                     }
                 } while (braces && p.take(TK_COMMA) && p.peek() != TK_RBRACE);
                 if (!g.addresses.empty()) {

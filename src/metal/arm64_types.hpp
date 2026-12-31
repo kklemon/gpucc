@@ -9,7 +9,7 @@ enum : uint32_t {
     ARM_TYPE_MASK = 16383, ARM_LVALUE = 16384, ARM_ARRAY = 32768,
     ARM_SUBARRAY = 65536, ARM_TRAILING = 131072
 };
-enum : uint32_t { ARM_BODY_TOKENS = 65536, ARM_OPERATORS = 48, ARM_CASES = 512, ARM_LABELS = 128 };
+enum : uint32_t { ARM_BODY_TOKENS = 131072, ARM_OPERATORS = 48, ARM_CASES = 512, ARM_LABELS = 128 };
 struct ArmBinding { uint32_t token, index, type, upper; };
 enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FN_TYPE = 1u<<20, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128,
                   ARM_CALLBACK_LIMIT = 512, ARM_RECORD = 4096, ARM_RECORD_LIMIT = 1024, ARM_FIELDS = 384 };

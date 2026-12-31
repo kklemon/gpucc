@@ -148,7 +148,7 @@ bool start_record(uint32_t type, uint32_t slot, uint32_t delta = 0) {
 // storage. Pack the element count above the four-bit expression depth.
 bool begin_member_array(ArmField f, uint32_t off) {
     uint32_t count = f.bits & ~ARM_ARRAY_FIELD;
-    if (!count || count == ARM_UNKNOWN_COUNT || arm_record(f.type)) return false;
+    if (!count || count == ARM_UNKNOWN_COUNT || !size_of(f.type)) return false;
     marks[p.top] = Mark{off,p.depth | (count << 4),f.type | ARM_ARRAY,0};
     p.ops[p.top++] = TK_LBRACE;
     return array_index(marks[p.top-1].first,count);
@@ -156,9 +156,14 @@ bool begin_member_array(ArmField f, uint32_t off) {
 bool member_array_element(bool last) {
     auto m = marks[p.top-1];
     uint32_t base = m.base & 15, count = m.base >> 4, type = m.signature & ARM_TYPE_MASK;
-    if (p.depth != base+1 || m.first >= count || !read(base) || !coerce(base,type) ||
-        !frame_address(17,m.site+m.first*arm_size(type)) ||
-        !memory(true,type,base+8,17)) return false;
+    if (p.depth != base+1 || m.first >= count) return false;
+    uint32_t off = m.site+m.first*size_of(type);
+    if (p.values[base].type == ARM_VOID && p.values[base].bits == ARM_ARRAY_FIELD) {
+        if (!arm_record(type)) return false;
+    } else {
+        if (!read(base) || !coerce(base,type) || !frame_address(17,off) ||
+            !store_field(type,17,base+8,0)) return false;
+    }
     if (last) {
         --p.top;
         // No array-to-pointer conversion or copy at the enclosing brace.
@@ -188,6 +193,14 @@ __attribute__((noinline)) bool record_element(bool last) {
     uint32_t r = m.base+8;
     if (p.values[m.base].type == ARM_VOID && p.values[m.base].bits == ARM_ARRAY_FIELD) {
         if (!(f.bits & ARM_ARRAY_FIELD)) return false;
+    } else if ((f.bits & ARM_ARRAY_FIELD) && f.type >= ARM_SCHAR && f.type <= ARM_CHAR &&
+               p.values[m.base].type == (p.plain_char | ARM_ARRAY)) {
+        uint32_t size = f.bits & ~ARM_ARRAY_FIELD, bytes = p.values[m.base].bits;
+        if (!bytes || bytes > size+1 || size == ARM_UNKNOWN_COUNT) return false;
+        if (bytes > size) --bytes;
+        if (!frame_address(17,m.site+offset) || !frame_count(16,bytes) ||
+            !p.emit(0x38401400u | (r << 5)) || !p.emit(0x38001620u) ||
+            !p.emit(0xf1000610u) || !p.emit(0x54ffffa1u)) return false;
     } else {
         // A final scalar can initialize the first element without braces.
         if (last && (f.bits & ARM_ARRAY_FIELD) && (f.bits & ~ARM_ARRAY_FIELD) != ARM_UNKNOWN_COUNT)
@@ -197,6 +210,11 @@ __attribute__((noinline)) bool record_element(bool last) {
     }
     if (last) {
         --p.top;
+        if (p.top && p.ops[p.top-1] == TK_LBRACE && (marks[p.top-1].signature & ARM_ARRAY) &&
+            marks[p.top-1].site + marks[p.top-1].first*size_of(m.signature) == m.site) {
+            p.values[m.base] = {r,ARM_VOID,ARM_ARRAY_FIELD};
+            return true;
+        }
         p.values[m.base] = {r, m.signature | ARM_LVALUE};
         return frame_address(r, m.site);
     }
