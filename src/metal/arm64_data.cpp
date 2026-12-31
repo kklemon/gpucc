@@ -940,11 +940,13 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 // A file-scope array literal decays to a pointer to a
                 // distinct static object. Use the regular initializer for
                 // its elements, including nested pointer relocations.
-                if (!block && type >= ARM_PTR && !arm_callback(type) && p.peek() == TK_LPAREN) {
+                if (!block && type >= ARM_PTR && !arm_callback(type) &&
+                    (p.peek() == TK_LPAREN || p.peek() == TK_AMP)) {
                     auto saved = p.pos;
+                    bool address = p.take(TK_AMP);
                     while (p.pos+1 < p.end && p.peek() == TK_LPAREN && p.kind[p.pos+1] == TK_LPAREN)
                         ++p.pos;
-                    uint32_t groups = p.pos-saved;
+                    uint32_t groups = p.pos-saved-uint32_t(address);
                     if (p.peek() == TK_LPAREN) {
                         uint32_t spec = p.pos+1;
                         while (spec < p.end && arm_qualifier(p.kind[spec])) ++spec;
@@ -954,25 +956,27 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     if (p.take(TK_LPAREN) && p.type_at(p.pos)) {
                         bool immutable = p.peek() == TK_CONST;
                         uint32_t elem = arm_pointer(p,arm_specifier(p));
-                        if (p.take(TK_LBRACK)) {
-                            uint64_t length = 0;
-                            bool unsized = p.peek() == TK_RBRACK;
+                        // Arrays decay to a pointer. Scalars and records
+                        // require an explicit address-of operator.
+                        if (address || p.take(TK_LBRACK)) {
+                            uint64_t length = address ? 1u : 0u;
+                            bool unsized = !address && p.peek() == TK_RBRACK;
                             if (elem == ARM_VOID || elem == ARM_INVALID || !arm_deeper(elem) ||
-                                (!unsized && !integer_expr(p,length)) || !p.take(TK_RBRACK) ||
+                                (!address && ((!unsized && !integer_expr(p,length)) || !p.take(TK_RBRACK))) ||
                                 !p.take(TK_RPAREN) || p.peek() != TK_LBRACE)
-                                throw runtime_error("invalid ARM64 array compound literal");
+                                throw runtime_error("invalid ARM64 compound literal");
                             if (unsized) length = literal_count(ts,p);
                             uint32_t bytes = element_size(elem);
                             if (!bytes || !length || length >= ARM_UNKNOWN_COUNT || length > (1u<<27)/bytes)
                                 throw runtime_error("invalid ARM64 array compound literal extent");
                             Global object{};
                             object.type = elem;
-                            object.count = uint32_t(length);
+                            object.count = address ? 0u : uint32_t(length);
                             object.local = object.initialized = true;
                             object.bytes.resize(bytes*length);
                             init(init,object,elem,0,object.count);
                             while (groups--) if (!p.take(TK_RPAREN))
-                                throw runtime_error("invalid ARM64 grouped array literal");
+                                throw runtime_error("invalid ARM64 grouped compound literal");
                             object.section = immutable && object.addresses.empty() ? MachImage::constants : MachImage::data;
                             object.name = ".compound." + std::to_string(globals.size());
                             g.addresses.push_back({at,uint32_t(globals.size())});

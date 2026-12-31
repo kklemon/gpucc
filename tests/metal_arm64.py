@@ -3338,6 +3338,67 @@ with tempfile.TemporaryDirectory() as d:
                         "-o", "stmt_test"], cwd=work, check=True)
         subprocess.run(["./stmt_test"], cwd=work, check=True, timeout=20)
 
+    # ACLE signed halfword operations and independent Apple SDK reference.
+    neon_inc = "-I"+str(Path(sys.argv[0]).resolve().parents[1]/"src/metal/include")
+    s16 = r"""
+        #include <arm_neon.h>
+        void select16(int16_t *out, const int16_t *in, int16_t step) {
+            int16x8_t v = vld1q_s16(in), k = vdupq_n_s16(step);
+            int16x8_t z = vdupq_n_s16(0);
+            int16x8_t a = vbslq_s16(vcltq_s16(v,z), vnegq_s16(k), k);
+            int16x8_t b = vaddq_s16(vmulq_s16(v,k),a);
+            vst1q_s16(out,vbslq_s16(vceqq_s16(v,z),v,b));
+            int16x4_t c = vld1_s16(in+8), d = vdup_n_s16(step);
+            int16x4_t e = vadd_s16(vmul_s16(c,d), vget_high_s16(b));
+            int16x4_t f = vbsl_s16(vclt_s16(c,d), e, vneg_s16(c));
+            vst1_s16(out+8,vbsl_s16(vceq_s16(c,d),d,f));
+            vst1q_s16(out+12,vbslq_s16(vreinterpretq_u16_s16(v), k, b));
+        }
+    """
+    (work / "s16.c").write_text(s16)
+    (work / "literals.i").write_text(r"""
+        typedef struct { const char *name; int (*f)(int); const int *bias; } Op;
+        int calc(int x) { return x*3; }
+        static const Op *list[] = {
+            &(const Op){.name="one",.f=calc,.bias=&(const int){1}},
+            &(const Op){.name="two",.f=calc,.bias=&(const int){2}}
+        };
+        int lookup(int i) {
+            const Op *v=list[i];
+            return v->f(*v->bias)+v->name[0];
+        }
+    """)
+    run("--cpu", neon_inc, "s16.c", "literals.i")
+    neon_objects = [(work / name).read_bytes() for name in ["s16.o","literals.o"]]
+    for pp in ([], ["--native-pp"]):
+        if pp and not metal:
+            continue
+        stats = run("--check", *pp, neon_inc, "s16.c", "literals.i")
+        assert int(stats["gpu_parsed"]) == (int(stats["functions"]) if metal else 0)
+        assert (work / "literals.o").read_bytes() == neon_objects[1]
+        if not pp:
+            assert (work / "s16.o").read_bytes() == neon_objects[0]
+        if metal and platform.machine() == "arm64":
+            (work / "s16_check.c").write_text(s16.replace("select16(","ref16(")+r"""
+                #include <string.h>
+                extern int lookup(int);
+                extern void select16(int16_t *, const int16_t *, int16_t);
+                int main(void) {
+                    if (lookup(0)!='o'+3 || lookup(1)!='t'+6) return 1;
+                    int16_t a[20], b[20], v[12];
+                    for (int n=0; n<4096; ++n) {
+                        for (int i=0; i<12; ++i)
+                            v[i] = i==n%12 ? 0 : (int16_t)(n*41+i*13733);
+                        select16(a,v,n-2048);
+                        ref16(b,v,n-2048);
+                        if (memcmp(a,b,sizeof(a))) return 2;
+                    }
+                }
+            """)
+            subprocess.run(["clang","-O1","s16_check.c","s16.o","literals.o","-o","s16_check"],
+                           cwd=work,check=True)
+            subprocess.run(["./s16_check"],cwd=work,check=True,timeout=20)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',

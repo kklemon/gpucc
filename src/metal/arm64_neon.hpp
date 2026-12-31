@@ -135,10 +135,12 @@ __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
     bool imm = op == ARM_VGET64 || op == ARM_VSHRN || op == ARM_VSLI || op == ARM_VSRIQ;
     bool pair = op == ARM_VST1 || op == ARM_VST1Q || op == ARM_VCEQQ ||
                 op == ARM_VSLI || op == ARM_VSRIQ;
+    bool select = op == ARM_VBSL || op == ARM_VBSLQ;
+    uint32_t inputs = select ? 3u : 1u+uint32_t(pair);
     uint32_t n = p.depth-i;
-    if (proto.arity != 1u+uint32_t(pair)+uint32_t(imm) || !n || n > 1u+uint32_t(pair) ||
+    if (proto.arity != inputs+uint32_t(imm) || !n || n > inputs ||
         !read(i+n-1) || !p.convert(i+n-1,proto.args[n-1])) return false;
-    if (pair && n == 1) {
+    if (n < inputs) {
         operand = true;
         return p.take(TK_COMMA);
     }
@@ -149,13 +151,15 @@ __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
     p.depth = i+1;
     uint32_t a = proto.args[0], b = proto.args[1], dst = proto.args[3];
     uint32_t width = (op == ARM_VLD1 || op == ARM_VST1 || op == ARM_VREINTERPRET ||
-                      op == ARM_VSHRN || op == ARM_VSLI) ? 8u : 16u;
+                      op == ARM_VSHRN || op == ARM_VSLI || op == ARM_VDUP ||
+                      op == ARM_VBSL || op == ARM_VHIGH) ? 8u : 16u;
     p.values[i] = {r,dst};
     if (op == ARM_VGET64)
         return !shift && neon_shape(a,8) && (dst == ARM_ULONG || dst == ARM_ULLONG) &&
                memory(false,ARM_ULONG,r,r);
     if (op == ARM_VST1 || op == ARM_VST1Q) {
-        if (a != ARM_PTR+ARM_UCHAR || !neon_shape(b,width) || dst != ARM_VOID) return false;
+        if (!neon_shape(b,width) || !vector_type(b) || dst != ARM_VOID ||
+            a != arm_pointer_to(fields[records[b-ARM_RECORD].first_field].type)) return false;
         return p.emit((width == 16 ? 0x3dc00010u : 0xfd400010u) | ((r+1) << 5)) &&
                p.emit((width == 16 ? 0x3d800010u : 0xfd000010u) | (r << 5));
     }
@@ -163,12 +167,26 @@ __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
     if (!neon_shape(dst,width,count)) return false;
     if (op == ARM_VREINTERPRET || op == ARM_VREINTERPRETQ) return neon_shape(a,width);
     if (op == ARM_VLD1 || op == ARM_VLD1Q || count > 1) {
-        if (a != ARM_PTR+(count == 2 ? ARM_USHORT : ARM_UCHAR)) return false;
+        if (count == 1 && !vector_type(dst)) return false;
+        uint32_t elem = count == 1 ? fields[records[dst-ARM_RECORD].first_field].type :
+                        count == 2 ? ARM_USHORT : ARM_UCHAR;
+        if (a != arm_pointer_to(elem)) return false;
         uint32_t word = count == 2 ? 0x4c408410u : count == 4 ? 0x4c400010u :
                         width == 16 ? 0x3dc00010u : 0xfd400010u;
         if (!p.emit(word | (r << 5))) return false;
-    } else if (op == ARM_VDUPQ) {
-        if (a != ARM_UCHAR || !p.emit(0x4e010c10u | (r << 5))) return false;
+    } else if (op == ARM_VDUPQ || op == ARM_VDUP) {
+        if (!vector_type(dst) || a != fields[records[dst-ARM_RECORD].first_field].type ||
+            (a != ARM_UCHAR && a != ARM_SHORT)) return false;
+        if (!p.emit((width == 16 ? 0x4e000c10u : 0x0e000c10u) |
+                    (arm_size(a) << 16) | (r << 5))) return false;
+    } else if (op == ARM_VHIGH) {
+        if (!neon_shape(a,16) || !p.emit(0xfd400410u | (r << 5))) return false;
+    } else if (select) {
+        if (!neon_shape(a,width) || b != dst || proto.args[2] != dst) return false;
+        uint32_t load = width == 16 ? 0x3dc00010u : 0xfd400010u;
+        for (uint32_t j = 0; j < 3; ++j)
+            if (!p.emit(load | ((r+j) << 5) | j)) return false;
+        if (!p.emit(width == 16 ? 0x6e721e30u : 0x2e721e30u)) return false; // bsl
     } else {
         uint32_t in = op == ARM_VSHRN ? 16u : width;
         uint32_t load = in == 16 ? 0x3dc00010u : 0xfd400010u;

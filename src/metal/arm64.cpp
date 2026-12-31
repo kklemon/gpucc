@@ -530,13 +530,17 @@ static uint16_t special_builtin(std::string_view key) {
     if (key.substr(0,10) == "__builtin_") {
         if (key.substr(0,16) == "__builtin_gpucc_") {
             key.remove_prefix(16);
-            if (key == "vld1_u8") return ARM_VLD1;
-            if (key == "vld1q_u8") return ARM_VLD1Q;
-            if (key == "vst1_u8") return ARM_VST1;
-            if (key == "vst1q_u8") return ARM_VST1Q;
+            if (key == "vld1_u8" || key == "vld1_s16") return ARM_VLD1;
+            if (key == "vld1q_u8" || key == "vld1q_s16") return ARM_VLD1Q;
+            if (key == "vst1_u8" || key == "vst1_s16") return ARM_VST1;
+            if (key == "vst1q_u8" || key == "vst1q_s16") return ARM_VST1Q;
             if (key == "vld2q_u16") return ARM_VLD2Q;
             if (key == "vld4q_u8") return ARM_VLD4Q;
-            if (key == "vdupq_n_u8") return ARM_VDUPQ;
+            if (key == "vdupq_n_u8" || key == "vdupq_n_s16") return ARM_VDUPQ;
+            if (key == "vdup_n_s16") return ARM_VDUP;
+            if (key == "vbsl_s16") return ARM_VBSL;
+            if (key == "vbslq_s16") return ARM_VBSLQ;
+            if (key == "vget_high_s16") return ARM_VHIGH;
             if (key == "vceqq_u8") return ARM_VCEQQ;
             if (key == "vreinterpret_u64_u8") return ARM_VREINTERPRET;
             if (key == "vreinterpretq_u16_u8") return ARM_VREINTERPRETQ;
