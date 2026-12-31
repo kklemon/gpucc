@@ -1363,6 +1363,8 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         args.push_back("-o");
         args.push_back(exe_out);
         for (const auto& lf : opt.link_flags) args.push_back(lf);
+        // GCC expands fabs, isnan, ... inline; here they are calls, so libm must always be found.
+        args.insert(args.end(), { "-Wl,--push-state,--as-needed", "-lm", "-Wl,--pop-state" });
 
         std::vector<char*> argv_c;
         argv_c.reserve(args.size() + 1);
