@@ -36,10 +36,18 @@ def intrinsic_test(kind, bits, q):
     if kind == "f":
         save(f"vdiv{suffix}(a,b)")
     else:
-        for op in ("and", "orr", "eor"):
+        for op in ("and", "orr", "eor", "qadd", "qsub"):
             save(f"v{op}{suffix}(a,b)")
         if bits < 64:
             save(f"vmvn{suffix}(a)")
+            for op in ("hadd", "hsub", "rhadd", "abd", "max", "min"):
+                save(f"v{op}{suffix}(a,b)")
+            for op in ("addl", "subl", "abdl", "mull", "movl"):
+                high = "_high" if q else ""
+                args = "a" if op == "movl" else "a,b"
+                expr = f"v{op}{high}_{tag}({args})"
+                body.append(f"vst1q_{kind}{2*bits}(({base}{2*bits}_t*)(out+{offset}),{expr});")
+                offset += 128 // bits
         for op in ("shl", "shr", "rshr", "sli", "sri", "sra", "rsra"):
             args = "a,b" if op in ("sli", "sri", "sra", "rsra") else "a"
             for shift in (3, bits-1 if op in ("shl", "sli") else bits):
@@ -49,6 +57,10 @@ def intrinsic_test(kind, bits, q):
                 half = bits // 2
                 narrow = f"v{op}_n_{tag}(a,{half})"
                 body.append(f"vst1_{kind}{half}(({base}{half}_t*)(out+{offset}),{narrow});")
+                offset += lanes // 2
+            for op in ["movn", "qmovn"] + (["qmovun"] if kind == "s" else []):
+                head, family = ("u", "uint") if op == "qmovun" else (kind, base)
+                body.append(f"vst1_{head}{half}(({family}{half}_t*)(out+{offset}),v{op}_{tag}(a));")
                 offset += lanes // 2
     save(f"vext{suffix}(a,b,{hi})")
     if kind != "u":
@@ -76,6 +88,14 @@ def intrinsic_test(kind, bits, q):
         for lane in range(count):
             save(f"{var}.val[{lane}]")
         body.append(f"{var}.val[0]=b;")
+        body.append(f"vst{count}{suffix}(out+{offset},{var});")
+        offset += lanes*count
+        body.append(f"{var}=vld{count}{q}_dup_{tag}(in);")
+        body.append(f"vst{count}{suffix}(out+{offset},{var});")
+        offset += lanes*count
+        body.append(f"{var}=vld{count}{q}_lane_{tag}(in+1,{var},{hi});")
+        body.append(f"vst{count}{q}_lane_{tag}(out+{offset},{var},{hi});")
+        offset += count
         body.append(f"vst{count}{suffix}(out+{offset},{var});")
         offset += lanes*count
 
@@ -133,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (work / "neon.c").write_text(program)
     if native:
         (work / "ref.c").write_text(reference)
-        subprocess.run(["clang", "-O1", "-ffp-contract=off", "-fwrapv", "-c", "ref.c"], cwd=work, check=True)
+        subprocess.run(["clang", "-O1", "-ffp-contract=off", "-fwrapv", "-fno-strict-aliasing", "-c", "ref.c"], cwd=work, check=True)
     for mode in ([[], ["--native-pp"]] if darwin else [[]]):
         compile_test("--cpu", *mode, "neon.c")
         expected = (work / "neon.o").read_bytes()
@@ -148,7 +168,7 @@ with tempfile.TemporaryDirectory() as tmp:
                   "definition tokens,", sum(case[3] for case in cases)*512, "bytes matched Apple ACLE")
     for bad in ("vgetq_lane_f32(a,4)", "vsetq_lane_f32(4,a,n)", "vld1q_lane_f32(p,a,4)",
                 "vst1q_lane_f32(p,a,-1)", "vget_lane_f64(b,1)", "vaddq_f32(a,b)",
-                "vextq_f32(a,a,4)", "vshl_n_s64(c,64)", "vsra_n_s64(c,c,0)",
+                "vld3q_lane_f32(p,vld3q_f32(p),4)", "vextq_f32(a,a,4)", "vshl_n_s64(c,64)", "vsra_n_s64(c,c,0)",
                 "vrshrn_n_s64(vcombine_s64(c,c),33)"):
         (work / "bad.c").write_text(header + "void f(float32x4_t a,float64x1_t b,float *p,int n,int64x1_t c){"+bad+";}")
         compile_test("--check", "bad.c", fail=True)

@@ -64,11 +64,28 @@ bool ArmUnit::neon_call(const TokenStreamSoA& ts, uint32_t token) {
         auto to = element(modifier);
         return to && declare_op(ARM_VREINTERPRET,vector(*to,q),{v});
     }
+    if (op.size() == 4 && (op.substr(0,3) == "vld" || op.substr(0,3) == "vst") &&
+        op[3] >= '1' && op[3] <= '4') {
+        bool load = op[1] == 'l';
+        uint16_t group = v;
+        if (op[3] != '1') {
+            auto name = type->vector(q)+"x"+op[3]+"_t";
+            auto it = alias_records.find(name);
+            if (it == alias_records.end()) return false;
+            group = build_layout(ts,sources.at(it->second));
+            if (group == ARM_INVALID) throw std::runtime_error("invalid ARM64 NEON group");
+        }
+        if (modifier == "lane")
+            return declare_op(load ? ARM_VLD_LANE : ARM_VST_LANE,
+                              load ? group : uint16_t(ARM_VOID),{ptr,group,ARM_INT});
+        if (load && modifier == "dup") return declare_op(ARM_VLD_DUP,group,{ptr});
+        if (!modifier.empty()) return false;
+        if (load) return declare_op(ARM_VLD,group,{ptr});
+        return declare_op(ARM_VST,ARM_VOID,{ptr,group});
+    }
     if (modifier == "lane") {
         if (op == "vget") return declare_op(ARM_VGET,t,{v,ARM_INT});
         if (op == "vset") return declare_op(ARM_VSET,v,{t,v,ARM_INT});
-        if (op == "vld1") return declare_op(ARM_VLD_LANE,v,{ptr,v,ARM_INT});
-        if (op == "vst1") return declare_op(ARM_VST_LANE,ARM_VOID,{ptr,v,ARM_INT});
         return false;
     }
     if (modifier == "n") {
@@ -88,27 +105,21 @@ bool ArmUnit::neon_call(const TokenStreamSoA& ts, uint32_t token) {
         if (op == "vrsra") return declare_op(ARM_VRSRA,v,{v,v,ARM_INT});
         return false;
     }
-    if (modifier == "dup" && op == "vld1") return declare_op(ARM_VLD_DUP,v,{ptr});
+    if (!q && !fp && type->bits < 64 && (modifier.empty() || modifier == "high")) {
+        auto wide = element(std::string(1,type->suffix[0])+std::to_string(type->bits*2));
+        uint16_t result = vector(*wide,true), input = vector(*type,!modifier.empty());
+        if (op == "vaddl") return declare_op(ARM_VADDL,result,{input,input});
+        if (op == "vsubl") return declare_op(ARM_VSUBL,result,{input,input});
+        if (op == "vabdl") return declare_op(ARM_VABDL,result,{input,input});
+        if (op == "vmull") return declare_op(ARM_VMULL,result,{input,input});
+        if (op == "vmovl") return declare_op(ARM_VMOVL,result,{input});
+    }
     if (op == "vget" && !q && (modifier == "low" || modifier == "high"))
         return declare_op(modifier == "low" ? ARM_VLOW : ARM_VHIGH,v,{vector(*type,true)});
     if (!modifier.empty()) return false;
     if (op == "vcombine" && !q) return declare_op(ARM_VCOMBINE,vector(*type,true),{v,v});
     if (op == "vbsl") return declare_op(ARM_VBSL,v,{mask,v,v});
     if (op == "vext") return declare_op(ARM_VEXT,v,{v,v,ARM_INT});
-    if (op.size() == 4 && (op.substr(0,3) == "vld" || op.substr(0,3) == "vst") &&
-        op[3] >= '1' && op[3] <= '4') {
-        unsigned n = op[3]-'1';
-        uint16_t group = v;
-        if (n) {
-            auto name = type->vector(q)+"x"+op[3]+"_t";
-            auto it = alias_records.find(name);
-            if (it == alias_records.end()) return false;
-            group = build_layout(ts,sources.at(it->second));
-            if (group == ARM_INVALID) throw std::runtime_error("invalid ARM64 NEON group");
-        }
-        if (op[1] == 'l') return declare_op(ARM_VLD1+n,group,{ptr});
-        return declare_op(ARM_VST1+n,ARM_VOID,{ptr,group});
-    }
     if (op == "vadd") return declare_op(ARM_VMATH+TK_PLUS,v,{v,v});
     if (op == "vsub") return declare_op(ARM_VMATH+TK_MINUS,v,{v,v});
     if (op == "vmul" && (fp || type->bits < 64)) return declare_op(ARM_VMATH+TK_STAR,v,{v,v});
@@ -119,7 +130,24 @@ bool ArmUnit::neon_call(const TokenStreamSoA& ts, uint32_t token) {
     if (op == "vcle") return declare_op(ARM_VMATH+TK_LE,mask,{v,v});
     if (op == "vcgt") return declare_op(ARM_VMATH+TK_GT,mask,{v,v});
     if (op == "vcge") return declare_op(ARM_VMATH+TK_GE,mask,{v,v});
+    if (!fp && !q && type->bits > 8 && (op == "vmovn" || op == "vqmovn" || op == "vqmovun")) {
+        bool uns = op == "vqmovun";
+        if (uns && (t & 1)) return false;
+        auto narrow = element(std::string(1,uns ? 'u' : type->suffix[0])+std::to_string(type->bits/2));
+        return declare_op(uns ? ARM_VQMOVUN : op == "vqmovn" ? ARM_VQMOVN : ARM_VMOVN,
+                          vector(*narrow,false),{vector(*type,true)});
+    }
+    if (!fp && type->bits < 64) {
+        if (op == "vhadd") return declare_op(ARM_VHADD,v,{v,v});
+        if (op == "vhsub") return declare_op(ARM_VHSUB,v,{v,v});
+        if (op == "vrhadd") return declare_op(ARM_VRHADD,v,{v,v});
+        if (op == "vabd") return declare_op(ARM_VABD,v,{v,v});
+        if (op == "vmax") return declare_op(ARM_VMAX,v,{v,v});
+        if (op == "vmin") return declare_op(ARM_VMIN,v,{v,v});
+    }
     if (!fp) {
+        if (op == "vqadd") return declare_op(ARM_VQADD,v,{v,v});
+        if (op == "vqsub") return declare_op(ARM_VQSUB,v,{v,v});
         if (op == "vand") return declare_op(ARM_VMATH+TK_AMP,v,{v,v});
         if (op == "vorr") return declare_op(ARM_VMATH+TK_PIPE,v,{v,v});
         if (op == "veor") return declare_op(ARM_VMATH+TK_CARET,v,{v,v});

@@ -131,13 +131,13 @@ __attribute__((noinline)) bool vector_math(uint8_t op, bool unary) {
 
 // Load or store one to four vectors. With one doubleword per vector
 // there is no interleaving and A64 requires the LD1/ST1 list form.
-__attribute__((noinline)) bool neon_transfer(uint32_t op, uint32_t r, uint32_t ptr, uint32_t group) {
-    bool store = op >= ARM_VST1;
-    uint32_t count = 1 + op - (store ? ARM_VST1 : ARM_VLD1);
+__attribute__((noinline)) bool neon_transfer(uint32_t op, uint32_t r, uint32_t ptr, uint32_t group, uint32_t lane) {
+    bool store = op == ARM_VST || op == ARM_VST_LANE;
     if (!arm_record(group)) return false;
     ARM_DEVICE const auto& layout = records[group-ARM_RECORD];
-    uint32_t width = layout.size/count;
-    if ((width != 8 && width != 16) || !neon_shape(group,width,count)) return false;
+    uint32_t width = layout.hfa == ARM_QREG ? 16u : 8u;
+    uint32_t count = layout.size/width;
+    if (!count || count > 4 || !neon_shape(group,width,count)) return false;
     uint32_t v = group;
     if (count > 1) {
         if (layout.count != 1) return false;
@@ -150,13 +150,25 @@ __attribute__((noinline)) bool neon_transfer(uint32_t op, uint32_t r, uint32_t p
     if (ptr != arm_pointer_to(elem)) return false;
     uint32_t load = width == 16 ? 0x3dc00010u : 0xfd400010u;
     uint32_t save = width == 16 ? 0x3d800010u : 0xfd000010u;
-    if (store)
+    if (store || op == ARM_VLD_LANE)
         for (uint32_t j = 0; j < count; ++j)
             if (!p.emit(load | (j << 10) | ((r+1) << 5) | j)) return false;
     uint32_t word = store ? save : load;
-    if (count > 1) {
-        uint32_t bytes = arm_size(elem);
-        uint32_t size = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : 3;
+    uint32_t bytes = arm_size(elem);
+    uint32_t size = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : 3;
+    if (op == ARM_VLD_DUP || op == ARM_VLD_LANE || op == ARM_VST_LANE) {
+        // Single-structure instructions encode the register list length
+        // in R and opcode<0>. Q is the high index bit for a lane access.
+        word = (store ? 0x0d000010u : 0x0d400010u) |
+               (((count-1)&1) << 21) | (((count-1)&2) << 12);
+        if (op == ARM_VLD_DUP) {
+            word |= (width == 16 ? 0x4000c000u : 0xc000u) | (size << 10);
+        } else {
+            uint32_t offset = lane*bytes;
+            if (offset >= width) return false;
+            word |= (bytes == 8 ? 0x8400u : size << 14) | ((offset & 7) << 10) | ((offset >> 3) << 30);
+        }
+    } else if (count > 1) {
         uint32_t form = (4-count)*4 + (width == bytes ? 2 : 0);
         word = (width == 16 ? 0x4c000010u : 0x0c000010u) | (store ? 0 : 0x00400000u) |
                (form << 12) | (size << 10);
@@ -169,19 +181,54 @@ __attribute__((noinline)) bool neon_transfer(uint32_t op, uint32_t r, uint32_t p
     return true;
 }
 
+// Halving, saturating, widening and narrowing integer arithmetic.
+// Long operations select the lower or upper input half with the Q bit.
+__attribute__((noinline)) bool neon_integer(uint32_t op, uint32_t r, uint32_t input, uint32_t dst) {
+    if (!vector_type(input)) return false;
+    ARM_DEVICE const auto& layout = records[input-ARM_RECORD];
+    uint32_t elem = fields[layout.first_field].type;
+    uint32_t bytes = arm_size(elem);
+    uint32_t size = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : 3;
+    uint32_t uns = (elem & 1) ? 0x20000000u : 0;
+    uint32_t q = layout.size == 16 ? 0x40000000u : 0;
+    uint32_t load = q ? 0x3dc00010u : 0xfd400010u;
+    if (!p.emit(load | (r << 5))) return false;
+    if (op >= ARM_VMOVN) {
+        if (!size || !q || size_of(dst) != 8) return false;
+        uint32_t word = op == ARM_VMOVN ? 0x0e212a10u : op == ARM_VQMOVUN ? 0x2e212a10u :
+                        (uns | 0x0e214a10u);
+        return p.emit(word | ((size-1) << 22));
+    }
+    if (op == ARM_VMOVL) return p.emit(0x0f00a610u | uns | q | (bytes << 19));
+    if (!p.emit(load | ((r+1) << 5) | 1u)) return false;
+    uint32_t word = uns | (size << 22) | (layout.count == 1 ? 0x50000000u : q);
+    switch (op) {
+        case ARM_VHADD: word |= 0x0e310610u; break;
+        case ARM_VHSUB: word |= 0x0e312610u; break;
+        case ARM_VRHADD: word |= 0x0e311610u; break;
+        case ARM_VABD: word |= 0x0e317610u; break;
+        case ARM_VMAX: word |= 0x0e316610u; break;
+        case ARM_VMIN: word |= 0x0e316e10u; break;
+        case ARM_VQADD: word |= 0x0e310e10u; break;
+        case ARM_VQSUB: word |= 0x0e312e10u; break;
+        case ARM_VADDL: word |= 0x0e310210u; break;
+        case ARM_VSUBL: word |= 0x0e312210u; break;
+        case ARM_VABDL: word |= 0x0e317210u; break;
+        case ARM_VMULL: word |= 0x0e31c210u; break;
+        default: return false;
+    }
+    return p.emit(word);
+}
+
 __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
     ARM_DEVICE const auto& proto = signatures[m.site];
     uint32_t op = m.signature, i = m.base, r = 8+i;
     bool lane = op == ARM_VGET || op == ARM_VSET || op == ARM_VLD_LANE || op == ARM_VST_LANE;
     bool shift_op = op >= ARM_VSHRN && op <= ARM_VEXT;
     bool imm = lane || shift_op;
-    bool unary = op == ARM_VMATH+p.neg || op == ARM_VMATH+TK_TILDE;
-    bool pair = (op >= ARM_VST1 && op <= ARM_VST4) || (lane && op != ARM_VGET) ||
-                op == ARM_VCOMBINE || (shift_op && op >= ARM_VSLI) || (op >= ARM_VMATH && !unary);
-    uint32_t inputs = op == ARM_VBSL ? 3u : 1u+uint32_t(pair);
+    uint32_t inputs = proto.arity-uint32_t(imm);
     uint32_t n = p.depth-i;
-    if (proto.arity != inputs+uint32_t(imm) || !n || n > inputs ||
-        !read(i+n-1) || !p.convert(i+n-1,proto.args[n-1])) return false;
+    if (!n || n > inputs || !read(i+n-1) || !p.convert(i+n-1,proto.args[n-1])) return false;
     if (n < inputs) {
         operand = true;
         return p.take(TK_COMMA);
@@ -193,6 +240,7 @@ __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
     if (op >= ARM_VMATH) {
         // ACLE comparisons return unsigned masks with the same bits as
         // the signed vector operator result.
+        bool unary = inputs == 1;
         if (!vector_type(a) || (!unary && b != a) || !vector_type(dst) ||
             size_of(a) != size_of(dst) || !vector_math(uint8_t(op-ARM_VMATH),unary)) return false;
         p.values[i].type = dst;
@@ -200,30 +248,17 @@ __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
     }
     --p.top;
     p.depth = i+1;
-    if (op == ARM_VDUP || op == ARM_VLD_DUP) {
-        if (!vector_type(dst)) return false;
-        uint32_t t = fields[records[dst-ARM_RECORD].first_field].type;
-        if (op == ARM_VLD_DUP) {
-            if (a != arm_pointer_to(t) || !memory(false,t,r,r)) return false;
-            p.values[i].type = t;
-        } else if (a != t) return false;
-        if (!vector_source(i,t,16,size_of(dst))) return false;
-    }
+    if (op == ARM_VDUP && (!vector_type(dst) || a != fields[records[dst-ARM_RECORD].first_field].type ||
+                           !vector_source(i,a,16,size_of(dst)))) return false;
     p.values[i] = {r,dst};
-    if (op <= ARM_VLD4) return neon_transfer(op,r,a,dst);
-    if (op <= ARM_VST4) return dst == ARM_VOID && neon_transfer(op,r,a,b);
+    if (op <= ARM_VST_LANE) return neon_transfer(op,r,a,dst == ARM_VOID ? b : dst,shift);
     if (lane) {
         uint32_t v = op == ARM_VGET ? a : b;
         if (!vector_type(v) || shift >= records[v-ARM_RECORD].count) return false;
         uint32_t t = fields[records[v-ARM_RECORD].first_field].type;
         uint32_t bytes = arm_size(t);
         if (op == ARM_VGET) return dst == t && memory(false,t,r,r,shift*bytes);
-        if (op == ARM_VST_LANE)
-            return dst == ARM_VOID && a == arm_pointer_to(t) &&
-                   memory(false,t,16,r+1,shift*bytes) && memory(true,t,16,r);
-        if (op == ARM_VLD_LANE) {
-            if (a != arm_pointer_to(t) || !memory(false,t,r,r)) return false;
-        } else if (a != t) return false;
+        if (a != t) return false;
         uint32_t load = size_of(v) == 16 ? 0x3dc00010u : 0xfd400010u;
         if (dst != v || !p.emit(load | ((r+1) << 5)) ||
             !p.emit(0x4e001c10u | (((2*shift+1)*bytes) << 16) | (r << 5))) return false;
@@ -248,7 +283,7 @@ __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
         uint32_t in = narrow ? 16u : width;
         uint32_t src = in == 16 ? 0x3dc00010u : 0xfd400010u;
         if (!neon_shape(a,in) || !p.emit(src | (r << 5))) return false;
-        if (pair && (b != a || !p.emit(src | ((r+1) << 5) | 1u))) return false;
+        if (inputs == 2 && (b != a || !p.emit(src | ((r+1) << 5) | 1u))) return false;
         ARM_DEVICE const auto& layout = records[dst-ARM_RECORD];
         uint32_t t = fields[layout.first_field].type;
         uint32_t bits = arm_size(t)*8;
@@ -269,11 +304,13 @@ __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
             else {
                 word |= form | ((t & 1) ? 0x2f000610u : 0x0f000610u);
                 if (op == ARM_VRSHR || op == ARM_VRSRA) word |= 0x2000u;
-                if (pair) word |= 0x1020u;
+                if (inputs == 2) word |= 0x1020u;
             }
         }
         if (!p.emit(word)) return false;
-    } else if (!lane && op != ARM_VDUP && op != ARM_VLD_DUP) return false;
+    } else if (op >= ARM_VHADD) {
+        if (!neon_integer(op,r,a,dst)) return false;
+    } else if (!lane && op != ARM_VDUP) return false;
     return bind(no_site,dst,0) && frame_address(r,locals[live-1].offset) &&
            p.emit((width == 16 ? 0x3d800010u : 0xfd000010u) | (r << 5));
 }

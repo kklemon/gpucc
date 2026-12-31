@@ -380,6 +380,13 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
                                width == 4 ? ARM_INT : base == ARM_LONG || base == ARM_ULONG ? ARM_LONG : ARM_LLONG;
         base = intern(base,intern(signed_type,0));
     }
+    alias_declarators(ts,p,base,spec,attrs,trailing);
+}
+
+// The same declaration can introduce aliases for the record itself,
+// pointers to it, fixed arrays and callbacks using it as the result.
+void ArmUnit::alias_declarators(const TokenStreamSoA& ts, ArmEmitter<ArmFlowCode>& p,
+                                uint32_t base, uint32_t spec, const ArmAttributes& attrs, bool trailing) {
     do {
         uint32_t t = (base & ARM_FN_TYPE) && p.peek() == TK_IDENT ? base : arm_pointer(p,base);
         bool grouped = p.take(TK_LPAREN);
@@ -932,11 +939,13 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 else if (attr != "may_alias" && attr != "__may_alias__") break;
                 after += 6;
             }
-            bool array_alias = alias && body && after+1 < j && ts.d_kind[after] == TK_IDENT &&
-                               ts.d_kind[after+1] == TK_LBRACK;
+            bool declarators = alias && body && after+1 < j &&
+                               (ts.d_kind[after] == TK_STAR || ts.d_kind[after] == TK_LPAREN ||
+                                (ts.d_kind[after] == TK_IDENT && (ts.d_kind[after+1] == TK_LBRACK ||
+                                 ts.d_kind[after+1] == TK_COMMA || ts.d_kind[after+1] == TK_LPAREN)));
             if (head < j && ts.d_kind[head] == TK_ENUM && !function && !initializer && (alias || tag_only(ts,head,j))) {
                 enumeration(ts, head, j, alias);
-            } else if (body && (array_alias || (alias && after+1 == j && ts.d_kind[j-1] == TK_IDENT) ||
+            } else if (body && (declarators || (alias && after+1 == j && ts.d_kind[j-1] == TK_IDENT) ||
                          (!alias && after == j))) {
                 // Enumerators declared inside a file-scope record are in
                 // scope outside it, even before the first use of the tag.
@@ -954,29 +963,29 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                         if (opaque.count(spelling(ts,e+1))) completions.push_back(e);
                     }
                 }
-                sources.emplace(head, Tag{head, open, ts.d_match[open]+1, record_pack, alias && !array_alias ? j-1 : UINT32_MAX});
+                sources.emplace(head, Tag{head, open, ts.d_match[open]+1, record_pack, alias && !declarators ? j-1 : UINT32_MAX});
                 if (open == head+2 && !layouts.emplace(spelling(ts,head+1), head).second)
                     throw runtime_error("duplicate ARM64 record tag");
                 // Register every nested tag before completing any layout.
                 // A forward-declared union may itself contain forward tags.
                 for (auto entry : completions) build_layout(ts,sources.at(entry));
-                if (array_alias) {
+                if (declarators) {
                     auto t = build_layout(ts,sources.at(head));
-                    ArmParser bounds{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
-                    bounds.plain_char = plain_char;
-                    bounds.host_aliases = &aliases;
-                    bounds.host_tags = &tags;
-                    bounds.pos = after+2;
-                    bounds.end = j;
-                    if (t != ARM_INVALID) t = row_type(bounds,t);
-                    if (t == ARM_INVALID || bounds.pos != j ||
-                        !aliases.emplace(spelling(ts,after),ArmAlias{t,after,tag_attrs.align}).second)
+                    ArmEmitter<ArmFlowCode> p{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                    p.plain_char = plain_char;
+                    p.host_aliases = &aliases;
+                    p.host_tags = &tags;
+                    p.pos = after;
+                    p.end = j+1;
+                    if (t != ARM_INVALID) alias_declarators(ts,p,t,head,tag_attrs,false);
+                    if (ts.d_kind[after] == TK_IDENT && ts.d_kind[after+1] == TK_LBRACK &&
+                        (!aliases.count(spelling(ts,after)) || p.pos != j))
                         throw runtime_error("invalid ARM64 record array typedef");
                 } else if (alias && !alias_records.emplace(spelling(ts,j-1), head).second)
                     throw runtime_error("duplicate ARM64 record typedef");
                 if (open == head+2 && opaque.count(spelling(ts,head+1)))
                     build_layout(ts,sources.at(head));
-                if (alias && !array_alias && tag_attrs.align && build_layout(ts,sources.at(head)) != ARM_INVALID)
+                if (alias && !declarators && tag_attrs.align && build_layout(ts,sources.at(head)) != ARM_INVALID)
                     aliases.at(spelling(ts,j-1)).alignment = tag_attrs.align;
             } else if (body && !alias && !function && !tag_only(ts,head,j)) {
                 // A file-scope definition with a declarator completes the

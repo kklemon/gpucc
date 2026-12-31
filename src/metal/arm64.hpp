@@ -361,6 +361,12 @@ struct ArmEmitter {
             }
             bool known = arm_word(a,n,"cold") || arm_word(a,n,"hot") || arm_word(a,n,"unused") ||
                          arm_word(a,n,"noreturn") || arm_word(a,n,"noinline") || arm_word(a,n,"always_inline");
+            if (arm_word(a,n,"format")) {
+                if (!take(TK_LPAREN) || !take(TK_IDENT) || !take(TK_COMMA) ||
+                    !(take(TK_INT) || take(PENDING_LITERAL)) || !take(TK_COMMA) ||
+                    !(take(TK_INT) || take(PENDING_LITERAL)) || !take(TK_RPAREN)) return false;
+                known = true;
+            }
             if (!known || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
         }
         uint32_t result = arm_pointer(*this, base);
@@ -746,6 +752,8 @@ private:
     bool integer_expr(ArmParser&, Constant&, unsigned = 1, unsigned = 0, uint32_t* = nullptr, bool = true) const;
     void enumeration(const TokenStreamSoA&, uint32_t, uint32_t, bool);
     void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
+    void alias_declarators(const TokenStreamSoA&, ArmEmitter<ArmFlowCode>&, uint32_t, uint32_t,
+                           const ArmAttributes&, bool);
     void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false,
                   uint32_t type = ARM_INVALID, uint32_t past = 0, ArmAttributes attrs = {});
     uint32_t file_assembly(const TokenStreamSoA&, uint32_t, uint32_t);

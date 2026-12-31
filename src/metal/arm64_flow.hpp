@@ -42,7 +42,8 @@ struct ArmFlowParser {
         uint32_t first_case;
         uint32_t known, fixups, entries;
     };
-    Control stack[24];
+    enum : uint32_t { control_limit = 48 };
+    Control stack[control_limit];
     uint32_t level, entries;
     struct Label { uint32_t name, addr, chain; };
     Label labels[ARM_LABELS];
@@ -647,6 +648,10 @@ struct ArmFlowParser {
             }
             --p.depth;
             return size && p.immediate(size, ARM_ULONG);
+        }
+        if (op == cast && p.values[i].type == ARM_VOID && marks[p.top-1].signature == ARM_VOID) {
+            --p.top;
+            return true;
         }
         if (!(op == TK_COLON && p.values[i].type == ARM_VOID) && !read(i)) return false;
         if (op == TK_BANG) {
@@ -1960,7 +1965,7 @@ struct ArmFlowParser {
                p.peek() == TK_REGISTER || (p.type_at(p.pos) && (p.peek() != TK_IDENT || lookup(p.pos) == live));
     }
     bool push(uint32_t k) {
-        if (level == 24) return false;
+        if (level == control_limit) return false;
         stack[level++] = Control{k, live, p.used, no_site, 0, 0, falls, 0, no_site};
         return true;
     }
@@ -1976,13 +1981,17 @@ struct ArmFlowParser {
         }
         return (arm_wide(p.values[0].type) ? 0x80000000u : 0u) | (nonzero ? 0x35000008u : 0x34000008u);
     }
-    bool test(uint32_t end_token) {
+    bool test_value(uint32_t end_token) {
         do {
             if (!expression(true)) return false;
             if (p.peek() == TK_COMMA) p.depth = 0;
         } while (p.take(TK_COMMA));
         if (p.values[0].type == ARM_VOID || !truth(0) || !p.take(end_token)) return false;
         p.depth = 0;
+        return true;
+    }
+    bool test(uint32_t end_token) {
+        if (!test_value(end_token)) return false;
         if (stack[level-1].kind == TK_IF || stack[level-1].kind == TK_WHILE ||
             stack[level-1].kind == TK_FOR) {
             stack[level-1].known = known_truth(0);
@@ -2077,9 +2086,8 @@ struct ArmFlowParser {
             } else {
                 if (c.kind == TK_DO) {
                     patch_chain(c.continues, p.used);
-                    if (!p.take(TK_WHILE) || !p.take(TK_LPAREN) || !expression() || !truth(0) ||
-                        !p.take(TK_RPAREN) || !p.take(TK_SEMI)) return false;
-                    p.depth = 0;
+                    if (!p.take(TK_WHILE) || !p.take(TK_LPAREN) ||
+                        !test_value(TK_RPAREN) || !p.take(TK_SEMI)) return false;
                     c.known = known_truth(0);
                     uint32_t word = condition(true);
                     if (!p.emit(word | (((c.start-p.used) & 0x7ffffu) << 5))) return false;

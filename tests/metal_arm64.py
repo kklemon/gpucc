@@ -4060,6 +4060,40 @@ with tempfile.TemporaryDirectory() as d:
                             "cx.o", "cx_sdk.o", "-o", "cx_test"], cwd=work, check=True)
             subprocess.run(["./cx_test"], cwd=work, check=True, timeout=20)
 
+    # Record declarator lists and comma conditions from libpng.
+    grouped = r"""
+        typedef struct Entry { int a; double b; } Entry, *Ptr, Row[2], **Table;
+        typedef union { int n; float f; } *Value, Storage;
+        void __attribute__((__format__(__printf__,2,3))) sink(Ptr p,const char *fmt,...) {
+            p->a += 3;
+        }
+        int grouped_test(int n) {
+            Row items = {{2,3.5},{4,5.5}};
+            Ptr p = &items[1];
+            Table t = &p;
+            Storage s;
+            Value v = &s;
+            v->n = 0;
+            do (void)sink(*t,"%d",n); while (++v->n, --n > 0);
+            return sizeof(Row)+s.n+p->a+items[0].b;
+        }
+    """
+    grouped += "int deep(void){" + "{" * 47 + "return 7;" + "}" * 48
+    (work / "grouped.i").write_text(grouped)
+    stats = run("--check", "grouped.i")
+    assert int(stats["gpu_parsed"]) == (3 if metal else 0)
+    if metal and platform.machine() == "arm64":
+        (work / "grouped_ref.c").write_text("""
+            int grouped_test(int), deep(void);
+            int main(void) {
+                for (int n=1; n<100; ++n)
+                    if (grouped_test(n)!=39+4*n) return 1;
+                return deep()!=7;
+            }
+        """)
+        subprocess.run(["clang", "grouped_ref.c", "grouped.o", "-o", "grouped"], cwd=work, check=True)
+        subprocess.run(["./grouped"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4164,6 +4198,10 @@ with tempfile.TemporaryDirectory() as d:
                 'int f(void){char a[2]={"abc"};return a[0];}',
                 'int f(void){char a[]={"a","b"};return a[0];}',
                 'int f(void){char a[2][2]={"abc"};return a[0][0];}',
+                "typedef struct {int x;} Row[0]; int f(){return 0;}",
+                "void f(void); int g(void){return (int)f();}",
+                "int f(void){do {} while (1,(void)1); return 0;}",
+                "typedef struct {int x;} T,*T; int f(){return 1;}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",
@@ -4221,7 +4259,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(int x){return g(x)+1;} int g(int y){return y;}",
                 "int f(int x){return x;} int g(int a){return 1+f(a,2);}",
                 "int f(){return 0;} int g(){int f=1; return f()+2;}",
-                "int f(){" + "{ "*24 + "return 0;" + "}"*25,
+                "int f(){" + "{ "*48 + "return 0;" + "}"*49,
                 "int f(){" + "".join(f"int a{i}=0;" for i in range(257)) + "return 0;}",
                 "extern int f(int); int g(void){return f();}",
                 "extern int f(int); int g(void){return f(1,2);}",

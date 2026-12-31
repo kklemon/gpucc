@@ -209,6 +209,12 @@ with tempfile.TemporaryDirectory() as tmp:
     stats = driver(BACKEND, "--native-pp", "--lex-only", "--check", "zero.c", "scan.c", "zero.c")
     if BACKEND == "--metal":
         assert "pp_fused=1" in stats and "metal_submits=1 " in stats
+    # The function-like expansions exceed the old 4 KiB conditional buffer.
+    (work / "large-if.c").write_text(
+        "#define TERM(x) (((x) + 42) != 43) ||\n#define TERMS " + "TERM(1) " * 512 +
+        "\n#if TERMS __COUNTER__ != 0\n#error expanded conditional\n#endif\n"
+        "#if __COUNTER__ != 1\n#error repeated macro evaluation\n#endif\nint yes(void){return 1;}\n")
+    driver(BACKEND, "--native-pp", "--check", "large-if.c")
     # Redefinition leaves a conservative bound far above the actual size.
     # Use the exact expansion length before allocating the lexer buffers.
     (work / "slack.c").write_text("#define X " + "1" * 15 + "\n#undef X\n#define X 1\n" +

@@ -894,7 +894,10 @@ struct Unit {
                         expression = resolved;
                     }
                     scr.pos = 0;
-                    return pp_eval_if_expr(st, sh, vfs, 0, line, expression.data(), expression.size(), scr) != 0;
+                    // A small #if can expand to a large expression (e.g. libpng's chunk checks).
+                    // Reuse the worker output arena without replaying __COUNTER__ expansions.
+                    return pp_eval_if_expr(st, sh, vfs, 0, line, expression.data(), expression.size(),
+                                           scr, w.expanded, arena) != 0;
                 };
                 // Links skip nested conditions. Walk the arms until one
                 // succeeds. Any later arm reached by fallthrough is dead.

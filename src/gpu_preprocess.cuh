@@ -5555,6 +5555,9 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     const PpTuState& st, const PpVfsShared& sh, const GpuVfs& vfs,
     int32_t file_id, uint32_t line_no,
     const char* expr, uint32_t expr_len, PpScratch& scr,
+#ifdef GPUCC_HOST_BACKEND
+    char* exp_buf, uint32_t cap,
+#endif
     uint32_t* p_dir_cnt = nullptr, uint32_t* p_fb_cnt = nullptr, uint64_t* p_fb_clk = nullptr)
 {
     // Zero-stack 0-alloc ultra-fast path for `#if IDENT` / `#if !IDENT` (~35% of #ifs in SQLite/FFmpeg/zlib!)
@@ -5604,8 +5607,10 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     uint64_t tf0 = p_fb_clk ? clock64() : 0ULL;
     if (p_fb_cnt) (*p_fb_cnt)++;
     uint32_t smark = scr.mark();
+#ifndef GPUCC_HOST_BACKEND
     uint32_t cap = 0;
     char* exp_buf = scr.alloc(4096, cap);
+#endif
     PpOutBuf out{exp_buf, (cap > 0) ? (cap - 1) : 0, 0, false};
     PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
     pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
