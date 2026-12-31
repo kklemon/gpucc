@@ -1,6 +1,8 @@
 CC := gcc
 NVCC := nvcc
-GPU_ARCH ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '.' | sed 's/^/sm_/' | grep -E '^sm_[0-9]+$$' || echo sm_75)
+PREFIX ?= /usr/local
+LIBDIR ?= $(PREFIX)/lib/gpucc
+GPU_ARCH ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '.' | sed 's/^/sm_/' | grep -E '^sm_[0-9]+$$' || echo native)
 NVCC_FLAGS := -O2 --ptxas-options=-O1 -arch=$(GPU_ARCH) -std=c++17
 
 OBJS := build/frontend.o build/arch_abc.o build/arch_d.o build/main.o
@@ -22,7 +24,7 @@ build/arch_abc.o: src/arch_abc.cu src/common.cuh src/compiler_api.hpp src/gpu_x8
 build/arch_d.o: src/arch_d.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_ir.cuh src/gpu_parse_lean.cuh src/gpu_elf.cuh src/host_asm_emit.hpp src/host_mini_x86_asm.hpp src/host_elf_merge.hpp | build
 	$(NVCC) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O2 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
-build/main.o: src/main.cu src/common.cuh src/compiler_api.hpp src/host_vfs.hpp | build
+build/main.o: src/main.cu src/common.cuh src/compiler_api.hpp src/host_vfs.hpp src/host_elf_merge.hpp | build
 	$(NVCC) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O1 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
 build/gpucc: $(OBJS)
@@ -40,4 +42,17 @@ test: all
 clean:
 	rm -f build/*.o build/gpucc build/gpucc-client build/test_*
 
-.PHONY: all test clean
+# gpucc finds its headers via ../include next to the real binary, so keep both in a private
+# LIBDIR and symlink into bin. No dependency on `all`: never run the CUDA build under sudo.
+install:
+	@test -x build/gpucc -a -x build/gpucc-client || { echo "run 'make' first"; exit 1; }
+	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(LIBDIR)/bin" "$(DESTDIR)$(LIBDIR)/include"
+	install -m 755 build/gpucc build/gpucc-client "$(DESTDIR)$(LIBDIR)/bin/"
+	install -m 644 include/*.h "$(DESTDIR)$(LIBDIR)/include/"
+	ln -sf "$(LIBDIR)/bin/gpucc" "$(LIBDIR)/bin/gpucc-client" "$(DESTDIR)$(PREFIX)/bin/"
+
+uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/gpucc" "$(DESTDIR)$(PREFIX)/bin/gpucc-client"
+	rm -rf "$(DESTDIR)$(LIBDIR)"
+
+.PHONY: all test clean install uninstall
