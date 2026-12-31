@@ -81,10 +81,11 @@ cd ../..
 
 * The native path uses Darwin LP64. It accepts signed and unsigned integer types through `long long`, `_Bool`, `float`, `double`, Darwin `long double`, pointers, file-scope scalar typedefs, fixed-size arrays, local variable-length arrays and `void` functions. It supports casts, `sizeof`, pointer arithmetic, indexing, character constants and narrow string literals.
 * Functions can have internal or external linkage. Direct calls can reference an earlier definition, the current function or a prototype. Mixed integer and FP arguments use independent register banks. The caller packs overflow parameters at their natural alignment and passes unnamed arguments on the stack in eight-byte slots. Variadic functions can use the `__builtin_va_*` operations on a local `__builtin_va_list`. Function pointer typedefs support indirect calls, callback parameters and tables of function addresses.
-* Expressions include arithmetic, bitwise operations, shifts, comparisons, short-circuit logic, conditional expressions, prefix and postfix increment and decrement, assignments, compound assignments the three `__builtin_bswap` widths and `__func__`.
-* Statements include scoped declarations, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue` labels and `goto`, braced `switch` statements with integer or character cases, static locals and explicit returns. The current parser rejects functions that combine labels with VLAs. Non-void functions must return on every path. The parser conservatively assumes loops can finish.
+* Expressions include arithmetic, bitwise operations, shifts, comparisons, short-circuit logic, conditional expressions, prefix and postfix increment and decrement, assignments, compound assignments, the three `__builtin_bswap` widths and `__func__`.
+* Statements include scoped declarations, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue`, labels and `goto`, braced `switch` statements with integer or character cases, static locals and explicit returns. The current parser rejects functions that combine labels with VLAs. Non-void functions must return on every path. The parser conservatively assumes loops can finish.
+* Named structs and unions can contain scalar fields and integer bitfields. The parser supports member access, designated field initializers and compound literals. Small values travel in integer registers. Homogeneous floating-point aggregates use up to four FP registers. Large non-homogeneous records use caller-owned copies and an indirect return address in `x8`. The current subset requires register space for record parameters and supports up to 16 layouts of 32 fields per translation unit.
 * File-scope objects support extern declarations, static storage, scalar and array initializers, and relocatable addresses of earlier objects. The Mach-O writer emits text, constants, data, zero-fill storage, local and public symbols, imports, and branch, page, GOT and pointer relocations.
-* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. Aggregates, arbitrary declarators, inline assembly and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
+* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. The in-process preprocessor, kernel mode and indexed GNU archives target Linux only. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. General aggregate declarations, arbitrary declarators, inline assembly and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
 
 ### Execution and limits
 
@@ -100,6 +101,8 @@ The host groups functions using delimiter links, resolves file-scope declaration
 Both kernels allow 24 pending operators and eight live expression values. The statement parser stages up to 64 arguments across nested calls, allows 32 simultaneously scoped parameters and locals, and supports 24 nested blocks or control statements including the function body. Local storage is limited to 4,000 bytes. A batch may contain up to 1,048,576 definitions, including at most 131,072 statement functions.
 
 `gpu_parsed` counts functions processed on Metal. `arm_flow` counts functions routed to the statement parser on either backend. `--host-codegen` runs both parsers on CPU workers after Metal tokenization. `--cpu` also moves tokenization to the CPU and works on Linux. `--check` compares Metal tokens, names, instruction words and relocation sites against the scalar paths. On Apple Silicon, `make test-metal` additionally links and executes the objects against independently compiled Clang references.
+
+At `9285e57` the unmodified `tests/c99_torture.c` built and passed all 39 checks on the M3 Ultra. Metal parsed all 20 emitted functions including the SDK helpers. The suite also links gpucc objects with Clang callers and callees to check ABI details independently. This coverage is narrower than the Linux compiler. In a separate check of 15 zlib sources, only `adler32.c` built at this revision.
 
 To compare zlib 1.3.1 against Clang on an Apple Silicon machine, run the optional test with a local source tree.
 
@@ -118,16 +121,16 @@ Each row reports milliseconds on the M3 Ultra from resident tokenization through
 
 | Workload | Functions | Metal | Metal lexer, host parser | CPU |
 | --- | ---: | ---: | ---: | ---: |
-| Arithmetic | 32 | 0.768 | 0.596 | 0.467 |
-| Arithmetic | 1,024 | 1.214 | 1.119 | 0.999 |
-| Arithmetic | 32,768 | 2.026 | 2.027 | 2.014 |
-| Arithmetic | 131,072 | 4.724 | 5.171 | 5.363 |
-| Loop and external call | 32 | 0.823 | 0.524 | 0.491 |
-| Loop and external call | 1,024 | 1.455 | 1.236 | 1.099 |
-| Loop and external call | 8,192 | 1.731 | 1.732 | 1.603 |
-| Loop and external call | 32,768 | 3.008 | 3.244 | 3.433 |
+| Arithmetic | 32 | 0.752 | 0.590 | 0.469 |
+| Arithmetic | 1,024 | 1.265 | 1.104 | 0.957 |
+| Arithmetic | 32,768 | 2.090 | 2.107 | 2.117 |
+| Arithmetic | 131,072 | 4.973 | 5.834 | 5.742 |
+| Loop and external call | 32 | 0.873 | 0.534 | 0.476 |
+| Loop and external call | 1,024 | 1.558 | 1.220 | 1.038 |
+| Loop and external call | 8,192 | 1.796 | 1.689 | 1.623 |
+| Loop and external call | 32,768 | 3.198 | 3.670 | 3.574 |
 
-At `d209b6e` the CPU led on small inputs. On 32,768 loop functions the Metal path took 12.4% less time than CPU and 7.3% less than Metal tokenization with host parsing. The GPU parsing and encoding stage took 0.350 ms. This workload measures compilation only.
+At `9285e57` the CPU led on small inputs. On 32,768 loop functions the Metal path took 10.5% less time than CPU and 12.9% less than Metal tokenization with host parsing. The GPU parsing and encoding stage took 0.386 ms. This workload measures compilation only.
 
 A separate cold-build probe of the original compact parser at `b2b4196` examined 74,376 live Linux x86-64 function jobs. Five complete definitions matched its call-free grammar. Six more matched direct-call syntax before prototype validation. Those counts describe the earlier parser. The Linux target continues to use its full host parser.
 
