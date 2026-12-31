@@ -4432,6 +4432,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
 // Kernel D1b: 32-Lane Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
 // Crushes SQLite (2 TUs, 3017 funcs) from 22.84ms -> <0.5ms and FFmpeg from 13.08ms -> ~1.5ms!
 __global__ void k_post_ir_seed(
+    TokenStreamSoA ts,
+    TokenStreamSoA pch_ts,
     const char* __restrict__ d_src,
     const TuDesc* __restrict__ d_tus,
     TuEnv* __restrict__ d_envs,
@@ -4472,6 +4474,13 @@ __global__ void k_post_ir_seed(
                        (env.num_top_asms > 0 && !(fj.func_flags & 1u)) ||
                        (fj.sym_id < nsyms && (env.syms[fj.sym_id].linkage != LINK_STATIC || (env.syms[fj.sym_id].is_referenced & 6u) != 0));
         if (is_root) fj.func_flags |= 4u;
+    }
+    if (tid == 0) {
+        // Constructors are marked as used. In order, and by one thread, as they share a section.
+        for (uint32_t i = 0; i < fc; i++) {
+            const FuncJob& fj = d_jobs[fs + i];
+            if (fj.func_flags & 32u) tu_add_init_array(env, (fj.func_flags & 256u) ? pch_ts : ts, fj);
+        }
     }
 }
 
@@ -6109,7 +6118,7 @@ void gpu_run_backend_arch_d(
         if (tr) CUDA_CHECK(cudaEventRecord(pe_st));
 
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
-        k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus);
+        k_post_ir_seed<<<num_tus, 128>>>(ts, pch_ts, ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
         for (int iter = 0; iter < 64; iter++) {
             k_post_ir_scan<<<warp_blocks, 128>>>(

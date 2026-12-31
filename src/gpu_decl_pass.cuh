@@ -390,6 +390,35 @@ __device__ __forceinline__ bool is_builtin_alloca(const SymRec& s) {
     return s.name_hash == decl_fnv1a_cstr("alloca") && s.name_len == 6 && !s.is_defined;
 }
 
+// Add the function of `fj` to .init_array / .fini_array if its definition has __attribute__((constructor / destructor [(priority)]))
+static __device__ __noinline__ void tu_add_init_array(TuEnv& env, const TokenStreamSoA& ts, const FuncJob& fj) {
+    uint32_t p = fj.body_start;
+    while (p > 0 && ts.d_kind[p - 1] != TK_SEMI && ts.d_kind[p - 1] != TK_RBRACE && ts.d_kind[p - 1] != TK_EOF) p--;
+    for (; p + 1 < fj.body_start; p++) {
+        if (ts.d_kind[p] != TK_IDENT || (ts.d_kind[p - 1] != TK_LPAREN && ts.d_kind[p - 1] != TK_COMMA)) continue;
+        uint64_t h = ts.d_val[p];
+        bool ctor = (h == decl_fnv1a_cstr("constructor") || h == decl_fnv1a_cstr("__constructor__"));
+        if (!ctor && h != decl_fnv1a_cstr("destructor") && h != decl_fnv1a_cstr("__destructor__")) continue;
+        const char* name = ctor ? ".init_array.00000" : ".fini_array.00000";
+        uint32_t name_len = 11;
+        uint32_t dst = tu_alloc_synth(env, 18);
+        if (dst == UINT32_MAX) return;
+        for (uint32_t i = 0; i < 18; i++) env.synth_names[dst + i] = name[i];
+        if (ts.d_kind[p + 1] == TK_LPAREN && ts.d_kind[p + 2] == TK_INT) {  // the linker sorts by the 5 digits
+            uint64_t prio = ts.d_val[p + 2];
+            for (uint32_t i = 16; i > 11; i--, prio /= 10) env.synth_names[dst + i] = (char)('0' + prio % 10);
+            name_len = 17;
+        } else env.synth_names[dst + 11] = 0;
+        uint8_t vsec = tu_get_or_add_custom_sec(env, ts.d_src, 0x80000000u | dst, name_len, false, false, false, 8);
+        uint32_t off = tu_alloc_data(env, 8, 8);
+        uint32_t item = atomicAdd(&env.num_cdata_items, 1u), rel = atomicAdd(&env.num_data_relocs, 1u);
+        if (vsec < SEC_FIRST_CUSTOM || item >= env.max_cdata_items || rel >= env.max_data_relocs) return;
+        memset(env.data + off, 0, 8);
+        env.cdata_items[item] = {UINT32_MAX, off, 8, 8, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+        env.data_relocs[rel] = {off, fj.sym_id, 0, R_X86_64_64, REL_SYM, vsec, 0};
+    }
+}
+
 // Skip GNU __attribute__((...)), __extension__, __asm__(...), _Alignas(...)
 __device__ inline void skip_gnu_attrs(
     TokCursor& cur, TuEnv& env, uint16_t& flags, uint16_t& align_ov,
