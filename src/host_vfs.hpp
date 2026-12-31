@@ -21,6 +21,10 @@
 #include <thread>
 #include <atomic>
 #if defined(__AVX2__) || defined(__SSE2__)
+// nvcc's front end lacks the AMX tile builtins GCC 13+ headers use; skip that header (AVX2 only here).
+#if defined(__CUDACC__) && !defined(_AMXTILEINTRIN_H_INCLUDED)
+#define _AMXTILEINTRIN_H_INCLUDED
+#endif
 #include <immintrin.h>
 #endif
 

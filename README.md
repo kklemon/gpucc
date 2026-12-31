@@ -46,7 +46,7 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 **Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
 
 ```bash
-# Build gpucc (auto-detects your GPU architecture via nvidia-smi)
+# Build gpucc (auto-detects your GPU architecture; override with GPU_ARCH=sm_XX)
 make -j$(nproc)
 
 # Run the C99, kernel-features, and inline-asm torture suites
@@ -108,7 +108,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
 - **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
 - **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested; auto-detected by `Makefile`).
+- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested, plus Maxwell `sm_50` with CUDA 12.4; auto-detected by `Makefile`).
 
 ---
 
