@@ -1438,8 +1438,34 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     if (open < j && ts.d_kind[open] == TK_VOLATILE) ++open;
                     if (open >= j || ts.d_kind[open] != TK_LPAREN || ts.d_match[open] <= open ||
                         ts.d_match[open] >= j) throw runtime_error("invalid ARM64 inline assembly");
-                    for (uint32_t h = open+1; h < ts.d_match[open]; ++h)
-                        if (ts.d_kind[h] == TK_IDENT) type_ref(h);
+                    for (uint32_t h = open+1; h < ts.d_match[open]; ++h) {
+                        // Constraint immediates can include enum arithmetic
+                        // and offsetof. Reuse the constant expression pass.
+                        if (ts.d_kind[h] == TK_STR && ts.d_len[h] == 3 && h+1 < ts.d_match[open] &&
+                            ts.d_kind[h+1] == TK_LPAREN && (ts.d_src[ts.d_off[h]+1] == 'i' ||
+                            ts.d_src[ts.d_off[h]+1] == 'I')) {
+                            ArmParser q{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                            q.plain_char = plain_char;
+                            q.host_aliases = &aliases;
+                            q.host_tags = &tags;
+                            q.file_objects = &ts;
+                            q.pos = h+2;
+                            q.end = ts.d_match[h+1];
+                            for (uint32_t a = q.pos; a < q.end; ++a)
+                                if (ts.d_kind[a] == TK_IDENT) record_type(ts,a);
+                            uint64_t value;
+                            if (!integer_expr(q,value) || q.pos != q.end || value > 65535)
+                                throw runtime_error("invalid ARM64 assembly immediate");
+                            refs.push_back({h+2,ARM_EVAL,uint32_t(value),q.end});
+                            h = q.end;
+                        } else if (ts.d_kind[h] == TK_IDENT && !type_ref(h)) {
+                            auto it = global_names.find(spelling(ts,h));
+                            if (it == global_names.end()) continue;
+                            const auto& g = globals[it->second];
+                            if (g.count && !g.attrs.tls && !g.block_import)
+                                refs.push_back({h,it->second,g.type | ARM_ARRAY,g.count});
+                        }
+                    }
                     k = ts.d_match[open];
                     flow = true;
                     continue;

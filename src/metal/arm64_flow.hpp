@@ -137,6 +137,18 @@ struct ArmFlowParser {
         p.values[p.depth++] = {r, t, v.count};
         return frame_address(r,v.offset);
     }
+    bool global_address(ArmBinding ref, uint32_t r) {
+        sites[p.out->calls++] = ArmCall{p.used | ARM_DATA_SITE, ref.index & ~ARM_IMPORT};
+        if (ref.type & ARM_TLS) {
+            // Darwin TLV resolvers preserve all expression registers.
+            // Pass the descriptor in x0, call its thunk and keep the
+            // thread-specific address returned in x0.
+            return p.emit(0x90000000u) && p.emit(0xf9400000u) &&
+                   p.emit(0xf9400010u) && p.emit(0xd63f0200u) && p.emit(0xaa0003e0u | r);
+        }
+        uint32_t base = ref.index & ARM_IMPORT ? 0xf9400000u : 0x91000000u;
+        return p.emit(0x90000000u | r) && p.emit(base | (r << 5) | r);
+    }
     bool global_value(uint32_t token) {
         // The parser consumes tokens monotonically, including sizeof and
         // the update clauses of for loops. Skip any shadowed names once.
@@ -151,16 +163,7 @@ struct ArmFlowParser {
             if (p.out->calls >= job->targets+job->bindings+job->extra_sites || p.depth == 8) return false;
             uint32_t r = 8+p.depth;
             p.values[p.depth++] = {r, ref.type & ~ARM_TLS, ref.upper};
-            sites[p.out->calls++] = ArmCall{p.used | ARM_DATA_SITE, ref.index & ~ARM_IMPORT};
-            if (ref.type & ARM_TLS) {
-                // Darwin TLV resolvers preserve all expression registers.
-                // Pass the descriptor in x0, call its thunk and keep the
-                // thread-specific address returned in x0.
-                return p.emit(0x90000000u) && p.emit(0xf9400000u) &&
-                       p.emit(0xf9400010u) && p.emit(0xd63f0200u) && p.emit(0xaa0003e0u | r);
-            }
-            uint32_t base = ref.index & ARM_IMPORT ? 0xf9400000u : 0x91000000u;
-            return p.emit(0x90000000u | r) && p.emit(base | (r << 5) | r);
+            return global_address(ref,r);
         }
         return false;
     }

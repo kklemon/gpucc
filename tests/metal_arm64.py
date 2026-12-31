@@ -3399,6 +3399,66 @@ with tempfile.TemporaryDirectory() as d:
                            cwd=work,check=True)
             subprocess.run(["./s16_check"],cwd=work,check=True,timeout=20)
 
+    # Cross-check inline AArch64 register allocation, member lvalues,
+    # numeric labels and immediate constraints against Clang's assembler.
+    branch_asm = r"""
+        typedef struct { unsigned long pad; int value; } Buffer;
+        extern const unsigned char lut[256];
+        int transform(Buffer *b, unsigned idx, int limit) {
+            unsigned item, i, temp;
+            asm volatile(
+                "ldrb %w[item], [%[table], %w[n], UXTW]\n"
+                "mov %w[i], #0\n"
+                "cbz %w[item], 2f\n"
+                "cmp %w[end], #0\n"
+                "b.le 2f\n"
+                "1: add %w[v], %w[v], %w[item]\n"
+                "add %w[i], %w[i], #1\n"
+                "cmp %w[i], %w[end]\n"
+                "b.lt 1b\n"
+                "2: and %w[temp], %w[v], #0xC0\n"
+                "cmp %w[temp], #0\n"
+                "cinv %w[item], %w[item], ne\n"
+                "csel %w[v], %w[v], %w[item], eq\n"
+                "add %w[v], %w[v], %[k]\n"
+                : [v]"+&r"(b->value), [item]"=&r"(item), [i]"=&r"(i), [temp]"=&r"(temp)
+                : [table]"r"(lut), [n]"r"(idx), [end]"r"(limit),
+                  [k]"I"(2+__builtin_offsetof(Buffer,value))
+                : "cc","memory");
+            return b->value;
+        }
+        unsigned long frequency(void) {
+            unsigned long f;
+            asm volatile("mrs %0, cntfrq_el0":"=r"(f));
+            return f;
+        }
+    """
+    (work / "branches.i").write_text(branch_asm)
+    run("--cpu","branches.i")
+    branch_bytes = (work / "branches.o").read_bytes()
+    stats = run("--check","branches.i")
+    assert int(stats["gpu_parsed"]) == (2 if metal else 0)
+    assert (work / "branches.o").read_bytes() == branch_bytes
+    if metal and platform.machine() == "arm64":
+        (work / "branch_check.c").write_text(
+            branch_asm.replace("transform(","ref_transform(").replace("frequency(","ref_frequency(")
+            + "const unsigned char lut[256]={" + ",".join(str((i*173)%256) for i in range(256)) + "};\n"
+            + r"""
+                int transform(Buffer *, unsigned, int);
+                unsigned long frequency(void);
+                int main(void) {
+                    if (!frequency() || frequency()!=ref_frequency()) return 1;
+                    for (unsigned n=0;n<256;n++) for (int j=-1;j<=18;j++) {
+                        Buffer a={23,(int)n-j}, b=a;
+                        int x=transform(&a,n,j), y=ref_transform(&b,n,j);
+                        if (x!=y || a.value!=b.value || a.pad!=23) return 2;
+                    }
+                }
+            """)
+        subprocess.run(["clang","-O2","branch_check.c","branches.o","-o","branch_check"],
+                       cwd=work,check=True)
+        subprocess.run(["./branch_check"],cwd=work,check=True,timeout=20)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -3487,6 +3547,10 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(void){return ({int a=1; int a=2; a;});}",
                 "int f(void){return ({int a=1; a;})+a;}",
                 "int f(void){return ({int a=1;});}",
+                'void f(int v){asm("cbnz %w0, 3f"::"r"(v));}',
+                'void f(int v){asm("cbnz %w0, 3b"::"r"(v));}',
+                'void f(int v){asm("cmp %w0,#0\\nb.zz 3f\\n3:"::"r"(v));}',
+                'void f(long v){asm("mrs %0, unknown_el0":"=r"(v));}',
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

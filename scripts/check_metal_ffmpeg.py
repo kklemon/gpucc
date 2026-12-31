@@ -15,15 +15,18 @@ import subprocess
 import tempfile
 
 
-def inventory(root):
+def inventory(root, assembly=None):
     plan = subprocess.check_output(["make", "-nB", "V=1", "all"], cwd=root, text=True)
     files = {}
     for line in plan.splitlines():
-        if not line.startswith("clang ") or " -c " not in line or not line.endswith(".c"):
+        if not line.startswith("clang ") or " -c " not in line or not line.endswith((".c", ".S")):
             continue
         args = shlex.split(line)
         src = root / args[-1]
-        if not src.is_file() or root not in src.resolve().parents or src in files:
+        inputs = assembly if src.suffix == ".S" else files
+        if inputs is None:
+            continue
+        if not src.is_file() or root not in src.resolve().parents or src in inputs:
             raise ValueError("unexpected FFmpeg input " + str(src))
         flags = []
         for arg in args[1:]:
@@ -31,14 +34,18 @@ def inventory(root):
                 flags.append("-I" + str((root / arg[2:]).resolve()))
             elif arg.startswith(("-D", "-U")):
                 flags.append(arg)
-        files[src] = tuple(flags)
+        inputs[src] = tuple(flags)
     if not files:
         raise ValueError("no clang C commands found, configure FFmpeg with --cc=clang")
     return files
 
 
 def sweep(options, root, temp):
-    files = inventory(root)
+    assembly = {}
+    files = inventory(root, assembly)
+    if bool(assembly) != options.arm_asm:
+        raise ValueError("use --arm-asm only for a configuration containing ARM assembly")
+    includes = ["-I" + str(Path(__file__).resolve().parents[1] / "src/metal/include")] if options.arm_asm else []
     print("Configured C files", len(files), flush=True)
     if options.preprocess_only:
         output = options.preprocess_only.resolve()
@@ -51,13 +58,13 @@ def sweep(options, root, temp):
 
         def preprocess(src):
             subprocess.run(["clang", "-target", "arm64-apple-macos11", "-std=gnu17", "-E", "-P",
-                            *files[src], src, "-o", paths[src]], check=True, cwd=temp, timeout=120)
+                            *includes, *files[src], src, "-o", paths[src]], check=True, cwd=temp, timeout=120)
 
         with ThreadPoolExecutor(options.jobs) as pool:
             list(pool.map(preprocess, files))
         print("Preprocessed bytes", sum(path.stat().st_size for path in paths.values()))
         return False
-    cc = [options.gpucc.resolve(), "--target=arm64-darwin", "-std=gnu17"]
+    cc = [options.gpucc.resolve(), "--target=arm64-darwin", "-std=gnu17", *includes]
     if options.native_pp:
         cc.append("--native-pp")
 
@@ -119,6 +126,21 @@ def sweep(options, root, temp):
                         raise AssertionError("object mismatch in " + str(obj))
     if metrics["units"] + len(failures) != len(files):
         raise AssertionError("incomplete sweep")
+    if assembly:
+        # These are separately authored assembler sources. Use the system
+        # assembler explicitly and exclude them from Metal parser counters.
+        def assemble(src):
+            out = temp / src.relative_to(root).with_suffix(".o")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if out.exists() or src.with_suffix(".c") in files:
+                raise ValueError("duplicate assembly object " + str(out))
+            subprocess.run(["clang", "-target", "arm64-apple-macos11", "-fPIC",
+                            "-x", "assembler-with-cpp", *assembly[src], "-c", src, "-o", out],
+                           cwd=temp, check=True, timeout=120)
+        with ThreadPoolExecutor(options.jobs) as pool:
+            list(pool.map(assemble, assembly))
+        metrics["external_assembly_files"] = len(assembly)
+        print("Clang assembly files", len(assembly))
     print(dict(metrics))
     print(len(failures), "compiler rejections")
     if options.report:
@@ -131,7 +153,7 @@ def sweep(options, root, temp):
         for lib in sorted(totals):
             base = temp / lib
             members = []
-            for src in files:
+            for src in [*files, *assembly]:
                 relative = src.relative_to(root)
                 if relative.parts[0] != lib:
                     continue
@@ -156,6 +178,8 @@ def main():
     parser.add_argument("gpucc", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("--native-pp", action="store_true")
+    parser.add_argument("--arm-asm", action="store_true",
+                        help="use the gpucc NEON header for C and assemble separate .S sources with Clang")
     parser.add_argument("--report", type=Path, help="save counts and per-file diagnostics as JSON")
     parser.add_argument("--archive-dir", type=Path, help="create a new directory of libraries on full success")
     parser.add_argument("--preprocess-only", type=Path, metavar="DIR",
