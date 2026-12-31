@@ -3049,11 +3049,43 @@ struct FuncCompilerT {
                 a.patch_branch(j_load, a.pos);
                 emit_load(vtid, RDX, 0);
             } else {
-                // Aggregate via overflow_arg_area (rounded to 8B)
+                // Aggregate of up to two registers: from the register save area if both fit, copied to a temp
+                SysvClass vc = classify_sysv_agg(*env, vtid);
+                int need_gp = 0, need_fp = 0;
+                for (int e = 0; e < vc.n_eightbytes; e++) ((e == 0 ? vc.lo : vc.hi) == SYSV_SSE ? need_fp : need_gp)++;
+                uint32_t j_ovf_gp = UINT32_MAX, j_ovf_fp = UINT32_MAX, j_done = UINT32_MAX;
+                if (vc.n_eightbytes > 0) {
+                    int32_t tmp = alloc_stack(16, 8);
+                    if (need_gp) {
+                        a.mov_rm32(RCX, R10, 0);
+                        a.cmp_ri32(RCX, 48 - 8 * need_gp);
+                        j_ovf_gp = a.jcc_rel32(CC_A);
+                    }
+                    if (need_fp) {
+                        a.mov_rm32(RCX, R10, 4);
+                        a.cmp_ri32(RCX, 176 - 16 * need_fp);
+                        j_ovf_fp = a.jcc_rel32(CC_A);
+                    }
+                    for (int e = 0; e < vc.n_eightbytes; e++) {
+                        bool sse = (e == 0 ? vc.lo : vc.hi) == SYSV_SSE;
+                        a.mov_rm32(RCX, R10, sse ? 4 : 0);
+                        a.mov_rm64(RDX, R10, 16); // reg_save_area
+                        a.add_rr64(RDX, RCX);
+                        a.add_ri64(RCX, sse ? 16 : 8);
+                        a.mov_mr32(R10, sse ? 4 : 0, RCX);
+                        a.mov_rm64(RAX, RDX, 0);
+                        a.mov_mr64(RBP, tmp + e * 8, RAX);
+                    }
+                    a.lea(RAX, RBP, tmp, 16u);
+                    j_done = a.jmp_rel32();
+                }
+                if (j_ovf_gp != UINT32_MAX) a.patch_branch(j_ovf_gp, a.pos);
+                if (j_ovf_fp != UINT32_MAX) a.patch_branch(j_ovf_fp, a.pos);
                 uint32_t step = (vt.size + 7u) & ~7u;
-                a.mov_rm64(RAX, R10, 8);
+                a.mov_rm64(RAX, R10, 8);  // overflow_arg_area
                 a.lea(RCX, RAX, (int32_t)step);
                 a.mov_mr64(R10, 8, RCX);
+                if (j_done != UINT32_MAX) a.patch_branch(j_done, a.pos);
             }
             return {vtid, false, 0, 0};
         }
