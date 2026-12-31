@@ -2816,6 +2816,11 @@ struct FuncCompilerT {
                 return {sr.type_id, true, 0, 0};
             }
 
+            // alloca is a builtin also without <alloca.h>
+            if (h == decl_fnv1a_cstr("alloca") && nl == 6 && cur.kind() == TK_LPAREN) {
+                cur.pos--;
+                return gen_primary_builtin(TK_BUILTIN_ALLOCA, depth);
+            }
             // Implicit external function call (C89/legacy compatibility)
             if (cur.kind() == TK_LPAREN) {
                 SymRec sr{};
