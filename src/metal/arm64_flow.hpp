@@ -656,6 +656,11 @@ struct ArmFlowParser {
         if (op == cast) {
             p.values[i].bits = 0;
             uint32_t t = marks[--p.top].signature;
+            if (vector_type(t) && vector_type(p.values[i].type)) {
+                if (size_of(t) != size_of(p.values[i].type)) return false;
+                p.values[i].type = t;
+                return true;
+            }
             if (arm_callback(t) && arm_callback(p.values[i].type)) {
                 p.values[i].type = t;
                 return true;
@@ -1136,7 +1141,7 @@ struct ArmFlowParser {
                             if (!start_literal(t,length)) return false;
                             continue;
                         }
-                        if (arm_record(t) && !integer128(t)) {
+                        if (arm_record(t) && !integer128(t) && (!vector_type(t) || p.peek() == TK_LBRACE)) {
                             if (!start_record(t, no_site)) return false;
                             continue;
                         }
@@ -1189,7 +1194,7 @@ struct ArmFlowParser {
                 marks[p.top] = Mark{0, p.depth-1, t, bits};
                 if (op != TK_ASSIGN && !arm_atomic_object(t)) {
                     uint32_t reg = 8+p.depth;
-                    if (integer128(t)) {
+                    if (integer128(t) || vector_type(t)) {
                         if (!p.emit(0xaa0003e0u | ((reg-1) << 16) | reg)) return false;
                     } else if (arm_record(t) || !memory(false, t, reg, reg-1) || !extract(t, reg, bits)) return false;
                     p.values[p.depth++] = {reg, t};

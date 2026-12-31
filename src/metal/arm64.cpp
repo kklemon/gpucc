@@ -289,14 +289,30 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
     p.end = end;
     ArmAttributes attrs;
     uint32_t lanes = 0, bytes = 0;
+    auto vector_attr = [&](uint32_t pos) {
+        if (pos+8 >= end || ts.d_kind[pos] != TK_ATTRIBUTE || ts.d_kind[pos+1] != TK_LPAREN ||
+            ts.d_kind[pos+2] != TK_LPAREN || ts.d_kind[pos+4] != TK_LPAREN) return false;
+        auto name = spelling(ts,pos+3);
+        bool size = name == "vector_size" || name == "__vector_size__";
+        if (!size && name != "neon_vector_type" && name != "ext_vector_type") return false;
+        auto close = ts.d_match[pos+4];
+        if (bytes || lanes || close <= pos+5 || close+2 >= end || ts.d_match[pos+1] != close+2 ||
+            ts.d_match[pos+2] != close+1) return false;
+        ArmParser bound{p.src,p.kind,p.off,p.len,nullptr};
+        bound.pos = pos+5;
+        bound.end = close;
+        bound.host_aliases = &aliases;
+        bound.host_tags = &tags;
+        bound.plain_char = plain_char;
+        uint64_t n;
+        if (!integer_expr(bound,n) || bound.pos != close || !n || n > 16) return false;
+        if (size) bytes = uint32_t(n);
+        else lanes = uint32_t(n);
+        return true;
+    };
     while (p.peek() == TK_ATTRIBUTE) {
-        if (p.pos+8 < end && ts.d_match[p.pos+1] == p.pos+8 && ts.d_match[p.pos+4] == p.pos+6 &&
-            (spelling(ts,p.pos+3) == "neon_vector_type" || spelling(ts,p.pos+3) == "vector_size")) {
-            auto n = arm_number(ts.d_src+ts.d_off[p.pos+5],ts.d_len[p.pos+5]);
-            if (lanes || bytes || n.type == ARM_INVALID || n.value > 16 || !n.value) return;
-            if (spelling(ts,p.pos+3) == "vector_size") bytes = uint32_t(n.value);
-            else lanes = uint32_t(n.value);
-            p.pos += 9;
+        if (vector_attr(p.pos)) {
+            p.pos = ts.d_match[p.pos+1]+1;
             continue;
         }
         p.pos = attrs.parse(ts,p.pos,p.end);
@@ -329,6 +345,8 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
     uint32_t spec = p.pos;
     uint32_t base = arm_specifier(p);
     if (base == ARM_INVALID) return;
+    bool trailing = p.peek() == TK_IDENT && p.pos+1 < p.end && vector_attr(p.pos+1);
+    if (vector_attr(p.pos)) p.pos = ts.d_match[p.pos+1]+1;
     if (lanes || bytes) {
         if (base >= ARM_PTR || base == ARM_VOID || base == ARM_BOOL || attrs.align) return;
         uint32_t width = arm_size(base);
@@ -336,22 +354,27 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
         if (bytes != 8 && bytes != 16) return;
         lanes = bytes/width;
         uint32_t hfa = bytes == 16 ? ARM_QREG : ARM_DREG;
-        uint32_t index = 0;
-        for (; index < records.size(); ++index) {
-            const auto& r = records[index];
-            if (r.hfa == hfa && r.count == lanes && r.fields[0].type == base) break;
-        }
-        if (index == records.size()) {
-            if (index == ARM_RECORD_LIMIT) throw runtime_error("ARM64 vector layout limit exceeded");
+        auto intern = [&](uint32_t element, uint32_t mask) {
+            for (uint32_t index = 0; index < records.size(); ++index) {
+                const auto& r = records[index];
+                if (r.vector_mask && r.hfa == hfa && r.fields[0].type == element)
+                    return ARM_RECORD+index;
+            }
+            if (records.size() == ARM_RECORD_LIMIT) throw runtime_error("ARM64 vector layout limit exceeded");
+            uint32_t t = ARM_RECORD+uint32_t(records.size());
             ArmRecord vector{};
             vector.align = vector.size = bytes;
             vector.hfa = hfa;
             vector.count = lanes;
-            // Use the attribute token as an unmatchable field name.
-            for (uint32_t i = 0; i < lanes; ++i) vector.fields[i] = {start,base,i*width,0};
+            vector.vector_mask = mask ? mask : t;
+            // Use the specifier token as an unmatchable field name.
+            for (uint32_t i = 0; i < lanes; ++i) vector.fields[i] = {start,element,i*width,0};
             records.push_back(vector);
-        }
-        base = ARM_RECORD+index;
+            return t;
+        };
+        uint32_t signed_type = width == 1 ? ARM_SCHAR : width == 2 ? ARM_SHORT :
+                               width == 4 ? ARM_INT : base == ARM_LONG || base == ARM_ULONG ? ARM_LONG : ARM_LLONG;
+        base = intern(base,intern(signed_type,0));
     }
     do {
         uint32_t t = (base & ARM_FN_TYPE) && p.peek() == TK_IDENT ? base : arm_pointer(p,base);
@@ -359,6 +382,10 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
         bool pointer = grouped && p.take(TK_STAR);
         if (p.peek() != TK_IDENT || t == ARM_INVALID) return;
         uint32_t name = p.pos++;
+        if (trailing) {
+            p.pos = ts.d_match[p.pos+1]+1;
+            if (p.peek() != TK_SEMI) return;
+        }
         if (grouped && !pointer && !p.take(TK_RPAREN)) return;
         if (pointer || p.peek() == TK_LPAREN) {
             ArmPrototype sig{};

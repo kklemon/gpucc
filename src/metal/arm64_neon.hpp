@@ -7,6 +7,128 @@ bool neon_shape(uint32_t t, uint32_t width, uint32_t count = 1) const {
     return layout.size == count*width && layout.hfa == (width == 16 ? ARM_QREG : ARM_DREG);
 }
 
+bool vector_type(uint32_t t) const {
+    return arm_record(t) && records[t-ARM_RECORD].vector_mask != 0;
+}
+
+// A vector operand is the address of its saved value. Convert a scalar
+// before loading either SIMD register since FP conversions use v16.
+bool vector_source(uint32_t i, uint32_t t, uint32_t dst, uint32_t width) {
+    uint32_t r = 8+i;
+    if (vector_type(p.values[i].type))
+        return p.emit((width == 16 ? 0x3dc00000u : 0xfd400000u) | (r << 5) | dst);
+    if (p.values[i].type >= ARM_PTR || !coerce(i,t)) return false;
+    if (width == 8 && arm_size(t) == 8)
+        return p.emit(0x9e670000u | (r << 5) | dst); // fmov dN,xM
+    return p.emit((width == 16 ? 0x4e000c00u : 0x0e000c00u) |
+                  (arm_size(t) << 16) | (r << 5) | dst);
+}
+
+// Advanced SIMD has no packed integer division or packed 64-bit
+// multiply. Loop over the lanes in a 32-byte temporary below SP.
+__attribute__((noinline)) bool scalar_lanes(uint8_t op, uint32_t t, uint32_t count) {
+    uint32_t size = arm_size(t), sf = size == 8 ? 0x80000000u : 0;
+    if (!p.emit(0xadbf47f0u) || !p.emit(0x910003f0u) ||
+        !p.emit(0x52800011u | (count << 5))) return false;
+    uint32_t loop = p.used;
+    if (!memory(false,t,0,16) || !memory(false,t,1,16,16)) return false;
+    if (op == TK_STAR) {
+        if (!p.emit(0x9b017c02u)) return false;
+    } else {
+        if (!p.emit(sf | ((t & 1) ? 0x1ac10802u : 0x1ac10c02u))) return false;
+        if (op == TK_PERCENT && !p.emit(sf | 0x1b018042u)) return false;
+    }
+    return memory(true,t,2,16) && p.emit(0x91000210u | (size << 10)) &&
+           p.emit(0x71000631u) && p.emit(0x54000001u | (((loop-p.used) & 0x7ffffu) << 5)) &&
+           p.emit(0xacc147f0u);
+}
+
+// SIMD inputs are in v16 and v17. Comparisons produce signed masks with
+// all bits set in each true lane. Swap operands for < and <= so unordered
+// FP comparisons still return false.
+__attribute__((noinline)) bool vector_math(uint8_t op, bool unary) {
+    uint32_t i = p.depth-(unary ? 1u : 2u);
+    uint32_t a = p.values[i].type, b = p.values[p.depth-1].type;
+    uint32_t type = vector_type(a) ? a : b;
+    ARM_DEVICE const auto& layout = records[type-ARM_RECORD];
+    uint32_t t = layout.fields[0].type, width = layout.size, n = arm_size(t);
+    bool fp = arm_fp(t), shift = op == TK_SHL || op == TK_SHR;
+    bool compare = (op >= TK_LT && op <= TK_NE) || op == TK_BANG;
+    if (vector_type(a) && vector_type(b) && a != b) {
+        ARM_DEVICE const auto& other = records[b-ARM_RECORD];
+        if (other.size != width || other.count != layout.count || !shift ||
+            arm_fp(other.fields[0].type)) return false;
+    }
+    if (shift && (fp || (!vector_type(b) && b >= ARM_VOID))) return false;
+    if (op == p.plus) { --p.top; return true; }
+    if (unary) {
+        if (!vector_source(i,t,16,width)) return false;
+    } else if (vector_type(a)) {
+        if (!vector_source(i+1,t,17,width) || !vector_source(i,t,16,width)) return false;
+    } else if (!vector_source(i,t,16,width) || !vector_source(i+1,t,17,width)) return false;
+    uint32_t q = width == 16 ? 0x40000000u : 0;
+    uint32_t form = layout.count == 1 ? 0x50000000u : q;
+    uint32_t lanes = (n == 8 ? 3u : n == 4 ? 2u : n == 2 ? 1u : 0u) << 22;
+    uint32_t word = 0;
+    bool swap = op == TK_LT || op == TK_LE;
+    bool inclusive = op == TK_GE || op == TK_LE;
+    if (fp) {
+        bool is_half = t == ARM_HALF;
+        uint32_t fmt = form | (n == 8 ? 0x00400000u : 0);
+        if (compare) {
+            if (op == TK_BANG) word = fmt | (is_half ? 0x0ef8da10u : 0x0ea0da10u);
+            else {
+                word = fmt | (is_half ? 0x0e512610u : 0x0e31e610u);
+                if (op != TK_EQ && op != TK_NE) word |= inclusive ? 0x20000000u : 0x20800000u;
+            }
+        } else if (layout.count == 1) {
+            if (op == TK_PLUS) word = 0x1e712a10u;
+            else if (op == TK_MINUS) word = 0x1e713a10u;
+            else if (op == TK_STAR) word = 0x1e710a10u;
+            else if (op == TK_SLASH) word = 0x1e711a10u;
+            else if (op == p.neg) word = 0x1e614210u;
+            else return false;
+        } else if (op == p.neg) word = fmt | (is_half ? 0x2ef8fa10u : 0x2ea0fa10u);
+        else {
+            word = fmt | (is_half ? 0x0e511610u : 0x0e31d610u);
+            if (op == TK_MINUS) word |= 0x00800000u;
+            else if (op == TK_STAR) word |= 0x20000800u;
+            else if (op == TK_SLASH) word |= 0x20002800u;
+            else if (op != TK_PLUS) return false;
+        }
+    } else if (op == TK_CARET) word = q | 0x2e311e10u;
+    else if (op == TK_AMP) word = q | 0x0e311e10u;
+    else if (op == TK_PIPE) word = q | 0x0eb11e10u;
+    else if (op == TK_TILDE) word = q | 0x2e205a10u;
+    else if (op == TK_SLASH || op == TK_PERCENT || (op == TK_STAR && n == 8)) {
+        if (!scalar_lanes(op,t,layout.count)) return false;
+    } else {
+        word = form | lanes;
+        if (op == TK_PLUS) word |= 0x0e318610u;
+        else if (op == TK_MINUS) word |= 0x2e318610u;
+        else if (op == TK_STAR) word |= 0x0e319e10u;
+        else if (op == p.neg) word |= 0x2e20ba10u;
+        else if (op == TK_BANG) word |= 0x0e209a10u;
+        else if (op == TK_EQ || op == TK_NE) word |= 0x2e318e10u;
+        else if (compare) {
+            word |= inclusive ? 0x0e313e10u : 0x0e313610u;
+            if (t & 1) word |= 0x20000000u;
+        } else if (shift) {
+            if (op == TK_SHR && !p.emit(form | lanes | 0x2e20ba31u)) return false;
+            word |= (t & 1) ? 0x2e314610u : 0x0e314610u;
+        } else return false;
+    }
+    if (swap) word ^= 0x00010020u;
+    if (word && !p.emit(word)) return false;
+    if (op == TK_NE && !p.emit(q | 0x2e205a10u)) return false;
+    --p.top;
+    p.depth = i+1;
+    uint32_t result = compare ? layout.vector_mask : type;
+    p.values[i] = {8+i,result};
+    return bind(no_site,result,0) && frame_address(8+i,locals[live-1].offset) &&
+           p.emit((width == 16 ? 0x3d800010u : 0xfd000010u) | ((8+i) << 5));
+}
+
 __attribute__((noinline)) bool neon_argument(Mark m, ARM_THREAD bool& operand) {
     ARM_DEVICE const auto& proto = signatures[m.site];
     uint32_t op = m.signature, i = m.base, r = 8+i;

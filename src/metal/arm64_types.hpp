@@ -42,6 +42,9 @@ struct ArmField {
 enum : uint32_t { ARM_DREG = 65536, ARM_QREG = 65537 };
 struct ArmRecord {
     uint32_t size, align, count, hfa, integer128;
+    // Nonzero only for a vector itself. An HVA containing a single
+    // vector has the same ABI but does not support vector operators.
+    uint32_t vector_mask;
     ArmField fields[ARM_FIELDS];
 };
 // Reserve these two layouts only in units that spell a 128-bit type.

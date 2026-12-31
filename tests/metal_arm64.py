@@ -3046,6 +3046,85 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","tables2_driver.c","tables2.o","-o","tables2_test"],cwd=work,check=True)
         subprocess.run([work / "tables2_test"],cwd=work,check=True,timeout=15)
 
+    # Compare the same operations compiled independently by Clang, down
+    # to the sign of zero and every bit of comparison masks. Exercise
+    # scalar broadcasts in both operand positions and both vector sizes.
+    vector_specs = [
+        ("signed char","i8"), ("unsigned char","u8"),
+        ("short","i16"), ("unsigned short","u16"),
+        ("int","i32"), ("unsigned","u32"),
+        ("long long","i64"), ("unsigned long long","u64"),
+        ("_Float16","f16"), ("float","f32"), ("double","f64")
+    ]
+    vector_funcs, vector_calls = [], []
+    for scalar, tag in vector_specs:
+        fp = tag.startswith("f")
+        for size in (8,16):
+            v = tag+"v"+str(size)
+            ops = ["a+b","a-b","a*b","a/b","-a","a==b","a!=b","a>=b","a<=b","a>b","a<b","a==0",
+                   "a+x","x-b","a*2","a<b+x"]
+            if not fp:
+                ops.extend(["a%b","a^b","a|b","a&b","~a","a>>1","a>>c"])
+                if tag.startswith("u"):
+                    ops.extend(["a<<1","a<<c"])
+            outputs = "\n".join(f"    out[{i}]=({v})({op});" for i,op in enumerate(ops))
+            count = len(ops)+1
+            if size == 8:
+                lanes = 64//int(tag[1:])
+                decl = f"typedef {scalar} {v} __attribute__((ext_vector_type({lanes})));"
+                outputs += f"    out[{count}] = ({v})(!a);\n"
+                count += 1
+            elif fp:
+                decl = f"typedef {scalar} __attribute__((vector_size(4*sizeof(int)))) {v};"
+            else:
+                decl = f"typedef {scalar} {v} __attribute__((vector_size({size})));"
+            vector_funcs.append(f"""
+                {decl}
+                void case_{v}({v} a,{v} b,{v} c,{scalar} x,{v} *out) {{
+                    {outputs}
+                    a += b;
+                    out[{len(ops)}] = a;
+                }}
+            """)
+            vector_calls.append(fr"""
+                void case_{v}({v},{v},{v},{scalar},{v} *);
+                void ref_{v}({v},{v},{v},{scalar},{v} *);
+                static int check_{v}(void) {{
+                    {v} l[{count}],r[{count}],a,b,c;
+                    for (int n=0;n<512;n++) {{
+                        for (int i=0;i<sizeof(a)/sizeof({scalar});i++) {{
+                            a[i]=({scalar})((n*7+i*11)%89-44);
+                            b[i]=({scalar})(1+(n+13*i)%11);
+                            c[i]=({scalar})((n+i)%5);
+                        }}
+                        {f'if (n==0) a[0]=({scalar})-0.0;' if fp else ''}
+                        case_{v}(a,b,c,3,l);
+                        ref_{v}(a,b,c,3,r);
+                        for (int j=0;j<{count};j++) if (memcmp(l+j,r+j,sizeof(a))) {{
+                            fprintf(stderr,"{v} mismatch at sample %d op %d\n",n,j);
+                            return 1;
+                        }}
+                    }}
+                    return 0;
+                }}
+            """)
+    vec_src = "\n".join(vector_funcs)
+    (work / "vector_ops.i").write_text(vec_src)
+    run("--cpu","vector_ops.i")
+    vec_bytes = (work / "vector_ops.o").read_bytes()
+    vec_stats = run("--check","vector_ops.i")
+    assert (work / "vector_ops.o").read_bytes() == vec_bytes
+    assert int(vec_stats["gpu_parsed"]) == (len(vector_specs)*2 if metal else 0)
+    if metal and platform.machine() == "arm64":
+        checks = " || ".join("check_"+tag+"v"+str(size)+"()" for _,tag in vector_specs for size in (8,16))
+        (work / "vec_ref.c").write_text(vec_src.replace("case_","ref_"))
+        (work / "vec_driver.c").write_text('#include <stdio.h>\n#include <string.h>\n' +
+            "\n".join(x for x in vec_src.splitlines() if "typedef" in x) +
+            "\n".join(vector_calls) + "\nint main(void){ return "+checks+";}\n")
+        subprocess.run(["clang","-O1","-fwrapv","-ffp-contract=off","vec_ref.c","vec_driver.c",
+                        "vector_ops.o","-o","vec_test"],cwd=work,check=True)
+        subprocess.run([work / "vec_test"],cwd=work,check=True,timeout=30)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -3126,6 +3205,10 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(){extern int x=4; return x;}",
                 "int f(int (*v)[5]); int (*bad(void))(int (*)[3]) { return f; }",
                 "struct A{char txt[2];};int f(){struct A a={\"bad\"};return a.txt[1];}",
+                "typedef float V __attribute__((vector_size(16))); V f(V a){return a>>1;}",
+                "typedef float V __attribute__((vector_size(16))); V f(V a){return a%a;}",
+                "typedef int V __attribute__((vector_size(8))); typedef int W __attribute__((vector_size(16))); V f(W a){return (V)a;}",
+                "typedef int V __attribute__((vector_size(8))); V f(V a){return a+(int*)0;}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

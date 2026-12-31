@@ -142,6 +142,7 @@ __attribute__((noinline)) bool arithmetic() {
     bool unary = p.precedence(op) == 9;
     if (!unary && !i) return false;
     uint32_t b = p.values[i].type, a = unary ? b : p.values[i-1].type;
+    if (vector_type(a) || vector_type(b)) return vector_math(op,unary);
     if (!integer128(a) && !integer128(b)) return p.reduce();
     if (arm_fp(a) || arm_fp(b)) {
         if (!coerce(arm_fp(a) ? i : i-1,arm_fp(a) ? a : b)) return false;
