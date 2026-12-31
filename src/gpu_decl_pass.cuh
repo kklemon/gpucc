@@ -298,6 +298,20 @@ static __device__ __noinline__ void emit_global_init(
     uint8_t target_sec = SEC_DATA, const LocalTypedefTable* ltabs = nullptr);
 __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint32_t elem_tid);
 
+// Unnamed bit-fields only pad: no initializer belongs to them (C99 6.7.8p9)
+__device__ __forceinline__ bool is_unnamed_bitfield(const FieldRec& f) { return f.bit_width > 0 && f.name_len == 0; }
+// Members of an aggregate that a list without inner braces initializes
+__device__ __forceinline__ uint32_t init_member_count(const TypeRec& t) {
+    return (t.kind == TY_ARRAY) ? t.array_len : (t.kind == TY_UNION && t.members_count > 0) ? 1u : t.members_count;
+}
+// In such a list: moves to the next initializer, unless the list or its positional part ends here
+__device__ __forceinline__ bool next_elided_init(TokCursor& cur) {
+    uint8_t nk = cur.kind(1);
+    if (cur.kind() != TK_COMMA || nk == TK_RBRACE || nk == TK_DOT || nk == TK_LBRACK) return false;
+    cur.pos++;
+    return true;
+}
+
 // Element size of the string literal at `cur` + `k`: the widest of its adjacent parts.
 static __device__ __noinline__ uint32_t str_lit_elem_size(const TokCursor& cur, uint32_t k = 0) {
     uint32_t sz = 1;
@@ -4076,6 +4090,14 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
     }
 }
 
+static __device__ __noinline__ void emit_global_bitfield(TokCursor& cur, TuEnv& env, uint32_t off, const FieldRec& f, int depth, const LocalTypedefTable* ltabs) {
+    GlobalInitVal v = eval_global_scalar_init(cur, env, depth, ltabs);
+    uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
+    uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
+    uint32_t fsz = env.types[f.type_id].size;
+    for (uint32_t b = 0; b < fsz && off + b < env.data_cap; b++) env.data[off + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
+}
+
 static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > 16) return;
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
@@ -4357,8 +4379,8 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
         } else if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
             uint32_t fidx = 0;
             while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
-                if (cur.kind() == TK_DOT) {
-                    cur.pos++;
+                if (cur.kind() == TK_DOT || (cur.kind() == TK_IDENT && cur.kind(1) == TK_COLON)) {  // .x = or the old x:
+                    cur.match(TK_DOT);
                     FieldRec f{}; uint32_t ex = 0;
                     bool found_f = false;
                     bool direct_found = false;
@@ -4412,18 +4434,13 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                         if (!cur.match(TK_COMMA)) break;
                         continue;
                     }
-                    cur.match(TK_ASSIGN);
+                    if (!cur.match(TK_ASSIGN)) cur.match(TK_COLON);
                 }
+                while (fidx < t.members_count && is_unnamed_bitfield(env.fields[t.members_start + fidx])) fidx++;
                 if (fidx < t.members_count) {
                     const FieldRec& f = env.fields[t.members_start + fidx];
                     if (f.bit_width > 0) {
-                        GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                        uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
-                        uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
-                        uint32_t fsz = env.types[f.type_id].size;
-                        for (uint32_t b = 0; b < fsz && data_off + f.offset + b < env.data_cap; b++) {
-                            env.data[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
-                        }
+                        emit_global_bitfield(cur, env, data_off + f.offset, f, depth + 1, ltabs);
                     } else if (!try_fast_int(data_off + f.offset, f.type_id)) {
                         emit_global_init(cur, env, data_off + f.offset, f.type_id, depth + 1, target_sec, ltabs);
                     }
@@ -4452,6 +4469,43 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
     if (ty_is_scalar(t)) {
         GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
         write_data_scalar(env, data_off, tid, v, target_sec);
+        return;
+    }
+
+    // A member aggregate without its own braces takes as many initializers from the list as it has members (C99 6.7.8p20)
+    if (depth > 0 && (t.kind == TY_ARRAY || t.kind == TY_STRUCT || t.kind == TY_UNION)) {
+        for (uint32_t i = 0, seen = 0; i < init_member_count(t); i++) {
+            const FieldRec* f = (t.kind == TY_ARRAY) ? nullptr : &env.fields[t.members_start + i];
+            if (f && is_unnamed_bitfield(*f)) continue;
+            if (seen++ > 0 && !next_elided_init(cur)) return;
+            uint32_t mt  = f ? f->type_id : t.base;
+            uint32_t off = data_off + (f ? f->offset : i * env.types[mt].size);
+            if (f && f->bit_width > 0) emit_global_bitfield(cur, env, off, *f, depth + 1, ltabs);
+            else emit_global_init(cur, env, off, mt, depth + 1, target_sec, ltabs);
+        }
+    }
+}
+
+// Moves to the last initializer that belongs to an aggregate `tid` without its own braces
+static __device__ __noinline__ void skip_elided_init(TokCursor& cur, const TuEnv& env, uint32_t tid, uint32_t end, int depth) {
+    if (depth > 16) return;
+    const TypeRec& t = env.types[tid];
+    for (uint32_t i = 0, seen = 0; i < init_member_count(t); i++) {
+        const FieldRec* f = (t.kind == TY_ARRAY) ? nullptr : &env.fields[t.members_start + i];
+        if (f && is_unnamed_bitfield(*f)) continue;
+        if (seen++ > 0) {
+            while (cur.pos < end && cur.kind() != TK_COMMA) {
+                if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                else if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+                else cur.pos++;
+            }
+            if (cur.pos >= end || !next_elided_init(cur)) return;
+        }
+        uint32_t mt = f ? f->type_id : t.base;
+        const TypeRec& m = env.types[mt];
+        bool str_arr = (m.kind == TY_ARRAY && cur.kind() == TK_STR && str_fits_elem(cur, 0, env, m.base));
+        if (cur.kind() != TK_LBRACE && !str_arr && (m.kind == TY_ARRAY || m.kind == TY_STRUCT || m.kind == TY_UNION))
+            skip_elided_init(cur, env, mt, end, depth + 1);
     }
 }
 
@@ -4478,6 +4532,13 @@ __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint3
                 else cur.skip_balanced(TK_LBRACK, TK_RBRACK);
             }
             cur.match(TK_ASSIGN);
+        }
+        // `struct { int a, b; } x[] = { 1, 2, 3, 4 }`: one element is as many literals as it has members
+        uint8_t k0 = cur.kind();
+        if (k0 == TK_INT || k0 == TK_FLOAT || k0 == TK_CHAR || k0 == TK_STR || k0 == TK_MINUS) {
+            const TypeRec& et = env.types[elem_tid];
+            if ((et.kind == TY_ARRAY && !(k0 == TK_STR && str_fits_elem(cur, 0, env, et.base))) || et.kind == TY_STRUCT || et.kind == TY_UNION)
+                skip_elided_init(cur, env, elem_tid, end_brace, 0);
         }
         // Skip one element at brace/paren depth 0 relative to this brace
         int pdepth = 0;

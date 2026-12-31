@@ -5391,13 +5391,10 @@ struct FuncCompilerT {
         if (depth > 128) return;
         const TypeRec& t = env->types[tid];
         bool is_arr = (t.kind == TY_ARRAY);
-        uint32_t n = is_arr ? t.array_len : (t.kind == TY_UNION && t.members_count > 0) ? 1u : t.members_count;
-        for (uint32_t i = 0; i < n; i++) {
-            if (i > 0) {
-                uint8_t nk = cur.kind(1);
-                if (cur.kind() != TK_COMMA || nk == TK_RBRACE || nk == TK_DOT || nk == TK_LBRACK) return;
-                cur.pos++;
-            }
+        for (uint32_t i = 0, seen = 0; i < init_member_count(t); i++) {
+            if (!is_arr && is_unnamed_bitfield(env->fields[t.members_start + i])) continue;
+            bool first = (seen++ == 0);
+            if (!first && !next_elided_init(cur)) return;
             uint32_t mt = t.base, bo = 0, bw = 0;
             int32_t moff = rbp_off;
             if (is_arr) {
@@ -5407,7 +5404,7 @@ struct FuncCompilerT {
                 mt = f.type_id; moff += (int32_t)f.offset; bo = f.bit_offset; bw = f.bit_width;
             }
             uint8_t mk = env->types[mt].kind;
-            bool have = (i == 0 && have_tid != TID_VOID);
+            bool have = (first && have_tid != TID_VOID);
             if (have && (mk == TY_ARRAY || mk == TY_STRUCT || mk == TY_UNION)) {
                 gen_elided_init(mt, moff, have_tid, depth + 1);
             } else if (have || bw > 0) {
@@ -5550,8 +5547,8 @@ struct FuncCompilerT {
             } else if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
                 uint32_t fidx = 0;
                 while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
-                    if (cur.kind() == TK_DOT) {
-                        cur.pos++;
+                    if (cur.kind() == TK_DOT || (cur.kind() == TK_IDENT && cur.kind(1) == TK_COLON)) {  // .x = or the old x:
+                        cur.match(TK_DOT);
                         FieldRec df{}; uint32_t dex = 0;
                         bool found_f = false, direct_f = false;
                         if (cur.kind() == TK_IDENT) {
@@ -5606,8 +5603,9 @@ struct FuncCompilerT {
                             if (!cur.match(TK_COMMA)) break;
                             continue;
                         }
-                        cur.match(TK_ASSIGN);
+                        if (!cur.match(TK_ASSIGN)) cur.match(TK_COLON);
                     }
+                    while (fidx < t.members_count && is_unnamed_bitfield(env->fields[t.members_start + fidx])) fidx++;
                     if (fidx < t.members_count) {
                         const FieldRec& f = env->fields[t.members_start + fidx];
                         if (f.bit_width > 0) {
