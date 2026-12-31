@@ -303,6 +303,7 @@ struct BuildRequest {
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
         size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
         size_t arm_record_bytes = 0, arm_fields = 0;
+        size_t arm_declarations = 0, gpu_declarations = 0, gpu_declaration_tokens = 0;
         bool has_raw = false;
     } times;
 
@@ -517,6 +518,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
 
 double BuildRequest::submit_front(Input& in, const std::function<void()>& work) {
 #ifdef __APPLE__
+    in.gpu.arm_declarations = arm64 && codegen && !host_codegen;
     return in.slot.gpu->run(in.gpu, [&] {
         // A full first-batch hit lets Metal read its staged copy while
         // we check headers. Never consume speculative tokens or start
@@ -648,7 +650,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
             per_unit([&](size_t i){
                 auto& u = units[i];
                 if (flags & CF_UNSIGNED_CHAR) u.plain_char = ARM_UCHAR;
-                u.collect(b.ts, b.units[i]);
+                u.collect(b.ts, b.units[i], gpu.arm_shapes, check && !pass);
                 for (auto& def : u.definitions) {
                     u.definition_tokens += def.tokens();
                     if (def.flow && def.tokens() > arm.gpu_limit) {
@@ -669,6 +671,11 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 host += u.host_statements;
                 if (!pass) {
                     times.definition_tokens += u.definition_tokens;
+                    times.arm_declarations += u.declarations;
+                    if (gpu.arm_shapes) {
+                        times.gpu_declarations += u.declarations;
+                        times.gpu_declaration_tokens += u.declaration_tokens;
+                    }
                     if (device) {
                         times.gpu_parsed += u.definitions.size()-u.host_statements;
                         times.gpu_parse_tokens += u.definition_tokens-u.host_tokens;
@@ -1175,7 +1182,10 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                              std::to_string(times.gpu_parsed) +
                              " gpu_parse_tokens=" + std::to_string(times.gpu_parse_tokens) +
                              " definition_tokens=" + std::to_string(times.definition_tokens) +
-                             " arm_flow=" + std::to_string(times.arm_flow));
+                             " arm_flow=" + std::to_string(times.arm_flow) +
+                             " arm_declarations=" + std::to_string(times.arm_declarations) +
+                             " gpu_declarations=" + std::to_string(times.gpu_declarations) +
+                             " gpu_declaration_tokens=" + std::to_string(times.gpu_declaration_tokens));
     snprintf(line, sizeof(line), " metal_submits=%zu metal_wait_ms=%.3f pp_fused=%zu batches=%zu",
              times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);

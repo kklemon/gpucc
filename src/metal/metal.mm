@@ -35,7 +35,7 @@ struct MetalBackend::Impl {
     std::vector<uint32_t> ends;
     Pipeline prefixPair, addPair;
     id<MTLLibrary> library;
-    Pipeline armLeaf, armFlow;
+    Pipeline armLeaf, armFlow, armDeclarations;
     Buffer armJobs, armOutput, armFlowJobs, armFlowOutput;
     Buffer armSignatures, armRefs, armSites, armWords, armRecords, armFields;
     Buffer instructions, code, relocs, raw, rawRecords, local;
@@ -449,6 +449,8 @@ struct MetalBackend::Impl {
             scan(enc, tokens);
             if (t.d_match && !stats.prefetch)
                 *static_cast<uint32_t*>(error.contents) = UINT32_MAX;
+            if (stats.arm_declarations && !armDeclarations)
+                armDeclarations = pipeline(@"arm_declarations");
             auto encode_output = [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setBytes:&t.cap_tokens length:4 atIndex:12];
                 dispatch(enc, compact, tokens.sizes[0]*COMPACT_LANES,
@@ -465,6 +467,13 @@ struct MetalBackend::Impl {
                 if (fuse && !views.empty())
                     dispatch(enc, restorePrefix, views.size()*REPLAY_WIDTH, {ppSkips, positions.input(),
                              tokens.input(), kind, off, len, flags, val, links});
+                if (stats.arm_declarations) {
+                    // One word per token pair fits in the retired token
+                    // tiles. The shader checks capacity before reusing ol.
+                    static_assert(TILE_TOKENS >= 16);
+                    dispatch(enc, armDeclarations, t.cap_tokens, {src,kind,off,len,links,tokens.total(),ol});
+                    stats.arm_shapes = static_cast<const uint32_t*>(ol.contents);
+                }
             };
             encode_output(enc);
             [enc endEncoding];

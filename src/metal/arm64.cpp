@@ -64,10 +64,6 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
     return close+2;
 }
 
-static bool tag(uint8_t kind) {
-    return kind == TK_STRUCT || kind == TK_UNION || kind == TK_ENUM;
-}
-
 static bool tag_only(const TokenStreamSoA& ts, uint32_t first, uint32_t end) {
     uint32_t i = first+1;
     if (i < end && ts.d_kind[i] == TK_IDENT) ++i;
@@ -680,7 +676,7 @@ static std::unordered_set<uint32_t> unused_inlines(const TokenStreamSoA& ts, uin
     return unused;
 }
 
-void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
+void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t* shapes, bool check) {
     uint32_t prev = td.pp_off;
     std::vector<bool> visibility;
     auto gap = [&](uint32_t next, bool boundary = false) {
@@ -849,6 +845,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             ++start;
             continue;
         }
+        uint32_t first = start;
         bool local = false, ext = false, inlined = false, attributed = false;
         ArmAttributes attrs;
         attrs.hidden = !visibility.empty() && visibility.back();
@@ -884,30 +881,26 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             ++start;
         }
         if (start == end) throw runtime_error("missing ARM64 declaration");
-        bool alias = ts.d_kind[start] == TK_TYPEDEF;
-        bool initializer = false, function = false;
-        uint32_t spec = start;
-        while (spec < end && arm_qualifier(ts.d_kind[spec])) ++spec;
-        bool tagged = spec < end && tag(ts.d_kind[spec]);
-        uint32_t j = start;
-        for (; j < end; ++j) {
-            uint8_t op = ts.d_kind[j];
-            if (op == TK_SEMI || (!alias && !initializer && op == TK_LBRACE &&
-                                  (!tagged || function))) break;
-            if (op == TK_ASSIGN) initializer = true;
-            if (op == TK_LPAREN && !initializer && j > start && ts.d_kind[j-1] != TK_ATTRIBUTE &&
-                !(ts.d_kind[j-1] == TK_IDENT && spelling(ts,j-1) == "_Atomic"))
-                function = true;
-            if (op == TK_LPAREN || op == TK_LBRACE || op == TK_LBRACK) {
-                if (ts.d_match[j] <= j || ts.d_match[j] >= end)
-                    throw runtime_error("unmatched ARM64 declaration delimiter");
-                j = ts.d_match[j];
-            }
+        uint32_t shape = shapes ? shapes[first/2] : 0;
+        if (!shapes || check) {
+            uint32_t ref = arm_declaration(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_match, first, start, end);
+            if (shapes && shape != ref)
+                throw runtime_error("ARM64 declaration mismatch at byte " + std::to_string(ts.d_off[first]));
+            shape = ref;
         }
+        uint32_t j = first+(shape & ARM_DECL_LENGTH);
+        if (!shape || j < start || j >= end || (ts.d_kind[j] != TK_SEMI && ts.d_kind[j] != TK_LBRACE))
+            throw runtime_error("incomplete ARM64 declaration at byte " + std::to_string(ts.d_off[first]));
+        ++declarations;
+        declaration_tokens += j-first+uint32_t(ts.d_kind[j] == TK_SEMI);
+        bool alias = shape & ARM_DECL_ALIAS, tagged = shape & ARM_DECL_TAG;
+        bool initializer = shape & ARM_DECL_INIT, function = shape & ARM_DECL_FN;
+        bool pointer_object = shape & ARM_DECL_PTR;
+        uint32_t spec = start;
+        while (spec < j && arm_qualifier(ts.d_kind[spec])) ++spec;
         if (attrs.tls && (alias || (function && !initializer)))
             throw runtime_error("invalid thread-local declaration");
-        if (j == end) throw runtime_error("incomplete ARM64 declaration");
-        else if (ts.d_kind[j] == TK_SEMI) {
+        if (ts.d_kind[j] == TK_SEMI) {
             uint32_t head = alias ? start+1 : spec;
             ArmAttributes tag_attrs;
             if (alias) {
@@ -925,19 +918,6 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             uint32_t open = head+1;
             if (record && open < j && ts.d_kind[open] == TK_IDENT) ++open;
             bool body = record && open < j && ts.d_kind[open] == TK_LBRACE;
-            // In T (*const a[N])(args) and T (*a[N])[M] the parentheses
-            // enclose an object. A factory T (*f(args))(args) is a function.
-            bool pointer_object = false;
-            if (function && !initializer && !alias) {
-                uint32_t pos = spec+1+uint32_t(tagged);
-                while (pos < j && (arm_type_start(ts.d_kind[pos]) || ts.d_kind[pos] == TK_STAR)) ++pos;
-                if (pos+2 < j && ts.d_kind[pos] == TK_LPAREN && ts.d_kind[pos+1] == TK_STAR) {
-                    pos += 2;
-                    while (pos < j && (arm_qualifier(ts.d_kind[pos]) || ts.d_kind[pos] == TK_STAR)) ++pos;
-                    pointer_object = pos+1 < j && ts.d_kind[pos] == TK_IDENT &&
-                        (ts.d_kind[pos+1] == TK_RPAREN || ts.d_kind[pos+1] == TK_LBRACK);
-                }
-            }
             uint32_t after = body ? ts.d_match[open]+1 : j, record_pack = pack;
             // GNU trailing tag attributes apply to the layout itself.
             while (after+5 < j && ts.d_kind[after] == TK_ATTRIBUTE &&

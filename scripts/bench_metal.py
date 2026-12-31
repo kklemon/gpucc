@@ -180,6 +180,7 @@ def requests():
             setup = wall = pp = gpu_pp = gpu = wait = 0.0
             hits = headers = submissions = fused = 0
             parsed = functions = candidates = gpu_tokens = definition_tokens = 0
+            declarations = gpu_declarations = declaration_tokens = 0
             stages = {}
             for group in groups:
                 cmd = [binary, *options, *extra, *group]
@@ -189,6 +190,9 @@ def requests():
                 stats = dict(x.split("=", 1) for x in result.stdout.split() if "=" in x)
                 parsed += int(stats.get("gpu_parsed", 0))
                 functions += int(stats.get("functions", 0))
+                declarations += int(stats.get("arm_declarations", 0))
+                gpu_declarations += int(stats.get("gpu_declarations", 0))
+                declaration_tokens += int(stats.get("gpu_declaration_tokens", 0))
                 gpu_tokens += int(stats.get("gpu_parse_tokens", 0))
                 definition_tokens += int(stats.get("definition_tokens", 0))
                 candidates += int(stats.get("pp_candidates", 0))
@@ -217,6 +221,7 @@ def requests():
                 details += f" pp_gpu={gpu_pp:.3f} header_hits={hits}/{headers}"
             if args.target == "arm64-darwin" and args.objects:
                 details += f" gpu_parsed={parsed}/{functions} gpu_parse_tokens={gpu_tokens}/{definition_tokens}"
+                details += f" gpu_declarations={gpu_declarations}/{declarations} gpu_declaration_tokens={declaration_tokens}"
                 if args.native_pp:
                     details += f" pp_candidates={candidates}"
             if args.kernel_manifest and "pp_expansions" in stats:

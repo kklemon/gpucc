@@ -580,6 +580,7 @@ struct ArmEmitter {
 };
 
 using ArmParser = ArmEmitter<ArmCode>;
+#include "arm64_decl.hpp"
 #include "arm64_flow.hpp"
 #undef ARM_DEVICE
 #undef ARM_THREAD
@@ -695,6 +696,7 @@ struct ArmUnit {
     ArmPlan plan, base;
     size_t leaves = 0, statements = 0;
     size_t first = 0, flow_first = 0, host_first = 0;
+    size_t declarations = 0, declaration_tokens = 0;
     size_t definition_tokens = 0, host_tokens = 0, host_statements = 0;
     ArmAliases aliases, tags;
     // Preserve whether the high bit was a negative int or a positive unsigned int.
@@ -724,7 +726,7 @@ struct ArmUnit {
     std::vector<ArmBinding> refs;
     std::vector<uint32_t> call_tokens;
     std::unordered_map<std::string_view, uint32_t> global_names;
-    void collect(const TokenStreamSoA&, const TuDesc&);
+    void collect(const TokenStreamSoA&, const TuDesc&, const uint32_t* shapes, bool check);
     void stage(const TokenStreamSoA&, ArmBatch&);
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
 private:

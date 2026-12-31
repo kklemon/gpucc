@@ -3215,6 +3215,37 @@ with tempfile.TemporaryDirectory() as d:
                        cwd=work, check=True)
         subprocess.run(["./align_check"], cwd=work, check=True, timeout=20)
 
+    # Only consumed file-scope declarations count. Include a pragma,
+    # storage specifiers, tag, function pointer, prototype and a definition.
+    (work / "shapes.i").write_text("""
+        #pragma pack(push, 1)
+        typedef struct { char b; int x; } Packed;
+        #pragma pack(pop)
+        int plus_one(int);
+        static int (*const op)(int) = plus_one;
+        _Alignas(64) static Packed init = { 1, 2 };
+        _Static_assert(sizeof(Packed) == 5, "size");
+        int plus_one(int x){return x+1;}
+        static __attribute__((unused)) int use(void) {
+            int n = 0;
+            if (init.b) { n = op(init.x); }
+            return n;
+        }
+    """)
+    for opts in (["--cpu"], ["--host-codegen"], [], ["--arm-gpu-limit","48"]):
+        stats = run("--check", *opts, "shapes.i")
+        device = metal and "--cpu" not in opts and "--host-codegen" not in opts
+        assert int(stats["arm_declarations"]) == 6
+        assert int(stats["gpu_declarations"]) == (6 if device else 0)
+        assert (int(stats["gpu_declaration_tokens"]) > 0) == device
+    # The first compact pass overflows the optimistic token estimate.
+    # Declaration scratch must not destroy the tiles needed for the retry.
+    (work / "dense.i").write_text("int a;\n" + ";"*1100000 + "int read_a(void){return a;}")
+    stats = run("--check", "dense.i")
+    assert int(stats["arm_declarations"]) == 2
+    assert int(stats["gpu_declarations"]) == (2 if metal else 0)
+    assert int(stats["gpu_declaration_tokens"]) == (8 if metal else 0)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',

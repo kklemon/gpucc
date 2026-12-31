@@ -109,7 +109,10 @@ def sweep(options, root, temp):
                 if not mode and (stats["gpu_parsed"] != stats["functions"] or
                                  stats["gpu_parse_tokens"] != stats["definition_tokens"]):
                     raise AssertionError(result)
-                for key in ("units", "functions", "gpu_parsed", "definition_tokens", "gpu_parse_tokens"):
+                if stats["gpu_declarations"] != stats["arm_declarations"]:
+                    raise AssertionError(result)
+                for key in ("units", "functions", "gpu_parsed", "definition_tokens", "gpu_parse_tokens",
+                            "arm_declarations", "gpu_declarations", "gpu_declaration_tokens"):
                     metrics[prefix + key] += int(stats[key])
                 for obj, baseline in zip(objects, expected):
                     if obj.read_bytes() != baseline:
