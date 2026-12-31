@@ -3291,6 +3291,62 @@ with tempfile.TemporaryDirectory() as d:
                 sum;
             });
         }
+        long loop_stmt(long x) {
+            return x*11 + ({
+                long sum = 0;
+                int i = 29;
+                for (int i=1; i<=17; i++) {
+                    if (i==(x&7)) continue;
+                    int n=5;
+                    do {
+                        if (n==2) continue;
+                        if (n==(x&3)) break;
+                        sum+=bump(i+n);
+                    } while (--n);
+                    if (sum>x+500) break;
+                }
+                for (i=0,sum+=i; i<4; i++,sum++) sum+=i;
+                for (;;) if (++i>=8) break;
+                for (;i<10;) i++;
+                if (x>0) do sum++; while (++i<12); else sum-=3;
+                sum+i;
+            });
+        }
+        long switch_stmt(long x) {
+            return 17*x + ({
+                long sum=0;
+                for (int i=0;i<12;++i) {
+                    switch ((x+i)&7) {
+                        case 0: sum+=7; continue;
+                        case 1: sum+=3;
+                        case 2: sum+=5; break;
+                        default: sum++;
+                        case 3: switch (i%3) {
+                            case 1: sum-=bump(x); break;
+                            case 0: sum+=i; break;
+                            default: sum--;
+                        }
+                    }
+                    sum+=({ int k=0; do k++; while(k<3); k; });
+                }
+                switch(x) {
+                    case -511: sum=5; break;
+                    case 123456789123LL: sum=6; break;
+                    default: sum+=x;
+                }
+                sum;
+            });
+        }
+        long nested_stmt(long x) {
+            return x+({
+                long v=0;
+                for (long i=({ int k=4; --k; }); i<({ long a=x&15; a+5; }); i+=({ int n=1; n; })) {
+                    long t=x+({ int z=1; switch(i&1){case 0:z=2;} z; });
+                    v+=t;
+                }
+                v;
+            });
+        }
         long short_stmt(long x) {
             int i = 1;
             ({;});
@@ -3302,15 +3358,18 @@ with tempfile.TemporaryDirectory() as d:
     run("--cpu", "statements.i")
     stmt_obj = (work / "statements.o").read_bytes()
     stats = run("--check", "statements.i")
-    assert int(stats["gpu_parsed"]) == (5 if metal else 0)
+    assert int(stats["gpu_parsed"]) == (8 if metal else 0)
     assert (work / "statements.o").read_bytes() == stmt_obj
     if metal and platform.machine() == "arm64":
-        refs = ["statements", "record_stmt", "fp_stmt", "short_stmt", "control_stmt"]
+        refs = ["statements", "record_stmt", "fp_stmt", "short_stmt", "control_stmt",
+                "loop_stmt", "switch_stmt", "nested_stmt"]
         (work / "stmt_ref.c").write_text("".join(f"#define {f} ref_{f}\n" for f in refs)+statements)
         (work / "stmt_main.c").write_text(r"""
             typedef struct { long a,b; } Pair;
             long statements(long,long), ref_statements(long,long);
             long control_stmt(long), ref_control_stmt(long);
+            long loop_stmt(long), ref_loop_stmt(long), switch_stmt(long), ref_switch_stmt(long);
+            long nested_stmt(long), ref_nested_stmt(long);
             long record_stmt(Pair), ref_record_stmt(Pair), short_stmt(long), ref_short_stmt(long);
             double fp_stmt(double,double), ref_fp_stmt(double,double);
             static int calls;
@@ -3331,6 +3390,9 @@ with tempfile.TemporaryDirectory() as d:
                     if (fp_stmt(i,y)!=ref_fp_stmt(i,y)) return 4;
                     if (short_stmt(i)!=ref_short_stmt(i)) return 5;
                     if (control_stmt(i)!=ref_control_stmt(i)) return 6;
+                    if (loop_stmt(i)!=ref_loop_stmt(i)) return 7;
+                    if (switch_stmt(i)!=ref_switch_stmt(i)) return 8;
+                    if (nested_stmt(i)!=ref_nested_stmt(i)) return 9;
                 }
             }
         """)
@@ -3827,6 +3889,11 @@ with tempfile.TemporaryDirectory() as d:
                 "typedef int V __attribute__((vector_size(8))); typedef int W __attribute__((vector_size(16))); V f(W a){return (V)a;}",
                 "typedef int V __attribute__((vector_size(8))); V f(V a){return a+(int*)0;}",
                 "int f(void){return ({int a=1; a});}",
+                "int f(void){return ({for(int k=0;k<2;k++);k;});}",
+                "int f(void){return ({do {;} while(0) 2;});}",
+                "int f(void){return ({for(;;) break;continue;2;});}",
+                "int f(void){return ({switch(2){case 1: ;case 1: ;}2;});}",
+                "int f(void){switch(0){case 0:return ({case 2: ;1;});}return 0;}",
                 "int f(void){return ({int a=1; int a=2; a;});}",
                 "int f(void){return ({int a=1; a;})+a;}",
                 "int f(void){return ({int a=1;});}",

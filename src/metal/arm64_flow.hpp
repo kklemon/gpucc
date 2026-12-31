@@ -754,6 +754,11 @@ struct ArmFlowParser {
             }
             if (op == TK_SEMI) {
                 while (p.top > floor && !boundary()) if (!reduce()) return false;
+                if (p.top > floor && p.ops[p.top-1] == stmt_test) {
+                    if (operand || !finish_statement_test()) return false;
+                    operand = true;
+                    continue;
+                }
                 if (p.top == floor || p.ops[p.top-1] != stmt_op || !statement_end(operand)) return false;
                 if (!operand) --blocks;
                 continue;
@@ -819,15 +824,7 @@ struct ArmFlowParser {
                 if (p.top == floor) break;
                 uint8_t group = p.ops[p.top-1];
                 if (group == stmt_test) {
-                    uint32_t i = marks[p.top-1].base;
-                    if (!level || p.depth != i+1 || !read(i) || !truth(i)) return false;
-                    --p.depth;
-                    if (p.take(TK_COMMA)) { operand = true; continue; }
-                    if (!p.take(TK_RPAREN)) return false;
-                    --p.top;
-                    stack[level-1].exit = p.used;
-                    if (!p.emit((arm_wide(p.values[i].type) ? 0xb4000000u : 0x34000000u) |
-                                (8+i))) return false;
+                    if (!finish_statement_test()) return false;
                     operand = true;
                     continue;
                 }
@@ -1861,14 +1858,14 @@ struct ArmFlowParser {
         return p.emit(0);
     }
 
-    // The dispatch chain runs with the selector in x8. Fallthrough takes
+    // Keep the selector above any surrounding expression. Fallthrough takes
     // an unconditional branch over the next comparison, so the case body
     // may reuse that register. Default can appear anywhere in the block.
-    __attribute__((noinline)) bool case_label(bool other) {
-        ++entries;
+    __attribute__((noinline)) bool case_label(bool other, uint32_t base = 0, uint32_t floor = 0) {
+        if (!floor) ++entries;
         uint32_t parent = level;
-        while (parent && stack[parent-1].kind != TK_SWITCH) --parent;
-        if (!parent) return false;
+        while (parent > floor && stack[parent-1].kind != TK_SWITCH) --parent;
+        if (parent == floor) return false;
         ARM_THREAD auto& c = stack[parent-1];
         if (array_scope(c.scope)) return false;
         if (other) {
@@ -1904,11 +1901,11 @@ struct ArmFlowParser {
             uint32_t skip = p.used;
             if (!p.emit(0)) return false;
             p.words[c.start] = branch(c.start, p.used);
-            p.depth = 1;
-            if (!p.immediate(value, c.continues) ||
-                !p.emit(arm_wide(c.continues) ? 0xeb09011fu : 0x6b09011fu) ||
+            uint32_t sf = arm_wide(c.continues) ? 0x80000000u : 0;
+            uint32_t reg = base+9;
+            if (!p.immediate_reg(value,c.continues,reg) ||
+                !p.emit(sf | 0x6b00001fu | (reg << 16) | ((base+8) << 5)) ||
                 !p.emit(0x54000040u)) return false;
-            p.depth = 0;
             c.start = p.used;
             if (!p.emit(0)) return false;
             p.words[skip] = branch(skip, p.used);

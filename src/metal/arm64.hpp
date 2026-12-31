@@ -149,8 +149,12 @@ struct ArmEmitter {
 
     bool immediate(uint64_t v, uint32_t t) {
         if (depth == 8 || t == ARM_INVALID) return false;
-        uint32_t r = 8 + depth, sf = arm_wide(t) ? 0x80000000u : 0u;
+        uint32_t r = 8 + depth;
         values[depth++] = Value{r, t};
+        return immediate_reg(v,t,r);
+    }
+    bool immediate_reg(uint64_t v, uint32_t t, uint32_t r) {
+        uint32_t sf = arm_wide(t) ? 0x80000000u : 0u;
         if (!emit(sf | 0x52800000u | (uint32_t(v & 65535) << 5) | r)) return false;
         for (uint32_t i = 1; i < (sf ? 4u : 2u); ++i) {
             uint32_t part = (v >> (16*i)) & 65535;
