@@ -6529,6 +6529,8 @@ void gpu_run_backend_arch_d(
             }
 
             auto emit_tu_bytes = [&](uint32_t t, const uint8_t* data, size_t sz, std::vector<uint8_t>* owned_move = nullptr) -> bool {
+                // The object buffer (pinned/owned wave buffer or merged_obj) is ours to edit.
+                host_elf::prune_unreferenced_undef_syms(const_cast<uint8_t*>(data), sz);
                 if (to_archive) {
                     if (owned_move) {
                         arch_owned[t] = std::move(*owned_move);
