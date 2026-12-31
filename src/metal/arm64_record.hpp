@@ -138,7 +138,8 @@ __attribute__((noinline)) bool record_element(bool last) {
 uint32_t record_location(uint32_t t, ARM_THREAD Placement& loc, bool unnamed = false) const {
     if (by_address(t)) return loc.next(ARM_LONG,unnamed);
     ARM_DEVICE const auto& rec = records[t-ARM_RECORD];
-    uint32_t align = rec.hfa && !unnamed ? arm_size(rec.hfa) : 8u;
+    uint32_t align = rec.hfa && !unnamed ? arm_hfa_width(rec.hfa) : 8u;
+    if (rec.align > align) align = rec.align;
     uint32_t count = (rec.size+align-1)/align;
     if (!unnamed) {
         uint32_t first = rec.hfa ? loc.floating : loc.integer;
@@ -171,6 +172,13 @@ __attribute__((noinline)) bool transfer_record(uint32_t t, uint32_t addr, ARM_TH
         if (incoming)
             return p.emit(0x910003afu | ((first+8) << 10)) && copy_value(t,addr,15);
         return p.emit(0x910003f1u | ((first-8) << 10)) && copy_value(t,17,addr);
+    }
+    if (rec.hfa >= ARM_DREG) {
+        uint32_t op = rec.hfa == ARM_QREG ? 0x3d800000u : 0xfd000000u;
+        if (!incoming) op |= 0x00400000u;
+        for (uint32_t i = 0; i < rec.size/arm_hfa_width(rec.hfa); ++i)
+            if (!p.emit(op | (i << 10) | (addr << 5) | (first+i))) return false;
+        return true;
     }
     uint32_t u = rec.hfa ? rec.hfa : uint32_t(ARM_LONG);
     uint32_t count = rec.hfa ? rec.size/arm_size(u) : (rec.size+7)/8;

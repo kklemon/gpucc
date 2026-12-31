@@ -2052,6 +2052,124 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","portable_ref.c","portable.o","-o","portable"],cwd=work,check=True)
         subprocess.run([work / "portable"],cwd=work,check=True,timeout=10)
 
+    # Darwin vectors use the SIMD register bank and 16-byte stack slots.
+    # Only gpucc sees the project header. The cross-link uses Apple's ACLE.
+    neon = "-I" + str(Path(sys.argv[0]).resolve().parents[1] / "src/metal/include")
+    (work / "vectors.c").write_text("""
+        #include <arm_neon.h>
+        _Static_assert(sizeof(uint8x16x4_t)==64 && _Alignof(uint8x16_t)==16, "vector ABI");
+        typedef __attribute__((vector_size(16))) unsigned char bytes;
+        uint8x16_t tagmask(uint8x16_t a, unsigned char x) {
+            return vceqq_u8(a,vdupq_n_u8(x));
+        }
+        uint64_t narrow(uint16x8_t a, uint16x8_t b) {
+            uint8x8_t lo=vshrn_n_u16(a,4), hi=vshrn_n_u16(b,8);
+            uint8x8_t r=vsli_n_u8(lo,hi,7);
+            return vget_lane_u64(vreinterpret_u64_u8(r),0);
+        }
+        uint8x16x4_t interleave(const uint8_t *p) { return vld4q_u8(p); }
+        uint8x16_t insert(uint16x8x2_t p) {
+            uint8x16_t a=vreinterpretq_u8_u16(p.val[0]);
+            uint8x16_t b=vreinterpretq_u8_u16(p.val[1]);
+            return vsriq_n_u8(a,b,3);
+        }
+        uint8x16_t from_pair(const uint16_t *p) {
+            uint16x8x2_t pair=vld2q_u16(p);
+            return insert(pair);
+        }
+        int lanes(bytes a, unsigned i) { a[3]=42; return a[i]+a[3]; }
+        void vector_copy(uint8_t *out, const uint8_t *in) {
+            vst1q_u8(out,vld1q_u8(in));
+            vst1_u8(out+16,vld1_u8(in+16));
+        }
+        uint8x16_t last(uint8x16x4_t a, uint8x16x4_t b, uint8x8_t pad, uint8x16_t x) {
+            return vsriq_n_u8(x,b.val[3],1);
+        }
+        uint8x16_t variadic(int n, ...) {
+            __builtin_va_list ap;
+            __builtin_va_start(ap,n);
+            int tag=__builtin_va_arg(ap,int);
+            bytes v=__builtin_va_arg(ap,bytes);
+            uint8x16x4_t group=__builtin_va_arg(ap,uint8x16x4_t);
+            __builtin_va_end(ap);
+            return vsriq_n_u8(v,group.val[tag],2);
+        }
+        uint8x16_t clast(uint8x16x4_t, uint8x16x4_t, uint8x8_t, uint8x16_t);
+        uint8x16_t cvar(int, ...);
+        uint8x16_t via_c(uint8x16x4_t a, uint8x16x4_t b) {
+            uint8x8_t pad=vshrn_n_u16(vreinterpretq_u16_u8(a.val[0]),3);
+            bytes x=clast(a,b,pad,a.val[2]);
+            return cvar(4,1,x,b);
+        }
+    """)
+    run("--cpu",neon,"vectors.c")
+    vectors = (work / "vectors.o").read_bytes()
+    stats = run("--check",neon,"vectors.c")
+    assert vectors == (work / "vectors.o").read_bytes()
+    assert int(stats["gpu_parsed"]) == (10 if metal else 0)
+    if metal:
+        (work / "vector_ref.c").write_text("""
+            #include <arm_neon.h>
+            #include <string.h>
+            #include <stdarg.h>
+            uint8x16_t tagmask(uint8x16_t,unsigned char), insert(uint16x8x2_t);
+            uint8x16_t from_pair(const uint16_t *);
+            uint64_t narrow(uint16x8_t,uint16x8_t);
+            uint8x16x4_t interleave(const uint8_t *);
+            int lanes(uint8x16_t,unsigned);
+            void vector_copy(uint8_t *,const uint8_t *);
+            uint8x16_t last(uint8x16x4_t,uint8x16x4_t,uint8x8_t,uint8x16_t);
+            uint8x16_t variadic(int,...), via_c(uint8x16x4_t,uint8x16x4_t);
+            uint8x16_t clast(uint8x16x4_t a,uint8x16x4_t b,uint8x8_t pad,uint8x16_t x) {
+                if (pad[2]!=vshrn_n_u16(vreinterpretq_u16_u8(a.val[0]),3)[2]) __builtin_trap();
+                return vsriq_n_u8(x,b.val[3],1);
+            }
+            uint8x16_t cvar(int n, ...) {
+                va_list ap;
+                va_start(ap,n);
+                int tag=va_arg(ap,int);
+                uint8x16_t v=va_arg(ap,uint8x16_t);
+                uint8x16x4_t b=va_arg(ap,uint8x16x4_t);
+                va_end(ap);
+                return vsriq_n_u8(v,b.val[tag],2);
+            }
+            int bad(uint8x16_t a,uint8x16_t b) {return memcmp(&a,&b,16);}
+            int main(void) {
+                unsigned char buf[200], copy[24];
+                unsigned seed=307;
+                for (int n=0;n<1024;++n) {
+                    for (int j=0;j<200;++j) buf[j]=(seed=seed*713111u+17)>>24;
+                    unsigned char *p=buf+n%32;
+                    uint8x16_t v=vld1q_u8(p);
+                    if (bad(tagmask(v,p[3]),vceqq_u8(v,vdupq_n_u8(p[3])))) return 1;
+                    uint8x16x4_t a=vld4q_u8(p), b=vld4q_u8(p+64), got=interleave(p);
+                    if (memcmp(&got,&a,sizeof a)) return 2;
+                    uint16x8x2_t pair=vld2q_u16((const uint16_t*)p);
+                    uint16x8_t lo=pair.val[0], hi=pair.val[1];
+                    uint8x8_t t=vsli_n_u8(vshrn_n_u16(lo,4),vshrn_n_u16(hi,8),7);
+                    if (narrow(lo,hi)!=vget_lane_u64(vreinterpret_u64_u8(t),0)) return 3;
+                    uint8x16_t want=vsriq_n_u8(vreinterpretq_u8_u16(lo),vreinterpretq_u8_u16(hi),3);
+                    if (bad(insert(pair),want) || bad(from_pair((const uint16_t*)p),want)) return 4;
+                    if (lanes(v,n%16)!=42+(n%16==3?42:v[n%16])) return 5;
+                    vector_copy(copy,p);
+                    if (memcmp(copy,p,24)) return 6;
+                    uint8x8_t pad=vshrn_n_u16(vreinterpretq_u16_u8(a.val[0]),3);
+                    uint8x16_t x=clast(a,b,pad,a.val[2]);
+                    if (bad(last(a,b,pad,a.val[2]),x)) return 7;
+                    uint8x16_t y=cvar(4,1,x,b);
+                    if (bad(variadic(4,1,x,b),y)) return 8;
+                    if (bad(via_c(a,b),y)) return 9;
+                }
+            }
+        """)
+        subprocess.run(["clang","-O2","vector_ref.c","vectors.o","-o","vectors"],cwd=work,check=True)
+        subprocess.run([work / "vectors"],cwd=work,check=True,timeout=10)
+    for expr in ("vshrn_n_u16(a,0)","vshrn_n_u16(a,n)","vsli_n_u8(b,b,8)",
+                 "vsriq_n_u8(c,c,9)","vget_lane_u64(vreinterpret_u64_u8(b),1)","vceqq_u8(b,c)"):
+        (work / "badvec.c").write_text('#include <arm_neon.h>\n'
+            'void f(uint16x8_t a,uint8x8_t b,uint8x16_t c,int n){'+expr+';}')
+        run("--check",neon,"badvec.c",fail=True)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',

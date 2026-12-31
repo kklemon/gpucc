@@ -17,6 +17,8 @@ enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLB
 // parameter. The lane determines the access width from the operand.
 enum : uint32_t {
     ARM_INTRINSIC = 32768, ARM_ASSUME = ARM_INTRINSIC, ARM_ROL32, ARM_ROL64, ARM_ROR32, ARM_ROR64,
+    ARM_NEON, ARM_VLD1 = ARM_NEON, ARM_VLD1Q, ARM_VST1, ARM_VST1Q, ARM_VLD2Q, ARM_VLD4Q,
+    ARM_VDUPQ, ARM_VCEQQ, ARM_VREINTERPRET, ARM_VREINTERPRETQ, ARM_VGET64, ARM_VSHRN, ARM_VSLI, ARM_VSRIQ,
     ARM_ATOMIC = ARM_INVALID+1, ARM_SYNC = 128, ARM_AFTER = 64, ARM_ATOMIC_KIND = 63,
     ARM_LOAD = 1, ARM_STORE, ARM_SWAP, ARM_TEST_SET, ARM_CLEAR, ARM_CAS, ARM_CAS_VALUE,
     ARM_FENCE, ARM_SIGNAL_FENCE, ARM_ADD, ARM_SUB, ARM_AND, ARM_OR, ARM_XOR, ARM_NAND
@@ -33,6 +35,9 @@ struct ArmField {
     // Sibling alternatives of an anonymous union occupy one initializer slot.
     uint32_t alternatives;
 };
+// In the homogeneous aggregate descriptor, vector elements use a
+// marker outside the type namespace. Their width determines ABI placement.
+enum : uint32_t { ARM_DREG = 65536, ARM_QREG = 65537 };
 struct ArmRecord {
     uint32_t size, align, count, hfa;
     ArmField fields[ARM_FIELDS];
@@ -56,6 +61,9 @@ inline uint32_t arm_size(uint32_t t) {
     if (t == ARM_VOID) return 0;
     if (arm_wide(t)) return 8;
     return t == ARM_FLOAT || t <= ARM_UINT ? 4 : (t <= ARM_USHORT ? 2 : 1);
+}
+inline uint32_t arm_hfa_width(uint32_t t) {
+    return t == ARM_QREG ? 16u : t == ARM_DREG ? 8u : arm_size(t);
 }
 inline uint32_t arm_promote(uint32_t t) {
     return t >= ARM_SHORT && t < ARM_VOID ? uint32_t(ARM_INT) : t;

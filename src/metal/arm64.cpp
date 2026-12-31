@@ -194,7 +194,17 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
     p.pos = start;
     p.end = end;
     ArmAttributes attrs;
+    uint32_t lanes = 0, bytes = 0;
     while (p.peek() == TK_ATTRIBUTE) {
+        if (p.pos+8 < end && ts.d_match[p.pos+1] == p.pos+8 && ts.d_match[p.pos+4] == p.pos+6 &&
+            (spelling(ts,p.pos+3) == "neon_vector_type" || spelling(ts,p.pos+3) == "vector_size")) {
+            auto n = arm_number(ts.d_src+ts.d_off[p.pos+5],ts.d_len[p.pos+5]);
+            if (lanes || bytes || n.type == ARM_INVALID || n.value > 16 || !n.value) return;
+            if (spelling(ts,p.pos+3) == "vector_size") bytes = uint32_t(n.value);
+            else lanes = uint32_t(n.value);
+            p.pos += 9;
+            continue;
+        }
         p.pos = attrs.parse(ts,p.pos,p.end);
         if (attrs.unsupported || attrs.align > 1 || !attrs.section.empty() ||
             !attrs.alias.empty() || attrs.descriptor) return;
@@ -223,6 +233,30 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
     uint32_t spec = p.pos;
     uint32_t base = arm_specifier(p);
     if (base == ARM_INVALID) return;
+    if (lanes || bytes) {
+        if (base >= ARM_PTR || base == ARM_VOID || base == ARM_BOOL || attrs.align) return;
+        uint32_t width = arm_size(base);
+        if (lanes) bytes = width*lanes;
+        if (bytes != 8 && bytes != 16) return;
+        lanes = bytes/width;
+        uint32_t hfa = bytes == 16 ? ARM_QREG : ARM_DREG;
+        uint32_t index = 0;
+        for (; index < records.size(); ++index) {
+            const auto& r = records[index];
+            if (r.hfa == hfa && r.count == lanes && r.fields[0].type == base) break;
+        }
+        if (index == records.size()) {
+            if (index == ARM_RECORD_LIMIT) throw runtime_error("ARM64 vector layout limit exceeded");
+            ArmRecord vector{};
+            vector.align = vector.size = bytes;
+            vector.hfa = hfa;
+            vector.count = lanes;
+            // Use the attribute token as an unmatchable field name.
+            for (uint32_t i = 0; i < lanes; ++i) vector.fields[i] = {start,base,i*width,0};
+            records.push_back(vector);
+        }
+        base = ARM_RECORD+index;
+    }
     do {
         uint32_t t = arm_pointer(p, base);
         bool pointer = p.take(TK_LPAREN);
@@ -339,6 +373,25 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
 static uint16_t special_builtin(std::string_view key) {
     if (key.size() < 8 || key[0] != '_' || key[1] != '_') return 0;
     if (key.substr(0,10) == "__builtin_") {
+        if (key.substr(0,16) == "__builtin_gpucc_") {
+            key.remove_prefix(16);
+            if (key == "vld1_u8") return ARM_VLD1;
+            if (key == "vld1q_u8") return ARM_VLD1Q;
+            if (key == "vst1_u8") return ARM_VST1;
+            if (key == "vst1q_u8") return ARM_VST1Q;
+            if (key == "vld2q_u16") return ARM_VLD2Q;
+            if (key == "vld4q_u8") return ARM_VLD4Q;
+            if (key == "vdupq_n_u8") return ARM_VDUPQ;
+            if (key == "vceqq_u8") return ARM_VCEQQ;
+            if (key == "vreinterpret_u64_u8") return ARM_VREINTERPRET;
+            if (key == "vreinterpretq_u16_u8") return ARM_VREINTERPRETQ;
+            if (key == "vreinterpretq_u8_u16") return ARM_VREINTERPRETQ;
+            if (key == "vget_lane_u64") return ARM_VGET64;
+            if (key == "vshrn_n_u16") return ARM_VSHRN;
+            if (key == "vsli_n_u8") return ARM_VSLI;
+            if (key == "vsriq_n_u8") return ARM_VSRIQ;
+            return 0;
+        }
         if (key == "__builtin_assume") return ARM_ASSUME;
         if (key == "__builtin_rotateleft32") return ARM_ROL32;
         if (key == "__builtin_rotateleft64") return ARM_ROL64;
@@ -1278,6 +1331,12 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
             auto key = callee(ts,k);
             if (auto builtin = special_builtin(key)) {
                 dest = {};
+                if (builtin >= ARM_NEON) {
+                    // Preserve the declared vector identities for type checking.
+                    dest = resolve(ts,k).type;
+                    if (dest.variadic || dest.arity > 3) throw runtime_error("invalid ARM64 NEON signature");
+                    dest.args[3] = dest.result;
+                }
                 dest.result = builtin;
             } else if (!callbacks.empty() && !symbols.count(key)) {
                 // Only a typed local or global callback can satisfy this

@@ -94,6 +94,7 @@ struct ArmFlowParser {
         if (type == ARM_INVALID || type == ARM_VOID || live == slots || count > frame_limit) return false;
         if (arm_record(type) && (type-ARM_RECORD >= job->records || !size_of(type) || uint64_t(size_of(type))*(count ? count : 1u) > frame_limit)) return false;
         uint32_t start = temporary_base();
+        if (!alignment && arm_record(type)) alignment = align_of(type);
         if (alignment) {
             if (alignment > 16 || alignment < align_of(type)) return false;
             start = (start+alignment-1) & ~(alignment-1);
@@ -225,6 +226,7 @@ struct ArmFlowParser {
     #include "arm64_record.hpp"
     #include "arm64_asm.hpp"
     #include "arm64_builtin.hpp"
+    #include "arm64_neon.hpp"
 
     bool stage_args(Mark mark) const {
         ARM_DEVICE const auto& type = signatures[mark.signature];
@@ -264,8 +266,11 @@ struct ArmFlowParser {
         bool stack_call = stage_args(mark);
         uint32_t count = stack_call ? staged-mark.first : p.depth-mark.base;
         if (count < type.arity || (count > type.arity && !type.variadic)) return false;
-        uint32_t destination = temporary_base();
-        if (arm_record(type.result) && !bind(no_site,type.result,0)) return false;
+        uint32_t destination = 0;
+        if (arm_record(type.result)) {
+            if (!bind(no_site,type.result,0)) return false;
+            destination = locals[live-1].offset;
+        }
         uint32_t spill = temporary_base();
         if (spill + result*8 > high) high = spill + result*8;
         for (uint32_t i = 0; i < result; ++i)
@@ -406,8 +411,10 @@ struct ArmFlowParser {
                 return false;
             bool direct = arm_record(type) && !by_address(type);
             uint32_t bytes = direct ? staged_size(type) : 8u;
-            if (!bytes || !memory(false,ARM_LONG,r,19,offset) ||
-                !p.emit(0x91000010u | (bytes << 10) | (r << 5)) ||
+            if (!bytes || !memory(false,ARM_LONG,r,19,offset)) return false;
+            if (direct && align_of(type) == 16 &&
+                (!p.emit(0x91003c00u | (r << 5) | r) || !p.emit(0x927cec00u | (r << 5) | r))) return false;
+            if (!p.emit(0x91000010u | (bytes << 10) | (r << 5)) ||
                 !memory(true,ARM_LONG,16,19,offset) || (!direct && !memory(false,type,r,r))) return false;
         } else if (op == TK_BUILTIN_VA_COPY) {
             if (!p.take(TK_COMMA) || p.peek() != TK_IDENT) return false;
@@ -743,7 +750,9 @@ struct ArmFlowParser {
                 }
                 if (group == builtin_op) {
                     auto m = marks[p.top-1];
-                    if (m.signature != ARM_ASSUME && p.depth == m.base+1) {
+                    if (m.signature >= ARM_NEON) {
+                        if (!neon_argument(m,operand)) return false;
+                    } else if (m.signature != ARM_ASSUME && p.depth == m.base+1) {
                         if (!p.take(TK_COMMA) || !read(m.base)) return false;
                         operand = true;
                     } else {
@@ -937,7 +946,7 @@ struct ArmFlowParser {
                     uint32_t result = signatures[sig].result;
                     if (result & ARM_INTRINSIC) {
                         if (!p.take(TK_LPAREN) || p.top == ARM_OPERATORS) return false;
-                        marks[p.top] = Mark{p.used,p.depth,result,p.out->calls};
+                        marks[p.top] = Mark{result >= ARM_NEON ? sig : p.used,p.depth,result,p.out->calls};
                         p.ops[p.top++] = builtin_op;
                         continue;
                     }
@@ -1059,6 +1068,17 @@ struct ArmFlowParser {
                 if (op == TK_INC || op == TK_DEC) {
                     if (!increment(op, true)) return false;
                     continue;
+                }
+                if (op == TK_LBRACK && p.depth) {
+                    ARM_THREAD auto& v = p.values[p.depth-1];
+                    uint32_t type = v.type & ARM_TYPE_MASK;
+                    if (!(v.type & ARM_ARRAY) && arm_record(type)) {
+                        ARM_DEVICE const auto& layout = records[type-ARM_RECORD];
+                        if (layout.hfa < ARM_DREG || layout.size != arm_hfa_width(layout.hfa) ||
+                            !layout.count || arm_record(layout.fields[0].type)) return false;
+                        v.type = layout.fields[0].type | ARM_ARRAY;
+                        v.bits = layout.count;
+                    }
                 }
                 if (op != TK_LBRACK) {
                     uint32_t rank = rank_op(op);

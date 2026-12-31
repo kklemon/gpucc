@@ -6,15 +6,24 @@ import sys
 import tempfile
 
 pp = sys.argv[3:]
+neon = '--neon' in pp
+if neon:
+    pp.remove('--neon')
 if len(sys.argv) < 3 or pp not in ([], ["--native-pp"]) or sys.platform != "darwin" or platform.machine() != "arm64":
-    raise SystemExit("usage on Apple Silicon: metal_arm64_zstd.py GPUCC ZSTD_SOURCE_DIR [--native-pp]")
+    raise SystemExit("usage on Apple Silicon: metal_arm64_zstd.py GPUCC ZSTD_SOURCE_DIR [--native-pp] [--neon]")
 
 cc = Path(sys.argv[1]).resolve()
 root = Path(sys.argv[2]).resolve() / "lib"
 modules = sorted(p for p in root.rglob("*.c") if "legacy" not in p.relative_to(root).parts)
 assert len(modules) == len({p.stem for p in modules}) == 32
-flags = ["-DZSTD_DISABLE_ASM", "-DZSTD_NO_INTRINSICS", "-DXXH_NAMESPACE=ZSTD_",
+flags = ["-DZSTD_DISABLE_ASM", "-DXXH_NAMESPACE=ZSTD_",
          "-I" + str(root), "-I" + str(root / "common")]
+
+# The reference always uses Clang's own arm_neon.h. Only gpucc uses
+# the standalone header that declares the implemented intrinsic subset.
+if not neon:
+    flags.append("-DZSTD_NO_INTRINSICS")
+includes = ["-I" + str(Path(__file__).resolve().parents[1] / "src/metal/include")] if neon else []
 
 # Exchange frames between separate executables. The driver's size_t framing
 # also catches differences in the stream boundaries emitted by either build.
@@ -112,7 +121,7 @@ with tempfile.TemporaryDirectory() as directory:
         return subprocess.check_output(args, cwd=cwd, input=data, timeout=120)
 
     def compile_checked(*opts):
-        report = run(cc, "--target=arm64-darwin", *pp, *opts, *flags, *modules).decode()
+        report = run(cc, "--target=arm64-darwin", *pp, *opts, *includes, *flags, *modules).decode()
         print(report, end="", flush=True)
         stats = dict(x.split("=", 1) for x in report.split() if "=" in x)
         if pp:
