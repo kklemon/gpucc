@@ -20,6 +20,24 @@ def run(*args, fail=False):
     return dict(x.split("=", 1) for x in result.stdout.split() if "=" in x)
 
 
+def private_symbols(tables):
+    at = 32
+    for _ in range(struct.unpack_from("<I",tables,16)[0]):
+        cmd, size = struct.unpack_from("<II",tables,at)
+        if cmd == 2:  # LC_SYMTAB
+            break
+        at += size
+    else:
+        raise AssertionError("missing symbol table")
+    sym, count, strings = struct.unpack_from("<III", tables, at+8)
+    hidden = set()
+    for at in range(sym, sym+16*count, 16):
+        if tables[at+4] == 0x1f:
+            start = strings+struct.unpack_from("<I",tables,at)[0]
+            hidden.add(tables[start:tables.index(0,start)])
+    return hidden
+
+
 with tempfile.TemporaryDirectory() as d:
     work = Path(d)
     (work / "basic.c").write_text("""
@@ -2655,6 +2673,14 @@ with tempfile.TemporaryDirectory() as d:
             a[4095]=4;
             return a[0]+a[4095];
         }
+        long frame_call(long,long,long,long,long,long,long,long,long);
+        long page_loop(int x) {
+            unsigned static calls;
+            long big[90000] = { [89999]=7 };
+            long tail = 17;
+            big[0]=++calls;
+            return frame_call(x,2,3,4,5,6,big[0],big[45000],big[89999])+tail;
+        }
         int large_stack(int x) {
             char page[24576];
             int (*p) = &x;
@@ -2667,37 +2693,79 @@ with tempfile.TemporaryDirectory() as d:
     tables = (work / "tables.o").read_bytes()
     run("--check","tables.i")
     assert tables == (work / "tables.o").read_bytes()
-    at = 32
-    for _ in range(struct.unpack_from("<I",tables,16)[0]):
-        cmd, size = struct.unpack_from("<II",tables,at)
-        if cmd == 2:  # LC_SYMTAB
-            break
-        at += size
-    else:
-        raise AssertionError("missing symbol table")
-    sym, count, strings = struct.unpack_from("<III", tables, at+8)
-    hidden = set()
-    for at in range(sym, sym+16*count, 16):
-        if tables[at+4] == 0x1f:
-            start = strings+struct.unpack_from("<I",tables,at)[0]
-            hidden.add(tables[start:tables.index(0,start)])
-    assert hidden == {b"_tables", b"_hidden_data"}
+    assert private_symbols(tables) == {b"_tables", b"_hidden_data"}
     run("--check","--emit-archive","tables.a","tables.i")
     if metal and platform.machine() == "arm64":
         (work / "table_driver.c").write_text("""
             int tables(int a[][3]), large_stack(int);
             extern int hidden_data;
-            long full_stack(void);
+            long full_stack(void), page_loop(int);
+            long frame_call(long x,long b,long c,long d,long e,long f,long g,long h,long i) {
+                return x+b+c+d+e+f+g+h+i;
+            }
             static int triple(int x) { return x*3; }
             int (*transform)(int) = triple;
             int main(void) {
                 int a[2][3] = {{0},{1,2,9}};
                 if (tables(a)!=124 || hidden_data!=12) return 1;
+                if (page_loop(8)!=53 || page_loop(8)!=54) return 2;
                 return large_stack(34)!=171 || full_stack()!=7;
             }
         """)
         subprocess.run(["clang","table_driver.c","tables.a","-o","table_test"],cwd=work,check=True)
         subprocess.run([work / "table_test"],cwd=work,check=True)
+
+    # Addressable static literals, visibility scopes and function typedefs.
+    (work / "literal_table.c").write_text("""
+        typedef int (Visit)(int a[][3], int);
+        struct View { int (*rows)[3]; Visit *visit; };
+        struct Info { const int *modes; int count; const char **names; };
+        enum Mode { RED=2, BLUE=7 };
+        static const int values[] = { 1, 2, 3, 4 };
+        static struct Info table = {
+            .modes = ((const int[]){ RED, [3]=BLUE, 23 }),
+            .count = sizeof((values))/sizeof(((values))[0]),
+            .names = (const char *[3]){"red","green","blue"}
+        };
+        static int visit(int (*p)[3], int index) { return p[1][index]; }
+        #pragma GCC visibility push(hidden)
+        int use_table(int);
+        int private_data = 37;
+        #pragma GCC visibility push(default)
+        int shared_data = 19;
+        #pragma GCC visibility pop
+        int private_func(void) { return 17; }
+        #pragma GCC visibility pop
+        _Noreturn void abort(void);
+        int checked(int n) {
+            switch (n) {
+                case 2: return 2;
+                case 0: return 0;
+                default: do { if (!(0)) abort(); } while (0);
+            }
+        }
+        int use_table(int n) {
+            int a[2][3] = {{1,2,3},{4,5,6}};
+            struct View v = {.rows=a, .visit=visit};
+            if (table.count!=4 || table.modes[0]!=RED || table.modes[1] ||
+                table.modes[2] || table.modes[3]!=BLUE || table.modes[4]!=23) return -1;
+            if (table.names[2][2]!='u') return -2;
+            return v.visit(v.rows,checked(n))+private_data+shared_data+private_func();
+        }
+    """)
+    for opts in [[], ["--native-pp"]]:
+        run("--cpu", *opts, "literal_table.c")
+        table_obj = (work / "literal_table.o").read_bytes()
+        run("--check", *opts, "literal_table.c")
+        assert table_obj == (work / "literal_table.o").read_bytes()
+        assert private_symbols(table_obj) == {b"_use_table", b"_private_data", b"_private_func"}
+        if metal and platform.machine() == "arm64":
+            (work / "use_table.c").write_text("""
+                int use_table(int);
+                int main(void) { return use_table(0)!=77 || use_table(2)!=79; }
+            """)
+            subprocess.run(["clang","use_table.c","literal_table.o","-o","literal_table"],cwd=work,check=True)
+            subprocess.run([work / "literal_table"],cwd=work,check=True)
 
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
@@ -2753,10 +2821,14 @@ with tempfile.TemporaryDirectory() as d:
                 'int f(int *p){return __c11_atomic_load(p,5);}',
                 "int f(void){ int a[3]={[3]=4}; return a[0]; }",
                 "int f(void){ return (int[2]){[2]=5}[0]; }",
-                "int f(void){ int a[9000]; return a[0]; }",
+                "int f(void){ int a[262145]; return a[0]; }",
                 "int f(int n){ int a[n]={0}; return a[0]; }",
                 "double x = 2.0f & 4;",
                 "int x = (int)1e90;",
+                "_Noreturn void stop(void); int f(int x){if(x)stop();}",
+                "int *x=(int[1]){1,2};",
+                "int *x=(int[]){[9000000]=1};",
+                "#pragma GCC visibility pop\nint x;",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",
@@ -2796,7 +2868,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int a[2]={1,2,3};", 'char a[2]="abc";', "int a=foo();",
                 "int x; int x(){return 0;}", "long x[];", "long f(int *p){return p+p;}",
                 "int f(void){int a[3]={1,2,3,4};return a[0];}",
-                "int f(){int a[0];return 0;}", "int f(){long a[4097];return a[0];}",
+                "int f(){int a[0];return 0;}", "int f(){long a[131073];return a[0];}",
                 "long f(){return (long)&3;}", "long f(int *p){return p*3;}",
                 "long f(unsigned long); long f(int a){return a;}", "int f(int a, int a){return a;}",
                 "int f(){return 1;} int f(){return 2;}", "int f(){return 1;} int g",

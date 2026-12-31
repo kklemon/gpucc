@@ -580,7 +580,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
 static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 56 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
-struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local; };
+struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local, hidden = false; };
 struct ArmPlan {
     size_t targets = 0, bindings = 0, words = 0, records = 0;
     void append(const ArmPlan& part) {
@@ -622,7 +622,7 @@ struct ArmAttributes {
     std::string_view section, alias;
     uint32_t align = 0;
     uint16_t descriptor = 0;
-    bool unsupported = false, tls = false, hidden = false;
+    bool unsupported = false, tls = false, hidden = false, terminal = false;
     uint32_t parse(const TokenStreamSoA&, uint32_t, uint32_t);
 };
 struct ArmUnit {
@@ -654,7 +654,7 @@ struct ArmUnit {
     std::vector<Definition> definitions;
     std::string assembly;
     std::vector<ArmAttributes> attributes;
-    struct AliasSymbol { std::string_view name, target; uint16_t descriptor; };
+    struct AliasSymbol { std::string_view name, target; uint16_t descriptor; bool hidden; };
     std::vector<AliasSymbol> alias_symbols;
     ArmPlan plan, base;
     size_t leaves = 0, statements = 0;
@@ -672,12 +672,14 @@ struct ArmUnit {
     uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0);
     uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
+    uint32_t literal_count(const TokenStreamSoA&, ArmParser) const;
     void reserve_tag(const TokenStreamSoA&, uint32_t id);
     std::vector<ArmPrototype> callbacks;
     uint32_t callback_type(const ArmPrototype&) const;
     uint32_t intern_callback(const ArmPrototype&);
     bool callback_parameters(ArmEmitter<ArmFlowCode>&, ArmPrototype&, unsigned, bool = false);
-    uint32_t callback_object(ArmEmitter<ArmFlowCode>&, uint32_t, uint32_t&, unsigned, bool* = nullptr);
+    uint32_t callback_object(ArmEmitter<ArmFlowCode>&, uint32_t, uint32_t&, unsigned, bool* = nullptr,
+                             const TokenStreamSoA* field = nullptr);
     bool callback_prototype(ArmEmitter<ArmFlowCode>&, uint32_t, bool);
     std::unordered_map<std::string_view, ArmSignature> symbols;
     std::vector<Global> globals;
@@ -688,7 +690,7 @@ struct ArmUnit {
     void stage(const TokenStreamSoA&, ArmBatch&);
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
 private:
-    void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local);
+    void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local, bool hidden = false, bool terminal = false);
     using Constant = unsigned __int128;
     bool integer_expr(ArmParser&, uint64_t&, unsigned = 1, unsigned = 0) const;
     bool integer_expr(ArmParser&, Constant&, unsigned = 1, unsigned = 0, uint32_t* = nullptr, bool = true) const;

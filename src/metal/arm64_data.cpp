@@ -139,16 +139,23 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
             if (alignment) value = 1;
         } else if (p.file_objects && !p.type_at(p.pos)) {
             bool deref = p.take(TK_STAR);
-            bool grouped = p.take(TK_LPAREN);
+            uint32_t grouped = 0;
+            while (p.take(TK_LPAREN)) ++grouped;
             if (p.peek() != TK_IDENT) return false;
             auto it = global_names.find({p.src+p.off[p.pos],p.len[p.pos]});
             if (it == global_names.end()) return false;
             const auto& g = globals.at(it->second);
             ++p.pos;
-            if (grouped && !p.take(TK_RPAREN)) return false;
             uint32_t arg = g.type, count = g.count;
-            while (deref || p.peek() == TK_LBRACK) {
+            // Array length macros can parenthesize the array name and
+            // subscript separately, as in sizeof(((table))[0]).
+            while (grouped || deref || p.peek() == TK_LBRACK) {
+                if (grouped && p.take(TK_RPAREN)) {
+                    --grouped;
+                    continue;
+                }
                 if (!deref) {
+                    if (p.peek() != TK_LBRACK) return false;
                     uint64_t index;
                     ++p.pos;
                     if (!integer_expr(p,index,1,depth+1) || !p.take(TK_RBRACK)) return false;
@@ -501,7 +508,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             uint32_t type = arm_pointer(p,base);
             if (type == ARM_INVALID) return ARM_INVALID;
             bool callback = p.peek() == TK_LPAREN;
-            uint32_t name;
+            uint32_t name, grouped_end = 0;
             if (callback) {
                 // Callback parameter lists may be the first use of a typedef.
                 for (uint32_t k = p.pos; k < p.end && p.kind[k] != TK_SEMI; ++k)
@@ -513,9 +520,15 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
                 signature.host_tags = &tags;
                 signature.pos = p.pos;
                 signature.end = p.end;
-                type = callback_object(signature,type,name,0);
+                type = callback_object(signature,type,name,0,nullptr,&ts);
                 if (type == ARM_INVALID || name == UINT32_MAX) return ARM_INVALID;
                 p.pos = signature.pos;
+                // In (*slots[N])[M] the inner [N] binds to the field
+                // name. The outer [M] was consumed as the pointee type.
+                if (name+1 < p.pos && p.kind[name+1] == TK_LBRACK) {
+                    grouped_end = p.pos;
+                    p.pos = name+1;
+                }
             } else name = p.peek() == TK_IDENT ? p.pos++ : UINT32_MAX;
             if (type == ARM_VOID) return ARM_INVALID;
             uint32_t size = arm_record(type) ? records[type-ARM_RECORD].size : arm_size(type);
@@ -575,6 +588,10 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
                 cursor = (cursor+unit-1) & ~(unit-1);
                 offset = cursor/8;
                 cursor += size*8;
+            }
+            if (grouped_end) {
+                if (p.peek() != TK_RPAREN || p.pos >= grouped_end) return ARM_INVALID;
+                p.pos = grouped_end;
             }
             if (cursor > (8u << 20)) return ARM_INVALID;
             extent = std::max(extent, cursor);
@@ -661,6 +678,32 @@ uint32_t ArmUnit::string_literal(const TokenStreamSoA& ts, uint32_t& pos, uint32
     g.local = g.initialized = true;
     globals.push_back(std::move(g));
     return index;
+}
+
+// Infer an unsized literal's extent before allocating its anonymous object.
+// Nested argument lists and aggregate elements occupy a single array slot.
+uint32_t ArmUnit::literal_count(const TokenStreamSoA& ts, ArmParser q) const {
+    if (!q.take(TK_LBRACE)) return 0;
+    uint64_t count = 0, next = 0;
+    while (q.pos < q.end && q.peek() != TK_RBRACE) {
+        if (q.take(TK_LBRACK)) {
+            if (!integer_expr(q,next)) return 0;
+            if (q.take(TK_ELLIPSIS) && !integer_expr(q,next)) return 0;
+            if (!q.take(TK_RBRACK) || !q.take(TK_ASSIGN)) return 0;
+        }
+        if (next >= ARM_UNKNOWN_COUNT-1) return 0;
+        count = std::max(count,++next);
+        while (q.pos < q.end && q.peek() != TK_COMMA && q.peek() != TK_RBRACE) {
+            if (q.peek() == TK_LPAREN || q.peek() == TK_LBRACK || q.peek() == TK_LBRACE) {
+                uint32_t close = ts.d_match[q.pos];
+                if (close <= q.pos || close >= q.end) return 0;
+                q.pos = close;
+            }
+            ++q.pos;
+        }
+        if (!q.take(TK_COMMA)) break;
+    }
+    return uint32_t(count);
 }
 
 // File-scope objects are laid out once per translation unit. Keep references
@@ -768,9 +811,48 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             auto element_size = [&](uint32_t t) {
                 return arm_record(t) ? records.at(t-ARM_RECORD).size : arm_size(t);
             };
-            auto scalar = [&](uint32_t type, uint32_t at) {
+            auto scalar = [&](auto& init, Global& g, uint32_t type, uint32_t at) -> uint64_t {
                 type = arm_unqualified(type);
                 uint64_t value = 0;
+                // A file-scope array literal decays to a pointer to a
+                // distinct static object. Use the regular initializer for
+                // its elements, including nested pointer relocations.
+                if (!block && type >= ARM_PTR && !arm_callback(type) && p.peek() == TK_LPAREN) {
+                    auto saved = p.pos;
+                    while (p.pos+1 < p.end && p.peek() == TK_LPAREN && p.kind[p.pos+1] == TK_LPAREN)
+                        ++p.pos;
+                    uint32_t groups = p.pos-saved;
+                    if (p.take(TK_LPAREN) && p.type_at(p.pos)) {
+                        bool immutable = p.peek() == TK_CONST;
+                        uint32_t elem = arm_pointer(p,arm_specifier(p));
+                        if (p.take(TK_LBRACK)) {
+                            uint64_t length = 0;
+                            bool unsized = p.peek() == TK_RBRACK;
+                            if (elem == ARM_VOID || elem == ARM_INVALID || !arm_deeper(elem) ||
+                                (!unsized && !integer_expr(p,length)) || !p.take(TK_RBRACK) ||
+                                !p.take(TK_RPAREN) || p.peek() != TK_LBRACE)
+                                throw runtime_error("invalid ARM64 array compound literal");
+                            if (unsized) length = literal_count(ts,p);
+                            uint32_t bytes = element_size(elem);
+                            if (!bytes || !length || length >= ARM_UNKNOWN_COUNT || length > (1u<<27)/bytes)
+                                throw runtime_error("invalid ARM64 array compound literal extent");
+                            Global object{};
+                            object.type = elem;
+                            object.count = uint32_t(length);
+                            object.local = object.initialized = true;
+                            object.bytes.resize(bytes*length);
+                            init(init,object,elem,0,object.count);
+                            while (groups--) if (!p.take(TK_RPAREN))
+                                throw runtime_error("invalid ARM64 grouped array literal");
+                            object.section = immutable && object.addresses.empty() ? MachImage::constants : MachImage::data;
+                            object.name = ".compound." + std::to_string(globals.size());
+                            g.addresses.push_back({at,uint32_t(globals.size())});
+                            globals.push_back(std::move(object));
+                            return 0;
+                        }
+                    }
+                    p.pos = saved;
+                }
                 bool explicit_callback = false;
                 if (type >= ARM_PTR && p.peek() == TK_LPAREN && p.type_at(p.pos+1)) {
                     ++p.pos;
@@ -857,7 +939,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 if (grouped_name && !p.take(TK_RPAREN)) throw runtime_error("invalid ARM64 grouped address");
                 return value;
             };
-            auto init = [&](auto& self, uint32_t t, uint32_t at, uint32_t count) -> void {
+            auto init = [&](auto& self, Global& g, uint32_t t, uint32_t at, uint32_t count) -> void {
                 bool wrapped = p.peek() == TK_LBRACE && p.pos+1 < p.end && p.kind[p.pos+1] == TK_STR;
                 if (count && t >= ARM_SCHAR && t <= ARM_CHAR && (p.peek() == TK_STR || wrapped)) {
                     if (wrapped) ++p.pos;
@@ -883,7 +965,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     return;
                 }
                 if (!count && !arm_record(t)) {
-                    auto v = scalar(t,at);
+                    auto v = scalar(self,g,t,at);
                     memcpy(g.bytes.data()+at,&v,arm_size(t));
                     return;
                 }
@@ -957,11 +1039,11 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         if (bitfield) {
                             uint32_t shift = bitfield & 255, bits = bitfield >> 8;
                             uint64_t mask = (~uint64_t(0) >> (64-bits)) << shift;
-                            uint64_t old = 0, value = scalar(type,dest);
+                            uint64_t old = 0, value = scalar(self,g,type,dest);
                             memcpy(&old,g.bytes.data()+dest,width);
                             value = (old & ~mask) | ((value << shift) & mask);
                             memcpy(g.bytes.data()+dest,&value,width);
-                        } else self(self,type,dest,length);
+                        } else self(self,g,type,dest,length);
                     }
                     if (!p.take(TK_COMMA)) break;
                 }
@@ -1004,8 +1086,8 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         p.pos = start;
                         if (record && !records[g.type-ARM_RECORD].count) {
                             auto row = records[g.type-ARM_RECORD].fields[0];
-                            init(init,row.type,at,row.bits & ~ARM_ARRAY_FIELD);
-                        } else init(init,g.type,at,0);
+                            init(init,g,row.type,at,row.bits & ~ARM_ARRAY_FIELD);
+                        } else init(init,g,g.type,at,0);
                     }
                 } while (braces && p.take(TK_COMMA) && p.peek() != TK_RBRACE);
                 if (!g.addresses.empty()) {

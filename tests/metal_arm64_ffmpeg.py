@@ -1,4 +1,4 @@
-"""Build configured FFmpeg 7.1 utility and scaling modules on Apple Silicon."""
+"""Build configured FFmpeg 7.1 utility, scaling and resampling modules on Apple Silicon."""
 from pathlib import Path
 import platform
 import re
@@ -91,7 +91,7 @@ def check_objects(lib, sources, out, objects):
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     libraries = {}
-    for lib, count in [("avutil", 87), ("swscale", 16)]:
+    for lib, count in [("avutil", 87), ("swscale", 16), ("swresample", 9)]:
         name = "lib"+lib
         archive = root / name / (name+".a")
         # Use FFmpeg's built-in selection of objects for this configuration.
@@ -152,3 +152,24 @@ with tempfile.TemporaryDirectory() as directory:
                 reference = (result.stdout, stderr)
             assert (result.stdout, stderr) == reference, (name,caller,util)
     print(len(names), "libavutil drivers matched across all four caller/library combinations")
+
+    # The stock driver samples a deterministic set of format, channel
+    # layout and rate combinations, and reports both conversion and flush.
+    audio = root / "libswresample/tests/swresample.c"
+    check_objects("swresample", [audio], work, [work / "swresample.o"])
+    subprocess.run([*clang, "-ffp-contract=off", *flags, "-DBUILDING_swresample",
+                    "-c", audio, "-o", "audio.o"], cwd=work, check=True)
+    reference = None
+    for caller in (0,1):
+        for resample in (0,1):
+            for util in (0,1):
+                driver = "swresample.o" if caller else "audio.o"
+                subprocess.run([*clang, "-Wl,-dead_strip", driver, *libraries["swresample"][resample],
+                                *libraries["avutil"][util], "-o", "audio"], cwd=work, check=True)
+                result = subprocess.run([work / "audio", "128"], cwd=work, capture_output=True,
+                                        check=True, timeout=60)
+                assert result.stderr.count(b"TEST: ") == 128
+                if reference is None:
+                    reference = (result.stdout, result.stderr)
+                assert (result.stdout, result.stderr) == reference, (caller,resample,util)
+    print("128 audio cases matched across all eight driver and library combinations")

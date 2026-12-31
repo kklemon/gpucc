@@ -12,7 +12,7 @@ enum : uint32_t {
 enum : uint32_t { ARM_BODY_TOKENS = 65536, ARM_OPERATORS = 48, ARM_CASES = 512, ARM_LABELS = 128 };
 struct ArmBinding { uint32_t token, index, type, upper; };
 enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FN_TYPE = 1u<<20, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128,
-                  ARM_CALLBACK_LIMIT = 512, ARM_RECORD = 4096, ARM_RECORD_LIMIT = 1024, ARM_FIELDS = 320 };
+                  ARM_CALLBACK_LIMIT = 512, ARM_RECORD = 4096, ARM_RECORD_LIMIT = 1024, ARM_FIELDS = 384 };
 // These result codes identify operations with a polymorphic pointer
 // parameter. The lane determines the access width from the operand.
 enum : uint32_t {
@@ -25,7 +25,7 @@ enum : uint32_t {
     ARM_FENCE, ARM_SIGNAL_FENCE, ARM_ADD, ARM_SUB, ARM_AND, ARM_OR, ARM_XOR, ARM_NAND
 };
 struct ArmPrototype {
-    uint16_t arity, result, variadic, args[32];
+    uint16_t arity, result, variadic, args[32], terminal;
 };
 // Reserve separate ranges for scalars, callbacks and records. Each
 // translation unit interns its own signatures and layout indices.

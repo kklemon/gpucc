@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Measure ARM64 coverage of a configured, trusted FFmpeg 7.1 source tree.
+
+Inventory the C compile commands without running them. Use gpucc directly
+for every C input, including the ones that currently fail compilation.
+"""
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import platform
+import shlex
+import subprocess
+import tempfile
+
+
+def inventory(root):
+    plan = subprocess.check_output(["make", "-nB", "V=1", "all"], cwd=root, text=True)
+    files = {}
+    for line in plan.splitlines():
+        if not line.startswith("clang ") or " -c " not in line or not line.endswith(".c"):
+            continue
+        args = shlex.split(line)
+        src = root / args[-1]
+        if not src.is_file() or root not in src.resolve().parents or src in files:
+            raise ValueError("unexpected FFmpeg input " + str(src))
+        flags = []
+        for arg in args[1:]:
+            if arg.startswith("-I"):
+                flags.append("-I" + str((root / arg[2:]).resolve()))
+            elif arg.startswith(("-D", "-U")):
+                flags.append(arg)
+        files[src] = tuple(flags)
+    if not files:
+        raise ValueError("no clang C commands found, configure FFmpeg with --cc=clang")
+    return files
+
+
+def sweep(options, root, temp):
+    files = inventory(root)
+    print("Configured C files", len(files), flush=True)
+    cc = [options.gpucc.resolve(), "--target=arm64-darwin", "-std=gnu17"]
+    if options.native_pp:
+        cc.append("--native-pp")
+
+    def compile_one(src):
+        out = temp / src.relative_to(root).with_suffix(".o")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        p = subprocess.run([*cc, "--cpu", "-j", "1", *files[src], src, "-o", out],
+                           cwd=temp, capture_output=True, text=True, timeout=120)
+        if p.returncode == 1 and "gpucc:" in p.stderr:
+            return p.stderr.strip()
+        p.check_returncode()
+        if not out.is_file():
+            raise AssertionError(src)
+        return None
+
+    # Group successful modules by source directory so duplicate basenames
+    # and per-codec include paths remain unambiguous in batch mode.
+    groups = defaultdict(list)
+    failures = {}
+    counts = Counter()
+    with ThreadPoolExecutor(options.jobs) as pool:
+        for src, error in zip(files, pool.map(compile_one, files)):
+            name = str(src.relative_to(root))
+            if error:
+                failures[name] = error.replace(str(root) + "/", "")
+            else:
+                groups[src.parent, files[src]].append(src)
+                counts[src.relative_to(root).parts[0]] += 1
+    totals = Counter(src.relative_to(root).parts[0] for src in files)
+    for lib in sorted(totals):
+        print(lib, counts[lib], "/", totals[lib], flush=True)
+
+    metrics = Counter()
+    for (parent, flags), sources in groups.items():
+        directory = temp / parent.relative_to(root)
+        for start in range(0, len(sources), 48):
+            chunk = sources[start:start+48]
+            objects = [directory / src.with_suffix(".o").name for src in chunk]
+            expected = [obj.read_bytes() for obj in objects]
+            for prefix, mode in [("", []), ("hybrid_", ["--arm-gpu-limit", "256"])]:
+                for obj in objects:
+                    obj.unlink()
+                result = subprocess.check_output([*cc, "--check", "-j", str(options.jobs),
+                                                  *mode, *flags, *chunk], cwd=directory,
+                                                 text=True, timeout=240)
+                stats = dict(x.split("=", 1) for x in result.split() if "=" in x)
+                if int(stats["units"]) != len(chunk) or int(stats["asm_external_tus"]):
+                    raise AssertionError(result)
+                if not mode and (stats["gpu_parsed"] != stats["functions"] or
+                                 stats["gpu_parse_tokens"] != stats["definition_tokens"]):
+                    raise AssertionError(result)
+                for key in ("units", "functions", "gpu_parsed", "definition_tokens", "gpu_parse_tokens"):
+                    metrics[prefix + key] += int(stats[key])
+                for obj, baseline in zip(objects, expected):
+                    if obj.read_bytes() != baseline:
+                        raise AssertionError("object mismatch in " + str(obj))
+    if metrics["units"] + len(failures) != len(files):
+        raise AssertionError("incomplete sweep")
+    print(dict(metrics))
+    print(len(failures), "compiler rejections")
+    if options.report:
+        options.report.write_text(json.dumps(dict(configured=len(files), compiled=counts,
+                                                 metrics=metrics, failures=failures), indent=2) + "\n")
+    return bool(failures)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("gpucc", type=Path)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--native-pp", action="store_true")
+    parser.add_argument("--report", type=Path, help="save counts and per-file diagnostics as JSON")
+    parser.add_argument("-j", "--jobs", type=int, default=12)
+    options = parser.parse_args()
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        parser.error("run on Apple Silicon")
+    with tempfile.TemporaryDirectory() as directory:
+        return int(sweep(options, options.source.resolve(), Path(directory)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

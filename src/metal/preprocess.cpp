@@ -945,7 +945,8 @@ struct Unit {
                         reusable = false;
                         once.insert(&src);
                         if (!oncePaths.insert(fs::canonical(cache.resolve(path)).string()).second) return;
-                    } else if (arg.substr(0, 4) == "pack") literal("#pragma " + c.text + "\n");
+                    } else if (arg.substr(0,4) == "pack" || (cache.arm64 && arg.substr(0,14) == "GCC visibility"))
+                        literal("#pragma " + c.text + "\n");
                 } else if (d == Op::Warning) diagnostics += path + ":" + std::to_string(line) + ": " + c.text + "\n";
                 else if (d == Op::Error) throw runtime_error("#error " + c.text);
                 else throw runtime_error("unsupported #" + c.text + " (use the default Clang preprocessor)");

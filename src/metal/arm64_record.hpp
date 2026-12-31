@@ -109,9 +109,13 @@ bool designator(uint32_t n) {
     marks[n].first = index;
     return true;
 }
+bool frame_count(uint32_t reg, uint32_t n) {
+    return p.emit(0xd2800000u | ((n & 65535) << 5) | reg) &&
+           (n <= 65535 || p.emit(0xf2a00000u | ((n >> 16) << 5) | reg));
+}
 bool zero_frame(uint32_t off, uint32_t blocks) {
     if (blocks > 5)
-        return frame_address(17,off) && p.emit(0xd2800010u | (blocks << 5)) &&
+        return frame_address(17,off) && frame_count(16,blocks) &&
                p.emit(0xf800863fu) && p.emit(0xf1000610u) && p.emit(0x54ffffc1u);
     for (uint32_t i = 0; i < blocks; ++i)
         if (!memory(true,ARM_LONG,31,19,off+8*i)) return false;

@@ -26,7 +26,8 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
         bool arg = pos < close && ts.d_kind[pos] == TK_LPAREN;
         uint32_t past = arg ? ts.d_match[pos]+1 : pos;
         if (past < pos || past > close) throw runtime_error("invalid ARM64 attribute arguments");
-        if (!arg && key == "weak") descriptor |= 0x80; // N_WEAK_DEF
+        if (!arg && key == "noreturn") terminal = true;
+        else if (!arg && key == "weak") descriptor |= 0x80; // N_WEAK_DEF
         else if (!arg && (key == "used" || key == "retain")) descriptor |= 0x20; // N_NO_DEAD_STRIP
         else if (key == "aligned") {
             uint64_t n = 16;
@@ -51,11 +52,11 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
         } else if (key == "visibility" && arg && past == pos+3 && spelling(ts,pos+1) == "\"hidden\"") {
             hidden = true;
         } else if (key == "visibility" && arg && past == pos+3 && spelling(ts,pos+1) == "\"default\"") {
-            // Default visibility is already the Mach-O writer's public linkage.
+            hidden = false;
         } else if (key != "no_sanitize" && key != "malloc" && key != "deprecated" &&
                    key != "pure" && key != "const" && key != "nodebug" &&
                    key != "unused" && key != "noinline" && key != "always_inline" &&
-                   key != "noreturn" && key != "no_sanitize_thread" && key != "cold" && key != "hot" && key != "format" &&
+                   key != "no_sanitize_thread" && key != "cold" && key != "hot" && key != "format" &&
                    key != "warn_unused_result" && key != "nonnull") unsupported = true;
         pos = past;
         if (pos < close && ts.d_kind[pos++] != TK_COMMA) throw runtime_error("invalid ARM64 attribute");
@@ -142,7 +143,8 @@ bool ArmUnit::callback_parameters(ArmEmitter<ArmFlowCode>& p, ArmPrototype& sig,
 }
 
 // Handles (*name)(args), (**name)(args) and (*(*name)(args))(args).
-uint32_t ArmUnit::callback_object(ArmEmitter<ArmFlowCode>& p, uint32_t result, uint32_t& id, unsigned depth, bool* array) {
+uint32_t ArmUnit::callback_object(ArmEmitter<ArmFlowCode>& p, uint32_t result, uint32_t& id, unsigned depth, bool* array,
+                                  const TokenStreamSoA* field) {
     id = UINT32_MAX;
     if (!p.take(TK_LPAREN) || !p.take(TK_STAR)) return ARM_INVALID;
     bool factory = p.take(TK_LPAREN);
@@ -158,13 +160,46 @@ uint32_t ArmUnit::callback_object(ArmEmitter<ArmFlowCode>& p, uint32_t result, u
         if (word == "_Nullable" || word == "_Nonnull") ++p.pos;
     }
     id = p.peek() == TK_IDENT ? p.pos++ : UINT32_MAX;
+    if (field) {
+        while (p.peek() == TK_LBRACK) {
+            auto close = field->d_match[p.pos];
+            if (close <= p.pos+1 || close >= p.end) return ARM_INVALID;
+            p.pos = close+1;
+        }
+    }
     if (array && p.take(TK_LBRACK)) {
         if (!p.take(TK_RBRACK)) return ARM_INVALID;
         *array = true;
     }
     ArmPrototype sig{};
     sig.result = uint16_t(result);
-    if (!p.take(TK_RPAREN) || !callback_parameters(p,sig,depth)) return ARM_INVALID;
+    if (!p.take(TK_RPAREN)) return ARM_INVALID;
+    if (!factory && field && p.peek() != TK_LPAREN && p.peek() != TK_LBRACK) {
+        for (uint32_t i = 0; i <= extra; ++i) {
+            if (!arm_deeper(result)) return ARM_INVALID;
+            result = arm_pointer_to(result);
+        }
+        return result;
+    }
+    if (!factory && p.take(TK_LBRACK)) {
+        // A grouped pointer can point to a fixed row instead of a
+        // function. Intern that row for parameter and field declarators.
+        ArmParser row{p.src,p.kind,p.off,p.len,nullptr};
+        row.plain_char = p.plain_char;
+        row.host_aliases = &aliases;
+        row.host_tags = &tags;
+        row.pos = p.pos;
+        row.end = p.end;
+        uint32_t type = row_type(row,result);
+        if (type == ARM_INVALID) return ARM_INVALID;
+        p.pos = row.pos;
+        for (uint32_t i = 0; i <= extra; ++i) {
+            if (!arm_deeper(type)) return ARM_INVALID;
+            type = arm_pointer_to(type);
+        }
+        return type;
+    }
+    if (!callback_parameters(p,sig,depth)) return ARM_INVALID;
     if (factory) {
         ArmPrototype inner{};
         inner.result = uint16_t(result);
@@ -241,6 +276,8 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
         // function signatures keep the same index when it is completed.
         bool pointer = ts.d_kind[start+2] == TK_STAR;
         uint32_t name = start+2+uint32_t(pointer);
+        if (type == ARM_INVALID && pointer && name < end && ts.d_kind[name] == TK_LPAREN &&
+            !layouts.count(spelling(ts,start+1))) reserve_tag(ts,start+1);
         if (type == ARM_INVALID && name+2 == end && ts.d_kind[name] == TK_IDENT) {
             auto key = spelling(ts,start+1);
             if (records.size() == ARM_RECORD_LIMIT && !opaque.count(key)) return;
@@ -282,10 +319,11 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
     }
     do {
         uint32_t t = (base & ARM_FN_TYPE) && p.peek() == TK_IDENT ? base : arm_pointer(p,base);
-        bool pointer = p.take(TK_LPAREN);
-        if (pointer && !p.take(TK_STAR)) return;
+        bool grouped = p.take(TK_LPAREN);
+        bool pointer = grouped && p.take(TK_STAR);
         if (p.peek() != TK_IDENT || t == ARM_INVALID) return;
         uint32_t name = p.pos++;
+        if (grouped && !pointer && !p.take(TK_RPAREN)) return;
         if (pointer || p.peek() == TK_LPAREN) {
             ArmPrototype sig{};
             sig.result = uint16_t(t);
@@ -331,7 +369,7 @@ void ArmUnit::reserve_tag(const TokenStreamSoA& ts, uint32_t id) {
 }
 
 // Parse prototype types with the same rules that lanes use for definitions.
-void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, uint32_t symbol, bool local) {
+void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, uint32_t symbol, bool local, bool hidden, bool terminal) {
     ArmEmitter<ArmFlowCode> p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
     p.plain_char = plain_char;
     p.host_aliases = &aliases;
@@ -367,6 +405,7 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
         }
         // A declaration involving an asm label or calling convention
         // requires a corresponding target-specific lowering.
+        p.proto.terminal = terminal;
         if (prototype) {
             while (p.peek() == TK_ASM || p.peek() == TK_ATTRIBUTE) {
                 if (p.take(TK_ASM)) {
@@ -387,6 +426,7 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
                 for (uint32_t k = p.pos; k < ts.d_match[p.pos]; ++k) {
                     if (ts.d_kind[k] != TK_IDENT) continue;
                     auto attr = spelling(ts, k);
+                    if (attr == "noreturn" || attr == "__noreturn__") p.proto.terminal = true;
                     if (attr == "pcs" || attr == "swiftcall" || attr == "ms_abi" ||
                         attr == "aarch64_vector_pcs") return;
                 }
@@ -396,13 +436,15 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
         auto name = p.name;
         auto key = spelling(ts, name);
         if (global_names.count(key) || aliases.count(key)) throw runtime_error("conflicting declarations of " + std::string(key));
-        auto entry = symbols.emplace(key, ArmSignature{p.proto, name, symbol, local});
+        auto entry = symbols.emplace(key, ArmSignature{p.proto, name, symbol, local, hidden});
         if (!entry.second) {
             auto& old = entry.first->second;
             if ((local && !old.local && old.declared < name) || p.proto.result != old.type.result || p.proto.arity != old.type.arity ||
                 p.proto.variadic != old.type.variadic ||
                 memcmp(p.proto.args, old.type.args, p.proto.arity*sizeof(p.proto.args[0])) || (!prototype && old.symbol != UINT32_MAX))
                 throw runtime_error("conflicting ARM64 declaration or definition of " + std::string(key));
+            old.hidden |= hidden;
+            old.type.terminal |= p.proto.terminal;
             old.declared = std::min(old.declared, name);
             if (!prototype) old.symbol = symbol;
         }
@@ -566,7 +608,8 @@ static std::unordered_set<uint32_t> unused_inlines(const TokenStreamSoA& ts, uin
 
 void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     uint32_t prev = td.pp_off;
-    auto gap = [&](uint32_t next) {
+    std::vector<bool> visibility;
+    auto gap = [&](uint32_t next, bool boundary = false) {
         if (arm_space(ts.d_src, prev, next)) return;
         // Darwin headers carry diagnostics through clang -E -P. The lexer
         // consumes those lines, so validate their spelling in the gap.
@@ -575,8 +618,15 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             auto end = rest.find('\n');
             auto line = rest.substr(0,end);
             auto first = line.find_first_not_of(" \t\r\f\v");
-            if (first != line.npos && line.substr(first,25) != "#pragma clang diagnostic " &&
-                line.substr(first,29) != "#pragma clang assume_nonnull ")
+            if (first != line.npos) line = line.substr(first,line.find_last_not_of(" \t\r\f\v")-first+1);
+            if (boundary && line == "#pragma GCC visibility push(hidden)") visibility.push_back(true);
+            else if (boundary && line == "#pragma GCC visibility push(default)") visibility.push_back(false);
+            else if (boundary && line == "#pragma GCC visibility pop") {
+                if (visibility.empty()) throw runtime_error("unmatched ARM64 visibility pop");
+                visibility.pop_back();
+            } else if (first != line.npos && line.substr(0,25) != "#pragma clang diagnostic " &&
+                       line.substr(0,23) != "#pragma GCC diagnostic " &&
+                       line.substr(0,29) != "#pragma clang assume_nonnull ")
                 throw runtime_error("arm64-darwin requires directive-free C (use -E -P) at byte " +
                                 std::to_string(prev-td.pp_off));
             if (end == rest.npos) break;
@@ -588,7 +638,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     auto declare_pending = [&] {
         while (declared < definitions.size()) {
             auto& d = definitions[declared];
-            declare(ts, d.range.first, d.range.end, declared, d.local);
+            declare(ts, d.range.first, d.range.end, declared, d.local, false,
+                    d.attributes && attributes.at(d.attributes-1).terminal);
             ++declared;
         }
     };
@@ -672,6 +723,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     uint32_t pack = 0;
     std::vector<uint32_t> packs;
     while (start < end) {
+        gap(ts.d_off[start],true);
+        prev = ts.d_off[start];
         if (ts.d_kind[start] == TK_HASH && start+4 < end && spelling(ts,start+1) == "pragma" &&
             spelling(ts,start+2) == "pack" && ts.d_kind[start+3] == TK_LPAREN) {
             gap(ts.d_off[start]);
@@ -723,6 +776,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         }
         bool local = false, ext = false, inlined = false, attributed = false;
         ArmAttributes attrs;
+        attrs.hidden = !visibility.empty() && visibility.back();
         while (start < end) {
             uint8_t op = ts.d_kind[start];
             if (op == TK_ATTRIBUTE && start+1 < end && ts.d_kind[start+1] == TK_LPAREN) {
@@ -744,7 +798,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             else if (op == TK_EXTERN && !local && !ext) ext = true;
             else if (op == TK_THREAD && !attrs.tls) attrs.tls = true;
             else if (op == TK_INLINE && !inlined) inlined = true;
-            else if (op == TK_NORETURN || op == TK_EXTENSION) {}
+            else if (op == TK_NORETURN) attrs.terminal = true;
+            else if (op == TK_EXTENSION) {}
             else break;
             gap(ts.d_off[start]);
             prev = ts.d_off[start] + ts.d_len[start];
@@ -836,10 +891,10 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 if (!attrs.alias.empty()) {
                     if (name == UINT32_MAX || attrs.unsupported || local || !attrs.section.empty())
                         throw runtime_error("unsupported ARM64 function alias");
-                    alias_symbols.push_back({spelling(ts,name),attrs.alias,attrs.descriptor});
+                    alias_symbols.push_back({spelling(ts,name),attrs.alias,attrs.descriptor,attrs.hidden});
                 }
                 if (!attrs.alias.empty() || referenced(start,j+1))
-                    declare(ts, start, j+1, UINT32_MAX, local || (inlined && !ext));
+                    declare(ts, start, j+1, UINT32_MAX, local || (inlined && !ext), attrs.hidden, attrs.terminal);
             } else if (tagged && !initializer && tag_only(ts, start, j)) {
                 // A pointer in an intervening prototype must retain the
                 // same identity when a later declaration completes the tag.
@@ -849,7 +904,13 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             } else if (ext && !initializer &&
                        (tagged || (ts.d_kind[start] == TK_IDENT && !aliases.count(spelling(ts, start)) &&
                                     !alias_records.count(spelling(ts,start))))) {
-                // An opaque extern emits nothing. Its use remains unsupported.
+                // A complete tagged object has a usable address and size
+                // even when the declaration does not use a typedef.
+                if (record && head+2 < j && ts.d_kind[head+1] == TK_IDENT) {
+                    auto type = record_type(ts,head+1);
+                    if (arm_record(type) && records.at(type-ARM_RECORD).size)
+                        variable(ts,start,j+1,local,true,false,ARM_INVALID,0,attrs);
+                }
             } else if (!inlined && !attrs.unsupported) {
                 if (initializer) declare_pending();
                 variable(ts, start, j+1, local, ext, false, ARM_INVALID, 0, attrs);
@@ -930,7 +991,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
             if (nested_signature) {
                 declare_pending();
-                declare(ts,start,j+1,uint32_t(definitions.size()),local);
+                declare(ts,start,j+1,uint32_t(definitions.size()),local,false,attrs.terminal);
                 registered = flow = true;
                 std::sort(refs.begin()+ref_start,refs.end(),
                           [](ArmBinding a,ArmBinding b){ return a.token < b.token; });
@@ -1233,6 +1294,15 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     uint32_t head = begin;
                     while (head < past && arm_qualifier(ts.d_kind[head])) ++head;
                     uint32_t type = ARM_INVALID, after = 0;
+                    // C permits a storage class after the type (unsigned static n).
+                    if (op == TK_STATIC && k > body+1 && arm_type_start(ts.d_kind[k-1])) {
+                        ArmParser specifier{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                        specifier.plain_char = plain_char;
+                        specifier.pos = k-1;
+                        specifier.end = k;
+                        type = arm_specifier(specifier);
+                        if (type != ARM_INVALID) after = begin;
+                    }
                     uint32_t open = head+1;
                     if (open < past && ts.d_kind[open] == TK_IDENT) ++open;
                     if (open < past && (ts.d_kind[head] == TK_STRUCT || ts.d_kind[head] == TK_UNION) &&
@@ -1376,7 +1446,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     for (uint32_t h = start; h+1 < body; ++h) {
                         if (ts.d_kind[h] != TK_IDENT || ts.d_kind[h+1] != TK_LPAREN) continue;
                         if (spelling(ts,h) == spelling(ts,k)) {
-                            declare(ts,start,j+1,uint32_t(definitions.size()),local);
+                            declare(ts,start,j+1,uint32_t(definitions.size()),local,false,attrs.terminal);
                             registered = true;
                         }
                         break;
@@ -1449,7 +1519,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                                    ref_start, uint32_t(refs.size()-ref_start)});
             definitions.back().tls_uses = tls_uses;
             definitions.back().integer128 = wide && memchr(ts.d_kind+start,TK_INT128,j-start);
-            if (attributed) {
+            if (attributed || attrs.hidden || attrs.terminal) {
                 attributes.push_back(attrs);
                 definitions.back().attributes = uint32_t(attributes.size());
             }
@@ -1462,7 +1532,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     }
     if (start != end || (definitions.empty() && globals.empty() && assembly.empty() && aliases.empty()))
         throw runtime_error("arm64-darwin expects object or function definitions");
-    gap(td.pp_off + td.pp_len);
+    gap(td.pp_off + td.pp_len,true);
     // Pointers have a known layout even when their referenced structure
     // is declared later (or contains a pointer back to the same type).
     for (size_t n = 0; n < incomplete.size(); ++n) {
@@ -1487,7 +1557,16 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         declare_pending();
         for (auto& pair : symbols) {
             auto& sig = pair.second;
-            if (sig.symbol != UINT32_MAX) definitions[sig.symbol].local = sig.local;
+            if (sig.symbol == UINT32_MAX) continue;
+            auto& def = definitions[sig.symbol];
+            def.local = sig.local;
+            if (sig.hidden) {
+                if (!def.attributes) {
+                    attributes.emplace_back();
+                    def.attributes = uint32_t(attributes.size());
+                }
+                attributes[def.attributes-1].hidden = true;
+            }
         }
         // A tail call can reuse the caller's frame only if no conversion
         // is required across the narrow/wide register boundary.
@@ -1628,7 +1707,7 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
     }
     for (const auto& a : alias_symbols) {
         auto target = image.symbols.at(symbols.at(a.target).symbol);
-        image.add(a.name,target.section,target.offset,false,a.descriptor);
+        image.add(a.name,target.section,target.offset,false,a.descriptor,a.hidden);
     }
     // Public and private names designate TLV descriptors. Initial bytes
     // and their relocations instead belong to the per-thread template.

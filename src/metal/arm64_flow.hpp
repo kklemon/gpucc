@@ -25,10 +25,10 @@ struct ArmFlowParser {
     ARM_DEVICE const ArmBinding* refs;
     ARM_DEVICE ArmCall* sites;
     ARM_DEVICE const ArmRecord* records;
-    enum : uint32_t { slots = 96, frame_limit = 32768, dynamic_array = 0x80000u, static_storage = 0x40000u, no_site = 0xffffffffu };
+    enum : uint32_t { slots = 96, frame_limit = 1u<<20, dynamic_array = 0x80000u, static_storage = 0x40000u, no_site = 0xffffffffu };
     struct Local { uint32_t name, type, offset, count, alignment; };
     Local locals[slots];
-    struct Argument { uint16_t end, type; };
+    struct Argument { uint32_t end, type; };
     Argument pending[64];
     uint32_t live, high, target, staged, binding, join;
     // Call and short-circuit operators use the corresponding slot in
@@ -254,7 +254,7 @@ struct ArmFlowParser {
         if (!coerce(mark.base,t)) return false;
         uint32_t offset = temporary_base(), end = offset+staged_size(t);
         if (end <= offset || end > frame_limit) return false;
-        pending[staged++] = Argument{uint16_t(end),uint16_t(t)};
+        pending[staged++] = Argument{end,t};
         if (end > high) high = end;
         --p.depth;
         if (arm_record(t)) return frame_address(17,offset) && copy_value(t,17,8+mark.base);
@@ -345,6 +345,9 @@ struct ArmFlowParser {
         for (uint32_t i = 0; i < result; ++i)
             if (!memory(false, ARM_LONG, 8+i, 19, spill+i*8)) return false;
         p.depth = result+1;
+        // Only direct calls that finish an entire expression statement
+        // terminate the current path. Short-circuit operands can be skipped.
+        if (!indirect_call && type.terminal && !p.top && p.peek() == TK_SEMI) falls = false;
         p.values[result] = {8+result, type.result};
         return true;
     }
@@ -1406,7 +1409,7 @@ struct ArmFlowParser {
                     uint32_t n = p.values[0].bits;
                     if (!n || n > count+1) return false;
                     if (n > count) --n; // Exact fit omits the terminator.
-                    if (!frame_address(9,off) || !p.emit(0xd280000au | (n << 5)) ||
+                    if (!frame_address(9,off) || !frame_count(10,n) ||
                         !p.emit(0x3840150bu) || !p.emit(0x3800152bu) ||
                         !p.emit(0xf100054au) || !p.emit(0x54ffffa1u)) return false;
                     p.depth = 0;
@@ -1686,7 +1689,7 @@ struct ArmFlowParser {
                     return true;
                 }
                 patch_test(c.exit);
-                falls = c.entry;
+                if (c.known != 1) falls = c.entry;
             } else if (c.kind == TK_ELSE) {
                 if (c.known == 1 && c.entries == entries) drop_fixups(c.fixups);
                 patch_chain(c.breaks,p.used);
@@ -1807,6 +1810,9 @@ struct ArmFlowParser {
                     p.depth = 0;
                     falls = false;
                 } else if (!label(true)) return false;
+            } else if (p.pos+1 < p.end && p.kind[p.pos+1] == TK_STATIC && arm_type_start(k)) {
+                p.pos += 2;
+                if (stack[level-1].kind != TK_LBRACE || !local_statics(stack[level-1].scope)) return false;
             } else if (p.take(TK_STATIC) || p.take(TK_THREAD)) {
                 if (k == TK_THREAD) {
                     if (!p.take(TK_STATIC)) return false;
@@ -1839,11 +1845,13 @@ struct ArmFlowParser {
             // Touch each intervening 16 KiB Darwin stack page. Keep the
             // ordinary prologue and every body branch at its original site.
             p.words[3] = branch(3,p.used);
-            while (frame > 16384) {
-                if (!p.emit(0xd14013ffu) || !p.emit(0xf90003ffu)) return false;
-                frame -= 16384;
-            }
-            if (!p.emit(0xd2800013u | (frame << 5)) || !p.emit(branch(p.used,4))) return false;
+            uint32_t pages = (frame-1) >> 14;
+            frame -= pages << 14;
+            // x19 is saved and will become the base after the last step.
+            if (!p.emit(0xd2800013u | (pages << 5)) ||
+                !p.emit(0xd14013ffu) || !p.emit(0xf90003ffu) || // sub sp, sp, #16384; str xzr, [sp]
+                !p.emit(0xf1000673u) || !p.emit(0x54ffffa1u) || // subs x19, x19, #1; b.ne -12
+                !p.emit(0xd2800013u | (frame << 5)) || !p.emit(branch(p.used,4))) return false;
         }
         return !level && p.pos == p.end && target == job->targets;
     }
