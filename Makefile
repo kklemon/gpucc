@@ -95,6 +95,8 @@ test: all
 	./build/gpucc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
 	@echo "==> Running C11 atomics test suite..."
 	./build/gpucc tests/atomics_test.c -lpthread -o build/test_atomics && ./build/test_atomics
+	@echo "==> Running library builtins test suite..."
+	./build/gpucc tests/builtins_test.c -lm -o build/test_builtins && ./build/test_builtins
 	@echo "==> All test suites passed!"
 
 clean:

@@ -1681,6 +1681,41 @@ struct HostVfsBuilder {
         }
     }
 
+    // Calls f(name) for each `__builtin_*` identifier in the text until f returns true.
+    template <class F>
+    static bool any_builtin_name(std::string_view text, F&& f) {
+        constexpr std::string_view pre = "__builtin_";
+        const char* p = text.data();
+        const char* end = p + text.size();
+        while ((p = (const char*)memmem(p, (size_t)(end - p), pre.data(), pre.size())) != nullptr) {
+            const char* e = p + pre.size();
+            while (e < end && (isalnum((unsigned char)*e) || *e == '_')) e++;
+            if (f(std::string_view(p, (size_t)(e - p)))) return true;
+            p = e;
+        }
+        return false;
+    }
+
+    // Force-include gpucc_builtins.h (prototypes for __builtin_abort, __builtin_malloc, ...)
+    // when a loaded file uses one of the names it declares. Other builds do not pay for it.
+    void force_builtin_protos(const std::string& builtin_dir, std::queue<int32_t>& bfs) {
+        int32_t hdr = load_file(builtin_dir + "/gpucc_builtins.h", -1, bfs);
+        if (hdr < 0) return;
+        auto text_of = [&](size_t i) {
+            const auto& pl = payloads[i];
+            return std::string_view(pl.ptr ? pl.ptr : pl.virt_bytes.data(), pl.len);
+        };
+        std::unordered_set<std::string_view> names;
+        any_builtin_name(text_of((size_t)hdr), [&](std::string_view n) { names.insert(n); return false; });
+        std::atomic<bool> used{false};
+        global_vfs_pool().parallel_for(files.size(), [&](size_t i) {
+            if ((int32_t)i == hdr || used.load(std::memory_order_relaxed)) return;
+            if (any_builtin_name(text_of(i), [&](std::string_view n) { return names.count(n) != 0; }))
+                used.store(true, std::memory_order_relaxed);
+        }, 16);
+        if (used.load()) built_force_fids.insert(built_force_fids.begin(), hdr);
+    }
+
     // ============================================================
     // Phase 0A (100% Pure CPU/Disk — ZERO CUDA calls!)
     // ============================================================
@@ -1854,6 +1889,8 @@ struct HostVfsBuilder {
             }
             process_bfs_level(level, bfs);
         }
+
+        if (!is_kernel) force_builtin_protos(norm_path(builtin_inc_dir), bfs);
 
         close_inc_dir_fds();
 
