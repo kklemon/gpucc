@@ -81,8 +81,8 @@ cd ../..
 
 * The native path uses Darwin LP64. It accepts signed and unsigned integer types through `long long`, `_Bool`, `float`, `double`, Darwin `long double`, pointers, file-scope scalar typedefs, fixed-size arrays, local variable-length arrays and `void` functions. It supports casts, `sizeof`, pointer arithmetic, indexing, character constants and narrow string literals.
 * Functions can have internal or external linkage. Direct calls can reference an earlier definition, the current function or a prototype. Mixed integer and FP arguments use independent register banks. The caller packs overflow parameters at their natural alignment and passes unnamed arguments on the stack in eight-byte slots. Variadic functions can use the `__builtin_va_*` operations on a local `__builtin_va_list`. Function pointer typedefs support indirect calls, callback parameters and tables of function addresses.
-* Expressions include arithmetic, bitwise operations, shifts, comparisons, short-circuit logic, conditional expressions, prefix and postfix increment and decrement, assignments, compound assignments, the three `__builtin_bswap` widths and `__func__`. The statement parser also handles `_Generic`, `__auto_type`, constant and type queries, `__builtin_choose_expr`, bit counts, memory builtins and checked integer add, subtract and multiply. Use `-funsigned-char` to make plain char unsigned.
-* Statements include scoped declarations, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue`, labels and `goto`, braced `switch` statements with constant integer or character cases, static locals and explicit returns. GNU computed goto supports function-local static tables of label addresses. The current parser rejects functions that combine labels with VLAs. Non-void functions must return on every path. The parser conservatively assumes loops can finish.
+* The parser accepts integer and pointer `__atomic_load_n` and `__atomic_store_n` with constant memory orders, plus `__sync_synchronize`. Expressions include arithmetic, bitwise operations, shifts, comparisons, short-circuit logic, conditional expressions, prefix and postfix increment and decrement, assignments, compound assignments, the three `__builtin_bswap` widths and `__func__`. The statement parser also handles `_Generic`, `__auto_type`, constant and type queries, `__builtin_choose_expr`, bit counts, memory builtins and checked integer add, subtract and multiply. Use `-funsigned-char` to make plain char unsigned.
+* Statements include scoped declarations, function calls, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue`, labels and `goto`, braced `switch` statements with constant integer or character cases, static locals and explicit returns. GNU computed goto supports function-local static tables of label addresses. The current parser rejects functions that combine labels with VLAs. Non-void functions must return on every path. A constant true loop without a break can terminate control flow.
 * Named structs and unions can contain scalars, fixed arrays, nested records, function pointers and integer bitfields. Record layout honors `#pragma pack` and forward tag declarations. The parser supports member access, designated field initializers and compound literals. Small values travel in integer registers. Homogeneous floating-point aggregates use up to four FP registers. Large non-homogeneous records use caller-owned copies and an indirect return address in `x8`. The current subset requires register space for record parameters and supports up to 1,024 layouts of 320 fields per translation unit.
 * File-scope objects support extern declarations, static storage, integer enumerators, scalar and aggregate initializers, two-dimensional arrays and relocatable addresses of earlier objects and functions. The Mach-O writer emits text, constants, data, zero-fill storage, local and public symbols, imports, and branch, page, GOT and pointer relocations. It supports regular custom sections (a single name or `segment,section`), aligned objects and functions, weak definitions, retained symbols and function aliases. Static initializers can use nested field designators and array ranges.
 * The statement parser accepts a single GNU inline assembly instruction with integer local operands. It handles `rev`, `clz`, `rbit` and the ARM CRC32 variants, plus a basic `nop` and empty compiler barriers. It requires explicit `%w` or `%x` operand widths. Other constraints, arbitrary assembly and file-scope assembly remain unsupported.
@@ -99,7 +99,7 @@ The host groups functions using delimiter links, resolves file-scope declaration
 | Named scalar parameters | 8 | 32 |
 | Call and data relocation sites | 1 tail call | Sized per function |
 
-Both kernels keep up to eight expression values in registers. The statement parser can spill left operands of nested arithmetic and subscript expressions to the stack. The compact path allows 24 pending operators and the statement path allows 48. The statement parser stages up to 64 arguments across nested calls, allows 32 simultaneously scoped parameters and locals, and supports 24 nested blocks or control statements including the function body. A function can use 128 labels and 128 simultaneous switch cases. A translation unit can use 512 callback signatures. The fixed frame is limited to 16 KiB. A batch may contain up to 1,048,576 definitions, including at most 131,072 statement functions.
+Both kernels keep up to eight expression values in registers. The statement parser can spill left operands of nested arithmetic and subscript expressions to the stack. The compact path allows 24 pending operators and the statement path allows 48. The statement parser stages up to 64 arguments across nested calls, allows 96 simultaneously scoped parameters and locals, and supports 24 nested blocks or control statements including the function body. A function can use 128 labels and 512 simultaneous switch cases. A translation unit can use 512 callback signatures. The fixed frame is limited to 16 KiB. A batch may contain up to 1,048,576 definitions, including at most 131,072 statement functions.
 
 `gpu_parsed` counts functions processed on Metal. `arm_flow` counts functions routed to the statement parser on either backend. `--host-codegen` runs both parsers on CPU workers after Metal tokenization. `--cpu` also moves tokenization to the CPU and works on Linux. `--check` compares Metal tokens, names, instruction words and relocation sites against the scalar paths. On Apple Silicon, `make test-metal` additionally links and executes the objects against independently compiled Clang references.
 
@@ -127,35 +127,38 @@ python3 tests/metal_arm64_lua.py build/metal/gpucc /path/to/lua-5.4.7
 
 At `6e67fb2` Metal parsed all 1,171 functions across 34 unchanged Lua files. The 34 Mach-O objects matched the CPU parser byte for byte. The test links the interpreter and bytecode compiler independently for each toolchain. Both versions of `luac` produced identical bytecode with and without debug information, and both versions of `lua` ran each output successfully. The test covers coroutines, closures, arithmetic, exceptions, UTF-8, sorting, file I/O and garbage collection. It also reruns the fixture with the switch interpreter in place of the default GNU computed goto interpreter.
 
-To compare the SQLite 3.47.2 shell against Clang, use a local amalgamation directory containing `sqlite3.c`, `sqlite3.h`, `sqlite3ext.h` and `shell.c`.
+To compare the SQLite 3.47.2 engine and shell against Clang, use a local amalgamation directory containing `sqlite3.c`, `sqlite3.h`, `sqlite3ext.h` and `shell.c`.
 
 ```sh
 python3 tests/metal_arm64_sqlite.py build/metal/gpucc /path/to/sqlite-amalgamation-3470200
 ```
 
-At `0ea6ec3` the M3 Ultra parsed all 520 functions from the original shell and headers on Metal. The Mach-O object matched the CPU parser byte for byte. Both shells linked to the same Clang-compiled SQLite engine. Output matched on a 10,000-row workload, callbacks, regular expressions and several display formats. CSV import created identical database files and the shells could read and dump each other's results. Compiling the engine itself with gpucc remains in progress.
+At `da944fe` Metal parsed all 3,120 functions in the original engine and shell, including header helpers. The two Mach-O objects matched the CPU parser byte for byte. All four combinations of gpucc and Clang objects produced identical output on a 10,000-row workload with callbacks, regular expressions and multiple output formats. CSV import and cross-reading the resulting databases also passed.
+
+A second fixture inserts 30,000 rows and exercises write-ahead logging, savepoints, joins, generated columns, window functions, JSON, indexed queries, floating-point conversions and `VACUUM`. The two complete builds produced identical output and byte-identical 1,327,104-byte databases. Both integrity checks passed. This fixture covers a subset of the SQLite API.
 
 ### ARM64 measurements
 
-Each row reports milliseconds on the M3 Ultra from resident tokenization through object assembly. The two synthetic workloads use 32 preprocessed files with equal numbers of functions. The zlib and Lua rows use the 15 and 34 preprocessed sources respectively. Each mode ran six warm daemon requests in alternating order with `-j 32 --bench 11`. Values are medians of the six per-request medians. Input reads, pipeline startup, file writes and linking are excluded.
+Each row reports milliseconds on the M3 Ultra from resident tokenization through object assembly. The two synthetic workloads use 32 preprocessed files with equal numbers of functions. The zlib, Lua and SQLite rows use 15, 34 and two preprocessed sources respectively. Each mode ran six warm daemon requests in alternating order with `-j 32 --bench 11`. Values are medians of the six per-request medians. Input reads, pipeline startup, file writes and linking are excluded.
 
 * Arithmetic functions return `((x * K + y) ^ (y >> 3)) + (x & 65535u)`.
 * Loop functions initialize an unsigned accumulator to K, iterate over `0 <= k < y`, skip even indices, add `step(x + k)` for odd indices and return the accumulator. The prototype is `extern unsigned step(unsigned);`. Both workloads use unsigned inputs and per-function constants K starting at 5.
 
 | Workload | Functions | Metal | Metal lexer, host parser | CPU |
 | --- | ---: | ---: | ---: | ---: |
-| Arithmetic | 32 | 0.672 | 0.547 | 0.457 |
-| Arithmetic | 1,024 | 1.183 | 1.135 | 1.015 |
-| Arithmetic | 32,768 | 2.136 | 2.369 | 2.208 |
-| Arithmetic | 131,072 | 5.237 | 6.137 | 6.029 |
-| Loop and external call | 32 | 0.919 | 0.552 | 0.502 |
-| Loop and external call | 1,024 | 1.523 | 1.214 | 1.071 |
-| Loop and external call | 8,192 | 1.865 | 1.853 | 1.686 |
-| Loop and external call | 32,768 | 3.478 | 3.854 | 3.788 |
-| zlib 1.3.1 | 194 | 35.306 | 1.873 | 1.784 |
-| Lua 5.4.7 | 1,171 | 123.713 | 3.941 | 4.203 |
+| Arithmetic | 32 | 0.677 | 0.543 | 0.488 |
+| Arithmetic | 1,024 | 1.185 | 1.113 | 1.012 |
+| Arithmetic | 32,768 | 2.247 | 2.472 | 2.281 |
+| Arithmetic | 131,072 | 5.630 | 6.508 | 6.388 |
+| Loop and external call | 32 | 1.000 | 0.567 | 0.500 |
+| Loop and external call | 1,024 | 1.621 | 1.304 | 1.078 |
+| Loop and external call | 8,192 | 2.062 | 1.932 | 1.760 |
+| Loop and external call | 32,768 | 3.920 | 4.070 | 4.174 |
+| zlib 1.3.1 | 194 | 39.391 | 1.966 | 1.881 |
+| Lua 5.4.7 | 1,171 | 146.700 | 4.176 | 4.433 |
+| SQLite 3.47.2 | 3,120 | 138.053 | 30.557 | 39.920 |
 
-At `6e67fb2` the CPU led on small synthetic inputs. On 32,768 loop functions Metal took 8.2% less time than CPU. GPU parsing and encoding took 0.419 ms. The same stage took 33.433 ms on zlib and 120.400 ms on Lua. One lane processes a complete function, so the longest body limits throughput. A host parser remains the faster choice for these two real workloads.
+At `da944fe` the CPU led on small synthetic inputs. On 32,768 loop functions Metal took 6.1% less time than CPU. GPU parsing and encoding took 0.464 ms. The same stage took 37.303 ms on zlib, 143.116 ms on Lua and 113.732 ms on SQLite. One lane processes an entire function, so the longest body limits throughput. A host parser remains the faster choice for all three real workloads.
 
 A separate cold-build probe of the original compact parser at `b2b4196` examined 74,376 live Linux x86-64 function jobs. Five complete definitions matched its call-free grammar. Six more matched direct-call syntax before prototype validation. Those counts describe the earlier parser. The Linux target continues to use its full host parser.
 
