@@ -158,6 +158,11 @@ extern int __builtin_signbitf(float) __asm__("__signbitf");
 #define __builtin_isfinitel(x) __builtin_isfinite((double)(x))
 #define __builtin_signbitl(x) __builtin_signbit((double)(x))
 #define __builtin_finite(x) __builtin_isfinite(x)
+extern int __gpucc_fpclassify(double) __asm__("__fpclassify");
+extern int __gpucc_fpclassifyf(float) __asm__("__fpclassifyf");
+#define __gpucc_fpclass(x) (sizeof(x) == sizeof(float) ? __gpucc_fpclassifyf(x) : __gpucc_fpclassify(x))
+#define __builtin_isnormal(x) (__gpucc_fpclass(x) == 4)
+#define __builtin_fpclassify(nan, inf, norm, sub, zero, x) __extension__({ int __c = __gpucc_fpclass(x); __c == 0 ? (nan) : __c == 1 ? (inf) : __c == 2 ? (zero) : __c == 3 ? (sub) : (norm); })
 #define __builtin_finitef(x) __builtin_isfinitef(x)
 #define __builtin_huge_valf() __builtin_inff()
 #define __builtin_huge_vall() ((long double)__builtin_inf())
