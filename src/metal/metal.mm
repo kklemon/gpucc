@@ -37,7 +37,7 @@ struct MetalBackend::Impl {
     id<MTLLibrary> library;
     Pipeline armLeaf, armFlow;
     Buffer armJobs, armOutput, armFlowJobs, armFlowOutput;
-    Buffer armSignatures, armRefs, armSites, armWords, armRecords;
+    Buffer armSignatures, armRefs, armSites, armWords, armRecords, armFields;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
         std::vector<Buffer> levels;
@@ -424,16 +424,6 @@ struct MetalBackend::Impl {
         }
     }
 
-    template<class Result, class Job>
-    const Result* arm_dispatch(id<MTLComputeCommandEncoder> enc, const std::vector<Job>& jobs,
-                               Pipeline kernel, Buffer __strong& input, Buffer __strong& output) {
-        reserve(input, jobs.size()*sizeof(Job));
-        reserve(output, jobs.size()*sizeof(Result));
-        memcpy(input.contents, jobs.data(), jobs.size()*sizeof(Job));
-        dispatch(enc, kernel, jobs.size(), {src, kind, off, len, input, output});
-        return static_cast<const Result*>(output.contents);
-    }
-
     double run(MetalStats& stats, const std::function<void()>& work) {
         @autoreleasepool {
             auto& t = batch.ts;
@@ -546,33 +536,46 @@ struct MetalBackend::Impl {
 
 MetalBackend::MetalBackend(Batch& b) { @autoreleasepool { impl = new Impl(b); } }
 MetalBackend::~MetalBackend() { delete impl; }
+void MetalBackend::map_arm(ArmBatch& batch, const ArmPlan& plan, size_t wide, MetalStats& stats) {
+    @autoreleasepool {
+        auto& p = *impl;
+        size_t before = p.allocations;
+        // Keep a valid binding even when the current job has no call
+        // signatures, global references or record declarations.
+        auto map = [&](Buffer __strong& buffer, auto& input, size_t count) {
+            p.reserve(buffer, (count+1)*sizeof(*input.ptr));
+            input.ptr = static_cast<decltype(input.ptr)>(buffer.contents);
+        };
+        map(p.armJobs, batch.leaves, batch.leaf_count);
+        map(p.armFlowJobs, batch.flow, wide);
+        map(p.armSignatures, batch.signatures, plan.targets);
+        map(p.armRefs, batch.refs, plan.bindings);
+        map(p.armRecords, batch.records, plan.records);
+        map(p.armFields, batch.fields, plan.fields);
+        stats.allocations += p.allocations-before;
+    }
+}
+
 double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::function<void()>& work) {
     @autoreleasepool {
         auto& p = *impl;
-        if (!batch.leaves.empty() && !p.armLeaf) p.armLeaf = p.pipeline(@"arm_leaf");
+        if (batch.leaf_count && !p.armLeaf) p.armLeaf = p.pipeline(@"arm_leaf");
         if (batch.gpu_flow && !p.armFlow) p.armFlow = p.pipeline(@"arm_flow");
         size_t before = p.allocations;
         auto cmd = [p.queue commandBuffer];
         auto enc = [cmd computeCommandEncoder];
-        if (!batch.leaves.empty())
-            batch.compact = p.arm_dispatch<ArmCode>(enc, batch.leaves, p.armLeaf, p.armJobs, p.armOutput);
+        if (batch.leaf_count) {
+            p.reserve(p.armOutput, batch.leaf_count*sizeof(ArmCode));
+            p.dispatch(enc, p.armLeaf, batch.leaf_count, {p.src, p.kind, p.off, p.len, p.armJobs, p.armOutput});
+            batch.compact = static_cast<const ArmCode*>(p.armOutput.contents);
+        }
         if (batch.gpu_flow) {
-            auto upload = [&](Buffer __strong& buffer, const auto& vector) {
-                size_t bytes = vector.size()*sizeof(vector[0]);
-                p.reserve(buffer, bytes);
-                memcpy(buffer.contents, vector.data(), bytes);
-            };
-            size_t bytes = batch.gpu_flow*sizeof(ArmFlowJob);
-            p.reserve(p.armFlowJobs, bytes);
-            memcpy(p.armFlowJobs.contents, batch.flow.data(), bytes);
-            upload(p.armSignatures, batch.signatures);
-            upload(p.armRefs, batch.refs);
-            upload(p.armRecords, batch.records);
             p.reserve(p.armFlowOutput, batch.gpu_flow*sizeof(ArmFlowCode));
             p.reserve(p.armSites, batch.site_count*sizeof(ArmCall));
             p.reserve(p.armWords, batch.word_count*sizeof(uint32_t));
             p.dispatch(enc, p.armFlow, batch.gpu_flow, {p.src, p.kind, p.off, p.len,
-                       p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords, p.armRecords});
+                       p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords,
+                       p.armRecords, p.armFields});
             batch.extended = static_cast<const ArmFlowCode*>(p.armFlowOutput.contents);
             batch.sites = static_cast<const ArmCall*>(p.armSites.contents);
             batch.words = static_cast<const uint32_t*>(p.armWords.contents);

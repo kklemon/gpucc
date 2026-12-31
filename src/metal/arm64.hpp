@@ -66,6 +66,7 @@ struct ArmEmitter {
     ARM_DEVICE uint32_t* words;
     uint32_t capacity;
     ARM_DEVICE const ArmRecord* layouts = nullptr;
+    ARM_DEVICE const ArmField* fields = nullptr;
     ARM_DEVICE const ArmBinding* bindings = nullptr;
     uint32_t binding_count = 0, plain_char = ARM_CHAR;
 #ifndef GPUCC_METAL_SHADER
@@ -440,7 +441,7 @@ struct ArmEmitter {
                 }
                 if (t == ARM_INVALID || t == ARM_VOID) return false;
                 if (layouts && arm_record(t) && !layouts[t-ARM_RECORD].count) {
-                    auto row = layouts[t-ARM_RECORD].fields[0];
+                    auto row = fields[layouts[t-ARM_RECORD].first_field];
                     if (!row.bits || !arm_deeper(row.type)) return false;
                     t = arm_pointer_to(row.type);
                 }
@@ -595,25 +596,41 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
     parser.compile(jobs[i]);
 }
 #else
+static_assert(sizeof(ArmRecord) == 28 && sizeof(ArmField) == 20);
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
 static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 56 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 struct ArmSignature { ArmPrototype type; uint32_t declared, symbol; bool local, hidden = false; };
 struct ArmPlan {
-    size_t targets = 0, bindings = 0, words = 0, records = 0;
+    size_t targets = 0, bindings = 0, words = 0, records = 0, fields = 0;
     void append(const ArmPlan& part) {
         targets += part.targets;
         bindings += part.bindings;
         words += part.words;
         records += part.records;
+        fields += part.fields;
     }
 };
+// GPU jobs and concurrent host jobs read the same staged inputs.
+// Only CPU-only batches need separate backing storage.
+template<class T>
+struct ArmInput {
+    std::vector<T> storage;
+    T* ptr = nullptr;
+    void resize(size_t n) {
+        storage.resize(n+1);
+        ptr = storage.data();
+    }
+    T& operator[](size_t i) const { return ptr[i]; }
+};
 struct ArmBatch {
-    std::vector<ArmJob> leaves;
-    std::vector<ArmFlowJob> flow;
-    std::vector<ArmPrototype> signatures;
-    std::vector<ArmRecord> records;
-    std::vector<ArmBinding> refs;
+    ArmInput<ArmJob> leaves;
+    ArmInput<ArmFlowJob> flow;
+    ArmInput<ArmPrototype> signatures;
+    ArmInput<ArmRecord> records;
+    ArmInput<ArmField> fields;
+    ArmInput<ArmBinding> refs;
+    size_t leaf_count = 0;
     std::vector<uint32_t> scalar_words;
     std::vector<ArmCall> scalar_sites;
     std::vector<ArmFlowCode> scalar_flow;
@@ -689,6 +706,7 @@ struct ArmUnit {
     struct Incomplete { uint32_t record, field, token; };
     std::vector<Incomplete> incomplete;
     std::vector<ArmRecord> records;
+    std::vector<ArmField> fields{ArmField{}};
     uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0, bool allow_incomplete = false);
     uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);

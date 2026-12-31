@@ -40,6 +40,23 @@ def inventory(root):
 def sweep(options, root, temp):
     files = inventory(root)
     print("Configured C files", len(files), flush=True)
+    if options.preprocess_only:
+        output = options.preprocess_only.resolve()
+        output.mkdir()
+        # A single daemon request needs unique basenames across all
+        # subdirectories. Keep preprocessing out of the object benchmark.
+        paths = {src: output / ".".join(src.relative_to(root).with_suffix(".i").parts) for src in files}
+        if len(set(paths.values())) != len(files):
+            raise ValueError("duplicate preprocessed basename")
+
+        def preprocess(src):
+            subprocess.run(["clang", "-target", "arm64-apple-macos11", "-std=gnu17", "-E", "-P",
+                            *files[src], src, "-o", paths[src]], check=True, cwd=temp, timeout=120)
+
+        with ThreadPoolExecutor(options.jobs) as pool:
+            list(pool.map(preprocess, files))
+        print("Preprocessed bytes", sum(path.stat().st_size for path in paths.values()))
+        return False
     cc = [options.gpucc.resolve(), "--target=arm64-darwin", "-std=gnu17"]
     if options.native_pp:
         cc.append("--native-pp")
@@ -138,12 +155,17 @@ def main():
     parser.add_argument("--native-pp", action="store_true")
     parser.add_argument("--report", type=Path, help="save counts and per-file diagnostics as JSON")
     parser.add_argument("--archive-dir", type=Path, help="create a new directory of libraries on full success")
+    parser.add_argument("--preprocess-only", type=Path, metavar="DIR",
+                        help="only generate Clang .i inputs for bench_metal.py in a new directory")
     parser.add_argument("-j", "--jobs", type=int, default=12)
     options = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("run on Apple Silicon")
     if options.archive_dir and options.archive_dir.exists():
         parser.error("choose a new archive directory")
+    if options.preprocess_only and (options.preprocess_only.exists() or options.report or
+                                    options.archive_dir or options.native_pp):
+        parser.error("--preprocess-only needs a new directory and no output or preprocessing options")
     with tempfile.TemporaryDirectory() as directory:
         return int(sweep(options, options.source.resolve(), Path(directory)))
 

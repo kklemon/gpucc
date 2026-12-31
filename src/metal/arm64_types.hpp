@@ -45,7 +45,9 @@ struct ArmRecord {
     // Nonzero only for a vector itself. An HVA containing a single
     // vector has the same ABI but does not support vector operators.
     uint32_t vector_mask;
-    ArmField fields[ARM_FIELDS];
+    // First entry in the field pool. A row has count zero and one
+    // descriptor. Incomplete tags refer to the unit's zero sentinel.
+    uint32_t first_field;
 };
 // Reserve these two layouts only in units that spell a 128-bit type.
 // They use the regular two-word aggregate ABI with scalar arithmetic.

@@ -46,7 +46,7 @@ uint32_t member_index(uint32_t type, uint32_t name) const {
     if (!arm_record(type) || type-ARM_RECORD >= job->records) return no_site;
     ARM_DEVICE const auto& rec = records[type-ARM_RECORD];
     for (uint32_t i = 0; i < rec.count; ++i)
-        if (p.same(rec.fields[i].name, name)) return i;
+        if (p.same(fields[rec.first_field+i].name, name)) return i;
     return no_site;
 }
 // ADD/SUB immediate accepts a 12-bit quantity, optionally shifted by 12.
@@ -71,7 +71,7 @@ bool member(bool arrow) {
     uint32_t index = member_index(t & ARM_TYPE_MASK, p.pos++);
     if (index == no_site) return false;
     ARM_DEVICE const auto& layout = records[(t & ARM_TYPE_MASK)-ARM_RECORD];
-    auto f = layout.fields[index];
+    auto f = fields[layout.first_field+index];
     uint32_t reg = 8+i;
     if (f.bits & ARM_ARRAY_FIELD) {
         // A final [1] member can be the start of variable-sized storage.
@@ -181,13 +181,13 @@ __attribute__((noinline)) bool record_element(bool last) {
     uint32_t chain = (m.first & field_chain) ? (m.first & ~field_chain)+1 : 0;
     uint32_t first = chain ? member_index(m.signature,chain) : m.first;
     if (first >= rec.count) return false;
-    auto f = rec.fields[first];
+    auto f = fields[rec.first_field+first];
     uint32_t next = first+1+f.alternatives, offset = f.offset;
     while (chain && chain+2 < p.pos && p.kind[chain+1] == TK_DOT) {
         chain += 2;
         uint32_t field = member_index(f.type,chain);
         if (f.bits || field == no_site) return false;
-        f = records[f.type-ARM_RECORD].fields[field];
+        f = fields[records[f.type-ARM_RECORD].first_field+field];
         offset += f.offset;
     }
     uint32_t r = m.base+8;

@@ -302,6 +302,7 @@ struct BuildRequest {
         size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
         size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
+        size_t arm_record_bytes = 0, arm_fields = 0;
         bool has_raw = false;
     } times;
 
@@ -612,14 +613,15 @@ void BuildRequest::build(Input& in, bool prefetched) {
             b.index_tokens(i, !in.replay.empty() && in.replay[i] ? in.replay[i]->count : 0);
         });
         auto t1 = Clock::now();
+        auto arm_collected = t1, arm_staged = t1, arm_emitted = t1;
         if (!metal) prepare_codegen();
         auto& arm = in.slot.arm;
         auto& leaves = arm.leaves;
         auto& flow = arm.flow;
         auto parse_flow = [&](size_t j, ArmFlowCode& code) {
             ArmFlowParser parser{b.ts.d_src, b.ts.d_kind, b.ts.d_off, b.ts.d_len, &flow[j], &code,
-                                 arm.signatures.data(), arm.refs.data(), arm.scalar_sites.data(),
-                                 arm.scalar_words.data(), arm.records.data()};
+                                 arm.signatures.ptr, arm.refs.ptr, arm.scalar_sites.data(),
+                                 arm.scalar_words.data(), arm.records.ptr, arm.fields.ptr};
             parser.compile();
         };
         auto parse_arm = [&](size_t j, ArmCode& code) {
@@ -681,17 +683,28 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 throw runtime_error("too many ARM64 functions in batch");
             if (!pass) times.arm_flow += wide;
             arm.gpu_flow = wide-host;
+            arm_collected = Clock::now();
             // Bound individual Metal allocations and the 32-bit slice
             // indices before assigning disjoint function output ranges.
-            if (plan.words > (1u<<28) || plan.targets > (1u<<24) || plan.bindings > (1u<<25))
+            if (plan.words > (1u<<28) || plan.targets > (1u<<24) || plan.bindings > (1u<<25) ||
+                plan.records > (1u<<25) || plan.fields > (1u<<25))
                 throw runtime_error("ARM64 batch storage exceeded, use a smaller --pipeline-mib");
-            arm.signatures.resize(plan.targets+1);
-            arm.records.resize(plan.records+1);
-            arm.refs.resize(plan.bindings+1);
             arm.word_count = plan.words;
             arm.site_count = plan.targets+plan.bindings+1;
-            leaves.resize(simple);
-            flow.resize(wide);
+            arm.leaf_count = simple;
+#ifdef __APPLE__
+            if (device && (arm.gpu_flow || simple))
+                in.slot.gpu->map_arm(arm, plan, wide, gpu);
+            else
+#endif
+            {
+                leaves.resize(simple);
+                flow.resize(wide);
+                arm.signatures.resize(plan.targets);
+                arm.records.resize(plan.records);
+                arm.fields.resize(plan.fields);
+                arm.refs.resize(plan.bindings);
+            }
             arm.compact = nullptr;
             arm.extended = nullptr;
             per_unit([&](size_t i){ units[i].stage(b.ts, arm); });
@@ -700,6 +713,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 arm.scalar_words.resize(arm.word_count);
             }
             if (arm.scalar_flow.size() < host) arm.scalar_flow.resize(host);
+            arm_staged = Clock::now();
             auto host_work = [&] {
                 if (!host) return;
                 // A small number of long functions can dominate the GPU
@@ -726,7 +740,12 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 });
                 arm.compact = scalar.data();
             }
+            arm_emitted = Clock::now();
             per_unit([&](size_t i){ objects[in.first+i] = units[i].object(b.ts, b.units[i], arm); });
+            if (!pass) {
+                times.arm_record_bytes += plan.records*sizeof(ArmRecord)+plan.fields*sizeof(ArmField);
+                times.arm_fields += plan.fields;
+            }
         } else if (codegen) workers.run(n, [&](size_t k){
             auto i = schedule ? order[k] : k;
             auto start_unit = schedule ? Clock::now() : t1;
@@ -766,7 +785,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
         auto t2 = Clock::now();
         if (!pass && check && direct_literals) workers.run(n, finish);
         if (!pass && check && arm64 && codegen && metal && !host_codegen) {
-            workers.run(leaves.size(), [&](size_t j) {
+            workers.run(arm.leaf_count, [&](size_t j) {
                 ArmCode ref;
                 parse_arm(j, ref);
                 auto& got = arm.compact[j];
@@ -810,11 +829,11 @@ void BuildRequest::build(Input& in, bool prefetched) {
         totals.push_back(in.front_wall + ms(t0, t2));
         device.push_back(gpu_ms+lower_ms);
         lowering.push_back(lower_ms);
-        record.push_back(ms(t1, recorded));
-        staging.push_back(stage_ms);
+        record.push_back(ms(t1, arm64 ? arm_collected : recorded));
+        staging.push_back(arm64 ? ms(arm_collected,arm_staged) : stage_ms);
         elf_prep.push_back(prep_ms);
-        lower_wall.push_back(ms(recorded, lowered));
-        assembly.push_back(ms(lowered, t2));
+        lower_wall.push_back(arm64 ? ms(arm_staged,arm_emitted) : ms(recorded,lowered));
+        assembly.push_back(ms(arm64 ? arm_emitted : lowered,t2));
     }
     if ((schedule || lower || !manifest.empty()) && files.size() <= 4096) {
         for (size_t i = 0; i < files.size(); ++i) {
@@ -1160,6 +1179,11 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     snprintf(line, sizeof(line), " metal_submits=%zu metal_wait_ms=%.3f pp_fused=%zu batches=%zu",
              times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);
+    if (arm64 && codegen) {
+        snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu",
+                 times.record, times.staging, times.lower_wall, times.assembly, times.arm_record_bytes, times.arm_fields);
+        result.insert(result.size()-1, line);
+    }
     if (lower) {
         snprintf(line, sizeof(line), " ir_ops=%zu staged_ops=%zu record_ms=%.3f stage_ms=%.3f lower_wall_ms=%.3f elf_prep_ms=%.3f elf_ms=%.3f",
                  times.ir_ops, times.staged_ops, times.record, times.staging, times.lower_wall, times.elf_prep, times.assembly);

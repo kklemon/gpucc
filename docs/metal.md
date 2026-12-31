@@ -193,6 +193,26 @@ On the M3 Ultra both modes compiled all 1,881 configured C files. Metal parsed a
 
 The round-trip test links the seven FFmpeg libraries with `-Wl,-dead_strip`. It generates 16 YUV420P frames at 128 × 80, applies a horizontal flip with libavfilter, encodes FFV1 into Matroska, then demuxes and decodes the video. Each run checks every visible sample against the input formula after filtering and decoding, verifies packet timestamps and compares the entire file with the Clang reference. All four caller/library combinations produced identical 96,101-byte files under both preprocessing modes. Metal parsed all 43 functions in the test driver. This exercises a single-threaded codec path. It does not establish runtime correctness for every compiled codec, filter or format.
 
+To time a single archive build without preprocessing, generate a fresh directory of Clang inputs once. This benchmark includes the client process, IPC, file reads, lexing, compilation, and writing the indexed archive. It excludes linking and cold startup. Add `--arm-gpu-limit 256` to the benchmark command to measure the split.
+
+```sh
+python3 scripts/check_metal_ffmpeg.py build/metal/gpucc "$ff" --preprocess-only build/ffmpeg-i
+python3 scripts/bench_metal.py build/ffmpeg-i --compiler build/metal/gpucc --objects --target=arm64-darwin --pipeline --archive --mib 64 --jobs 32 --requests 5 --steady
+```
+
+On the M3 Ultra the 306,388,213-byte input contained 60,480,987 tokens across five batches. The table shows warm medians in milliseconds. The CPU and host parser columns are from the same run as full Metal.
+
+| Parser and lexer | Fixed field arrays | Packed layouts and shared inputs |
+| --- | ---: | ---: |
+| Metal parser and lexer | 1,296.317 | 1,300.041 |
+| Metal lexer, 256-token split | 313.708 | 285.139 |
+| Metal lexer, CPU parser | 250.506 | 238.935 |
+| CPU only | 279.831 | 264.804 |
+
+The compiler stores record fields consecutively and stages inputs directly into shared Metal buffers. Layout payload fell from 976,320,216 to 20,103,892 bytes. The indexed archive remained byte-identical. Full GPU time barely changed. Long individual functions dominate that path.
+
+For ARM64 objects, `arm_collect_ms` measures declaration collection and job planning, `arm_stage_ms` buffer preparation, `arm_emit_ms` parsing and instruction generation including synchronization, and `macho_ms` object assembly. `arm_fields` counts stored entries including row descriptors and a zero sentinel per unit. `arm_record_bytes` measures header and field payload before allocator rounding.
+
 To compare the Lua 5.4.7 interpreter and bytecode compiler against Clang on Apple Silicon, use a local release tree.
 
 ```sh

@@ -25,6 +25,7 @@ struct ArmFlowParser {
     ARM_DEVICE const ArmBinding* refs;
     ARM_DEVICE ArmCall* sites;
     ARM_DEVICE const ArmRecord* records;
+    ARM_DEVICE const ArmField* fields;
     enum : uint32_t { slots = 256, frame_limit = 1u<<20, dynamic_array = 0x80000u, static_storage = 0x40000u, no_site = 0xffffffffu };
     struct Local { uint32_t name, type, offset, count, alignment; };
     Local locals[slots];
@@ -54,11 +55,12 @@ struct ArmFlowParser {
                   ARM_DEVICE const ArmFlowJob* input, ARM_DEVICE ArmFlowCode* output,
                   ARM_DEVICE const ArmPrototype* types, ARM_DEVICE const ArmBinding* bindings,
                   ARM_DEVICE ArmCall* fixups, ARM_DEVICE uint32_t* code,
-                  ARM_DEVICE const ArmRecord* layouts)
+                  ARM_DEVICE const ArmRecord* layouts, ARM_DEVICE const ArmField* members)
         : p(src, kind, off, len, output), job(input), signatures(types),
           refs(bindings+input->first_ref), sites(fixups+input->first_target+input->first_ref) {
         records = layouts+job->first_record;
         p.layouts = records;
+        p.fields = fields = members;
         p.plain_char = job->plain_char;
         p.bindings = refs;
         p.binding_count = input->bindings;
@@ -199,7 +201,7 @@ struct ArmFlowParser {
             return true;
         }
         if (arm_record(base) && !records[base-ARM_RECORD].count) {
-            auto f = records[base-ARM_RECORD].fields[0];
+            auto f = fields[records[base-ARM_RECORD].first_field];
             if (!(f.bits & ARM_ARRAY_FIELD)) return false;
             p.values[p.depth-1].type = f.type | ARM_ARRAY;
             p.values[p.depth-1].bits = f.bits & ~ARM_ARRAY_FIELD;
@@ -750,7 +752,7 @@ struct ArmFlowParser {
                 if (!arm_record(m.signature)) return false;
                 ARM_DEVICE const auto& layout = records[m.signature-ARM_RECORD];
                 if (m.first >= layout.count || p.top == ARM_OPERATORS) return false;
-                auto f = layout.fields[m.first];
+                auto f = fields[layout.first_field+m.first];
                 ++p.pos;
                 if (f.bits & ARM_ARRAY_FIELD) {
                     if (!begin_member_array(f,m.site+f.offset)) return false;
@@ -934,7 +936,7 @@ struct ArmFlowParser {
                     if (p.peek() != TK_IDENT) return false;
                     auto index = member_index(t,p.pos++);
                     if (index == no_site) return false;
-                    auto f = records[t-ARM_RECORD].fields[index];
+                    auto f = fields[records[t-ARM_RECORD].first_field+index];
                     if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) return false;
                     offset += f.offset;
                     t = f.type;
@@ -1132,7 +1134,7 @@ struct ArmFlowParser {
                         }
                         if (!p.take(TK_RPAREN)) return false;
                         if (!length && p.peek() == TK_LBRACE && arm_record(t) && !records[t-ARM_RECORD].count) {
-                            auto row = records[t-ARM_RECORD].fields[0];
+                            auto row = fields[records[t-ARM_RECORD].first_field];
                             if (!(row.bits & ARM_ARRAY_FIELD)) return false;
                             length = row.bits & ~ARM_ARRAY_FIELD;
                             t = row.type;
@@ -1168,8 +1170,8 @@ struct ArmFlowParser {
                     if (!(v.type & ARM_ARRAY) && arm_record(type)) {
                         ARM_DEVICE const auto& layout = records[type-ARM_RECORD];
                         if (layout.hfa < ARM_DREG || layout.size != arm_hfa_width(layout.hfa) ||
-                            !layout.count || arm_record(layout.fields[0].type)) return false;
-                        v.type = layout.fields[0].type | ARM_ARRAY;
+                            !layout.count || arm_record(fields[layout.first_field].type)) return false;
+                        v.type = fields[layout.first_field].type | ARM_ARRAY;
                         v.bits = layout.count;
                     }
                 }
@@ -1292,7 +1294,7 @@ struct ArmFlowParser {
         uint32_t widths[17], ends[17];
         uint32_t t = v.type, dimensions = 1;
         while (arm_record(t) && !records[t-ARM_RECORD].count) {
-            auto row = records[t-ARM_RECORD].fields[0];
+            auto row = fields[records[t-ARM_RECORD].first_field];
             if (!(row.bits & ARM_ARRAY_FIELD) || dimensions >= 17) return false;
             widths[dimensions++] = row.bits & ~ARM_ARRAY_FIELD;
             t = row.type;
@@ -1337,7 +1339,7 @@ struct ArmFlowParser {
         while (at < p.end && p.kind[at] == TK_LBRACE) {
             if (array) array = false;
             else if (arm_record(type)) {
-                auto f = records[type-ARM_RECORD].fields[0];
+                auto f = fields[records[type-ARM_RECORD].first_field];
                 array = (f.bits & ARM_ARRAY_FIELD) != 0;
                 type = f.type;
             } else if (depth && p.kind[at-1] == TK_LBRACE) {
@@ -1481,7 +1483,7 @@ struct ArmFlowParser {
             }
             if (after) p.pos = after;
             if (arm_record(type) && !records[type-ARM_RECORD].count && p.peek() != TK_LBRACK) {
-                auto row = records[type-ARM_RECORD].fields[0];
+                auto row = fields[records[type-ARM_RECORD].first_field];
                 if (!row.bits) return false;
                 count = row.bits & ~ARM_ARRAY_FIELD;
                 type = row.type;
@@ -1538,8 +1540,8 @@ struct ArmFlowParser {
                 if (!arm_record(element)) return false;
                 do {
                     ARM_DEVICE const auto& layout = records[element-ARM_RECORD];
-                    if (layout.count || !(layout.fields[0].bits & ARM_ARRAY_FIELD)) return false;
-                    element = layout.fields[0].type;
+                    if (layout.count || !(fields[layout.first_field].bits & ARM_ARRAY_FIELD)) return false;
+                    element = fields[layout.first_field].type;
                 } while (element != type && arm_record(element));
                 if (element != type) return false;
                 type = row.type;
@@ -2082,8 +2084,9 @@ kernel void arm_flow(device const char* src [[buffer(0)]],
                      device ArmCall* sites [[buffer(8)]],
                      device uint* words [[buffer(9)]],
                      device const ArmRecord* records [[buffer(10)]],
+                     device const ArmField* fields [[buffer(11)]],
                      uint i [[thread_position_in_grid]]) {
-    ArmFlowParser parser{src, kind, off, len, jobs+i, output+i, signatures, refs, sites, words, records};
+    ArmFlowParser parser{src, kind, off, len, jobs+i, output+i, signatures, refs, sites, words, records, fields};
     parser.compile();
 }
 #endif

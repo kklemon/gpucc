@@ -59,8 +59,8 @@ __attribute__((noinline)) bool coerce(uint32_t i, uint32_t to) {
             if (!arm_record(x) || !arm_record(y)) return false;
             ARM_DEVICE const auto& u = records[x-ARM_RECORD];
             ARM_DEVICE const auto& v = records[y-ARM_RECORD];
-            if (u.count || v.count || u.fields[0].type != v.fields[0].type ||
-                !(u.fields[0].bits & v.fields[0].bits & ARM_ARRAY_FIELD) ||
+            if (u.count || v.count || fields[u.first_field].type != fields[v.first_field].type ||
+                !(fields[u.first_field].bits & fields[v.first_field].bits & ARM_ARRAY_FIELD) ||
                 (u.size && v.size)) return false;
         }
         p.values[i].type = to;

@@ -68,8 +68,8 @@ if args.pipeline and (not args.objects or not (args.requests or args.emit) or ar
     parser.error("--pipeline needs --objects, --requests or --emit, and --mib below 1024")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
 if args.arm_gpu_limit is not None:
-    if args.target != "arm64-darwin" or not args.objects or not 48 <= args.arm_gpu_limit <= 65536:
-        parser.error("--arm-gpu-limit needs --target=arm64-darwin --objects and a limit from 48 to 65536")
+    if args.target != "arm64-darwin" or not args.objects or not 48 <= args.arm_gpu_limit <= 131072:
+        parser.error("--arm-gpu-limit needs --target=arm64-darwin --objects and a limit from 48 to 131072")
     flags += ["--arm-gpu-limit", str(args.arm_gpu_limit)]
 if args.target:
     if args.target == "arm64-darwin" and args.kernel:
@@ -200,7 +200,8 @@ def requests():
                 setup += float(stats["setup_ms"])
                 wall += float(stats["wall_ms"])
                 for field in ("record_ms", "stage_ms", "lower_ms", "lower_wall_ms", "elf_prep_ms",
-                              "elf_ms", "write_ms", "pipeline_ms"):
+                              "elf_ms", "write_ms", "pipeline_ms", "arm_collect_ms", "arm_stage_ms",
+                              "arm_emit_ms", "macho_ms"):
                     if field in stats:
                         stages[field] = stages.get(field, 0.0) + float(stats[field])
                 if args.sources:

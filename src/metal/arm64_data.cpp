@@ -222,9 +222,9 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
                     if (count || !arm_record(arg) || p.peek() != TK_IDENT) return false;
                     const auto& record = records.at(arg-ARM_RECORD);
                     uint32_t i = 0;
-                    while (i < record.count && !p.same(record.fields[i].name,p.pos)) ++i;
+                    while (i < record.count && !p.same(fields[record.first_field+i].name,p.pos)) ++i;
                     if (i == record.count) return false;
-                    auto f = record.fields[i];
+                    auto f = fields[record.first_field+i];
                     if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) return false;
                     arg = f.type;
                     count = f.bits & ~ARM_ARRAY_FIELD;
@@ -242,7 +242,7 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
                 alignment_override = 0;
                 if (count) count = 0;
                 else if (arm_record(arg) && !records.at(arg-ARM_RECORD).count)
-                    arg = records.at(arg-ARM_RECORD).fields[0].type;
+                    arg = fields[records.at(arg-ARM_RECORD).first_field].type;
                 else if (arg >= ARM_PTR && !arm_record(arg) && !arm_callback(arg)) arg = arm_pointee(arg);
                 else return false;
             }
@@ -281,10 +281,10 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
             if (!arm_record(type) || p.peek() != TK_IDENT) return false;
             const auto& rec = records.at(type-ARM_RECORD);
             uint32_t field = 0;
-            while (field < rec.count && !p.same(rec.fields[field].name,p.pos)) ++field;
+            while (field < rec.count && !p.same(fields[rec.first_field+field].name,p.pos)) ++field;
             if (field == rec.count) return false;
             ++p.pos;
-            auto f = rec.fields[field];
+            auto f = fields[rec.first_field+field];
             if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) return false;
             value += f.offset;
             type = f.type;
@@ -487,14 +487,15 @@ uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth, bool all
     size_t i = 0;
     for (; i < records.size(); ++i) {
         auto& r = records[i];
-        if (!r.count && r.fields[0].type == type && r.fields[0].bits == bits) break;
+        if (!r.count && fields[r.first_field].type == type && fields[r.first_field].bits == bits) break;
     }
     if (i == records.size()) {
         if (i >= ARM_RECORD_LIMIT) throw runtime_error("ARM64 record limit exceeded");
         ArmRecord row{};
         row.size = uint32_t(columns)*size;
         row.align = arm_record(type) ? records.at(type-ARM_RECORD).align : size;
-        row.fields[0] = {0,type,0,bits};
+        row.first_field = fields.size();
+        fields.push_back({0,type,0,bits});
         uint32_t scalar = arm_record(type) ? records[type-ARM_RECORD].hfa : type;
         if (!incomplete && (arm_fp(scalar) || scalar >= ARM_DREG) && row.size <= 4*arm_hfa_width(scalar)) row.hfa = scalar;
         records.push_back(row);
@@ -522,6 +523,9 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     p.end = range.end;
     p.file_objects = &ts;
     ArmRecord rec{};
+    // Children may be interned recursively. Append our contiguous
+    // fields only after all nested declarations have been parsed.
+    ArmField members[ARM_FIELDS];
     uint32_t pending[ARM_FIELDS] = {};
     rec.align = 1;
     uint32_t cursor = 0, extent = 0;
@@ -577,12 +581,12 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             uint32_t unit = alignment*8;
             cursor = overlay ? 0 : (cursor+unit-1) & ~(unit-1);
             for (uint32_t n = 0; n < nested.count; ++n) {
-                auto f = nested.fields[n];
+                auto f = fields[nested.first_field+n];
                 for (uint32_t i = 0; i < rec.count; ++i)
-                    if (p.same(f.name,rec.fields[i].name)) return ARM_INVALID;
+                    if (p.same(f.name,members[i].name)) return ARM_INVALID;
                 f.offset += cursor/8;
                 if (p.kind[spec] == TK_UNION) f.alternatives = nested.count-n-1;
-                rec.fields[rec.count++] = f;
+                members[rec.count++] = f;
             }
             if (rec.count == nested.count) scalar = nested.hfa;
             if (!nested.hfa || scalar != nested.hfa) homogeneous = false;
@@ -639,7 +643,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             if (overlay) cursor = 0;
             uint32_t bits = 0, offset = 0;
             if (arm_record(type) && !records[type-ARM_RECORD].count && p.peek() != TK_LBRACK) {
-                auto field = records[type-ARM_RECORD].fields[0];
+                auto field = fields[records[type-ARM_RECORD].first_field];
                 bits = field.bits;
                 type = field.type;
             }
@@ -702,7 +706,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             if (name == UINT32_MAX) continue;
             if (rec.count == ARM_FIELDS) return ARM_INVALID;
             for (uint32_t i = 0; i < rec.count; ++i)
-                if (p.same(name, rec.fields[i].name)) return ARM_INVALID;
+                if (p.same(name, members[i].name)) return ARM_INVALID;
             rec.align = std::max(rec.align, align);
             // The ABI flattens nested homogeneous records and arrays and
             // uses the largest member for an all-FP union.
@@ -711,7 +715,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             if ((!arm_fp(element) && element < ARM_DREG) || element != scalar) homogeneous = false;
             if (!callback && base == ARM_VOID && (tagged || p.kind[spec] == TK_IDENT))
                 pending[rec.count] = spec + uint32_t(tagged);
-            rec.fields[rec.count++] = {name, type, offset, bits};
+            members[rec.count++] = {name, type, offset, bits};
         } while (p.take(TK_COMMA));
         if (!p.take(TK_SEMI)) return ARM_INVALID;
     }
@@ -719,6 +723,8 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     rec.size = ((extent+7)/8+rec.align-1) & ~(rec.align-1);
     if (rec.size > ARM_LAYOUT_LIMIT) return ARM_INVALID;
     if (homogeneous && rec.size <= 4*arm_hfa_width(scalar)) rec.hfa = scalar;
+    rec.first_field = fields.size();
+    fields.insert(fields.end(),members,members+rec.count);
     uint32_t index;
     if (reserved == UINT32_MAX) {
         if (records.size() >= ARM_RECORD_LIMIT) return ARM_INVALID;
@@ -885,7 +891,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         }
         bool array = p.take(TK_LBRACK);
         if (!array && arm_record(g.type) && !records[g.type-ARM_RECORD].count) {
-            auto f = records[g.type-ARM_RECORD].fields[0];
+            auto f = fields[records[g.type-ARM_RECORD].first_field];
             if (!f.bits) throw runtime_error("incomplete ARM64 object " + g.name);
             g.count = f.bits & ~ARM_ARRAY_FIELD;
             g.type = f.type;
@@ -1026,9 +1032,9 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                                     throw runtime_error("invalid ARM64 member address");
                                 const auto& layout = records.at(pointed-ARM_RECORD);
                                 uint32_t field = 0;
-                                while (field < layout.count && !p.same(layout.fields[field].name,p.pos)) ++field;
+                                while (field < layout.count && !p.same(fields[layout.first_field+field].name,p.pos)) ++field;
                                 if (field == layout.count) throw runtime_error("unknown ARM64 member address");
-                                auto f = layout.fields[field];
+                                auto f = fields[layout.first_field+field];
                                 if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) throw runtime_error("address of bitfield");
                                 ++p.pos;
                                 value += f.offset;
@@ -1041,7 +1047,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                                     throw runtime_error("invalid ARM64 address index");
                                 value += index*element_size(pointed);
                                 array_value = arm_record(pointed) && !records.at(pointed-ARM_RECORD).count;
-                                if (array_value) pointed = records.at(pointed-ARM_RECORD).fields[0].type;
+                                if (array_value) pointed = fields[records.at(pointed-ARM_RECORD).first_field].type;
                             }
                         }
                         if (address == array_value) throw runtime_error("expected a scalar address or array name");
@@ -1065,7 +1071,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
             auto init = [&](auto& self, Global& g, uint32_t t, uint32_t at, uint32_t count,
                             bool suffix = false) -> void {
                 if (!count && arm_record(t) && !records[t-ARM_RECORD].count) {
-                    auto row = records[t-ARM_RECORD].fields[0];
+                    auto row = fields[records[t-ARM_RECORD].first_field];
                     count = row.bits & ~ARM_ARRAY_FIELD;
                     t = row.type;
                 }
@@ -1113,7 +1119,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     do {
                         uint32_t i = next;
                         if (!length && arm_record(type) && !records[type-ARM_RECORD].count) {
-                            auto row = records[type-ARM_RECORD].fields[0];
+                            auto row = fields[records[type-ARM_RECORD].first_field];
                             type = row.type;
                             length = row.bits & ~ARM_ARRAY_FIELD;
                         }
@@ -1140,11 +1146,11 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                             if (designated) {
                                 if (!p.take(TK_DOT) || p.peek() != TK_IDENT)
                                     throw runtime_error("expected ARM64 member designator");
-                                for (i = 0; i < rec.count && !p.same(p.pos,rec.fields[i].name); ++i) {}
+                                for (i = 0; i < rec.count && !p.same(p.pos,fields[rec.first_field+i].name); ++i) {}
                                 ++p.pos;
                             }
                             if (i >= rec.count) throw runtime_error("invalid ARM64 record initializer");
-                            auto f = rec.fields[i];
+                            auto f = fields[rec.first_field+i];
                             i += f.alternatives;
                             if (f.bits == (ARM_ARRAY_FIELD | ARM_UNKNOWN_COUNT))
                                 throw runtime_error("initializer for flexible array member");
@@ -1223,7 +1229,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     for (; at < past; at += stride) {
                         p.pos = start;
                         if (record && !records[g.type-ARM_RECORD].count) {
-                            auto row = records[g.type-ARM_RECORD].fields[0];
+                            auto row = fields[records[g.type-ARM_RECORD].first_field];
                             init(init,g,row.type,at,row.bits & ~ARM_ARRAY_FIELD,suffix);
                         } else init(init,g,g.type,at,0,suffix);
                     }

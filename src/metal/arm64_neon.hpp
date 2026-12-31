@@ -51,13 +51,13 @@ __attribute__((noinline)) bool vector_math(uint8_t op, bool unary) {
     uint32_t a = p.values[i].type, b = p.values[p.depth-1].type;
     uint32_t type = vector_type(a) ? a : b;
     ARM_DEVICE const auto& layout = records[type-ARM_RECORD];
-    uint32_t t = layout.fields[0].type, width = layout.size, n = arm_size(t);
+    uint32_t t = fields[layout.first_field].type, width = layout.size, n = arm_size(t);
     bool fp = arm_fp(t), shift = op == TK_SHL || op == TK_SHR;
     bool compare = (op >= TK_LT && op <= TK_NE) || op == TK_BANG;
     if (vector_type(a) && vector_type(b) && a != b) {
         ARM_DEVICE const auto& other = records[b-ARM_RECORD];
         if (other.size != width || other.count != layout.count || !shift ||
-            arm_fp(other.fields[0].type)) return false;
+            arm_fp(fields[other.first_field].type)) return false;
     }
     if (shift && (fp || (!vector_type(b) && b >= ARM_VOID))) return false;
     if (op == p.plus) { --p.top; return true; }

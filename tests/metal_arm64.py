@@ -3125,6 +3125,26 @@ with tempfile.TemporaryDirectory() as d:
                         "vector_ops.o","-o","vec_test"],cwd=work,check=True)
         subprocess.run([work / "vec_test"],cwd=work,check=True,timeout=30)
 
+    # Field offsets are relative to each input until staging. Include
+    # incomplete tags and rows before two different definitions of Pair.
+    packed_inputs = ["small_layout.i", "wide_layout.i"]
+    (work / packed_inputs[0]).write_text("""
+        struct Pair { int x, y; };
+        int small(struct Pair *p) { return p->y; }
+    """)
+    (work / packed_inputs[1]).write_text("""
+        struct Opaque;
+        struct Pair { struct Opaque *opaque; int cells[3][4]; long x, y; };
+        long wide(struct Pair *p) { return p->cells[2][3]+p->y; }
+    """)
+    run("--cpu", *packed_inputs)
+    packed_objects = [(work / f).with_suffix(".o").read_bytes() for f in packed_inputs]
+    for limit in ([], ["--arm-gpu-limit", "48"]):
+        stats = run("--check", *limit, *reversed(packed_inputs))
+        assert 0 < int(stats["arm_fields"]) <= 12
+        assert 0 < int(stats["arm_record_bytes"]) < 512
+        assert packed_objects == [(work / f).with_suffix(".o").read_bytes() for f in packed_inputs]
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',

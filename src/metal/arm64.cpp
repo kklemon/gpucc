@@ -115,7 +115,7 @@ bool ArmUnit::callback_parameters(ArmEmitter<ArmFlowCode>& p, ArmPrototype& sig,
         } else {
             if (t == ARM_VOID) return false;
             if (arm_record(t) && !records.at(t-ARM_RECORD).count) {
-                auto row = records[t-ARM_RECORD].fields[0];
+                auto row = fields[records[t-ARM_RECORD].first_field];
                 if (!row.bits || !arm_deeper(row.type)) return false;
                 t = arm_pointer_to(row.type);
             }
@@ -357,7 +357,7 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
         auto intern = [&](uint32_t element, uint32_t mask) {
             for (uint32_t index = 0; index < records.size(); ++index) {
                 const auto& r = records[index];
-                if (r.vector_mask && r.hfa == hfa && r.fields[0].type == element)
+                if (r.vector_mask && r.hfa == hfa && fields[r.first_field].type == element)
                     return ARM_RECORD+index;
             }
             if (records.size() == ARM_RECORD_LIMIT) throw runtime_error("ARM64 vector layout limit exceeded");
@@ -368,7 +368,8 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
             vector.count = lanes;
             vector.vector_mask = mask ? mask : t;
             // Use the specifier token as an unmatchable field name.
-            for (uint32_t i = 0; i < lanes; ++i) vector.fields[i] = {start,element,i*width,0};
+            vector.first_field = fields.size();
+            for (uint32_t i = 0; i < lanes; ++i) fields.push_back({start,element,i*width,0});
             records.push_back(vector);
             return t;
         };
@@ -453,6 +454,7 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
         }
     }
     p.layouts = records.data();
+    p.fields = fields.data();
     uint32_t base = arm_specifier(p);
     if (base == ARM_INVALID) {
         if (prototype) return;
@@ -729,7 +731,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         for (auto& layout : records) {
             layout.size = layout.align = 16;
             layout.integer128 = layout.count = 1;
-            layout.fields[0] = {uint32_t(wide-ts.d_kind),ARM_ULONG,0,0};
+            layout.first_field = fields.size();
+            fields.push_back({uint32_t(wide-ts.d_kind),ARM_ULONG,0,0});
         }
     }
     // Avoid consuming layout slots on SDK prototypes that are never
@@ -1740,7 +1743,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         if (found == map.end()) continue;
         auto t = build_layout(ts,sources.at(found->second));
         if (t == ARM_INVALID) continue;
-        auto& field = records[patch.record].fields[patch.field];
+        auto& field = fields[records[patch.record].first_field+patch.field];
         for (auto pt = field.type; pt >= ARM_PTR; pt -= ARM_PTR) {
             if (!arm_deeper(t)) throw runtime_error("ARM64 pointer depth exceeded");
             t = arm_pointer_to(t);
@@ -1791,6 +1794,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
         alias->second.symbol = uint32_t(definitions.size()+i);
     }
     plan.records = records.size();
+    plan.fields = fields.size();
     plan.targets = callbacks.size();
     if (statements) {
         // SDK headers mention 128-bit fields in otherwise unused tags.
@@ -1808,7 +1812,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 for (uint32_t i = 0; i < proto.arity; ++i) active |= pair(proto.args[i]);
             }
             for (const auto& layout : records)
-                for (uint32_t i = 0; i < layout.count; ++i) active |= pair(layout.fields[i].type);
+                for (uint32_t i = 0; i < layout.count; ++i) active |= pair(fields[layout.first_field+i].type);
         }
         for (auto& def : definitions) {
             def.integer128 |= active;
@@ -1820,7 +1824,11 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
 void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
     size_t simple = first, wide = flow_first, host = batch.gpu_flow+host_first;
     ArmPlan cursor = base;
-    for (auto& record : records) batch.records[cursor.records++] = record;
+    for (auto record : records) {
+        record.first_field += uint32_t(base.fields);
+        batch.records[cursor.records++] = record;
+    }
+    std::copy(fields.begin(),fields.end(),batch.fields.ptr+base.fields);
     for (auto& type : callbacks) batch.signatures[cursor.targets++] = type;
     uint32_t next_call = 0;
     for (auto& def : definitions) {
