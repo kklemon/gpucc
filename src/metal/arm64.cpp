@@ -113,7 +113,10 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             }
             for (uint32_t k = body+1; k < j; ++k) {
                 auto op = ts.d_kind[k];
-                if (op == TK_LAND || op == TK_LOR || op == TK_LBRACK || op == TK_SIZEOF ||
+                if (op == TK_INC || op == TK_DEC || op == TK_QUEST ||
+                    (op >= TK_ASSIGN && op <= TK_OR_ASSIGN) ||
+                    (op >= TK_BUILTIN_BSWAP16 && op <= TK_BUILTIN_BSWAP64) ||
+                    op == TK_LAND || op == TK_LOR || op == TK_LBRACK || op == TK_SIZEOF ||
                     arm_type_start(op) || (op == TK_SEMI && k+1 != j)) flow = true;
                 if (!flow && (op == TK_INT || op == PENDING_LITERAL)) {
                     char c = ts.d_src[ts.d_off[k]+ts.d_len[k]-1];

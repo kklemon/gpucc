@@ -268,16 +268,85 @@ struct ArmFlowParser {
     void patch_test(uint32_t from) {
         p.words[from] |= ((p.used-from) & 0x7ffffu) << 5;
     }
+    static bool assignment(uint8_t op) { return op >= TK_ASSIGN && op <= TK_OR_ASSIGN; }
+    static bool swap_op(uint8_t op) { return op >= TK_BUILTIN_BSWAP16 && op <= TK_BUILTIN_BSWAP64; }
+
+    // Keep the address and, for postfix operations, the old value in
+    // volatile scratch registers. No other expression runs during the store.
+    __attribute__((noinline)) bool increment(uint8_t op, bool postfix) {
+        if (!p.depth) return false;
+        uint32_t i = p.depth-1, r = 8+i;
+        uint32_t t = p.values[i].type & 255;
+        if (!(p.values[i].type & ARM_LVALUE) ||
+            !p.emit(0xaa0003f1u | (r << 16)) || !memory(false, t, r, 17)) return false;
+        if (postfix && !p.emit(0xaa0003f0u | (r << 16))) return false;
+        p.values[i].type = t;
+        if (arm_fp(t)) {
+            if (!p.to_fp(t, r, 16) || !p.emit(0x1e2e1011u | p.fp_size(t)) ||
+                !p.emit((op == TK_INC ? 0x1e312a10u : 0x1e313a10u) | p.fp_size(t)) ||
+                !p.from_fp(t, 16, r)) return false;
+        } else {
+            uint32_t step = t >= ARM_PTR ? arm_size(t-ARM_PTR) : 1;
+            uint32_t sf = arm_wide(t) ? 0x80000000u : 0;
+            if (!step || !p.emit(sf | (op == TK_INC ? 0x11000000u : 0x51000000u) |
+                                 (r << 5) | r | (step << 10))) return false;
+            if (arm_size(t) < 4) {
+                p.values[i].type = ARM_INT;
+                if (!p.convert(i, t)) return false;
+            }
+        }
+        return memory(true, t, r, 17) && (!postfix || p.emit(0xaa1003e0u | r));
+    }
+
+    bool assign(uint8_t op) {
+        auto mark = marks[--p.top];
+        uint32_t i = mark.base, r = i+8;
+        if (op != TK_ASSIGN) {
+            if (p.depth != i+3) return false;
+            p.ops[p.top++] = compound(op);
+            if (!p.reduce()) return false;
+        }
+        if (p.depth != i+2 || !p.convert(i+1, mark.signature) ||
+            !memory(true, mark.signature, r+1, r)) return false;
+        --p.depth;
+        p.values[i].type = mark.signature;
+        return p.emit(0xaa0003e0u | ((r+1) << 16) | r);
+    }
+
+    // The common type becomes known only after the false arm. Branch to
+    // the true arm's conversion at the end, so neither arm runs twice.
+    bool conditional(uint32_t i) {
+        auto mark = marks[--p.top];
+        if (mark.base != i) return false;
+        uint32_t a = mark.signature, b = p.values[i].type;
+        uint32_t t = arm_common(a, b);
+        if (a >= ARM_PTR || b >= ARM_PTR) {
+            if (arm_fp(a) || arm_fp(b)) return false;
+            t = a >= ARM_PTR ? a : b;
+        }
+        if (!p.convert(i, t)) return false;
+        if (a == t || (!arm_wide(t) && !arm_fp(a) && !arm_fp(t))) {
+            p.words[mark.site] = branch(mark.site, p.used);
+            return true;
+        }
+        uint32_t skip = p.used;
+        if (!p.emit(0)) return false;
+        p.words[mark.site] = branch(mark.site, p.used);
+        p.values[i].type = a;
+        if (!p.convert(i, t)) return false;
+        p.words[skip] = branch(skip, p.used);
+        return true;
+    }
     enum : uint8_t { address = 245, indirect, cast, measure };
     bool boundary() const {
         if (!p.top) return true;
         uint8_t op = p.ops[p.top-1];
-        return op == TK_LPAREN || op == TK_IDENT || op == TK_LBRACK;
+        return op == TK_LPAREN || op == TK_IDENT || op == TK_LBRACK || op == TK_QUEST;
     }
     uint32_t rank_op(uint8_t op) const {
         if (op == TK_LOR) return 1;
         if (op == TK_LAND) return 2;
-        if (op >= address) return 11;
+        if (op >= address || op == TK_INC || op == TK_DEC || swap_op(op)) return 11;
         uint32_t rank = p.precedence(op);
         return rank ? rank+2 : 0;
     }
@@ -285,6 +354,7 @@ struct ArmFlowParser {
         if (!p.depth || !p.top) return false;
         uint8_t op = p.ops[p.top-1];
         uint32_t i = p.depth-1;
+        if (op == TK_INC || op == TK_DEC) { --p.top; return increment(op, false); }
         if (op == indirect) { --p.top; return dereference(); }
         if (op == address) {
             --p.top;
@@ -306,6 +376,15 @@ struct ArmFlowParser {
             return size && p.immediate(size, ARM_ULONG);
         }
         if (!read(i)) return false;
+        if (assignment(op)) return assign(op);
+        if (op == TK_COLON) return conditional(i);
+        if (swap_op(op)) {
+            --p.top;
+            uint32_t t = op == TK_BUILTIN_BSWAP16 ? ARM_USHORT :
+                         op == TK_BUILTIN_BSWAP32 ? ARM_UINT : ARM_ULONG;
+            uint32_t insn = t == ARM_USHORT ? 0x5ac00400u : t == ARM_UINT ? 0x5ac00800u : 0xdac00c00u;
+            return p.convert(i, t) && p.emit(insn | ((8+i) << 5) | (8+i));
+        }
         if (op == cast) return p.convert(i, marks[--p.top].signature);
         if (op != TK_LAND && op != TK_LOR) {
             if (rank_op(op) != 11 && (!i || !read(i-1))) return false;
@@ -321,13 +400,25 @@ struct ArmFlowParser {
 
     // Repeated inlining at every statement site made Metal pipeline
     // compilation take seconds even for the smallest native program.
-    __attribute__((noinline)) bool expression(bool keep_address = false) {
+    __attribute__((noinline)) bool expression(bool discard = false) {
         uint32_t base = p.depth, floor = p.top;
         bool operand = true;
         while (p.pos < p.end && p.peek() != TK_SEMI && p.peek() != TK_RBRACE) {
             uint8_t op = p.peek();
-            if (keep_address && ((op >= TK_ASSIGN && op <= TK_OR_ASSIGN) || op == TK_INC || op == TK_DEC))
-                break;
+            if (!operand && op == TK_COLON) {
+                while (p.top > floor && !boundary()) if (!reduce()) return false;
+                if (p.top == floor || p.ops[p.top-1] != TK_QUEST) return false;
+                auto mark = marks[p.top-1];
+                if (p.depth != mark.base+1 || !read(mark.base)) return false;
+                --p.depth;
+                p.ops[p.top-1] = TK_COLON;
+                marks[p.top-1] = Mark{p.used, mark.base, p.values[mark.base].type, 0};
+                if (!p.emit(0)) return false;
+                patch_test(mark.site);
+                ++p.pos;
+                operand = true;
+                continue;
+            }
             if (op == TK_RPAREN || op == TK_COMMA || op == TK_RBRACK) {
                 if (operand) return false;
                 while (p.top > floor && !boundary()) if (!reduce()) return false;
@@ -341,7 +432,7 @@ struct ArmFlowParser {
                     p.ops[p.top-1] = TK_PLUS;
                     if (!reduce() || !dereference()) return false;
                 } else {
-                    if (group == TK_LBRACK) return false;
+                    if (group == TK_LBRACK || group == TK_QUEST) return false;
                     --p.top;
                     if (group == TK_IDENT && !call(marks[p.top])) return false;
                 }
@@ -408,28 +499,49 @@ struct ArmFlowParser {
                         marks[p.top] = Mark{0, 0, t};
                         op = cast;
                     }
-                } else if (op != TK_LPAREN && op != TK_TILDE && op != TK_BANG) return false;
+                } else if (swap_op(op)) {
+                    if (p.peek() != TK_LPAREN) return false;
+                } else if (op != TK_LPAREN && op != TK_TILDE && op != TK_BANG &&
+                           op != TK_INC && op != TK_DEC) return false;
             } else {
+                if (op == TK_INC || op == TK_DEC) {
+                    if (!increment(op, true)) return false;
+                    continue;
+                }
                 if (op != TK_LBRACK) {
                     uint32_t rank = rank_op(op);
-                    if (!rank || rank == 11) return false;
-                    while (p.top > floor && !boundary() && rank_op(p.ops[p.top-1]) >= rank)
+                    if ((!rank && !assignment(op) && op != TK_QUEST) || rank == 11) return false;
+                    while (p.top > floor && !boundary()) {
+                        uint8_t prior = p.ops[p.top-1];
+                        if (rank_op(prior) < rank || assignment(prior) ||
+                            (prior == TK_COLON && op == TK_QUEST)) break;
                         if (!reduce()) return false;
+                    }
                 }
                 operand = true;
             }
             if (p.top == 24) return false;
-            if (op == TK_LAND || op == TK_LOR) {
+            if (assignment(op)) {
+                if (p.depth <= base || p.depth == 8 || !(p.values[p.depth-1].type & ARM_LVALUE))
+                    return false;
+                uint32_t t = p.values[p.depth-1].type & 255;
+                marks[p.top] = Mark{0, p.depth-1, t, 0};
+                if (op != TK_ASSIGN) {
+                    uint32_t reg = 8+p.depth;
+                    if (!memory(false, t, reg, reg-1)) return false;
+                    p.values[p.depth++] = {reg, t};
+                }
+            } else if (op == TK_QUEST || op == TK_LAND || op == TK_LOR) {
                 if (p.depth <= base || !read(p.depth-1) || !truth(p.depth-1) || !p.convert(p.depth-1, ARM_ULONG)) return false;
                 marks[p.top] = Mark{p.used, --p.depth, 0};
-                if (!p.emit((op == TK_LAND ? 0xb4000000u : 0xb5000000u) | (8+p.depth)))
+                if (!p.emit((op == TK_LOR ? 0xb5000000u : 0xb4000000u) | (8+p.depth)))
                     return false;
             }
             p.ops[p.top++] = op;
         }
         if (operand) return false;
         while (p.top > floor) if (boundary() || !reduce()) return false;
-        return p.depth == base+1 && (keep_address || read(base));
+        return p.depth == base+1 && ((discard && p.values[base].type == ARM_VOID) || read(base));
     }
 
     __attribute__((noinline)) bool declaration(uint32_t scope) {
@@ -504,47 +616,11 @@ struct ArmFlowParser {
             default: return TK_EOF;
         }
     }
-    __attribute__((noinline)) bool update() {
-        uint8_t op = p.peek();
-        bool prefix = op == TK_INC || op == TK_DEC;
-        if (prefix) ++p.pos;
+    bool update() {
         if (!expression(true)) return false;
-        if (!prefix && (p.peek() == TK_SEMI || p.peek() == TK_RPAREN)) {
-            if (p.values[0].type != ARM_VOID && !read(0)) return false;
-            p.depth = 0;
-            return true;
-        }
-        if (!(p.values[0].type & ARM_LVALUE)) return false;
-        uint32_t t = p.values[0].type & 255;
-        if (!prefix) {
-            if (p.pos == p.end) return false;
-            op = p.kind[p.pos++];
-        }
-        if (op != TK_ASSIGN) {
-            if (!memory(false, t, 9, 8)) return false;
-            p.values[1] = {9, t};
-            ++p.depth;
-            if ((op == TK_INC || op == TK_DEC) && arm_fp(t)) {
-                if (!p.immediate(1, ARM_INT)) return false;
-                p.ops[p.top++] = op == TK_INC ? TK_PLUS : TK_MINUS;
-                if (!p.reduce()) return false;
-            } else if (op == TK_INC || op == TK_DEC) {
-                uint32_t step = t >= ARM_PTR ? arm_size(t-ARM_PTR) : 1;
-                uint32_t sf = arm_wide(t) ? 0x80000000u : 0;
-                if (!step || !p.emit(sf | (op == TK_INC ? 0x11000129u : 0x51000129u) | (step << 10))) return false;
-                if (arm_size(t) < 4) p.values[1].type = ARM_INT;
-            } else {
-                uint8_t binary = compound(op);
-                if (!binary || !expression()) return false;
-                p.ops[p.top++] = binary;
-                if (!p.reduce()) return false;
-            }
-        } else if (!expression()) return false;
-        if (!p.convert(1, t) || !memory(true, t, 9, 8)) return false;
         p.depth = 0;
         return true;
     }
-
     bool truth(uint32_t i) {
         return !arm_fp(p.values[i].type) || p.convert(i, ARM_BOOL);
     }

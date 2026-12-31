@@ -353,6 +353,7 @@ struct ArmEmitter {
         uint32_t r = values[0].reg;
         if (Output::typed && arm_fp(values[0].type)) return to_fp(values[0].type, r, 0);
         if (arm_wide(values[0].type)) return emit(0xaa0003e0u | (r << 16));
+        if (Output::typed) return emit(0x2a0003e0u | (r << 16));
         if (r >= 8) {
             // Retarget the final result unless it depends on a preceding movz.
             if (!used) return false;

@@ -570,9 +570,71 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "large_main.c", "large.o", "-o", "large"], cwd=work, check=True)
         subprocess.run([work / "large"], cwd=work, check=True, timeout=10)
 
+    effects = """
+        extern int notify(int);
+        int side(int condition, int *x, int *y) {
+            return condition ? notify((*x)++) : condition < -1 ? -7 : notify(--*y);
+        }
+        long choose(int n, unsigned x) { return n ? n : (long)x; }
+        double mix_if(int n,float f) { return n ? n : f ? 3.5 : -4.25; }
+        int *which(int *a,int *b,int c) { return c ? a : b; }
+        double inc_fp(double *p) { double a=(*p)++; return a+ ++*p; }
+        int logic(int *n) { return (0 && ++*n) + (1 || ++*n) + sizeof((*n)++); }
+        int chain(int x) { int y=1,z=2; return (z += y = x*3) + 4; }
+        int assign(int *p,int n) { return (*p = n) ? (*p *= 5) : (*p -= 9); }
+        unsigned reverse(unsigned x) { return __builtin_bswap32(x); }
+        unsigned long rev64(unsigned long x) { return __builtin_bswap64(x); }
+        unsigned rev16(unsigned short x) { return __builtin_bswap16(x); }
+        unsigned accumulate(const unsigned char *buf, unsigned long n) {
+            unsigned total=0;
+            while(n--) total += *buf++;
+            return total;
+        }
+    """
+    (work / "effects.c").write_text(effects)
+    run("--cpu", "effects.c")
+    side_obj = (work / "effects.o").read_bytes()
+    stats = run("--check", "effects.c")
+    assert int(stats["gpu_parsed"]) == (12 if metal else 0)
+    assert (work / "effects.o").read_bytes() == side_obj
+    if metal and platform.machine() == "arm64":
+        (work / "effects_main.c").write_text("""
+            int side(int,int*,int*),logic(int*),chain(int),assign(int*,int);
+            int *which(int*,int*,int);
+            long choose(int,unsigned);
+            unsigned reverse(unsigned),rev16(unsigned short),accumulate(const unsigned char*,unsigned long);
+            unsigned long rev64(unsigned long);
+            double mix_if(int,float),inc_fp(double*);
+            int calls;
+            int notify(int a) { ++calls;return a*2; }
+            int main(void) {
+                unsigned char buf[]={0,2,4,6,8,255};
+                for (int n=0;n<=6;n++) if (accumulate(buf,n)!=(n==6 ? 275 : n*(n-1))) return 1;
+                for (int a=-1024;a<=1024;a++) {
+                    int x=3,y=4;
+                    if (side(a,&x,&y)!=6 || x!=3+!!a || y!=4-!a || calls!=a+1025) return 2;
+                    unsigned u=a*0x44332211u;
+                    if (choose(a,u)!=(a?a:(long)u)) return 3;
+                    if (mix_if(a,1)!=(a?a:3.5) || mix_if(a,-0.0f)!=(a?a:-4.25)) return 4;
+                    if (which(&x,&y,a)!=(a?&x:&y)) return 5;
+                    double f=a+0.125;
+                    if (inc_fp(&f)!=2*a+2.25 || f!=a+2.125) return 6;
+                    int z=0;
+                    if (logic(&z)!=5 || z!=0 || chain(a)!=6+3*a) return 7;
+                    if (assign(&z,a)!=(a?a*5:-9) || z!=(a?a*5:-9)) return 8;
+                    if (reverse(u)!=__builtin_bswap32(u) || rev16(u)!=__builtin_bswap16(u) ||
+                        rev64(u)!=__builtin_bswap64(u)) return 9;
+                }
+            }
+        """)
+        subprocess.run(["clang", "-O2", "effects_main.c", "effects.o", "-o", "effects"],
+                       cwd=work, check=True)
+        subprocess.run([work / "effects"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int f(double x){return x&3;}", "double f(double x){return ~x;}",
+    for bad in ["", "int f(){return 1 ? 2;}", "int f(){return 1 : 2;}",
+                "int f(){return ++3;}", "int f(int a){return (a+1)=4;}", "int f(double x){return x&3;}", "double f(double x){return ~x;}",
                 "long f(double a,int *b){return a-b;}", "int f(int,...); int g(){return f();}",
                 "int f(int); int f(int x,...){return x;}",
                 "int f(int a){__builtin_va_list v;__builtin_va_start(v,a);return a;}",
