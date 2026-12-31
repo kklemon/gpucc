@@ -1,6 +1,7 @@
 // Typed prototypes for the GCC library builtins that are plain calls to the libc
-// or libm function of the same name. host_vfs.hpp force-includes this file when
-// a source uses one of the names below, so do not include it by hand.
+// or libm function of the same name, and macros for the builtins that can be
+// written in terms of what the compiler knows. host_vfs.hpp force-includes this
+// file when a source uses one of the names below, so do not include it by hand.
 #ifndef _GPUCC_BUILTINS_H
 #define _GPUCC_BUILTINS_H
 
@@ -150,5 +151,139 @@ extern int __builtin_isnanf(float) __asm__("isnanf");
 extern int __builtin_isinff(float) __asm__("isinff");
 extern int __builtin_isfinitef(float) __asm__("finitef");
 extern int __builtin_signbitf(float) __asm__("__signbitf");
+
+// long double has the value range of double here
+#define __builtin_isnanl(x) __builtin_isnan((double)(x))
+#define __builtin_isinfl(x) __builtin_isinf((double)(x))
+#define __builtin_isfinitel(x) __builtin_isfinite((double)(x))
+#define __builtin_signbitl(x) __builtin_signbit((double)(x))
+#define __builtin_finite(x) __builtin_isfinite(x)
+#define __builtin_finitef(x) __builtin_isfinitef(x)
+#define __builtin_huge_valf() __builtin_inff()
+#define __builtin_huge_vall() ((long double)__builtin_inf())
+#define __builtin_infl() ((long double)__builtin_inf())
+#define __builtin_nanl(s) ((long double)__builtin_nan(s))
+#define __builtin_isunordered(x, y) ({ __typeof__(x) __ux = (x); __typeof__(y) __uy = (y); __ux != __ux || __uy != __uy; })
+#define __builtin_isgreater(x, y) ((x) > (y))
+#define __builtin_isgreaterequal(x, y) ((x) >= (y))
+#define __builtin_isless(x, y) ((x) < (y))
+#define __builtin_islessequal(x, y) ((x) <= (y))
+#define __builtin_islessgreater(x, y) ({ __typeof__(x) __lx = (x); __typeof__(y) __ly = (y); __lx < __ly || __lx > __ly; })
+
+// bits
+#define __builtin_parity(x) (__builtin_popcount(x) & 1)
+#define __builtin_parityl(x) (__builtin_popcountl(x) & 1)
+#define __builtin_parityll(x) (__builtin_popcountll(x) & 1)
+#define __builtin_clrsb(x) ({ int __bx = (x); __builtin_clz(((unsigned)(__bx ^ (__bx >> 31)) << 1) | 1u); })
+#define __builtin_clrsbl(x) ({ long __bx = (x); __builtin_clzl(((unsigned long)(__bx ^ (__bx >> 63)) << 1) | 1ul); })
+#define __builtin_clrsbll(x) ({ long long __bx = (x); __builtin_clzll(((unsigned long long)(__bx ^ (__bx >> 63)) << 1) | 1ull); })
+
+// checked arithmetic
+#define __builtin_add_overflow_p(a, b, c) ({ __typeof__(c) __or; __builtin_add_overflow(a, b, &__or); })
+#define __builtin_sub_overflow_p(a, b, c) ({ __typeof__(c) __or; __builtin_sub_overflow(a, b, &__or); })
+#define __builtin_mul_overflow_p(a, b, c) ({ __typeof__(c) __or; __builtin_mul_overflow(a, b, &__or); })
+#define __builtin_sadd_overflow(a, b, r) __builtin_add_overflow((int)(a), (int)(b), (r))
+#define __builtin_saddl_overflow(a, b, r) __builtin_add_overflow((long)(a), (long)(b), (r))
+#define __builtin_saddll_overflow(a, b, r) __builtin_add_overflow((long long)(a), (long long)(b), (r))
+#define __builtin_uadd_overflow(a, b, r) __builtin_add_overflow((unsigned)(a), (unsigned)(b), (r))
+#define __builtin_uaddl_overflow(a, b, r) __builtin_add_overflow((unsigned long)(a), (unsigned long)(b), (r))
+#define __builtin_uaddll_overflow(a, b, r) __builtin_add_overflow((unsigned long long)(a), (unsigned long long)(b), (r))
+#define __builtin_ssub_overflow(a, b, r) __builtin_sub_overflow((int)(a), (int)(b), (r))
+#define __builtin_ssubl_overflow(a, b, r) __builtin_sub_overflow((long)(a), (long)(b), (r))
+#define __builtin_ssubll_overflow(a, b, r) __builtin_sub_overflow((long long)(a), (long long)(b), (r))
+#define __builtin_usub_overflow(a, b, r) __builtin_sub_overflow((unsigned)(a), (unsigned)(b), (r))
+#define __builtin_usubl_overflow(a, b, r) __builtin_sub_overflow((unsigned long)(a), (unsigned long)(b), (r))
+#define __builtin_usubll_overflow(a, b, r) __builtin_sub_overflow((unsigned long long)(a), (unsigned long long)(b), (r))
+#define __builtin_smul_overflow(a, b, r) __builtin_mul_overflow((int)(a), (int)(b), (r))
+#define __builtin_smull_overflow(a, b, r) __builtin_mul_overflow((long)(a), (long)(b), (r))
+#define __builtin_smulll_overflow(a, b, r) __builtin_mul_overflow((long long)(a), (long long)(b), (r))
+#define __builtin_umul_overflow(a, b, r) __builtin_mul_overflow((unsigned)(a), (unsigned)(b), (r))
+#define __builtin_umull_overflow(a, b, r) __builtin_mul_overflow((unsigned long)(a), (unsigned long)(b), (r))
+#define __builtin_umulll_overflow(a, b, r) __builtin_mul_overflow((unsigned long long)(a), (unsigned long long)(b), (r))
+
+// hints and barriers
+#define __builtin_expect_with_probability(e, v, p) __builtin_expect(e, v)
+#define __builtin_assume_aligned(p, ...) ((void *)(p))
+#define __builtin_assoc_barrier(x) ({ __typeof__(x) __ab = (x); __ab; })
+#define __builtin_speculation_safe_value(x, ...) (x)
+#define __builtin___clear_cache(b, e) ((void)(b), (void)(e))
+#define __builtin_unwind_init() __asm__ volatile("" : : : "rbx", "r12", "r13", "r14", "r15")
+#define __builtin_ia32_pause() __asm__ volatile("pause")
+#define __builtin_ia32_mfence() __asm__ volatile("mfence" : : : "memory")
+#define __builtin_ia32_lfence() __asm__ volatile("lfence" : : : "memory")
+#define __builtin_ia32_sfence() __asm__ volatile("sfence" : : : "memory")
+
+// Atomics. As in <stdatomic.h>: aligned loads are atomic, and every store and read-modify-write is a
+// locked instruction, a full barrier, so the requested memory order is always satisfied. Arithmetic
+// is done in unsigned long, which also gives pointers the byte-wise arithmetic GCC specifies.
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_CONSUME 1
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+#define __ATOMIC_SEQ_CST 5
+#define __gpucc_cas(p, e, d, okp) \
+    ({ __typeof__(*(p)) __co = (e); __typeof__(*(p)) __cn = (d); unsigned char __cz; \
+       __asm__ volatile("lock; cmpxchg %3, %1; sete %2" : "+a"(__co), "+m"(*(p)), "=q"(__cz) : "r"(__cn) : "memory", "cc"); \
+       *(okp) = __cz; __co; })
+#define __gpucc_rmw(p, expr, ret_new) \
+    ({ __typeof__(*(p)) *__rp = (__typeof__(*(p)) *)(p); __typeof__(*(p)) __ro = *(volatile __typeof__(*(p)) *)__rp, __rn; \
+       unsigned char __rk; \
+       do { __typeof__(*(p)) __re = __ro; __rn = (__typeof__(*(p)))(expr); __ro = __gpucc_cas(__rp, __re, __rn, &__rk); } while (!__rk); \
+       (ret_new) ? __rn : __ro; })
+#define __gpucc_rmw_op(p, op, v, ret_new) \
+    ({ unsigned long __rv = (unsigned long)(v); __gpucc_rmw(p, (unsigned long)__ro op __rv, ret_new); })
+#define __gpucc_rmw_nand(p, v, ret_new) \
+    ({ unsigned long __rv = (unsigned long)(v); __gpucc_rmw(p, ~((unsigned long)__ro & __rv), ret_new); })
+#define __gpucc_xchg(p, v) \
+    ({ __typeof__(*(p)) *__xp = (__typeof__(*(p)) *)(p); __typeof__(*(p)) __xv = (v); \
+       __asm__ volatile("xchg %0, %1" : "+r"(__xv), "+m"(*__xp) : : "memory"); __xv; })
+#define __atomic_load_n(p, o) \
+    ({ __typeof__(*(p)) __lv = *(volatile __typeof__(*(p)) *)(p); __asm__ volatile("" : : : "memory"); __lv; })
+#define __atomic_load(p, r, o) ((void)(*(r) = __atomic_load_n(p, o)))
+#define __atomic_store_n(p, v, o) \
+    ({ *(volatile __typeof__(*(p)) *)(p) = (v); __asm__ volatile("mfence" : : : "memory"); (void)0; })
+#define __atomic_store(p, v, o) __atomic_store_n(p, *(v), o)
+#define __atomic_exchange_n(p, v, o) __gpucc_xchg(p, v)
+#define __atomic_exchange(p, v, r, o) ((void)(*(r) = __gpucc_xchg(p, *(v))))
+#define __atomic_compare_exchange_n(p, e, d, w, s, f) \
+    ({ __typeof__(*(p)) *__ap = (__typeof__(*(p)) *)(p); __typeof__(*(p)) *__ae = (__typeof__(*(p)) *)(e); unsigned char __ak; \
+       __typeof__(*(p)) __av = __gpucc_cas(__ap, *__ae, d, &__ak); if (!__ak) *__ae = __av; (_Bool)__ak; })
+#define __atomic_compare_exchange(p, e, d, w, s, f) __atomic_compare_exchange_n(p, e, *(d), w, s, f)
+#define __atomic_fetch_add(p, v, o) __gpucc_rmw_op(p, +, v, 0)
+#define __atomic_add_fetch(p, v, o) __gpucc_rmw_op(p, +, v, 1)
+#define __atomic_fetch_sub(p, v, o) __gpucc_rmw_op(p, -, v, 0)
+#define __atomic_sub_fetch(p, v, o) __gpucc_rmw_op(p, -, v, 1)
+#define __atomic_fetch_and(p, v, o) __gpucc_rmw_op(p, &, v, 0)
+#define __atomic_and_fetch(p, v, o) __gpucc_rmw_op(p, &, v, 1)
+#define __atomic_fetch_or(p, v, o) __gpucc_rmw_op(p, |, v, 0)
+#define __atomic_or_fetch(p, v, o) __gpucc_rmw_op(p, |, v, 1)
+#define __atomic_fetch_xor(p, v, o) __gpucc_rmw_op(p, ^, v, 0)
+#define __atomic_xor_fetch(p, v, o) __gpucc_rmw_op(p, ^, v, 1)
+#define __atomic_fetch_nand(p, v, o) __gpucc_rmw_nand(p, v, 0)
+#define __atomic_nand_fetch(p, v, o) __gpucc_rmw_nand(p, v, 1)
+#define __atomic_test_and_set(p, o) ((_Bool)__gpucc_xchg((unsigned char *)(p), 1))
+#define __atomic_clear(p, o) __atomic_store_n((unsigned char *)(p), 0, o)
+#define __atomic_thread_fence(o) __asm__ volatile("mfence" : : : "memory")
+#define __atomic_signal_fence(o) __asm__ volatile("" : : : "memory")
+#define __atomic_always_lock_free(n, p) ((n) <= 8)
+#define __atomic_is_lock_free(n, p) ((n) <= 8)
+#define __sync_fetch_and_add(p, v, ...) __gpucc_rmw_op(p, +, v, 0)
+#define __sync_add_and_fetch(p, v, ...) __gpucc_rmw_op(p, +, v, 1)
+#define __sync_fetch_and_sub(p, v, ...) __gpucc_rmw_op(p, -, v, 0)
+#define __sync_sub_and_fetch(p, v, ...) __gpucc_rmw_op(p, -, v, 1)
+#define __sync_fetch_and_and(p, v, ...) __gpucc_rmw_op(p, &, v, 0)
+#define __sync_and_and_fetch(p, v, ...) __gpucc_rmw_op(p, &, v, 1)
+#define __sync_fetch_and_or(p, v, ...) __gpucc_rmw_op(p, |, v, 0)
+#define __sync_or_and_fetch(p, v, ...) __gpucc_rmw_op(p, |, v, 1)
+#define __sync_fetch_and_xor(p, v, ...) __gpucc_rmw_op(p, ^, v, 0)
+#define __sync_xor_and_fetch(p, v, ...) __gpucc_rmw_op(p, ^, v, 1)
+#define __sync_fetch_and_nand(p, v, ...) __gpucc_rmw_nand(p, v, 0)
+#define __sync_nand_and_fetch(p, v, ...) __gpucc_rmw_nand(p, v, 1)
+#define __sync_val_compare_and_swap(p, e, d, ...) ({ unsigned char __sk; __gpucc_cas((__typeof__(*(p)) *)(p), e, d, &__sk); })
+#define __sync_bool_compare_and_swap(p, e, d, ...) ({ unsigned char __sk; __gpucc_cas((__typeof__(*(p)) *)(p), e, d, &__sk); (_Bool)__sk; })
+#define __sync_lock_test_and_set(p, v, ...) __gpucc_xchg(p, v)
+#define __sync_lock_release(p, ...) __atomic_store_n(p, 0, 3)
+#define __sync_synchronize(...) __asm__ volatile("mfence" : : : "memory")
 
 #endif

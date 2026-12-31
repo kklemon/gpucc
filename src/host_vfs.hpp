@@ -1728,6 +1728,20 @@ struct HostVfsBuilder {
         return false;
     }
 
+    // The names gpucc_builtins.h itself declares: `extern ... NAME(` or `#define NAME`, one per line.
+    static void declared_builtins(std::string_view text, std::unordered_set<std::string_view>& names) {
+        for (size_t s = 0; s < text.size();) {
+            size_t e = std::min(text.find('\n', s), text.size());
+            std::string_view line = text.substr(s, e - s);
+            if (line.rfind("#define ", 0) == 0) {
+                names.insert(ident_at(line.data() + 8, line.data() + line.size()));
+            } else if (line.rfind("extern ", 0) == 0 || line.rfind("static ", 0) == 0) {
+                any_builtin_name(line, [&](std::string_view n) { names.insert(n); return true; });
+            }
+            s = e + 1;
+        }
+    }
+
     // Force-include gpucc_builtins.h (prototypes for __builtin_abort, __builtin_malloc, ...)
     // when a loaded file uses one of the names it declares. Other builds do not pay for it.
     void force_builtin_protos(const std::string& builtin_dir, std::queue<int32_t>& bfs) {
@@ -1738,7 +1752,7 @@ struct HostVfsBuilder {
             return std::string_view(pl.ptr ? pl.ptr : pl.virt_bytes.data(), pl.len);
         };
         std::unordered_set<std::string_view> names;
-        any_builtin_name(text_of((size_t)hdr), [&](std::string_view n) { names.insert(n); return false; });
+        declared_builtins(text_of((size_t)hdr), names);
         std::atomic<bool> used{false};
         global_vfs_pool().parallel_for(files.size(), [&](size_t i) {
             if ((int32_t)i == hdr || used.load(std::memory_order_relaxed)) return;
