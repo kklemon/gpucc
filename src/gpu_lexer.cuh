@@ -419,6 +419,15 @@ __device__ __forceinline__ uint32_t find_chunk_safe_start(
     return n;
 }
 
+// Value of a character constant. 'ab' packs its bytes, as GCC does.
+__device__ __noinline__ uint64_t parse_char_token(const char* s, uint32_t len, uint16_t flags) {
+    StrUnitReader rd(s, len, flags, (flags & TF_WIDE) ? 4u : 1u);
+    uint64_t ch = 0;
+    uint32_t u = 0;
+    while (rd.next(u)) ch = (flags & TF_WIDE) ? (uint64_t)u : ((ch << 8) | (uint64_t)(u & 0xFFu));
+    return ch;
+}
+
 // 1-thread-per-token inline classifier (called inside the coalesced write-out loop while `src` is hot in L1!)
 __device__ __forceinline__ void lex_classify_and_store_one(
     const char* __restrict__ src, uint32_t gidx,
@@ -453,16 +462,7 @@ __device__ __forceinline__ void lex_classify_and_store_one(
         d_flags[gidx] = nf;
         d_val[gidx]   = nv;
     } else if (k == TK_CHAR) {
-        const char* s = src + off;
-        uint32_t ci = (fl & TF_WIDE) ? 2u : 1u;
-        uint32_t cend = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (ci < cend) {
-            int cv;
-            if (s[ci] == '\\') { ci++; cv = decode_escape_char(s, ci, cend); }
-            else { cv = (unsigned char)s[ci++]; }
-            ch = (ch << 8) | (uint64_t)(cv & 0xFF);
-        }
+        uint64_t ch = parse_char_token(src + off, len, fl);
         d_kind[gidx]  = TK_CHAR;
         d_flags[gidx] = fl;
         d_val[gidx]   = ch;
@@ -550,13 +550,20 @@ __device__ __forceinline__ uint32_t tokenize_range(
         uint8_t kind = TK_EOF;
         uint16_t flags = 0;
 
-        // Wide string/char literal L"..." / L'...'
-        if (c == 'L' && i + 1 < n) {
+        // Prefixed string/char literal: L"", u"", U"", u8""
+        if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
             unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
             if (c1 == '"' || c1 == '\'') {
-                flags = TF_WIDE;
+                flags = (c == 'L') ? TF_WIDE : (uint16_t)(TF_WIDE | (c == 'u' ? TF_STR16 : TF_STR32U));
                 i++;
                 c = c1;
+            } else if (c == 'u' && c1 == '8' && i + 2 < n) {
+                unsigned char c2 = (unsigned char)__ldg(&src[i + 2]);
+                if (c2 == '"' || c2 == '\'') {
+                    flags = TF_STR_U8;
+                    i += 2;
+                    c = c2;
+                }
             }
         }
 
@@ -746,10 +753,12 @@ __global__ void k_lex_count_chunks(
         unsigned char c = (unsigned char)__ldg(&src[i]);
         if (lex_is_space(c)) { i++; continue; }
         if (lex_is_id_s(c)) {
-            if (c == 'L' && i + 1 < n) {
+            if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
                 unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
+                bool is_u8 = (c == 'u' && c1 == '8' && i + 2 < n);
+                if (is_u8) c1 = (unsigned char)__ldg(&src[i + 2]);
                 if (c1 == '"' || c1 == '\'') {
-                    i += 2;
+                    i += is_u8 ? 3u : 2u;
                     while (i < n) {
                         unsigned char cc = (unsigned char)__ldg(&src[i]);
                         if (cc == c1 || cc == '\n' || cc == '\0') { if (cc == c1) i++; break; }
@@ -953,16 +962,7 @@ __global__ void k_lex_classify_tokens(
         d_val[tid] = nv;
         if (nf != 0) d_flags[tid] = nf;
     } else {
-        uint32_t i = (d_flags[tid] & TF_WIDE) ? 2u : 1u;
-        uint32_t end = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (i < end) {
-            int c;
-            if (s[i] == '\\') { i++; c = decode_escape_char(s, i, end); }
-            else { c = (unsigned char)s[i++]; }
-            ch = (ch << 8) | (uint64_t)(c & 0xFF);
-        }
-        d_val[tid] = ch;
+        d_val[tid] = parse_char_token(s, len, d_flags[tid]);
     }
 }
 

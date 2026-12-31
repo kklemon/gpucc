@@ -348,6 +348,76 @@ enum TokFlags : uint16_t {
     TF_LDOUBLE  = 1 << 4,
     TF_WIDE     = 1 << 5,
     TF_HEX      = 1 << 6,
+    TF_STR16    = 1 << 7,  // with TF_WIDE: u"", u'' (2-byte elements)
+    // The lexer packs flags into 8 bits, so literals reuse the bits that only numbers have.
+    TF_STR32U   = TF_UNSIGNED, // with TF_WIDE: U"", U'' (unsigned 4-byte elements)
+    TF_STR_U8   = TF_HEX,      // u8"", u8''
+};
+
+// Offset of the first character inside a string or character literal token.
+__host__ __device__ __forceinline__ uint32_t str_body_start(uint16_t flags) {
+    return (flags & TF_WIDE) ? 2u : (flags & TF_STR_U8) ? 3u : 1u;
+}
+// Element size of a string literal token.
+__host__ __device__ __forceinline__ uint32_t str_elem_size(uint16_t flags) {
+    return (flags & TF_STR16) ? 2u : (flags & TF_WIDE) ? 4u : 1u;
+}
+
+// Decodes a string or character literal token into the elements of its array: bytes for "" and u8"",
+// UTF-16 for u"", UTF-32 for U"" and L"". `esz` may exceed the token's own: "a" L"b" is all wide.
+struct StrUnitReader {
+    const char* s;
+    uint32_t i, e;
+    uint32_t esz;
+    uint32_t pend[3];   // rest of a character that takes several elements
+    uint32_t np;
+
+    __host__ __device__ StrUnitReader(const char* str, uint32_t len, uint16_t flags, uint32_t elem_size)
+        : s(str), i(str_body_start(flags)), e(len > 0 ? len - 1u : 0u), esz(elem_size), np(0) {}
+
+    __host__ __device__ bool next(uint32_t& u) {
+        if (np > 0) { u = pend[--np]; return true; }
+        if (i >= e) return false;
+        uint32_t c = (unsigned char)s[i];
+        if (c != '\\') {
+            if (esz == 1u || c < 0x80u) { i++; u = c; return true; }
+            uint32_t n = (c >= 0xF0u) ? 3u : (c >= 0xE0u) ? 2u : (c >= 0xC0u) ? 1u : 0u;
+            uint32_t cp = n ? (c & (0x3Fu >> n)) : c;
+            for (i++; n > 0 && i < e && ((unsigned char)s[i] & 0xC0u) == 0x80u; n--) cp = (cp << 6) | ((unsigned char)s[i++] & 0x3Fu);
+            u = encode(cp);
+            return true;
+        }
+        i++;
+        if (i < e && (s[i] == 'u' || s[i] == 'U')) {
+            uint32_t digits = (s[i] == 'u') ? 4u : 8u, cp = 0;
+            i++;
+            bool braced = (i < e && s[i] == '{');
+            if (braced) { i++; digits = 8u; }
+            for (; digits > 0 && i < e && is_xdigit_ch((unsigned char)s[i]); digits--) {
+                uint32_t d = (unsigned char)s[i++];
+                cp = (cp << 4) | ((d <= '9') ? d - '0' : (d | 32u) - 'a' + 10u);
+            }
+            if (braced && i < e) i++;
+            u = encode(cp);
+            return true;
+        }
+        u = (uint32_t)decode_escape_char(s, i, e);
+        return true;
+    }
+
+private:
+    // First element of code point `cp`; the others go to pend[], last one first.
+    __host__ __device__ uint32_t encode(uint32_t cp) {
+        if (esz == 4u || cp < 0x80u) return cp;
+        if (esz == 2u) {
+            if (cp < 0x10000u) return cp;
+            pend[np++] = 0xDC00u | ((cp - 0x10000u) & 0x3FFu);
+            return 0xD800u | ((cp - 0x10000u) >> 10);
+        }
+        uint32_t n = (cp < 0x800u) ? 1u : (cp < 0x10000u) ? 2u : 3u;
+        for (uint32_t k = 0; k < n; k++) { pend[np++] = 0x80u | (cp & 0x3Fu); cp >>= 6; }
+        return ((0xF00u >> (n + 1u)) & 0xFFu) | cp;
+    }
 };
 
 // ============================================================

@@ -298,13 +298,44 @@ static __device__ __noinline__ void emit_global_init(
     uint8_t target_sec = SEC_DATA, const LocalTypedefTable* ltabs = nullptr);
 __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint32_t elem_tid);
 
+// Element size of the string literal at `cur` + `k`: the widest of its adjacent parts.
+static __device__ __noinline__ uint32_t str_lit_elem_size(const TokCursor& cur, uint32_t k = 0) {
+    uint32_t sz = 1;
+    for (; cur.pos + k < cur.end && cur.kind(k) == TK_STR; k++) {
+        uint32_t es = str_elem_size(cur.ts->d_flags[cur.pos + k]);
+        if (es > sz) sz = es;
+    }
+    return sz;
+}
+static __device__ __noinline__ uint32_t str_lit_elem_type(const TokCursor& cur) {
+    uint32_t sz = str_lit_elem_size(cur);
+    if (sz == 1) return TID_I8;
+    if (sz == 2) return TID_U16;
+    for (uint32_t k = 0; cur.pos + k < cur.end && cur.kind(k) == TK_STR; k++)
+        if (cur.ts->d_flags[cur.pos + k] & TF_STR32U) return TID_U32;
+    return TID_I32;
+}
+// Number of elements of the string literal at `cur`, with the terminating 0. Moves behind it.
+static __device__ __noinline__ uint32_t str_lit_count(TokCursor& cur) {
+    uint32_t esz = str_lit_elem_size(cur), n = 1, u = 0;
+    for (; cur.kind() == TK_STR; cur.pos++) {
+        StrUnitReader rd(cur.tok_str(), cur.tok_len(), cur.tok_flags(), esz);
+        while (rd.next(u)) n++;
+    }
+    return n;
+}
+// Can the string literal at `cur` + `k` initialize an array of `elem_tid`?
+__device__ __forceinline__ bool str_fits_elem(const TokCursor& cur, uint32_t k, const TuEnv& env, uint32_t elem_tid) {
+    const TypeRec& et = env.types[elem_tid];
+    return ty_is_int(et) && et.kind != TY_BOOL && et.kind != TY_ENUM && et.size == str_lit_elem_size(cur, k);
+}
+
 // C99 6.7.8p14: the string initializing a char array may itself be braced, as in
 // `char s[4] = { "abc" }`. Steps inside such braces and returns true; the caller
 // closes them with leave_braced_string(). `{ "abc"[0], 'd' }` is not a match.
 __device__ inline bool enter_braced_string(TokCursor& cur, const TuEnv& env, uint32_t elem_tid) {
     if (cur.kind() != TK_LBRACE || cur.kind(1) != TK_STR || elem_tid >= env.max_types) return false;
-    uint8_t ek = env.types[elem_tid].kind;
-    if (ek != TY_I8 && ek != TY_U8) return false;
+    if (!str_fits_elem(cur, 1u, env, elem_tid)) return false;
     uint32_t n = 2u;
     while (cur.kind(n) == TK_STR) n++;
     if (cur.kind(n) == TK_COMMA) n++;
@@ -785,21 +816,9 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
         }
         if (tc.kind() == TK_CHAR) { res_tid = TID_I32; tc.pos++; break; }
         if (tc.kind() == TK_STR) {
-            uint32_t sz = 1;
-            bool is_w = (tc.tok_flags() & TF_WIDE) != 0;
-            while (tc.pos < end_p && tc.kind() == TK_STR) {
-                const char* s = tc.tok_str();
-                uint32_t l = tc.tok_len();
-                uint32_t i = (tc.tok_flags() & TF_WIDE) ? 2 : 1;
-                uint32_t e = (l > 0) ? (l - 1) : 0;
-                while (i < e) {
-                    if (s[i] == '\\') { i++; decode_escape_char(s, i, e); }
-                    else i++;
-                    sz++;
-                }
-                tc.pos++;
-            }
-            res_tid = tu_make_array(env, is_w ? TID_I32 : TID_I8, sz, true);
+            uint32_t et = str_lit_elem_type(tc);
+            uint32_t sz = str_lit_count(tc);
+            res_tid = tu_make_array(env, et, sz, true);
             break;
         }
         break;
@@ -1274,21 +1293,8 @@ struct ConstEval {
                     return is_al ? env.types[stid].align : env.types[stid].size;
                 }
             } else if (cur.kind() == TK_STR) {
-                // String literal sizeof = decoded length + 1
-                uint32_t sz = 1;
-                while (cur.kind() == TK_STR) {
-                    const char* s = cur.tok_str();
-                    uint32_t l = cur.tok_len();
-                    uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-                    uint32_t end = (l > 0) ? (l - 1) : 0;
-                    while (i < end) {
-                        if (s[i] == '\\') { i++; decode_escape_char(s, i, end); }
-                        else i++;
-                        sz++;
-                    }
-                    cur.pos++;
-                }
-                return (int64_t)sz;
+                uint32_t esz = str_lit_elem_size(cur);
+                return (int64_t)esz * str_lit_count(cur);
             } else {
                 cur.pos++;
             }
@@ -3812,38 +3818,23 @@ struct GlobalInitVal {
 };
 
 __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uint32_t& out_str_len) {
-    // Handles adjacent C99 string literal concatenation: "hello " "world"
+    // Handles adjacent C99 string literal concatenation: "hello " "world". out_str_len counts elements.
     uint32_t save = cur.pos;
-    uint32_t total = 0;
-    while (cur.kind() == TK_STR) {
-        const char* s = cur.tok_str();
-        uint32_t l = cur.tok_len();
-        uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-        uint32_t end = (l > 0) ? (l - 1) : 0;
-        while (i < end) {
-            if (s[i] == '\\') { i++; decode_escape_char(s, i, end); }
-            else i++;
-            total++;
-        }
-        cur.pos++;
-    }
-    uint32_t off = tu_alloc_rodata(env, total + 1, 1);
+    uint32_t esz = str_lit_elem_size(cur);
+    uint32_t total = str_lit_count(cur);
+    uint32_t off = tu_alloc_rodata(env, total * esz, esz);
     cur.pos = save;
-    uint32_t w = 0;
-    while (cur.kind() == TK_STR) {
-        const char* s = cur.tok_str();
-        uint32_t l = cur.tok_len();
-        uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-        uint32_t end = (l > 0) ? (l - 1) : 0;
-        while (i < end) {
-            int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++];
-            if (off + w < env.rodata_cap) env.rodata[off + w] = (uint8_t)ch;
-            w++;
-        }
-        cur.pos++;
+    uint32_t w = off;
+    auto put = [&](uint32_t u) {
+        for (uint32_t b = 0; b < esz; b++, w++) if (w < env.rodata_cap) env.rodata[w] = (uint8_t)(u >> (8u * b));
+    };
+    for (; cur.kind() == TK_STR; cur.pos++) {
+        StrUnitReader rd(cur.tok_str(), cur.tok_len(), cur.tok_flags(), esz);
+        uint32_t u = 0;
+        while (rd.next(u)) put(u);
     }
-    if (off + w < env.rodata_cap) env.rodata[off + w] = 0;
-    out_str_len = total + 1;
+    put(0);
+    out_str_len = total;
     return off;
 }
 
@@ -4121,19 +4112,16 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
 
     // String literal initializing char[]
     bool braced_str = (t.kind == TY_ARRAY) && enter_braced_string(cur, env, t.base);
-    if (t.kind == TY_ARRAY && (env.types[t.base].kind == TY_I8 || env.types[t.base].kind == TY_U8) && cur.kind() == TK_STR) {
+    if (t.kind == TY_ARRAY && cur.kind() == TK_STR && str_fits_elem(cur, 0, env, t.base)) {
+        uint32_t esz = str_lit_elem_size(cur);
         uint32_t w = 0;
-        while (cur.kind() == TK_STR) {
-            const char* s = cur.tok_str();
-            uint32_t l = cur.tok_len();
-            uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-            uint32_t end = (l > 0) ? (l - 1) : 0;
-            while (i < end) {
-                int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++];
-                if (w < t.size && data_off + w < env.data_cap) env.data[data_off + w] = (uint8_t)ch;
-                w++;
+        for (; cur.kind() == TK_STR; cur.pos++) {
+            StrUnitReader rd(cur.tok_str(), cur.tok_len(), cur.tok_flags(), esz);
+            uint32_t u = 0;
+            while (rd.next(u)) {
+                for (uint32_t b = 0; b < esz; b++, w++)
+                    if (w < t.size && data_off + w < env.data_cap) env.data[data_off + w] = (uint8_t)(u >> (8u * b));
             }
-            cur.pos++;
         }
         if (braced_str) leave_braced_string(cur);
         while (clit_parens > 0 && cur.match(TK_RPAREN)) clit_parens--;
@@ -4471,20 +4459,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
 __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env, uint32_t elem_tid) {
     enter_braced_string(cur, env, elem_tid);
     if (cur.kind() == TK_STR) {
-        uint32_t len = 1;
-        while (cur.kind() == TK_STR) {
-            const char* s = cur.tok_str();
-            uint32_t l = cur.tok_len();
-            uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-            uint32_t end = (l > 0) ? (l - 1) : 0;
-            while (i < end) {
-                if (s[i] == '\\') { i++; decode_escape_char(s, i, end); }
-                else i++;
-                len++;
-            }
-            cur.pos++;
-        }
-        return len;
+        return str_lit_count(cur);
     }
     if (cur.kind() != TK_LBRACE) return 1;
     uint32_t end_brace = (cur.ts->d_match[cur.pos] != UINT32_MAX) ? cur.ts->d_match[cur.pos] : cur.end;
@@ -5868,18 +5843,15 @@ static __device__ __noinline__ void warp_exec_str_ptr_array(
         uint32_t dec_len = 0u;
         if (in_r) {
             if (k0 == TK_STR) {
-                if ((__ldg(flags + pos) & TF_WIDE) == 0 &&
+                if ((__ldg(flags + pos) & (TF_WIDE | TF_STR_U8)) == 0 &&
                     (kp == TK_LBRACE || kp == TK_COMMA) &&
                     (kn == TK_COMMA || kn == TK_RBRACE)) {
                     is_str = true;
                     const char* s = src + __ldg(ts.d_off + pos);
                     uint32_t l = __ldg(ts.d_len + pos);
-                    uint32_t i = 1u, e = (l > 0u) ? (l - 1u) : 0u;
-                    uint32_t dl = 0u;
-                    while (i < e) {
-                        if (s[i] == '\\') { i++; decode_escape_char(s, i, e); } else i++;
-                        dl++;
-                    }
+                    StrUnitReader rd(s, l, TF_NONE, 1u);
+                    uint32_t dl = 0u, u = 0u;
+                    while (rd.next(u)) dl++;
                     dec_len = dl + 1u;
                 } else bad = true;
             } else if (k0 == TK_INT) {
@@ -5936,12 +5908,9 @@ static __device__ __noinline__ void warp_exec_str_ptr_array(
         if (is_str) {
             s  = src + __ldg(ts.d_off + pos);
             sl = __ldg(ts.d_len + pos);
-            uint32_t i = 1u, e = (sl > 0u) ? (sl - 1u) : 0u;
-            uint32_t dl = 0u;
-            while (i < e) {
-                if (s[i] == '\\') { i++; decode_escape_char(s, i, e); } else i++;
-                dl++;
-            }
+            StrUnitReader rd(s, sl, TF_NONE, 1u);
+            uint32_t dl = 0u, u = 0u;
+            while (rd.next(u)) dl++;
             dec_len = dl + 1u;
         }
         uint32_t pfx = dec_len;
@@ -5956,10 +5925,9 @@ static __device__ __noinline__ void warp_exec_str_ptr_array(
             uint32_t my_ro   = base_ro + ro_cur + (pfx - dec_len);
             uint32_t my_rel  = base_rel + rel_cur + __popc(smask & below);
             uint32_t my_elem = elem_cur + __popc(emask & below);
-            uint32_t i = 1u, e = (sl > 0u) ? (sl - 1u) : 0u;
-            uint32_t w = 0u;
-            while (i < e) {
-                int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
+            StrUnitReader rd(s, sl, TF_NONE, 1u);
+            uint32_t w = 0u, ch = 0u;
+            while (rd.next(ch)) {
                 if (my_ro + w < env.rodata_cap) env.rodata[my_ro + w] = (uint8_t)ch;
                 w++;
             }
@@ -6202,12 +6170,9 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
                 uint32_t eoff = doff + my_idx * esz;
                 uint32_t w = 0u;
                 for (uint32_t tp = my_vs; tp < my_ee; tp++) {
-                    const char* s = ts.d_src + __ldg(ts.d_off + tp);
-                    uint32_t l = __ldg(ts.d_len + tp);
-                    uint32_t i = (__ldg(ts.d_flags + tp) & TF_WIDE) ? 2u : 1u;
-                    uint32_t e = (l > 0u) ? (l - 1u) : 0u;
-                    while (i < e) {
-                        int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
+                    StrUnitReader rd(ts.d_src + __ldg(ts.d_off + tp), __ldg(ts.d_len + tp), __ldg(ts.d_flags + tp), 1u);
+                    uint32_t ch = 0u;
+                    while (rd.next(ch)) {
                         if (w < esz && eoff + w < dcap) dbase[eoff + w] = (uint8_t)ch;
                         w++;
                     }

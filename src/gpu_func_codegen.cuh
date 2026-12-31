@@ -2288,9 +2288,10 @@ struct FuncCompilerT {
                     cur.pos++; arg_fast = true;
                 } else if (ak0 == TK_STR) {
                     uint32_t slen = 0;
+                    uint32_t et = str_lit_elem_type(cur);
                     uint32_t roff = emit_string_to_rodata(cur, *env, slen);
                     a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-                    av = {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+                    av = {tu_make_array(*env, et, slen, true), true, 0, 0};
                     arg_fast = true;
                 } else if (ak0 == TK_IDENT) {
                     int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
@@ -2589,9 +2590,10 @@ struct FuncCompilerT {
         }
         if (cur.kind() == TK_STR) {
             uint32_t slen = 0;
+            uint32_t et = str_lit_elem_type(cur);
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+            return {tu_make_array(*env, et, slen, true), true, 0, 0};
         }
         if (cur.kind() == TK_LPAREN) {
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
@@ -2719,9 +2721,10 @@ struct FuncCompilerT {
         }
         if (k == TK_STR) {
             uint32_t slen = 0;
+            uint32_t et = str_lit_elem_type(cur);
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+            return {tu_make_array(*env, et, slen, true), true, 0, 0};
         }
         if (k == TK_IDENT) {
             uint64_t h = cur.tok_val();
@@ -5457,11 +5460,12 @@ struct FuncCompilerT {
 
         // String literal initializing char[]
         bool braced_str = (t.kind == TY_ARRAY) && enter_braced_string(cur, *env, t.base);
-        if (t.kind == TY_ARRAY && (env->types[t.base].kind == TY_I8 || env->types[t.base].kind == TY_U8) && cur.kind() == TK_STR) {
+        if (t.kind == TY_ARRAY && cur.kind() == TK_STR && str_fits_elem(cur, 0, *env, t.base)) {
             if (!zero_done) emit_zero_stack(base_rbp_off, t.size);
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
-            uint32_t copy_n = (slen < t.size) ? slen : t.size;
+            uint32_t str_bytes = slen * env->types[t.base].size;
+            uint32_t copy_n = (str_bytes < t.size) ? str_bytes : t.size;
             a.push(RDI); a.push(RSI); a.push(RCX);
             a.lea_rip_reloc(RSI, roff, 0, REL_RODATA);
             a.lea(RDI, RBP, base_rbp_off, t.size ? t.size : 8);
