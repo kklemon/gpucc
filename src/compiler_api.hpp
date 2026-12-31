@@ -153,7 +153,7 @@ void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
 // frontend.cu
-// Finds active #error directives, which the preprocessor copies into its output. Sets error_code = 1
+// Finds active #error and unresolved #include directives, which the preprocessor copies into its output. Sets error_code = 1
 // and error_line = offset in ts.d_src for the first one of each TU. Returns false if there is none.
 bool gpu_find_error_directives(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus);
 

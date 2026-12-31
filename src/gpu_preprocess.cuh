@@ -7554,6 +7554,10 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 if (d_file_pure_guard[target]) st.pragma_once[word] |= bit; // promote pure guard to 1-bit!
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_child_inc = true;
                 push_file(target);
+            } else {
+                // Copied through, for the host to report
+                rec_ok = false;
+                emit_chunk(fr.file_id, dir.global_start, dir.global_end - dir.global_start, line_start_no, CHK_RAW_COPY_SAFE, UINT32_MAX);
             }
             if (d_p1_prof) t_inc += clock64() - ti0;
             continue;
@@ -9514,6 +9518,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 }
                             }
                             push_file_scalar(target, pre_p1_hit);
+                        } else {
+                            rec_ok = false;
+                            emit_chunk(fr.file_id, dir.global_start, dir.global_end - dir.global_start, line_start_no, CHK_RAW_COPY_SAFE, UINT32_MAX);
                         }
                         if (d_p1_prof) t_inc += clock64() - ti0;
                         continue;

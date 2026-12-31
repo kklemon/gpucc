@@ -142,7 +142,7 @@ static long stdc_version_of(const std::string& std_name) {
     return 199901L;
 }
 
-// Reports the first active #error of every TU (see gpu_find_error_directives). True if there was one.
+// Reports the first active #error or missing #include of every TU (see gpu_find_error_directives). True if there was one.
 static bool report_error_directives(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, const std::vector<std::string>& names) {
     if (!gpu_find_error_directives(ts, d_tus, num_tus)) return false;
     std::vector<TuDesc> tus(num_tus);
@@ -152,7 +152,8 @@ static bool report_error_directives(const TokenStreamSoA& ts, TuDesc* d_tus, uin
         std::string text(std::min(512u, ts.src_size - tus[i].error_line), '\0');
         CUDA_CHECK(cudaMemcpy(&text[0], ts.d_src + tus[i].error_line, text.size(), cudaMemcpyDeviceToHost));
         text.resize(std::min(text.find_first_of(std::string("\n\0", 2)), text.size()));
-        fprintf(stderr, "%s: error: %s\n", names[i].c_str(), text.c_str());
+        bool inc = text.find("include") < text.find_first_of("<\"");
+        fprintf(stderr, "%s: error: %s%s\n", names[i].c_str(), text.c_str(), inc ? ": No such file or directory" : "");
     }
     return true;
 }

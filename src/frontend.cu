@@ -3,7 +3,8 @@
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
 
-// The preprocessor copies an active `#error` line to its output, at the start of a line; the lexer skips it.
+// The preprocessor copies an active `#error`, or an `#include` that it cannot resolve, to its output,
+// at the start of a line; the lexer skips it.
 static constexpr uint32_t ERR_SCAN_CHUNK = 64;
 __global__ void k_find_error_directives(
     const char* __restrict__ src, uint32_t n, const TuDesc* __restrict__ d_tus, uint32_t* __restrict__ d_first, uint32_t num_tus)
@@ -13,7 +14,7 @@ __global__ void k_find_error_directives(
         if (src[i] != '#' || (i > 0 && src[i - 1] != '\n' && src[i - 1] != '\0')) continue;
         uint32_t j = i + 1;
         while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
-        if (j + 5 > n || !dev_streq_cstr(src + j, 5, "error")) continue;
+        if (!(j + 5 <= n && dev_streq_cstr(src + j, 5, "error")) && !(j + 7 <= n && dev_streq_cstr(src + j, 7, "include"))) continue;
         uint32_t l = 0, r = num_tus;   // last TU with pp_off <= i
         while (r - l > 1u) { uint32_t m = (l + r) >> 1; if (d_tus[m].pp_off <= i) l = m; else r = m; }
         atomicMin(d_first + l, i);
