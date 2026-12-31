@@ -150,6 +150,38 @@ static struct text texts[3] = { { "a", 1 }, { "b", 2 }, { "c", 3 } };
 static int *second_n = &((texts + 1)->n), *first_n = &texts->n;
 static const char *tail = &"xyz"[1];
 
+// Tags and enumerators have block scope
+struct scoped { int x; };
+enum { LEVEL = 1 };
+typedef short shadowed_type;
+static int inner_tags(void) {
+    struct scoped { char c[3]; };
+    enum { LEVEL = 7, NEXT = LEVEL + 1 };
+    int r = sizeof(struct scoped) * 100 + LEVEL + NEXT;
+    {
+        struct scoped;
+        struct scoped *p;
+        typedef char shadowed_type;
+        struct scoped { shadowed_type c; struct { enum { LEVEL = 9 } e; } in; } s = { 1, { LEVEL } };
+        p = &s;
+        r += 1000 * p->in.e + 10000 * (int)sizeof p->c;
+    }
+    switch (r / 100) { case LEVEL + 186: r++; }
+    return r + 100000 * (int)sizeof(struct scoped);
+}
+static int outer_tags(void) {
+    union scoped_only { long l; };
+    struct scoped s = { 2 };
+    return s.x + LEVEL + (int)sizeof(union scoped_only) + (int)sizeof(shadowed_type);
+}
+
+// Packed bit-fields can cross their storage units
+struct __attribute__((packed)) crossing { unsigned a : 5; unsigned b : 30; signed c : 31; _Bool t : 1; unsigned long long d : 62; };
+static struct crossing cross_init = { 31, 0x2aaaaaaa, -5, 1, 0x3edcba9876543210ULL };
+#pragma pack(1)
+struct pack_one { unsigned char p : 3; unsigned long long q : 63; signed char r : 5; };
+#pragma pack()
+
 int main(void) {
     // va_arg of a struct in registers, then on the stack
     struct mixed m = { 1, 2.5 };
@@ -191,6 +223,16 @@ int main(void) {
     CHECK(*first_n == 1 && *second_n == 2 && *tail == 'y');
     float big = 1.01f * __FLT_MAX__;
     CHECK(__builtin_isinff(big) && __builtin_isnormal(1.0) && !__builtin_isnormal(0.0) && __INT64_MAX__ == __LONG_MAX__);
+    CHECK(inner_tags() == 319316 && outer_tags() == 13 && sizeof(struct scoped) == 4);
+    struct crossing cr;
+    __builtin_memset(&cr, 0xff, sizeof cr);
+    cr.a = 31; cr.b = 0x2aaaaaaa; cr.c = -5; cr.t = 2; cr.d = 0x3edcba9876543210ULL;
+    CHECK(sizeof cr == 17 && cr.a == 31 && cr.b == 0x2aaaaaaa && cr.c == -5 && cr.t && cr.d == 0x3edcba9876543210ULL);
+    CHECK(cross_init.b == cr.b && cross_init.c == cr.c && cross_init.t && cross_init.d == cr.d);
+    cr.d++; cr.c -= 3; cr.b = cr.c;
+    CHECK(cr.d == 0x3edcba9876543211ULL && cr.c == -8 && cr.b == 0x3ffffff8 && cr.a == 31 && cr.t);
+    struct pack_one po = { 5, 0x7edcba9876543210ULL, -9 };
+    CHECK(sizeof po == 9 && po.p == 5 && po.q == 0x7edcba9876543210ULL && po.r == -9);
     CHECK("\x{41}"[0] == 'A' && "\o{101}"[0] == 'A' && 0o52 == 42);
 
     CHECK(branch == 2);
