@@ -28,8 +28,14 @@ struct ArmCode {
 };
 
 inline bool arm_space(ARM_DEVICE const char* src, uint32_t start, uint32_t end) {
-    for (; start < end; ++start)
-        if (src[start] != ' ' && (src[start] < '\t' || src[start] > '\r')) return false;
+    for (; start < end; ++start) {
+        if (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n') continue;
+        // Clang emits diagnostic scopes inside SDK inline functions.
+        if (src[start] != '#' || !start || src[start-1] != '\n' || end-start < 25) return false;
+        for (uint32_t k = 0; k < 25; ++k)
+            if (src[start+k] != "#pragma clang diagnostic "[k]) return false;
+        while (start < end && src[start] != '\n') ++start;
+    }
     return true;
 }
 
@@ -48,6 +54,7 @@ struct ArmEmitter {
 #ifndef GPUCC_METAL_SHADER
     const ArmAliases* host_aliases = nullptr;
     const ArmAliases* host_tags = nullptr;
+    bool file_objects = false;
 #endif
     uint32_t pos, end, nargs, depth, top, used;
     uint32_t args[Output::typed ? 32 : 8];
@@ -424,7 +431,7 @@ struct ArmEmitter {
         used = nargs = depth = top = 0;
         if (end - pos > limit) return false;
         // The shared lexer can skip unknown bytes. This fast path must
-        // decline any gap other than whitespace, including directives.
+        // verify whitespace and recognized diagnostic pragmas in every gap.
         for (uint32_t j = job.first+1; j < end; ++j)
             if (!arm_space(src, off[j-1] + len[j-1], off[j])) return false;
         if (!function_type(false) || !take(TK_LBRACE)) return false;
@@ -637,7 +644,7 @@ struct ArmUnit {
     struct Incomplete { uint32_t record, field, token; };
     std::vector<Incomplete> incomplete;
     std::vector<ArmRecord> records;
-    uint32_t row_type(ArmParser&, uint32_t);
+    uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0);
     uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
     std::vector<ArmPrototype> callbacks;

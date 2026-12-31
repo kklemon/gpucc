@@ -95,17 +95,56 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
     if (p.take(TK_SIZEOF) || p.take(TK_ALIGNOF)) {
         bool alignment = p.kind[p.pos-1] == TK_ALIGNOF;
         if (!p.take(TK_LPAREN)) return false;
-        uint32_t spec = p.pos;
-        uint32_t arg = arm_pointer(p,arm_specifier(p));
-        if (arg == ARM_INVALID || arg == ARM_VOID) return false;
-        value = arm_record(arg) ? (alignment ? records.at(arg-ARM_RECORD).align : records.at(arg-ARM_RECORD).size)
-                                : arm_size(arg);
-        if (alignment && p.specified_align(spec,arg)) value = p.specified_align(spec,arg);
-        while (p.take(TK_LBRACK)) {
-            uint64_t count;
-            if (!integer_expr(p,count,1,depth+1) || !count || !p.take(TK_RBRACK) ||
-                value > UINT64_MAX/count) return false;
-            if (!alignment) value *= count;
+        if (p.peek() == TK_STR) {
+            // Adjacent narrow literals share a single trailing zero.
+            value = 1;
+            while (p.peek() == TK_STR) {
+                uint32_t id = p.pos++, n = p.len[id];
+                const char* s = p.src+p.off[id];
+                if (n < 2 || s[0] != '"' || s[n-1] != '"') return false;
+                for (uint32_t i = 1; i < n-1; ++value)
+                    if (arm_byte(s,n-1,i) > 255) return false;
+            }
+            if (alignment) value = 1;
+        } else if (p.file_objects && !p.type_at(p.pos)) {
+            bool deref = p.take(TK_STAR);
+            if (p.peek() != TK_IDENT) return false;
+            auto it = global_names.find({p.src+p.off[p.pos],p.len[p.pos]});
+            if (it == global_names.end()) return false;
+            const auto& g = globals.at(it->second);
+            ++p.pos;
+            uint32_t arg = g.type, count = g.count;
+            while (deref || p.peek() == TK_LBRACK) {
+                if (!deref) {
+                    uint64_t index;
+                    ++p.pos;
+                    if (!integer_expr(p,index,1,depth+1) || !p.take(TK_RBRACK)) return false;
+                }
+                deref = false;
+                if (count) count = 0;
+                else if (arm_record(arg) && !records.at(arg-ARM_RECORD).count)
+                    arg = records.at(arg-ARM_RECORD).fields[0].type;
+                else if (arg >= ARM_PTR && !arm_record(arg) && !arm_callback(arg)) arg = arm_pointee(arg);
+                else return false;
+            }
+            if (!alignment && count == ARM_UNKNOWN_COUNT) return false;
+            value = arm_record(arg) ? (alignment ? records.at(arg-ARM_RECORD).align : records.at(arg-ARM_RECORD).size)
+                                    : arm_size(arg);
+            if (!alignment && count) value *= count;
+            if (alignment && count == g.count && arg == g.type && g.attrs.align) value = g.attrs.align;
+        } else {
+            uint32_t spec = p.pos;
+            uint32_t arg = arm_pointer(p,arm_specifier(p));
+            if (arg == ARM_INVALID || arg == ARM_VOID) return false;
+            value = arm_record(arg) ? (alignment ? records.at(arg-ARM_RECORD).align : records.at(arg-ARM_RECORD).size)
+                                    : arm_size(arg);
+            if (alignment && p.specified_align(spec,arg)) value = p.specified_align(spec,arg);
+            while (p.take(TK_LBRACK)) {
+                uint64_t count;
+                if (!integer_expr(p,count,1,depth+1) || !count || !p.take(TK_RBRACK) ||
+                    value > UINT64_MAX/count) return false;
+                if (!alignment) value *= count;
+            }
         }
         t = ARM_ULONG;
         if (!value || !p.take(TK_RPAREN)) return false;
@@ -268,13 +307,15 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
     return type;
 }
 
-uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type) {
+uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth) {
     // Intern row layouts. An array row has no named fields, and
     // decays to its element pointer only after the outer subscript.
     uint64_t columns;
+    if (depth >= 16 || !integer_expr(p,columns) || !columns || !p.take(TK_RBRACK)) return ARM_INVALID;
+    if (p.take(TK_LBRACK)) type = row_type(p,type,depth+1);
+    if (type == ARM_INVALID) return ARM_INVALID;
     uint32_t size = arm_record(type) ? records.at(type-ARM_RECORD).size : arm_size(type);
-    if (!integer_expr(p,columns) || !columns || !size || columns > (1u<<20)/size ||
-        !p.take(TK_RBRACK)) return ARM_INVALID;
+    if (!size || columns > (1u<<20)/size) return ARM_INVALID;
     uint32_t bits = ARM_ARRAY_FIELD | uint32_t(columns);
     size_t i = 0;
     for (; i < records.size(); ++i) {
@@ -376,6 +417,10 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             bool callback = p.peek() == TK_LPAREN;
             uint32_t name;
             if (callback) {
+                // Callback parameter lists may be the first use of a typedef.
+                for (uint32_t k = p.pos; k < p.end && p.kind[k] != TK_SEMI; ++k)
+                    if (p.kind[k] == TK_IDENT && alias_records.count({p.src+p.off[k],p.len[k]}))
+                        record_type(ts,k);
                 ArmEmitter<ArmFlowCode> signature{p.src,p.kind,p.off,p.len,nullptr};
                 signature.plain_char = plain_char;
                 signature.host_aliases = &aliases;
@@ -410,6 +455,9 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
                 homogeneous = false;
             } else if (p.take(TK_LBRACK)) {
                 uint64_t elements;
+                uint32_t close = ts.d_match[p.pos-1];
+                for (uint32_t k = p.pos; k < close && k < p.end; ++k)
+                    if (p.kind[k] == TK_IDENT) record_type(ts,k);
                 if (!integer_expr(p, elements) || !p.take(TK_RBRACK) || !elements ||
                     elements > (1u<<20)/size || name == UINT32_MAX) return ARM_INVALID;
                 if (p.take(TK_LBRACK)) {
@@ -552,9 +600,19 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
     for (uint32_t k = start; k < end && ts.d_kind[k] != TK_ASSIGN; ++k) {
         if (ts.d_kind[k] == TK_IDENT) record_type(ts, k);
     }
+    p.file_objects = true;
     p.pos = past ? past : start;
     p.end = end;
     uint32_t base = past ? type : arm_specifier(p);
+    if ((base & ARM_FN_TYPE) && !block && p.peek() == TK_IDENT && p.pos+2 == end) {
+        auto key = std::string_view(p.src+p.off[p.pos],p.len[p.pos]);
+        auto sig = callbacks.at((base & ~ARM_FN_TYPE)-ARM_CALLBACK);
+        auto entry = symbols.emplace(key,ArmSignature{sig,p.pos,UINT32_MAX,local});
+        if (global_names.count(key) || aliases.count(key) ||
+            (!entry.second && callback_type(entry.first->second.type) != (base & ~ARM_FN_TYPE)))
+            throw runtime_error("conflicting ARM64 function type declaration");
+        return;
+    }
     bool immutable = false;
     for (uint32_t k = start; k < p.pos; ++k) immutable |= p.kind[k] == TK_CONST;
     do {
@@ -647,6 +705,9 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     if (cast == ARM_INVALID || cast < ARM_PTR || !p.take(TK_RPAREN))
                         throw runtime_error("invalid pointer initializer cast for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
                 }
+                bool grouped_name = type >= ARM_PTR && p.peek() == TK_LPAREN && p.pos+2 < p.end &&
+                    p.kind[p.pos+1] == TK_IDENT && p.kind[p.pos+2] == TK_RPAREN;
+                if (grouped_name) ++p.pos;
                 if (block && type == ARM_VOID+ARM_PTR && p.take(TK_LAND)) {
                     if (p.peek() != TK_IDENT) throw runtime_error("expected ARM64 label name");
                     g.addresses.push_back({at, ARM_LABEL_VALUE | p.pos++});
@@ -658,7 +719,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         throw runtime_error("incompatible ARM64 callback initializer for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
                     g.addresses.push_back({at, ARM_FUNCTION | p.pos++});
                 } else if (type >= ARM_PTR && (p.peek() == TK_STR || p.peek() == TK_AMP || p.peek() == TK_IDENT)) {
-                    uint32_t target;
+                    uint32_t target, pointed = plain_char;
                     if (p.peek() == TK_STR) {
                         target = string_literal(ts, p.pos, p.end);
                     } else {
@@ -668,30 +729,56 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         if (it == global_names.end()) throw runtime_error("unknown ARM64 object initializer at byte " + std::to_string(p.off[p.pos-1]));
                         target = it->second;
                         if (globals[target].attrs.tls) throw runtime_error("nonconstant ARM64 TLS address");
-                        if (address && p.take(TK_LBRACK)) {
-                            if (!globals[target].count) throw runtime_error("subscript of scalar object");
-                            if (!integer_expr(p,value)) throw runtime_error("invalid ARM64 address index");
-                            value *= element_size(globals[target].type);
-                            if (!p.take(TK_RBRACK)) throw runtime_error("missing ] in address initializer");
-                        } else if (address == bool(globals[target].count)) {
-                            throw runtime_error("expected a scalar address or array name");
+                        pointed = globals[target].type;
+                        bool array_value = globals[target].count != 0;
+                        while (p.peek() == TK_DOT || p.peek() == TK_LBRACK) {
+                            if (p.take(TK_DOT)) {
+                                if (array_value || !arm_record(pointed) || p.peek() != TK_IDENT)
+                                    throw runtime_error("invalid ARM64 member address");
+                                const auto& layout = records.at(pointed-ARM_RECORD);
+                                uint32_t field = 0;
+                                while (field < layout.count && !p.same(layout.fields[field].name,p.pos)) ++field;
+                                if (field == layout.count) throw runtime_error("unknown ARM64 member address");
+                                auto f = layout.fields[field];
+                                if (f.bits && !(f.bits & ARM_ARRAY_FIELD)) throw runtime_error("address of bitfield");
+                                ++p.pos;
+                                value += f.offset;
+                                pointed = f.type;
+                                array_value = f.bits != 0;
+                            } else {
+                                ++p.pos;
+                                uint64_t index;
+                                if (!array_value || !integer_expr(p,index) || !p.take(TK_RBRACK))
+                                    throw runtime_error("invalid ARM64 address index");
+                                value += index*element_size(pointed);
+                                array_value = arm_record(pointed) && !records.at(pointed-ARM_RECORD).count;
+                                if (array_value) pointed = records.at(pointed-ARM_RECORD).fields[0].type;
+                            }
                         }
+                        if (address == array_value) throw runtime_error("expected a scalar address or array name");
                     }
                     if (p.peek() == TK_PLUS || p.peek() == TK_MINUS) {
                         uint64_t delta;
                         if (!integer_expr(p,delta)) throw runtime_error("invalid ARM64 address offset");
-                        value += delta * element_size(globals[target].type);
+                        value += delta * element_size(pointed);
                     }
                     g.addresses.push_back({at, target});
                 } else {
                     if (!integer_expr(p,value)) throw runtime_error("invalid ARM64 constant initializer at byte " + std::to_string(p.off[p.pos]));
                     if (type == ARM_BOOL) value = value != 0;
                 }
+                if (grouped_name && !p.take(TK_RPAREN)) throw runtime_error("invalid ARM64 grouped address");
                 return value;
             };
             auto init = [&](auto& self, uint32_t t, uint32_t at, uint32_t count) -> void {
-                if (count && t >= ARM_SCHAR && t <= ARM_CHAR && p.peek() == TK_STR) {
+                bool wrapped = p.peek() == TK_LBRACE && p.pos+1 < p.end && p.kind[p.pos+1] == TK_STR;
+                if (count && t >= ARM_SCHAR && t <= ARM_CHAR && (p.peek() == TK_STR || wrapped)) {
+                    if (wrapped) ++p.pos;
                     auto data = string_bytes(ts,p.pos,p.end);
+                    if (wrapped) {
+                        p.take(TK_COMMA);
+                        if (!p.take(TK_RBRACE)) throw runtime_error("excess ARM64 string initializer");
+                    }
                     if (data.size() == count+1) data.pop_back();
                     if (data.size() > count) throw runtime_error("excess ARM64 character array initializer");
                     memcpy(g.bytes.data()+at,data.data(),data.size());

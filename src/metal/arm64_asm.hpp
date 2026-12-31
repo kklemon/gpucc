@@ -18,7 +18,7 @@ struct AsmOperand {
 };
 struct AsmText {
     AsmOperand operands[8];
-    uint32_t count, outputs, at, size, written;
+    uint32_t count, outputs, at, size, written, clobbers, ready;
     char data[384];
     char peek() const { return at < size ? data[at] : 0; }
     bool take(char c) {
@@ -73,6 +73,16 @@ __attribute__((noinline)) bool asm_constraint(ARM_THREAD AsmText& s, bool output
         reg = uint32_t(v.value);
     } else {
         bool indirect_mem = mem && p.take(TK_STAR);
+        uint32_t cast = ARM_INVALID;
+        if (indirect_mem && p.take(TK_LPAREN)) {
+            // GNU memory constraints can describe a whole array via
+            // *(T (*)[N])p. The operand still names its base address.
+            cast = arm_specifier(p);
+            uint32_t n;
+            if (cast == ARM_INVALID || !p.take(TK_LPAREN) || !p.take(TK_STAR) ||
+                !p.take(TK_RPAREN) || !p.take(TK_LBRACK) || !constant_argument(n,0xffffffffu) ||
+                !n || !p.take(TK_RBRACK) || !p.take(TK_RPAREN)) return false;
+        }
         bool addr = !mem && !output && p.take(TK_AMP);
         if (p.peek() != TK_IDENT) return false;
         slot = lookup(p.pos++);
@@ -90,6 +100,7 @@ __attribute__((noinline)) bool asm_constraint(ARM_THREAD AsmText& s, bool output
         if (indirect_mem) {
             if (type < ARM_PTR || arm_callback(type) || !memory(false,type,reg,19,v.offset)) return false;
             type = arm_pointee(type);
+            if (cast != ARM_INVALID && cast != type) return false;
             if (type == ARM_VOID || arm_record(type)) return false;
         } else if (addr || mem) {
             if (!frame_address(reg,v.offset)) return false;
@@ -103,7 +114,8 @@ __attribute__((noinline)) bool asm_constraint(ARM_THREAD AsmText& s, bool output
 }
 
 struct AsmArg { uint32_t value; bool wide, imm;
-    uint32_t bytes = 0; };
+    uint32_t bytes = 0;
+    bool update = false; };
 __attribute__((noinline)) bool asm_arg(ARM_THREAD AsmText& s, ARM_THREAD AsmArg& arg,
                                        bool comma, bool write, bool mem = false) {
     s.space();
@@ -120,6 +132,22 @@ __attribute__((noinline)) bool asm_arg(ARM_THREAD AsmText& s, ARM_THREAD AsmArg&
         }
         arg = AsmArg{value,false,true};
         return !mem && !write;
+    }
+    // x0..x7 are free between calls. Fixed scratch registers must
+    // appear in the clobber list and be assigned before their first read.
+    if (!hash && !mem && (s.peek() == 'w' || s.peek() == 'x')) {
+        bool wide = s.data[s.at++] == 'x';
+        if (s.take('z')) {
+            if (write || !s.take('r')) return false;
+            arg = AsmArg{31,wide,false};
+            return true;
+        }
+        if (s.peek() < '0' || s.peek() > '7') return false;
+        uint32_t reg = uint32_t(s.data[s.at++]-'0');
+        if (!((write ? s.clobbers : s.ready) & (1u << reg))) return false;
+        if (write) s.written = 8+reg;
+        arg = AsmArg{reg,wide,false};
+        return true;
     }
     if (!s.take('%')) return false;
     char modifier = s.peek();
@@ -153,7 +181,7 @@ __attribute__((noinline)) bool asm_arg(ARM_THREAD AsmText& s, ARM_THREAD AsmArg&
         if (write ? !v.output : !v.ready) return false;
         if (write) s.written = index;
     }
-    arg = AsmArg{v.reg,modifier != 'w' && arm_wide(v.type),false,v.mem ? arm_size(v.type) : 0u};
+    arg = AsmArg{v.reg,modifier != 'w' && arm_wide(v.type),false,v.mem ? arm_size(v.type) : 0u,bracket && v.output};
     return true;
 }
 
@@ -178,6 +206,13 @@ __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
         if (op == mnemonic("ldar") || op == mnemonic("stlr"))
             return p.emit((store ? 0x889ffc00u : 0x88dffc00u) |
                           (d.wide ? 0x40000000u : 0u) | (a.value << 5) | dst);
+        s.space();
+        if (s.peek() == ',') {
+            if (!a.update || a.value == dst || !asm_arg(s,b,true,false) || !b.imm || b.value > 255)
+                return false;
+            return p.emit((store ? 0xb8000400u : 0xb8400400u) | (d.wide ? 0x40000000u : 0u) |
+                          (b.value << 12) | (a.value << 5) | dst);
+        }
         return memory(store,d.wide ? ARM_ULONG : ARM_UINT,dst,a.value);
     }
     if (!asm_arg(s,a,true,false)) return false;
@@ -192,10 +227,12 @@ __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
     if (op == mnemonic("rev16")) return p.emit(sf | 0x5ac00400u | pair);
     if (op == mnemonic("rev32")) return d.wide && p.emit(0xdac00800u | pair);
     if (!asm_arg(s,b,true,false)) return false;
-    bool sub = op == mnemonic("sub"), add = op == mnemonic("add");
+    bool sub = op == mnemonic("sub") || op == mnemonic("subs");
+    bool add = op == mnemonic("add") || op == mnemonic("adds");
+    uint32_t flags = op == mnemonic("adds") || op == mnemonic("subs") ? 0x20000000u : 0u;
     if (b.imm) {
         if (add || sub)
-            return b.value <= 4095 && p.emit(sf | (sub ? 0x51000000u : 0x11000000u) |
+            return b.value <= 4095 && p.emit(sf | flags | (sub ? 0x51000000u : 0x11000000u) |
                                             (b.value << 10) | pair);
         uint32_t bits = d.wide ? 64u : 32u;
         if (b.value >= bits) return false;
@@ -219,7 +256,13 @@ __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
     }
     if (b.wide != d.wide) return false;
     uint32_t word = 0;
-    if (add || sub) word = sub ? 0x4b000000u : 0x0b000000u;
+    if (add || sub) word = flags | (sub ? 0x4b000000u : 0x0b000000u);
+    else if (op == mnemonic("adc")) word = 0x1a000000u;
+    else if (op == mnemonic("adcs")) word = 0x3a000000u;
+    else if (op == mnemonic("sbc")) word = 0x5a000000u;
+    else if (op == mnemonic("sbcs")) word = 0x7a000000u;
+    else if (op == mnemonic("umulh")) return d.wide && p.emit(0x9bc07c00u | regs);
+    else if (op == mnemonic("smulh")) return d.wide && p.emit(0x9b407c00u | regs);
     else if (op == mnemonic("and")) word = 0x0a000000u;
     else if (op == mnemonic("orr")) word = 0x2a000000u;
     else if (op == mnemonic("eor")) word = 0x4a000000u;
@@ -232,21 +275,28 @@ __attribute__((noinline)) bool asm_instruction(ARM_THREAD AsmText& s) {
     return p.emit(sf | word | regs);
 }
 
+__attribute__((noinline)) bool asm_line(ARM_THREAD AsmText& s) {
+    s.space();
+    if (s.at == s.size) return true;
+    if (s.peek() != ';' && s.peek() != '/') {
+        s.written = no_site;
+        if (!asm_instruction(s)) return false;
+        if (s.written < s.count) s.operands[s.written].ready = true;
+        else if (s.written != no_site) s.ready |= 1u << (s.written-8);
+        s.space();
+    }
+    return s.at == s.size || s.peek() == ';' ||
+           (s.peek() == '/' && s.at+1 < s.size && s.data[s.at+1] == '/');
+}
+
 __attribute__((noinline)) bool assembly() {
     p.take(TK_VOLATILE);
     if (!p.take(TK_LPAREN) || p.peek() != TK_STR) return false;
     AsmText s;
-    s.count = s.outputs = s.at = s.size = 0;
-    while (p.peek() == TK_STR) {
-        uint32_t k = p.pos++, n = p.len[k];
-        ARM_DEVICE const char* src = p.src+p.off[k];
-        if (n < 2 || src[0] != '"' || src[n-1] != '"') return false;
-        for (uint32_t i = 1; i < n-1;) {
-            uint32_t c = arm_byte(src,n-1,i);
-            if (!c || c > 127 || s.size == 384) return false;
-            s.data[s.size++] = char(c);
-        }
-    }
+    s.count = s.outputs = s.at = s.size = s.clobbers = s.ready = 0;
+    uint32_t first = p.pos;
+    while (p.take(TK_STR)) {}
+    uint32_t last = p.pos;
     for (uint32_t group = 0; group < 3 && p.take(TK_COLON); ++group) {
         if (p.peek() == TK_RPAREN || p.peek() == TK_COLON) continue;
         do {
@@ -259,28 +309,32 @@ __attribute__((noinline)) bool assembly() {
                 if ((p.len[k] != 4 && p.len[k] != 8) || c[0] != '"') return false;
                 uint64_t clobber = 0;
                 for (uint32_t i = 1; i+1 < p.len[k]; ++i) clobber = (clobber << 8) | uint8_t(c[i]);
-                if (clobber != mnemonic("memory") && clobber != mnemonic("cc")) return false;
+                if (p.len[k] == 4 && (c[1] == 'x' || c[1] == 'w') && c[2] >= '0' && c[2] <= '7')
+                    s.clobbers |= 1u << (c[2]-'0');
+                else if (clobber != mnemonic("memory") && clobber != mnemonic("cc")) return false;
             }
         } while (p.take(TK_COMMA));
     }
     if (!p.take(TK_RPAREN)) return false;
-    while (s.at < s.size) {
-        s.space();
-        if (s.at == s.size) break;
-        if (s.take('\n')) continue;
-        // Darwin's assembler treats ';' as a line comment.
-        if (s.peek() != ';' && s.peek() != '/') {
-            s.written = no_site;
-            if (!asm_instruction(s)) return false;
-            // An untied '=r' operand may only be read by later instructions.
-            if (s.written < s.count) s.operands[s.written].ready = true;
-            s.space();
+    // Decode the concatenated template one line at a time. A long
+    // unrolled sequence needs no extra thread-private scratch space.
+    for (uint32_t k = first; k < last; ++k) {
+        uint32_t n = p.len[k];
+        ARM_DEVICE const char* src = p.src+p.off[k];
+        if (n < 2 || src[0] != '"' || src[n-1] != '"') return false;
+        for (uint32_t i = 1; i < n-1;) {
+            uint32_t c = arm_byte(src,n-1,i);
+            if (!c || c > 127) return false;
+            if (c == '\n') {
+                if (!asm_line(s)) return false;
+                s.at = s.size = 0;
+            } else {
+                if (s.size == sizeof(s.data)) return false;
+                s.data[s.size++] = char(c);
+            }
         }
-        if (s.take(';') || (s.peek() == '/' && s.at+1 < s.size && s.data[s.at+1] == '/')) {
-            while (s.at < s.size && s.peek() != '\n') ++s.at;
-        }
-        if (s.at < s.size && !s.take('\n')) return false;
     }
+    if (!asm_line(s)) return false;
     for (uint32_t i = 0; i < s.outputs; ++i) {
         auto v = s.operands[i];
         if (!v.ready || (!v.mem && !memory(true,v.type,v.reg,19,locals[v.slot].offset))) return false;

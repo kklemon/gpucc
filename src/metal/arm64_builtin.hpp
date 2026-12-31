@@ -199,6 +199,11 @@ bool special_value(Mark m) {
         p.values[i] = {8+i,ARM_VOID};
         return true;
     }
+    if (m.signature == ARM_FABSF || m.signature == ARM_FABS) {
+        uint32_t t = m.signature == ARM_FABSF ? ARM_FLOAT : ARM_DOUBLE;
+        return p.depth == i+1 && read(i) && coerce(i,t) && p.to_fp(t,8+i,16) &&
+               p.emit(0x1e20c210u | p.fp_size(t)) && p.from_fp(t,16,8+i);
+    }
     bool wide = m.signature == ARM_ROL64 || m.signature == ARM_ROR64;
     uint32_t t = wide ? ARM_ULONG : ARM_UINT;
     if (p.depth != i+2 || !read(i+1) || !p.convert(i,t) || !p.convert(i+1,t)) return false;

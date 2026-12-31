@@ -11,12 +11,13 @@ enum : uint32_t {
 };
 enum : uint32_t { ARM_BODY_TOKENS = 65536, ARM_OPERATORS = 48, ARM_CASES = 512, ARM_LABELS = 128 };
 struct ArmBinding { uint32_t token, index, type, upper; };
-enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128,
+enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FN_TYPE = 1u<<20, ARM_FUNCTION = 0x40000000u, ARM_CALLBACK = 128,
                   ARM_CALLBACK_LIMIT = 512, ARM_RECORD = 4096, ARM_RECORD_LIMIT = 1024, ARM_FIELDS = 320 };
 // These result codes identify operations with a polymorphic pointer
 // parameter. The lane determines the access width from the operand.
 enum : uint32_t {
     ARM_INTRINSIC = 32768, ARM_ASSUME = ARM_INTRINSIC, ARM_ROL32, ARM_ROL64, ARM_ROR32, ARM_ROR64,
+    ARM_INFL, ARM_FABSF, ARM_FABS,
     ARM_NEON, ARM_VLD1 = ARM_NEON, ARM_VLD1Q, ARM_VST1, ARM_VST1Q, ARM_VLD2Q, ARM_VLD4Q,
     ARM_VDUPQ, ARM_VCEQQ, ARM_VREINTERPRET, ARM_VREINTERPRETQ, ARM_VGET64, ARM_VSHRN, ARM_VSLI, ARM_VSRIQ,
     ARM_ATOMIC = ARM_INVALID+1, ARM_SYNC = 128, ARM_AFTER = 64, ARM_ATOMIC_KIND = 63,
@@ -244,6 +245,12 @@ __attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
 
 template<class Parser>
 inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
+    // Function parameters adjust to pointers. An explicit first star
+    // on a function typedef gives the very same callback type.
+    if (base & ARM_FN_TYPE) {
+        base &= ~ARM_FN_TYPE;
+        p.take(TK_STAR);
+    }
     for (;;) {
         if (p.take(TK_STAR)) {
             if (!arm_deeper(base)) return ARM_INVALID;

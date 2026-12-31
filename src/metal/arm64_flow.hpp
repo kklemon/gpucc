@@ -695,6 +695,18 @@ struct ArmFlowParser {
         if (initializer != no_site && !start_record(locals[initializer].type, initializer, delta)) return false;
         while (p.pos < p.end && p.peek() != TK_SEMI) {
             uint8_t op = p.peek();
+            if (operand && op == TK_LBRACE && p.top > floor && p.ops[p.top-1] == TK_LBRACE) {
+                auto m = marks[p.top-1];
+                ARM_DEVICE const auto& layout = records[m.signature-ARM_RECORD];
+                if (m.first >= layout.count || p.top == ARM_OPERATORS) return false;
+                auto f = layout.fields[m.first];
+                if (f.bits || !arm_record(f.type)) return false;
+                ++p.pos;
+                marks[p.top] = Mark{m.site+f.offset, p.depth, f.type, 0};
+                p.ops[p.top++] = TK_LBRACE;
+                if (!designator(p.top-1)) return false;
+                continue;
+            }
             if (!operand && op == TK_LPAREN) {
                 if (!callback()) return false;
                 operand = p.top && p.ops[p.top-1] == TK_IDENT && p.kind[p.pos-1] == TK_LPAREN;
@@ -758,7 +770,7 @@ struct ArmFlowParser {
                     auto m = marks[p.top-1];
                     if (m.signature >= ARM_NEON) {
                         if (!neon_argument(m,operand)) return false;
-                    } else if (m.signature != ARM_ASSUME && p.depth == m.base+1) {
+                    } else if (m.signature >= ARM_ROL32 && m.signature <= ARM_ROR64 && p.depth == m.base+1) {
                         if (!p.take(TK_COMMA) || !read(m.base)) return false;
                         operand = true;
                     } else {
@@ -952,6 +964,11 @@ struct ArmFlowParser {
                     uint32_t result = signatures[sig].result;
                     if (result & ARM_INTRINSIC) {
                         if (!p.take(TK_LPAREN) || p.top == ARM_OPERATORS) return false;
+                        if (result == ARM_INFL) {
+                            if (!p.take(TK_RPAREN) || !p.immediate(0x7ff0000000000000ull,ARM_DOUBLE)) return false;
+                            operand = false;
+                            continue;
+                        }
                         marks[p.top] = Mark{result >= ARM_NEON ? sig : p.used,p.depth,result,p.out->calls};
                         p.ops[p.top++] = builtin_op;
                         continue;
@@ -1179,7 +1196,7 @@ struct ArmFlowParser {
             p.pos = ref.upper;
         }
         p.take(TK_REGISTER);
-        if (p.peek() == TK_ENUM) {
+        if (p.peek() == TK_ENUM || p.peek() == TK_STRUCT || p.peek() == TK_UNION) {
             while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
             if (binding < job->bindings && refs[binding].token == p.pos && refs[binding].index == ARM_EVAL) {
                 p.pos = refs[binding++].upper;
@@ -1299,8 +1316,7 @@ struct ArmFlowParser {
                 if (arm_record(type) && !rows) {
                     if (count) {
                         if (!p.take(TK_LBRACE)) return false;
-                        for (uint32_t k = off; k < extent(); k += 8)
-                            if (!memory(true,ARM_LONG,31,19,k)) return false;
+                        if (!zero_frame(off,(extent()-off)/8)) return false;
                         uint32_t n = 0;
                         while (p.peek() != TK_RBRACE) {
                             if (n == count || !expression(false,slot,n*size_of(type))) return false;
@@ -1319,14 +1335,7 @@ struct ArmFlowParser {
                 }
                 if (count) {
                     if (p.peek() != TK_STR && !p.take(TK_LBRACE)) return false;
-                    uint32_t blocks = (extent()-off)/8;
-                    if (blocks > 5) {
-                        if (!frame_address(17,off) || !p.emit(0xd2800010u | (blocks << 5)) ||
-                            !p.emit(0xf800863fu) || !p.emit(0xf1000610u) || !p.emit(0x54ffffc1u)) return false;
-                    } else {
-                        for (uint32_t k = off; k < extent(); k += 8)
-                            if (!memory(true, ARM_LONG, 31, 19, k)) return false;
-                    }
+                    if (!zero_frame(off,(extent()-off)/8)) return false;
                 }
                 if (rows) {
                     auto row = records[type-ARM_RECORD].fields[0];

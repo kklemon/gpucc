@@ -691,6 +691,12 @@ with tempfile.TemporaryDirectory() as d:
                 fmt_wrapper(fbuf, sizeof(fbuf), "%s=%d,%.1f", "ok", 42, sum_va_double(2, 2.0, 1.5));
                 if (strcmp(fbuf, "ok=42,3.5")!=0) return 2;
                 if (aliases(4)!=78 || known()!=24 || unknown(fbuf)!=~0UL) return 3;
+                float f = -0.0f;
+                double d = NAN;
+                long double ld = __builtin_infl();
+                if (!signbit(f) || !isfinite(f) || isnormal(f)) return 4;
+                if (!isnan(d) || isfinite(d) || isinf(d)) return 5;
+                if (!isinf(ld) || isfinite(ld) || !isnormal(-1.0)) return 6;
                 return 0;
             }
         """)
@@ -2302,6 +2308,106 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","-O2","wide_ref.c","wide.o","-o","wide"],cwd=work,check=True)
         subprocess.run([work / "wide"],cwd=work,check=True,timeout=15)
 
+    # Function types, named and unnamed records, multi-dimensional arrays,
+    # object-size constants, nested relocations and SDK inline helpers.
+    (work / "aggregate.i").write_text(r"""
+        typedef int Op(int);
+        Op inc;
+        int inc(int a) { return a+1; }
+        typedef int (*Apply)(int, int (*)(int));
+        int use(int a, Op op) { return op(a); }
+        static Op *const plus = inc;
+        static Apply const apply = use;
+        static const unsigned char rows[][5]={{"abc"},{"x" "y"},{"z"}};
+        static const int cube[2][2][3]={{{1},{2}},{{3},{4,5,6}}};
+        static const int *const cell=&cube[1][1][2];
+        int sizes[sizeof(rows)/sizeof(rows[0])];
+        static const int length=sizeof("x" "\n" "z")-1;
+        struct Box { int left; struct { unsigned x,y; } pair; int tail[7]; };
+        static struct Box b={1,{17,19},{1,2,3}};
+        static unsigned *const member=&b.pair.y;
+        static int *const index_ptr=&b.tail[1];
+        inline __attribute__((always_inline)) int unused_leaf(int);
+        inline __attribute__((always_inline)) int unused_leaf(int x) { return x; }
+        inline __attribute__((always_inline)) int unused_parent(int x) { return unused_leaf(x); }
+        inline __attribute__((always_inline)) int helper_leaf(int);
+        inline __attribute__((always_inline)) int helper_leaf(int x) { return x+7; }
+        inline __attribute__((always_inline)) int helper(int x) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wextra"
+            return helper_leaf(x);
+#pragma clang diagnostic pop
+        }
+        int exercise(void) {
+            struct Forward;
+            static const int n=sizeof(rows)/sizeof(*rows);
+            struct Box local={8,{1,2}};
+            int a[1+1], x[(4+1)*2];
+            a[1]=12;
+            x[9]=31;
+            if (rows[1][1]!='y' || sizeof sizes!=12 || n!=3 || length!=3) return 0;
+            if (cube[1][1][1]!=5 || *cell!=6 || *member!=19 || *index_ptr!=2) return 0;
+            if (local.pair.y!=2 || local.tail[6]!=0) return 0;
+            if (apply(14,plus)!=15 || helper(4)!=11) return 0;
+            goto done;
+        done: return a[1]+x[9];
+        }
+    """)
+    # Stream multiple adjacent string tokens through the instruction buffer.
+    (work / "multi_asm.i").write_text(r"""
+        typedef unsigned int Wide __attribute__((mode(TI)));
+        _Static_assert(sizeof(Wide)==16,"mode");
+        unsigned long hi(unsigned long x,unsigned long y) { return ((Wide)x*y)>>64; }
+        unsigned long post(unsigned long *dst, const unsigned long *src) {
+            unsigned long carry=1;
+            asm volatile (
+    """ + r"""
+                "ldr x4, [%2], #8\n\t"
+                "adds x5, x4, %0\n\t"
+                "adc %0, xzr, xzr\n\t"
+                "str x5, [%1], #8\n\t"
+    """*16 + r"""
+                : "+r"(carry), "+r"(dst), "+r"(src), "+m"(*(unsigned long (*)[16]) dst)
+                : "m"(*(const unsigned long (*)[16]) src)
+                : "x4","x5","cc");
+            return carry;
+        }
+        unsigned long mul_high(unsigned long x,unsigned long y) {
+            unsigned long v;
+            asm("umulh %0,%1,%2":"=r"(v):"r"(x),"r"(y));
+            return v;
+        }
+    """)
+    extra = ["aggregate.i", "multi_asm.i"]
+    run("--cpu",*extra)
+    objs = [(work / name).with_suffix(".o") for name in extra]
+    baseline = [o.read_bytes() for o in objs]
+    assert b"unused_leaf" not in baseline[0] and b"unused_parent" not in baseline[0]
+    assert b"helper_leaf" in baseline[0]
+    run("--check",*extra)
+    assert [o.read_bytes() for o in objs] == baseline
+    if metal:
+        (work / "aggregate_ref.c").write_text("""
+            int exercise(void);
+            typedef unsigned long V;
+            V mul_high(V,V), hi(V,V), post(V*,const V*);
+            int main(void) {
+                if (exercise()!=43) return 1;
+                V src[16],dst[16];
+                for (int i=0;i<16;i++) src[i]=i*123123123123ul;
+                src[0]=src[1]=src[2]=~0ul;
+                if (post(dst,src)) return 2;
+                for (int i=0;i<16;i++) {
+                    if (dst[i]!=src[i]+(i<=3)) return 3;
+                    V x=src[i]*7919ul,y=x+1234;
+                    V want=((unsigned __int128)x*y)>>64;
+                    if (mul_high(x,y)!=want || hi(x,y)!=want) return 4;
+                }
+            }
+        """)
+        subprocess.run(["clang","aggregate_ref.c",*objs,"-o","aggregate"],cwd=work,check=True)
+        subprocess.run([work / "aggregate"],cwd=work,check=True,timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -2344,6 +2450,12 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(void){return __builtin_assume(1);}",
                 "int f(void){return sizeof(int[0]);}",
                 "_Static_assert(1 && 1/0,\"invalid\"); int f(void){return 0;}",
+                'void f(void){asm("mov x2,xzr");}',
+                'void f(void){asm("add x3,x3,x3":::"x3");}',
+                'void f(long *p){asm("ldr x4,[%0],#8"::"r"(p):"x4");}',
+                'void f(long *p){asm("ldr x4,[%0],#256":"+r"(p)::"x4");}',
+                "struct T{int x:2;}; struct T a; int *p=&a.x;",
+                "struct T{int x;}; struct T a; int *p=&a.y;",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",
@@ -2364,7 +2476,7 @@ with tempfile.TemporaryDirectory() as d:
                 "typedef struct O *P; int f(P p){return p->missing;}",
                 'void f(int v){asm("rev %x0, %x1":"=r"(v):"r"(v));}',
                 'void f(int v){asm("crc32b %w1, %w1, %w0":"+r"(v):"r"(v));}',
-                'void f(void){asm volatile("unknown");}', 'void f(void){asm volatile("nop":::"x1");}',
+                'void f(void){asm volatile("unknown");}', 'void f(void){asm volatile("nop":::"x19");}',
                 "struct X {int a;}; int f(struct X x){return x.b;}",
                 "struct X {int a:5;}; long f(struct X x){return (long)&x.a;}", "int f(int n){int a[n]={1};return a[0];}",
                 "int f(int n){goto x;int a[n];x:return a[0];}", "int f(void){goto unknown;}", "int f(){start: start: return 1;}",

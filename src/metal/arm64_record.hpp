@@ -100,6 +100,14 @@ bool designator(uint32_t n) {
     marks[n].first = index;
     return true;
 }
+bool zero_frame(uint32_t off, uint32_t blocks) {
+    if (blocks > 5)
+        return frame_address(17,off) && p.emit(0xd2800010u | (blocks << 5)) &&
+               p.emit(0xf800863fu) && p.emit(0xf1000610u) && p.emit(0x54ffffc1u);
+    for (uint32_t i = 0; i < blocks; ++i)
+        if (!memory(true,ARM_LONG,31,19,off+8*i)) return false;
+    return true;
+}
 bool start_record(uint32_t type, uint32_t slot, uint32_t delta = 0) {
     if (p.top == ARM_OPERATORS || !p.take(TK_LBRACE) || !arm_record(type)) return false;
     if (slot == no_site) {
@@ -107,8 +115,7 @@ bool start_record(uint32_t type, uint32_t slot, uint32_t delta = 0) {
         if (!bind(no_site, type, 0)) return false;
     }
     uint32_t off = locals[slot].offset+delta;
-    for (uint32_t k = 0; !locals[slot].count && k < size_of(type); k += 8)
-        if (!memory(true, ARM_LONG, 31, 19, off+k)) return false;
+    if (!locals[slot].count && !zero_frame(off,(size_of(type)+7)/8)) return false;
     marks[p.top] = Mark{off, p.depth, type, 0};
     p.ops[p.top++] = TK_LBRACE;
     return designator(p.top-1);
