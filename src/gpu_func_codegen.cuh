@@ -1631,6 +1631,14 @@ struct FuncCompilerT {
         }
     }
 
+    // Type of a bit-field as an operand: int if that holds all its values, else unsigned int, else its own type (C99 6.3.1.1p2)
+    __device__ __noinline__ uint32_t bitfield_promoted_type(const ExprVal& v) const {
+        const TypeRec& t = env->types[v.type_id];
+        if (v.bit_width == 0 || v.bit_width > 32) return v.type_id;
+        bool is_u = (t.is_unsigned || t.kind == TY_BOOL);
+        return (v.bit_width == 32 && is_u) ? TID_U32 : TID_I32;
+    }
+
     // Store RAX into bitfield at [dst_reg] (uses R11 for dst addr; clobbers RCX, RDX, R10, R11)
     __device__ __noinline__ void emit_bitfield_store(uint32_t tid, uint8_t dst_reg, uint8_t bit_off, uint8_t bit_width, uint8_t seg = 0) {
         a.mov_rr64(R11, dst_reg);     // preserve dst address in R11!
@@ -3674,6 +3682,7 @@ struct FuncCompilerT {
         if (k == TK_PLUS) {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
+            v.type_id = bitfield_promoted_type(v);
             uint32_t dt = ty_decay(*env, v.type_id);
             if (ty_is_int(env->types[dt])) { uint32_t pt = ty_int_promote(*env, dt); emit_cast(dt, pt); dt = pt; }
             return {dt, false, 0, 0};
@@ -3681,6 +3690,7 @@ struct FuncCompilerT {
         if (k == TK_MINUS) {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
+            v.type_id = bitfield_promoted_type(v);
             uint32_t dt = ty_decay(*env, v.type_id);
             if (ty_is_float(env->types[dt])) {
                 // Negation flips the sign bit: 0 - x turns -0.0 into +0.0 (#4).
@@ -3699,6 +3709,7 @@ struct FuncCompilerT {
         if (k == TK_TILDE) {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
+            v.type_id = bitfield_promoted_type(v);
             uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
             emit_cast(v.type_id, dt);
             if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
@@ -4739,6 +4750,7 @@ struct FuncCompilerT {
                 }
             }
             lhs = gen_unary(depth + 1);
+            if (lhs.bit_width > 0 && (sp > 0 || binop_prec_of(cur.kind()) > 0)) lhs = {bitfield_promoted_type(lhs), false, 0, 0};
             cur_is_imm = false;
             has_runtime_lhs = true;
             break;
