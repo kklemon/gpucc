@@ -832,13 +832,14 @@ void BuildRequest::build(Input& in, bool prefetched) {
 }
 
 void publish_archive(const fs::path& path, const std::vector<fs::path>& outputs,
-                     const std::vector<Bytes>& objects) {
+                     const std::vector<Bytes>& objects, bool arm64) {
     std::vector<string> names;
     std::vector<const uint8_t*> data;
     std::vector<size_t> sizes;
     ArchiveSymbols symbols;
     for (size_t i = 0; i < objects.size(); ++i) {
         names.push_back(outputs[i].string());
+        if (arm64) continue;
         data.push_back(objects[i].data());
         sizes.push_back(objects[i].size());
         symbols.push_back(elf_definitions(objects[i]));
@@ -853,7 +854,8 @@ void publish_archive(const fs::path& path, const std::vector<fs::path>& outputs,
         if (fs::exists(status) && (!fs::is_regular_file(status) ||
             fchmod(fd, static_cast<mode_t>(status.permissions()) & 0777)))
             throw runtime_error("cannot replace archive " + path.string());
-        bool ok = write_gnu_ar_members(fd, names, data, sizes, false, &symbols);
+        bool ok = arm64 ? write_darwin_archive(fd,names,objects)
+                        : write_gnu_ar_members(fd,names,data,sizes,false,&symbols);
         int closed = close(fd);
         fd = -1;
         if (!ok || closed || rename(temp.c_str(), path.c_str()))
@@ -929,8 +931,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);
         else files.push_back(arg);
     }
-    if (arm64 && (!manifest.empty() || !archive.empty() || (flags & (CF_KERNEL_MODEL | CF_NO_SSE))))
-        throw runtime_error("arm64-darwin does not support kernel options, -mno-sse or GNU archives");
+    if (arm64 && (!manifest.empty() || (flags & (CF_KERNEL_MODEL | CF_NO_SSE))))
+        throw runtime_error("arm64-darwin does not support kernel options or -mno-sse");
     if (!manifest.empty()) {
         if (!files.empty() || !out.empty() || repeat || lex_only || index_only || kernel_batch > 512)
             throw runtime_error("--kernel-manifest requires object build, no other inputs or -o, batch <= 512");
@@ -1057,7 +1059,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     times.setup += ms(start, begin);
     const auto compiled = Clock::now();
     if (!archive.empty()) {
-        publish_archive(archive, outputs, objects);
+        publish_archive(archive, outputs, objects, arm64);
     } else if (codegen && !repeat) {
         // Only publish after all codegen and verification have succeeded.
         // Exclusive creation prevents aliases on case-insensitive volumes

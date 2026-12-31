@@ -66,8 +66,8 @@ if args.pipeline and (not args.objects or not (args.requests or args.emit) or ar
     parser.error("--pipeline needs --objects, --requests or --emit, and --mib below 1024")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
 if args.target:
-    if args.target == "arm64-darwin" and (args.kernel or args.archive):
-        parser.error("arm64-darwin requires user-space inputs without GNU archives")
+    if args.target == "arm64-darwin" and args.kernel:
+        parser.error("arm64-darwin requires user-space inputs")
     flags.append("--target=" + args.target)
 if args.archive:
     if not (args.kernel_manifest or args.pipeline):

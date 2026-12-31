@@ -36,7 +36,7 @@ The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can conn
 * Use `--native-pp` to preprocess raw C in process and reuse parsed headers in the daemon. Supply Linux include paths explicitly. See [Native preprocessing](#native-preprocessing) for coverage.
 * Use `--kernel-manifest FILE` for a [configured Linux tree](#native-kernel-build). It selects native preprocessing, kernel code generation and directory-qualified object names. Set `--kernel-token-mib N` to adjust the daemon’s [header token cache](#reusing-header-tokens). For warm builds, the daemon can also retain [preprocessing plans](#reusing-preprocessing-plans) and [kernel compiler state](#reusing-kernel-compiler-state).
 * With multiple explicit inputs, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
-* `--emit-archive FILE.a` writes an [indexed static library](#indexed-archive-output) in place of loose ELF objects.
+* `--emit-archive FILE.a` writes an [indexed static library](#indexed-archive-output) in place of loose objects for either target.
 * `--pipeline-mib N` splits a large object build into batches within one request. See [Pipelined batches](#pipelined-batches) for memory and timing details.
 * `--lex-only` stops before matching delimiters. `--index-only` includes matching parentheses, brackets and braces. The default produces ELF objects.
 * `--check` compares token counts, kinds, offsets, lengths, flags, meaningful values and any delimiter links against the scalar reference on the first pass. With Metal lowering it also checks every ELF byte against host code generation. The first verified Metal pass reports `gpu_integer_ops` for the selected integer casts and binary expressions that survived folding. Shared bugs can pass both checks.
@@ -89,7 +89,7 @@ cd ../..
 * File-scope objects support extern declarations, static storage, integer enumerators, scalar and aggregate initializers, two-dimensional arrays and relocatable addresses of earlier objects and functions. The Mach-O writer emits text, constants, data, zero-fill storage, local and public symbols, imports, and branch, page, GOT and pointer relocations. It supports regular custom sections (a single name or `segment,section`), aligned objects and functions, weak definitions, retained symbols and function aliases. Static initializers can use nested field designators and array ranges.
 * Metal parses GNU inline assembly templates up to 384 bytes with up to eight local integer, pointer, memory or immediate operands. Templates can use named and numbered operands, matching input constraints, early clobber outputs, `%w`, `%x`, `%c`, and `memory` and `cc` clobbers. Supported instructions include integer arithmetic, bitwise operations, shifts, rotates, bit reversal, CRC32, loads, stores and barriers. Separate instructions with newlines. Darwin treats a semicolon as a line comment. Unrecognized instructions or constraints fail compilation.
 * File-scope assembly uses Clang's integrated assembler once per translation unit. The host merges the resulting Mach-O sections, symbols and relocations with the generated C code. Use Darwin names including the leading underscore for C symbols. The merger accepts regular sections and `__DATA,__bss`, branch, page, GOT and absolute pointer relocations. Other section types and relocation kinds are unsupported. `asm_external_tus` counts these invocations. Assembly labels are excluded from `gpu_parsed`.
-* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. Add `--native-pp` for [in-process Darwin preprocessing](#in-process-preprocessing-on-darwin). Kernel mode and indexed GNU archives target Linux only. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. General aggregate declarations, arbitrary declarators and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
+* Use `.c` with Clang preprocessing for macOS 11 or directive-free `.i` files from `-E -P`. Add `--native-pp` for [in-process Darwin preprocessing](#in-process-preprocessing-on-darwin). Kernel mode targets Linux only. For an indexed Darwin library, use `--emit-archive libname.a`. Scalar declarations from SDK headers can be used, including checked formatting calls. The parser leaves unsupported type declarations unresolved. General aggregate declarations, arbitrary declarators and the full SDK remain outside the native subset. The driver has no Clang code generation fallback.
 
 ### Execution and limits
 
@@ -202,7 +202,16 @@ Once compilation and optional verification succeed, up to four workers write fre
 
 ### Indexed archive output
 
-Use one request for all members. The driver writes a deterministic GNU archive with a symbol index, so a Linux linker can pull individual definitions without a separate `ranlib` pass.
+Use one request for all members. The Linux target writes a deterministic GNU archive with a symbol index, so the linker can pull individual definitions without a separate `ranlib` pass.
+
+The Darwin target writes a BSD archive with extended member names and a little-endian `__.SYMDEF` index. It scans the final Mach-O symbol tables for public definitions, including aliases and assembly symbols. Imports and private definitions stay out of the index. The native tests verify member offsets, lazy extraction and linking with Apple Clang. The optional zlib test links the original example with the archive of all 15 modules.
+
+```sh
+build/metal/gpucc --target=arm64-darwin --native-pp --check \
+    --emit-archive build/libmath.a build/arm/square.c
+```
+
+For Linux objects and kernel benchmarks, run
 
 ```sh
 build/metal/gpucc --check --emit-archive build/libanswer.a build/answer.c

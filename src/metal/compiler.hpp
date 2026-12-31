@@ -21,6 +21,7 @@ namespace gpucc {
 using Bytes = std::vector<uint8_t>;
 Bytes assemble_text(const std::string& source, const char* target);
 
+bool write_darwin_archive(int fd, const std::vector<std::string>& names, const std::vector<Bytes>& objects);
 std::vector<std::string_view> elf_definitions(const Bytes& object);
 
 struct FunctionRange {

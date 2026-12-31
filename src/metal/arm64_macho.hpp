@@ -6,6 +6,31 @@
 
 namespace gpucc {
 
+// Read the little-endian Mach-O emitted by the integrated assembler without
+// depending on Darwin SDK headers on the Linux cross-compilation path.
+struct MachReader {
+    const Bytes& bytes;
+    const uint8_t* slice(uint64_t at, uint64_t length) const {
+        if (at > bytes.size() || length > bytes.size()-at)
+            throw std::runtime_error("truncated ARM64 object");
+        return bytes.data()+at;
+    }
+    uint32_t word(uint64_t at) const {
+        uint32_t v;
+        memcpy(&v,slice(at,4),4);
+        return v;
+    }
+    uint64_t wide(uint64_t at) const {
+        return word(at) | (uint64_t(word(at+4)) << 32);
+    }
+    std::string_view name(uint64_t at, uint32_t length, bool fixed = false) const {
+        auto s = reinterpret_cast<const char*>(slice(at,length));
+        auto zero = static_cast<const char*>(memchr(s,0,length));
+        if (!zero && !fixed) throw std::runtime_error("unterminated ARM64 name");
+        return {s,zero ? size_t(zero-s) : length};
+    }
+};
+
 // MH_OBJECT for Darwin arm64. The same writer runs on Linux without a
 // Darwin SDK. Section and symbol indices are remapped after all inputs
 // have contributed their definitions, imports and relocation records.

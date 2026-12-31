@@ -38,6 +38,10 @@ with tempfile.TemporaryDirectory() as directory:
     for obj, want in zip(objects, expected):
         assert (work / obj).read_bytes() == want, obj
 
+    # Link the original example against an indexed library too. The
+    # system linker must extract transitive dependencies from the archive.
+    run(cc, "--target=arm64-darwin", *pp, "--check", "--emit-archive", "libgpucc.a", *flags, *sources)
+
     # Z_PREFIX gives the independent Clang build its own namespace.
     # Link both full implementations without the system zlib.
     ref = work / "ref"
@@ -156,7 +160,7 @@ int main(void) {
     if pp:
         assert stats["pp"] == "native" and int(stats["pp_candidates"]) > 0
     assert stats["gpu_parsed"] == stats["functions"] and int(stats["functions"]) > 0
-    run("clang", "example.o", *objects, "-o", "example-gpucc")
+    run("clang", "example.o", "libgpucc.a", "-o", "example-gpucc")
     actual = run(work / "example-gpucc")
     assert actual == expected, actual
     print(actual, end="")

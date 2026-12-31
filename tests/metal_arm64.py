@@ -1856,6 +1856,67 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","-O2","layout_main.c","layout.o","-o","layout_main"],cwd=work,check=True)
         subprocess.run([work / "layout_main"],cwd=work,check=True,timeout=10)
 
+    # A Darwin ranlib entry names a member header by byte offset.
+    # Check the index independently and exercise lazy extraction at link time.
+    (work / "static archive long name.i").write_text("""
+        static int priv(int x) { return x+1; }
+        int entry(int x) { return priv(x); }
+        int alias(int) __attribute__((alias("entry")));
+        long exported = 23;
+    """)
+    (work / "fo.i").write_text("""
+        extern int entry(int);
+        int invoke(int n){return entry(n)*2;}
+    """)
+    (work / "unused.i").write_text("""
+        extern int absent(void);
+        int unused(void){return absent();}
+    """)
+    members = ["static archive long name.i","fo.i","only_asm.i","unused.i"]
+    options = ["--emit-archive","objects.a",*members]
+    run("--cpu",*options)
+    lib = work / "objects.a"
+    blob = lib.read_bytes()
+    stats = run("--check","--pipeline-mib","1",*options)
+    assert lib.read_bytes() == blob and blob.startswith(b"!<arch>\n")
+    assert stats["asm_external_tus"] == "1" and not (work / "fo.o").exists()
+    at, index, files = 8, {}, {}
+    while at < len(blob):
+        assert at%8 == 0 and blob[at:at+3] == b"#1/" and blob[at+58:at+60] == b"\x60\n"
+        start = at+60+int(blob[at+3:at+16])
+        end = at+60+int(blob[at+48:at+58])
+        name = blob[at+60:start].rstrip(b"\0").decode()
+        assert start%8 == 0 and start<end<=len(blob)
+        if at == 8:
+            assert name == "__.SYMDEF"
+            size, = struct.unpack_from("<I",blob,start)
+            base = start+8+size
+            strings, = struct.unpack_from("<I",blob,base-4)
+            assert base+strings<=end
+            for offset,member in struct.iter_unpack("<II",blob[start+4:base-4]):
+                assert offset < strings
+                key = blob[base+offset:blob.index(0,base+offset,base+strings)]
+                index[key] = member
+        else:
+            files[at] = name
+            assert blob[start:start+4] == b"\xcf\xfa\xed\xfe"
+        at=end
+    assert at==len(blob) and list(files.values()) == [Path(m).stem+".o" for m in members]
+    assert set(index)=={b"_entry",b"_alias",b"_exported",b"_invoke",b"_just_asm",b"_unused"}
+    assert files[index[b"_entry"]]=="static archive long name.o" and files[index[b"_invoke"]]=="fo.o"
+    assert files[index[b"_just_asm"]]=="only_asm.o"
+    (work / "bad_library.i").write_text("int f(){return 1+;}")
+    run("--emit-archive","objects.a","bad_library.i",fail=True)
+    assert lib.read_bytes()==blob and not list(work.glob(".gpucc-*"))
+    if metal and platform.machine() == "arm64":
+        (work / "ar_main.c").write_text("""
+            extern long exported;
+            int alias(int),invoke(int),just_asm(void);
+            int main(void){return alias(1)!=2 || invoke(20)!=42 || exported!=23 || just_asm();}
+        """)
+        subprocess.run(["clang","ar_main.c","objects.a","-o","ar_main"],cwd=work,check=True)
+        subprocess.run([work / "ar_main"],cwd=work,check=True,timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -1950,7 +2011,7 @@ with tempfile.TemporaryDirectory() as d:
         run(*inputs, "bad.i", fail=True)
         assert not (work / "bad.o").exists()
     for opts in (["-mcmodel=kernel"], ["--kernel-manifest", "wrong"],
-                 ["-mno-sse"], ["--emit-archive", "x.a"]):
+                 ["-mno-sse"], ["--emit-archive", "expressions.i"]):
         run("expressions.i", *opts, fail=True)
 
     # Target defaults, quoted includes, object and function macros, and
