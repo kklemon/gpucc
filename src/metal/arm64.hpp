@@ -83,7 +83,7 @@ struct ArmEmitter {
             auto* names = tagged ? host_tags : host_aliases;
             if (!names) return ARM_INVALID;
             auto it = names->find({src + off[id], len[id]});
-            if (it == names->end() || (it->second.declared >= id && it->first != "_Float16")) return ARM_INVALID;
+            if (it == names->end() || (it->second.declared >= id && it->first != "_Float16" && it->first != "_Atomic")) return ARM_INVALID;
             return alignment ? it->second.alignment : it->second.type;
         }
 #endif

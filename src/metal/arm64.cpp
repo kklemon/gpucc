@@ -417,9 +417,17 @@ static uint16_t special_builtin(std::string_view key) {
         return 0;
     }
     bool legacy = key.substr(0,7) == "__sync_";
-    if (!legacy && key.substr(0,9) != "__atomic_") return 0;
-    key.remove_prefix(legacy ? 7 : 9);
-    uint16_t flags = ARM_ATOMIC | (legacy ? ARM_SYNC : 0);
+    bool c11 = key.substr(0,13) == "__c11_atomic_";
+    if (!legacy && !c11 && key.substr(0,9) != "__atomic_") return 0;
+    key.remove_prefix(legacy ? 7 : c11 ? 13 : 9);
+    uint16_t flags = ARM_ATOMIC | (legacy ? ARM_SYNC : c11 ? ARM_C11 : 0);
+    if (c11) {
+        if (key == "init") return flags | ARM_INIT | ARM_STORE;
+        if (key == "load") return flags | ARM_LOAD;
+        if (key == "store") return flags | ARM_STORE;
+        if (key == "exchange") return flags | ARM_SWAP;
+        if (key == "compare_exchange_strong" || key == "compare_exchange_weak") return flags | ARM_CAS;
+    }
     if (legacy) {
         if (key == "synchronize") return flags | ARM_FENCE;
         if (key == "lock_test_and_set") return flags | ARM_SWAP;
@@ -556,6 +564,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     uint32_t start = td.tok_start, end = start + td.tok_count - 1;
     if (std::string_view(ts.d_src+td.pp_off,td.pp_len).find("_Float16") != std::string_view::npos)
         aliases.emplace("_Float16",ArmAlias{ARM_HALF,0});
+    if (std::string_view(ts.d_src+td.pp_off,td.pp_len).find("_Atomic") != std::string_view::npos)
+        aliases.emplace("_Atomic",ArmAlias{ARM_ATOMIC_SPEC,0});
     auto wide = static_cast<const uint8_t*>(memchr(ts.d_kind+start,TK_INT128,end-start));
     if (!wide) {
         const auto* at = ts.d_kind+start;
@@ -721,7 +731,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             if (op == TK_SEMI || (!alias && !initializer && op == TK_LBRACE &&
                                   (!tagged || function))) break;
             if (op == TK_ASSIGN) initializer = true;
-            if (op == TK_LPAREN && !initializer && j > start && ts.d_kind[j-1] != TK_ATTRIBUTE)
+            if (op == TK_LPAREN && !initializer && j > start && ts.d_kind[j-1] != TK_ATTRIBUTE &&
+                !(ts.d_kind[j-1] == TK_IDENT && spelling(ts,j-1) == "_Atomic"))
                 function = true;
             if (op == TK_LPAREN || op == TK_LBRACE || op == TK_LBRACK) {
                 if (ts.d_match[j] <= j || ts.d_match[j] >= end)
@@ -1264,6 +1275,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                 }
                 if (type_ref(k)) {
                     flow = true;
+                    if (refs.back().type == ARM_ATOMIC_SPEC) continue;
                     // A result typedef in a pointer declarator is not a call.
                     if (ts.d_kind[k+1] == TK_LPAREN && k+2 < j && ts.d_kind[k+2] == TK_STAR) continue;
                 }

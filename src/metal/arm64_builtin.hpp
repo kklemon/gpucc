@@ -66,7 +66,7 @@ bool skip_to(uint32_t end) {
             if (p.pos > end) return false;
         } else if ((p.kind[k] == TK_IDENT || arm_memory_builtin(p.kind[k])) &&
                    p.peek() == TK_LPAREN && p.kind[k-1] != TK_DOT && p.kind[k-1] != TK_ARROW &&
-                   !(k+2 < p.end && p.kind[k+2] == TK_STAR && p.alias_type(k) != ARM_INVALID)) {
+                   p.alias_type(k) != ARM_ATOMIC_SPEC && !(k+2 < p.end && p.kind[k+2] == TK_STAR && p.alias_type(k) != ARM_INVALID)) {
             if (target == job->targets) return false;
             ++target;
         }
@@ -123,6 +123,14 @@ __attribute__((noinline)) bool selection(bool generic, uint32_t selector) {
 }
 
 bool constant_argument(ARM_THREAD uint32_t& value, uint32_t limit = 5) {
+    if (p.peek() == TK_IDENT && lookup(p.pos) == live) {
+        while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
+        if (binding == job->bindings || refs[binding].token != p.pos || refs[binding].index != ARM_ENUM)
+            return false;
+        value = refs[binding++].upper;
+        ++p.pos;
+        return value <= limit;
+    }
     if (p.peek() != TK_INT && p.peek() != PENDING_LITERAL) return false;
     auto c = arm_number(p.src+p.off[p.pos],p.len[p.pos]);
     ++p.pos;

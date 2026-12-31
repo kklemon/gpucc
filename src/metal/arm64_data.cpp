@@ -700,6 +700,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 return arm_record(t) ? records.at(t-ARM_RECORD).size : arm_size(t);
             };
             auto scalar = [&](uint32_t type, uint32_t at) {
+                type = arm_unqualified(type);
                 uint64_t value = 0;
                 bool explicit_callback = false;
                 if (type >= ARM_PTR && p.peek() == TK_LPAREN && p.type_at(p.pos+1)) {

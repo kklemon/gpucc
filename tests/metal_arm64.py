@@ -2535,6 +2535,86 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","layout_main.c","layout.o","-o","layout"],cwd=work,check=True)
         subprocess.run([work / "layout"],cwd=work,check=True,timeout=10)
 
+    # C11 integer atomics, ordinary accesses and Clang's stdatomic.h ABI.
+    (work / "c11.i").write_text(r"""
+        typedef _Atomic(int) atomic_int;
+        typedef _Atomic(unsigned long) atomic_ulong;
+        typedef _Atomic(signed char) atomic_schar;
+        enum Orders { relaxed=0, acquire=2, release, both, seq };
+        _Atomic(int) shared;
+        _Atomic long total = 1;
+        struct Counts { atomic_int count; atomic_ulong value; };
+        void update(struct Counts *c) {
+            shared++;
+            total += 7;
+            __c11_atomic_fetch_add(&c->count,1,relaxed);
+            __c11_atomic_fetch_sub(&c->value,2,both);
+        }
+        int operations(atomic_int *p,atomic_schar *q) {
+            __c11_atomic_init(p,5);
+            if (__c11_atomic_load(p,acquire)!=5) return 1;
+            int x=6;
+            if (__c11_atomic_compare_exchange_strong(p,&x,12,seq,acquire) || x!=5) return 2;
+            if (!__c11_atomic_compare_exchange_strong(p,&x,12,both,relaxed)) return 3;
+            if (__c11_atomic_exchange(p,-1,seq)!=12) return 4;
+            __c11_atomic_store(p,4,release);
+            if ((*p|=8)!=12 || (*p^=7)!=11 || (*p&=3)!=3) return 5;
+            *q=-4;
+            if (++*q!=-3 || (*q)--!=-3 || *q!=-4) return 6;
+            _Atomic(unsigned int) local=9;
+            if ((local-=3)!=6 || --local!=5 || local++!=5 || local!=6) return 7;
+            return 0;
+        }
+    """)
+    run("--cpu","c11.i")
+    c11 = (work / "c11.o").read_bytes()
+    stats = run("--check","c11.i")
+    assert (work / "c11.o").read_bytes() == c11
+    if metal and platform.machine() == "arm64":
+        assert stats["gpu_parsed"] == "2"
+        (work / "c11_sdk.c").write_text(r"""
+            #include <stdatomic.h>
+            int bump(atomic_int *p) {
+                int x=atomic_load_explicit(p,memory_order_relaxed);
+                while (!atomic_compare_exchange_weak_explicit(p,&x,x+1,
+                        memory_order_acq_rel,memory_order_acquire)) {}
+                return x;
+            }
+        """)
+        (work / "c11_main.c").write_text(r"""
+            #include <stdatomic.h>
+            #include <pthread.h>
+            extern atomic_int shared;
+            extern atomic_long total;
+            struct Counts { atomic_int count; atomic_ulong value; };
+            extern void update(struct Counts *);
+            extern int operations(atomic_int *,atomic_schar *);
+            extern int bump(atomic_int *);
+            static struct Counts c = {0,600000};
+            static atomic_int extra;
+            static void *worker(void *ignored) {
+                for (int i=0;i<25000;i++){ update(&c); bump(&extra); }
+                return NULL;
+            }
+            int main(void) {
+                atomic_int a;
+                atomic_schar b;
+                int n=operations(&a,&b);
+                if (n) return n;
+                if (a!=3 || b!=-4) return 8;
+                pthread_t threads[8];
+                for(int i=0;i<8;i++) if(pthread_create(threads+i,NULL,worker,NULL)) return 9;
+                for(int i=0;i<8;i++) if(pthread_join(threads[i],NULL)) return 10;
+                if (shared!=200000 || total!=1400001 || c.count!=200000 ||
+                    c.value!=200000 || extra!=200000) return 11;
+            }
+        """)
+        for opts in [[],["--native-pp"]]:
+            sdk_stats = run("--check",*opts,"c11_sdk.c")
+            assert sdk_stats["gpu_parsed"] == sdk_stats["functions"]
+            subprocess.run(["clang","-O1","c11_main.c","c11_sdk.o","c11.o","-o","c11"],cwd=work,check=True)
+            subprocess.run([work / "c11"],cwd=work,check=True,timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -2585,6 +2665,8 @@ with tempfile.TemporaryDirectory() as d:
                 "struct T{int x;}; struct T a; int *p=&a.y;",
                 'int a[2]={[1 ... 3]=2};',
                 'int a[]={[4 ... 1]=2};',
+                'int test(void){_Atomic(int) n=3;return n*=5;}',
+                'int f(int *p){return __c11_atomic_load(p,5);}',
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

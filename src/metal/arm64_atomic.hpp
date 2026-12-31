@@ -82,13 +82,18 @@ __attribute__((noinline)) bool atomic_access(uint32_t code, uint32_t i) {
     if (ptr < ARM_PTR || arm_callback(ptr) || arm_record(ptr)) return false;
     uint32_t t = arm_pointee(ptr), r = 8+i;
     bool sync = code & ARM_SYNC;
+    if (code & ARM_C11) {
+        if (!arm_atomic_object(t)) return false;
+        t = arm_unqualified(t);
+    } else if (arm_atomic_object(t)) return false;
     if (arm_fp(t) || t == ARM_VOID || arm_record(t)) return false;
     if ((kind == ARM_TEST_SET || (kind == ARM_CLEAR && !sync)) && arm_size(t) != 1) return false;
     if (kind >= ARM_ADD && (t == ARM_BOOL || (t >= ARM_PTR && kind != ARM_ADD && kind != ARM_SUB))) return false;
     uint32_t order = kind == ARM_CLEAR ? 3u : 5u;
-    if (!sync) {
+    if (code & ARM_INIT) order = 0;
+    else if (!sync) {
         uint32_t weak, failure;
-        if (kind == ARM_CAS && (!p.take(TK_COMMA) || !constant_argument(weak,1))) return false;
+        if (kind == ARM_CAS && !(code & ARM_C11) && (!p.take(TK_COMMA) || !constant_argument(weak,1))) return false;
         if (!p.take(TK_COMMA) || !constant_argument(order)) return false;
         if (kind == ARM_CAS) {
             if (!p.take(TK_COMMA) || !constant_argument(failure) || failure == 3 || failure == 4 ||
@@ -118,4 +123,25 @@ __attribute__((noinline)) bool atomic_access(uint32_t code, uint32_t i) {
     p.depth = i+1;
     p.values[i] = {r,bytes < 4 && result != ARM_VOID && result != ARM_BOOL ? uint32_t(ARM_INT) : result};
     return result == ARM_VOID || p.convert(i,result);
+}
+
+
+// Implicit accesses to C11 atomic integer lvalues are sequentially
+// consistent. Read-modify-write expressions must issue one LSE operation.
+__attribute__((noinline)) bool implicit_atomic(uint32_t i, uint32_t t, uint32_t op, bool postfix = false) {
+    t = arm_unqualified(t);
+    uint32_t bytes = arm_size(t), width = bytes == 8 ? 3u : bytes == 4 ? 2u : bytes == 2 ? 1u : 0u;
+    uint32_t r = i+8, access = (width << 30) | (r << 5);
+    if (op == ARM_LOAD) {
+        if (!p.emit(0x08dffc00u | access | r)) return false;
+    } else if (op == ARM_STORE) {
+        if (!p.convert(i+1,t) || !p.emit(0x089ffc00u | access | (r+1)) ||
+            !p.emit(0xaa0003e0u | ((r+1) << 16) | r)) return false;
+    } else {
+        if (t == ARM_BOOL || !atomic_rmw(op | (postfix ? 0u : uint32_t(ARM_AFTER)),i,t,access,true,true))
+            return false;
+    }
+    if (op != ARM_LOAD) p.depth = i+1;
+    p.values[i] = {r, bytes < 4 ? uint32_t(ARM_INT) : t};
+    return p.convert(i,t);
 }

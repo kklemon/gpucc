@@ -170,6 +170,7 @@ struct ArmFlowParser {
             p.values[i].type = arm_pointer_to(t);
         } else if (v.type & ARM_LVALUE) {
             p.values[i].type = t;
+            if (arm_atomic_object(t)) return !v.bits && implicit_atomic(i,t,ARM_LOAD);
             if (arm_record(t)) return true;
             if (v.bits) {
                 p.values[i].bits = 0;
@@ -452,6 +453,9 @@ struct ArmFlowParser {
         if (!p.depth) return false;
         uint32_t i = p.depth-1, r = 8+i;
         uint32_t t = p.values[i].type & ARM_TYPE_MASK;
+        if (arm_atomic_object(t))
+            return (p.values[i].type & ARM_LVALUE) && !p.values[i].bits && p.immediate(1,ARM_INT) &&
+                   implicit_atomic(i,t,op == TK_INC ? ARM_ADD : ARM_SUB,postfix);
         if (integer128(t)) return pair_increment(i,t,op == TK_INC,postfix);
         if (p.values[i].bits || arm_record(t) || !(p.values[i].type & ARM_LVALUE) ||
             !p.emit(0xaa0003f1u | (r << 16)) || !memory(false, t, r, 17)) return false;
@@ -477,6 +481,12 @@ struct ArmFlowParser {
     bool assign(uint8_t op) {
         auto mark = marks[--p.top];
         uint32_t i = mark.base, r = i+8;
+        if (arm_atomic_object(mark.signature)) {
+            uint32_t kind = op == TK_ASSIGN ? ARM_STORE : op == TK_ADD_ASSIGN ? ARM_ADD :
+                            op == TK_SUB_ASSIGN ? ARM_SUB : op == TK_AND_ASSIGN ? ARM_AND :
+                            op == TK_OR_ASSIGN ? ARM_OR : op == TK_XOR_ASSIGN ? ARM_XOR : 0;
+            return kind && !mark.first && p.depth == i+2 && implicit_atomic(i,mark.signature,kind);
+        }
         if (op != TK_ASSIGN) {
             if (p.depth != i+3) return false;
             p.ops[p.top++] = compound(op);
@@ -1129,7 +1139,7 @@ struct ArmFlowParser {
                 uint32_t t = p.values[p.depth-1].type & ARM_TYPE_MASK;
                 uint32_t bits = p.values[p.depth-1].bits;
                 marks[p.top] = Mark{0, p.depth-1, t, bits};
-                if (op != TK_ASSIGN) {
+                if (op != TK_ASSIGN && !arm_atomic_object(t)) {
                     uint32_t reg = 8+p.depth;
                     if (integer128(t)) {
                         if (!p.emit(0xaa0003e0u | ((reg-1) << 16) | reg)) return false;
@@ -1377,7 +1387,7 @@ struct ArmFlowParser {
                 }
                 uint32_t i = 0;
                 while (!count || p.peek() != TK_RBRACE) {
-                    if ((count && i >= count) || !expression() || !coerce(0, type) ||
+                    if ((count && i >= count) || !expression() || !coerce(0, arm_unqualified(type)) ||
                         !memory(true, type, 8, 19, off + i*arm_size(type))) return false;
                     p.depth = 0;
                     ++i;
