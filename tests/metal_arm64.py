@@ -3634,6 +3634,114 @@ with tempfile.TemporaryDirectory() as d:
                             "-o", "cursor_test"], cwd=work, check=True)
             subprocess.run(["./cursor_test"], cwd=work, check=True, timeout=15)
 
+    # Direct jumps unwind VLAs. Sibling blocks can reuse descriptor
+    # offsets, so lexical identity matters even when layouts are equal.
+    (work / "dynamic.c").write_text("""
+        struct Triple { int a,b,c; };
+        extern long consume(struct Triple *p, int n);
+        long jump_arrays(int n,int rounds) {
+            char fixed[40000];
+            long outer[n];
+            outer[n-1]=91;
+            long sum=0;
+            int i=0;
+        again:
+            fixed[39999]=3;
+            if(i>=rounds) goto done;
+            if((i&7)==0) goto step;
+            {
+                _Alignas(64) struct Triple v[n];
+                v[n-1].a=i;
+                v[n-1].b=n;
+                v[n-1].c=fixed[39999];
+                sum+=sizeof(v)+consume(v,n);
+                if(i&1) goto step;
+                {
+                    unsigned char buf[n+1];
+                    buf[n]=12;
+                    if(i&2) goto keep;
+                    sum+=buf[n];
+                    if(i&4) goto step;
+                }
+            keep:
+                sum+=v[n-1].a;
+            }
+        step:
+            sum+=outer[n-1];
+            i++;
+            goto again;
+        done:
+            return sum;
+        }
+        long backward(int n,int rounds) {
+            long sum=0;
+        retry:
+            if (!rounds--) return sum;
+            {
+                int a[n];
+                a[n-1]=rounds;
+                {
+                    long b[n+1];
+                    b[n]=a[n-1]+1;
+                    sum+=b[n];
+                    goto retry;
+                }
+            }
+        }
+        long same_scope(int n) {
+            struct Triple v[n];
+            int i=0;
+            v[0].a=0;
+        more:
+            v[0].a+=i;
+            if (++i<n) goto more;
+            goto finish;
+        finish:
+            return v[0].a+sizeof(v);
+        }
+    """)
+    run("--cpu", "dynamic.c")
+    dynamic_blob = (work / "dynamic.o").read_bytes()
+    (work / "dynamic_main.c").write_text("""
+        struct Triple { int a,b,c; };
+        long consume(struct Triple *p,int n) {
+            if ((unsigned long)p%64) return -9999999;
+            return p[n-1].a+p[n-1].b+p[n-1].c;
+        }
+        long jump_arrays(int,int), backward(int,int), same_scope(int);
+        long ref_jump(int,int), ref_back(int,int), ref_same(int);
+        int main(void) {
+            for (int n=1;n<512;++n) {
+                if (jump_arrays(n,19)!=ref_jump(n,19)) return 1;
+                if (backward(n,33)!=ref_back(n,33)) return 2;
+                if (same_scope(n)!=ref_same(n)) return 3;
+            }
+            if (jump_arrays(4096,12000)!=ref_jump(4096,12000)) return 4;
+            if (backward(4096,12000)!=ref_back(4096,12000)) return 5;
+            return 0;
+        }
+    """)
+    for mode in ([], ["--native-pp"]):
+        stats = run("--check", *mode, "dynamic.c")
+        assert (work / "dynamic.o").read_bytes() == dynamic_blob
+        assert int(stats["gpu_parsed"]) == (3 if metal else 0)
+        if metal and platform.machine() == "arm64":
+            subprocess.run(["clang", "-O1", "-Djump_arrays=ref_jump", "-Dbackward=ref_back",
+                            "-Dsame_scope=ref_same", "-c", "dynamic.c", "-o", "dynamic_ref.o"],
+                           cwd=work, check=True)
+            subprocess.run(["clang", "-O1", "dynamic_main.c", "dynamic_ref.o", "dynamic.o",
+                            "-o", "dynamic_test"], cwd=work, check=True)
+            subprocess.run(["./dynamic_test"], cwd=work, check=True, timeout=15)
+    for illegal in [
+            "int f(int n){{ int x[n]; goto L; } { int y[n]; L: return y[0]; }}",
+            "int f(int n){{ int y[n]; L: return y[0]; } { int x[n]; goto L; }}",
+            "int f(int n){int y[n];goto L;int z[n];L:return z[0];}",
+            "int f(int n){switch(n){int y[n];case 1:return y[0];}return 0;}",
+            "int f(int n,void *p){int x[n];goto *p;}",
+    ]:
+        (work / "bad_jump.i").write_text(illegal)
+        run("--check", "bad_jump.i", fail=True)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',

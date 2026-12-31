@@ -48,7 +48,7 @@ struct ArmFlowParser {
     Label labels[ARM_LABELS];
     uint64_t cases[ARM_CASES];
     uint32_t nlabels, ncases;
-    bool falls, has_vla, has_label_values;
+    bool falls, has_vla, has_label_values, indirect_jump;
 
     ArmFlowParser(ARM_DEVICE const char* src, ARM_DEVICE const uint8_t* kind,
                   ARM_DEVICE const uint32_t* off, ARM_DEVICE const uint32_t* len,
@@ -1332,18 +1332,40 @@ struct ArmFlowParser {
         return p.emit(0x9100001fu | (reg << 5)); // mov sp,xN
     }
 
+    // A VLA's local slot can be reused by a sibling block. Keep a
+    // permanent parent link and saved-SP offset in two words at the end
+    // of this function's output slice. Only p.used words reach Mach-O.
+    uint32_t array_scope(uint32_t first = 0) const {
+        if (has_vla)
+            for (uint32_t i = live; i > first; --i)
+                if (locals[i-1].type & dynamic_array) return locals[i-1].count;
+        return 0;
+    }
     // Preserve the fixed frame in x19 while SP tracks the most recent
     // variable-length allocation and outgoing call arguments.
     __attribute__((noinline)) bool variable_array(uint32_t id, uint32_t t, uint32_t alignment) {
         if (p.peek() == TK_ASSIGN) return false;
         if (!coerce(0,ARM_ULONG)) return false;
         p.depth = 0;
-        if (!bind(id, dynamic_array | t, 0)) return false;
+        uint32_t parent = array_scope(), size = size_of(t), natural = align_of(t);
+        if (!size || !natural || p.used+2 > p.capacity ||
+            !bind(id, dynamic_array | t, 0)) return false;
         has_vla = true;
-        uint32_t size = arm_size(t), offset = locals[live-1].offset;
-        uint32_t shift = size == 8 ? 3 : size == 4 ? 2 : size == 2 ? 1 : 0;
-        if (shift && !p.emit(0x8b0803e8u | (shift << 10))) return false;
-        if (alignment && (alignment < size || alignment > frame_limit)) return false;
+        uint32_t offset = locals[live-1].offset;
+        p.capacity -= 2;
+        p.words[p.capacity] = parent;
+        p.words[p.capacity+1] = offset+8;
+        locals[live-1].count = p.capacity;
+        if (size == 2 || size == 4 || size == 8) {
+            uint32_t shift = size == 8 ? 3 : size == 4 ? 2 : 1;
+            if (!p.emit(0x8b0803e8u | (shift << 10))) return false;
+        } else if (size != 1) {
+            if (!p.emit(0xd2800010u | ((size & 65535) << 5)) ||
+                (size > 65535 && !p.emit(0xf2a00010u | ((size >> 16) << 5))) ||
+                !p.emit(0x9b107d08u)) return false; // mul x8,x8,x16
+        }
+        if (!alignment) alignment = natural;
+        if (alignment < natural || alignment > frame_limit) return false;
         locals[live-1].alignment = alignment;
         return memory(true, ARM_LONG, 8, 19, offset+16) && p.emit(0x910003f0u) &&
                memory(true, ARM_LONG, 16, 19, offset+8) && p.emit(0xcb2863f0u) &&
@@ -1588,12 +1610,10 @@ struct ArmFlowParser {
                     count = fixed_bound(start);
                     if (count == no_site) {
                         ++p.pos;
-                        if (arm_record(type) || stack[level-1].kind != TK_LBRACE ||
-                            !local_attributes(item_align)) return false;
+                        if (stack[level-1].kind != TK_LBRACE || !local_attributes(item_align)) return false;
                         auto required = p.specified_align(spec,type);
-                        if (required > item_align && required >= arm_size(type)) item_align = required;
+                        if (required > item_align && required >= align_of(type)) item_align = required;
                         if (!variable_array(id,type,item_align)) return false;
-                        if (!item_align) locals[slot].alignment = required;
                         continue;
                     }
                     p.used = start;
@@ -1757,8 +1777,23 @@ struct ArmFlowParser {
         return true;
     }
 
-    // A forward goto uses a pending branch chain like break. Backward
-    // references have their final destination immediately.
+    // A direct jump can leave any number of VLA scopes, but it cannot
+    // enter one. Restore SP from the first descriptor outside the target.
+    __attribute__((noinline)) bool jump_to(uint32_t from, uint32_t to, uint32_t addr) {
+        if (from != to) {
+            uint32_t offset = 0;
+            do {
+                if (!from) return false;
+                offset = p.words[from+1];
+                from = p.words[from];
+            } while (from != to);
+            if (!memory(false, ARM_LONG, 16, 19, offset) || !p.emit(0x9100021fu)) return false;
+        }
+        return p.emit(branch(p.used, addr));
+    }
+    // When a forward jump originates inside a VLA scope, reserve space
+    // for a large frame offset, a load, a stack restore and the branch.
+    // A resolved label reuses its pending chain field for its scope.
     __attribute__((noinline)) bool label(bool jump) {
         if (p.peek() != TK_IDENT) return false;
         uint32_t id = p.pos++, i = 0;
@@ -1768,16 +1803,32 @@ struct ArmFlowParser {
             if (nlabels == ARM_LABELS) return false;
             labels[nlabels++] = Label{id, no_site, 0};
         }
+        uint32_t scope = array_scope();
+        constexpr uint32_t extended = 0x80000000u;
         if (jump) {
             falls = false;
-            if (labels[i].addr != no_site) return p.emit(branch(p.used, labels[i].addr));
+            if (labels[i].addr != no_site) return jump_to(scope,labels[i].chain,labels[i].addr);
             if (!p.emit(labels[i].chain)) return false;
             labels[i].chain = p.used;
+            if (scope) {
+                labels[i].chain |= extended;
+                if (!p.emit(scope) || !p.emit(0) || !p.emit(0) || !p.emit(0)) return false;
+            }
         } else {
             if (labels[i].addr != no_site) return false;
             ++entries;
-            labels[i].addr = p.used;
-            patch_chain(labels[i].chain, p.used);
+            uint32_t end = p.used, head = labels[i].chain;
+            while (head) {
+                bool large = head & extended;
+                p.used = (head & ~extended)-1;
+                head = p.words[p.used];
+                uint32_t source = large ? p.words[p.used+1] : 0;
+                uint32_t limit = p.used + (large ? 5u : 1u);
+                if (!jump_to(source,scope,end) || p.used > limit) return false;
+                while (p.used < limit) if (!p.emit(0xd503201fu)) return false;
+            }
+            p.used = labels[i].addr = end;
+            labels[i].chain = scope;
             falls = true;
         }
         return true;
@@ -1819,6 +1870,7 @@ struct ArmFlowParser {
         while (parent && stack[parent-1].kind != TK_SWITCH) --parent;
         if (!parent) return false;
         ARM_THREAD auto& c = stack[parent-1];
+        if (array_scope(c.scope)) return false;
         if (other) {
             if (c.exit != no_site) return false;
             c.exit = p.used;
@@ -2018,7 +2070,7 @@ struct ArmFlowParser {
         level = high = target = staged = binding = join = entries = 0;
         live = ncases = nlabels = 0;
         falls = true;
-        has_vla = has_label_values = false;
+        has_vla = has_label_values = indirect_jump = false;
         if (!p.emit(0xa9bf7bfdu) || !p.emit(0x910003fdu) || !p.emit(0xf81f0ff3u) ||
             !p.emit(0xd2800013u) || !p.emit(0xcb3363ffu) || !p.emit(0x910003f3u)) return false;
         if (by_address(p.proto.result) && !memory(true, ARM_LONG, 8, 19)) return false;
@@ -2097,6 +2149,7 @@ struct ArmFlowParser {
                 if (!assembly() || !p.take(TK_SEMI)) return false;
             } else if (p.take(TK_GOTO)) {
                 if (p.take(TK_STAR)) {
+                    indirect_jump = true;
                     if (!expression() || p.values[0].type != ARM_PTR+ARM_VOID ||
                         !p.take(TK_SEMI) || !p.emit(0xd61f0100u)) return false; // br x8
                     p.depth = 0;
@@ -2121,7 +2174,7 @@ struct ArmFlowParser {
         // Keep SP 16-byte aligned at every call.
         for (uint32_t i = 0; i < nlabels; ++i) if (labels[i].addr == no_site) return false;
         if (has_label_values && !label_values()) return false;
-        if (high > frame_limit || staged || (has_vla && nlabels)) return false;
+        if (high > frame_limit || staged || (has_vla && (indirect_jump || has_label_values))) return false;
         if (falls) {
             if (p.proto.result != ARM_VOID) {
                 // In hosted C99 reaching the end of main returns zero.
