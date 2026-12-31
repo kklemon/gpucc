@@ -31,7 +31,7 @@ struct ArmFlowParser {
     Local locals[slots];
     struct Argument { uint32_t end, type; };
     Argument pending[128];
-    uint32_t live, high, target, staged, binding, join;
+    uint32_t live, high, frame_align, target, staged, binding, join;
     // Call and short-circuit operators use the corresponding slot in
     // p.ops. No recursion is needed for nested calls or parentheses.
     struct Mark { uint32_t site, base, signature, first; };
@@ -98,7 +98,8 @@ struct ArmFlowParser {
         uint32_t start = temporary_base();
         if (!alignment && arm_record(type)) alignment = align_of(type);
         if (alignment) {
-            if (alignment > 16 || alignment < align_of(type)) return false;
+            if (alignment > frame_limit || alignment < align_of(type)) return false;
+            if (alignment > frame_align) frame_align = alignment;
             start = (start+alignment-1) & ~(alignment-1);
         }
         locals[live++] = Local{name, type, start, count, alignment};
@@ -1263,9 +1264,24 @@ struct ArmFlowParser {
         return right == no_site ? left : no_site;
     }
 
+    // The candidate base is in x16 (VLA) or x19 (fixed frame).
+    // Round down before moving SP and touch intervening Darwin stack
+    // pages. x17 is scratch, so incoming registers and x8 survive.
+    bool align_stack(uint32_t reg, uint32_t alignment, bool probe) {
+        uint32_t shift = 4;
+        while ((1u << shift) < alignment) ++shift;
+        if (!p.emit(0x92400000u | ((64-shift) << 16) | ((63-shift) << 10) |
+                    (reg << 5) | reg)) return false; // and xN,xN,#-alignment
+        if (probe && (!p.emit(0xcb2063f1u | (reg << 16)) || // sub x17,sp,xN
+                      !p.emit(0xf140123fu) || !p.emit(0x54000089u) ||
+                      !p.emit(0xd14013ffu) || !p.emit(0xf90003ffu) ||
+                      !p.emit(0x17fffffbu))) return false;
+        return p.emit(0x9100001fu | (reg << 5)); // mov sp,xN
+    }
+
     // Preserve the fixed frame in x19 while SP tracks the most recent
     // variable-length allocation and outgoing call arguments.
-    __attribute__((noinline)) bool variable_array(uint32_t id, uint32_t t) {
+    __attribute__((noinline)) bool variable_array(uint32_t id, uint32_t t, uint32_t alignment) {
         if (p.peek() == TK_ASSIGN) return false;
         if (!coerce(0,ARM_ULONG)) return false;
         p.depth = 0;
@@ -1274,10 +1290,11 @@ struct ArmFlowParser {
         uint32_t size = arm_size(t), offset = locals[live-1].offset;
         uint32_t shift = size == 8 ? 3 : size == 4 ? 2 : size == 2 ? 1 : 0;
         if (shift && !p.emit(0x8b0803e8u | (shift << 10))) return false;
+        if (alignment && (alignment < size || alignment > frame_limit)) return false;
+        locals[live-1].alignment = alignment;
         return memory(true, ARM_LONG, 8, 19, offset+16) && p.emit(0x910003f0u) &&
-               memory(true, ARM_LONG, 16, 19, offset+8) && p.emit(0x91003d08u) &&
-               p.emit(0x927ced08u) && p.emit(0xcb2863ffu) && p.emit(0x910003f0u) &&
-               memory(true, ARM_LONG, 16, 19, offset);
+               memory(true, ARM_LONG, 16, 19, offset+8) && p.emit(0xcb2863f0u) &&
+               align_stack(16,alignment,true) && memory(true, ARM_LONG, 16, 19, offset);
     }
     bool restore_arrays(uint32_t scope) {
         if (!has_vla) return true;
@@ -1368,7 +1385,7 @@ struct ArmFlowParser {
                 if (!p.take(TK_LPAREN) || !p.take(TK_LPAREN) || !p.take(TK_IDENT) || !p.take(TK_LPAREN))
                     return false;
                 uint32_t n;
-                if (!constant_argument(n,16) || !n || (n & (n-1)) || !p.take(TK_RPAREN) ||
+                if (!constant_argument(n,frame_limit) || !n || (n & (n-1)) || !p.take(TK_RPAREN) ||
                     !p.take(TK_RPAREN) || !p.take(TK_RPAREN)) return false;
                 if (align < n) align = n;
             } else if (!p.parameter_attributes()) return false;
@@ -1378,6 +1395,7 @@ struct ArmFlowParser {
 
     __attribute__((noinline)) bool declaration(uint32_t scope) {
         uint32_t align = 0;
+        if (!local_attributes(align)) return false;
         while (p.peek() == TK_ALIGNAS) {
             while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
             if (binding == job->bindings || refs[binding].token != p.pos ||
@@ -1517,8 +1535,12 @@ struct ArmFlowParser {
                     count = fixed_bound(start);
                     if (count == no_site) {
                         ++p.pos;
-                        if (item_align || arm_record(type) || stack[level-1].kind != TK_LBRACE ||
-                            !variable_array(id,type)) return false;
+                        if (arm_record(type) || stack[level-1].kind != TK_LBRACE ||
+                            !local_attributes(item_align)) return false;
+                        auto required = p.specified_align(spec,type);
+                        if (required > item_align && required >= arm_size(type)) item_align = required;
+                        if (!variable_array(id,type,item_align)) return false;
+                        if (!item_align) locals[slot].alignment = required;
                         continue;
                     }
                     p.used = start;
@@ -1547,9 +1569,11 @@ struct ArmFlowParser {
                 type = row.type;
                 p.pos = row.upper;
             }
-            if ((grouped_array && !p.take(TK_RPAREN)) ||
-                !local_attributes(item_align) || !bind(id,type,count,item_align)) return false;
-            if (!item_align) locals[slot].alignment = p.specified_align(spec,type);
+            if ((grouped_array && !p.take(TK_RPAREN)) || !local_attributes(item_align)) return false;
+            auto required = p.specified_align(spec,type);
+            if (required > item_align && required >= align_of(type)) item_align = required;
+            if (!bind(id,type,count,item_align)) return false;
+            if (!item_align && required) locals[slot].alignment = required;
             if (p.take(TK_ASSIGN)) {
                 uint32_t off = locals[slot].offset;
                 bool rows = arm_record(type) && !records[type-ARM_RECORD].count;
@@ -1937,6 +1961,7 @@ struct ArmFlowParser {
     }
     bool parse() {
         if (!p.signature(job->range, ARM_BODY_TOKENS)) return false;
+        frame_align = 16;
         level = high = target = staged = binding = join = entries = 0;
         live = ncases = nlabels = 0;
         falls = true;
@@ -1997,6 +2022,10 @@ struct ArmFlowParser {
                 if (!p.take(TK_SEMI) || !epilogue()) return false;
                 p.depth = 0;
                 falls = false;
+            } else if (k == TK_ATTRIBUTE && p.pos+3 < p.end &&
+                       (arm_word(p.src+p.off[p.pos+3],p.len[p.pos+3],"aligned") ||
+                        arm_word(p.src+p.off[p.pos+3],p.len[p.pos+3],"__aligned__"))) {
+                if (!declaration(stack[level-1].scope) || !p.take(TK_SEMI)) return false;
             } else if (k == TK_ATTRIBUTE && p.pos+3 < p.end && (p.len[p.pos+3] == 6 || p.len[p.pos+3] == 10)) {
                 if (!p.parameter_attributes()) return false;
                 if (p.peek() == TK_STATIC) continue;
@@ -2050,7 +2079,15 @@ struct ArmFlowParser {
             if (!epilogue()) return false;
         }
         uint32_t frame = (high+15) & ~15u;
-        if (frame <= 16384) p.words[3] |= frame << 5;
+        if (frame_align > 16) {
+            // FP still addresses incoming stack arguments and restores
+            // the entry SP. Skip the ordinary fixed-size prologue.
+            p.words[3] = branch(3,p.used);
+            if (!p.emit(0xd2800013u | ((frame & 65535) << 5)) ||
+                (frame >= 65536 && !p.emit(0xf2a00013u | ((frame >> 16) << 5))) ||
+                !p.emit(0xcb3363f3u) || !align_stack(19,frame_align,frame+frame_align > 16384) ||
+                !p.emit(branch(p.used,6))) return false;
+        } else if (frame <= 16384) p.words[3] |= frame << 5;
         else {
             // Touch each intervening 16 KiB Darwin stack page. Keep the
             // ordinary prologue and every body branch at its original site.

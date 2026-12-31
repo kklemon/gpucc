@@ -3145,6 +3145,76 @@ with tempfile.TemporaryDirectory() as d:
         assert 0 < int(stats["arm_record_bytes"]) < 512
         assert packed_objects == [(work / f).with_suffix(".o").read_bytes() for f in packed_inputs]
 
+    # Check real addresses in an independent Clang callee. Change the
+    # incoming stack position in each invocation and exhaust integer regs.
+    aligned_decls = r"""
+        typedef struct { long a, b, c; } Triple;
+        int check_address(void *, unsigned long);
+        Triple aligned_result(long,long,long,long,long,long,long,long,long);
+        int small_aligned(int);
+    """
+    (work / "realign.i").write_text(aligned_decls + r"""
+        typedef long CacheLine __attribute__((aligned(128)));
+        int small_aligned(int n) {
+            char left = n;
+            _Alignas(32) int x = n+3;
+            return check_address(&x,32) && x==n+3 && left==n;
+        }
+        Triple aligned_result(long a,long b,long c,long d,long e,long f,long g,long h,long n) {
+            typedef __attribute__((aligned(256))) int Page;
+            long saved = a+b+c+d+e+f+g+h;
+            _Alignas(65536) unsigned char large[70001];
+            long x __attribute__((aligned(64))) = h+n;
+            CacheLine cache = a;
+            Page page = e;
+            __attribute__((aligned(1024))) int more = g;
+            large[0]=b; large[70000]=f;
+            Triple r = {0};
+            if (__alignof__(large)!=65536 || __alignof__(x)!=64 ||
+                __alignof__(cache)!=128 || __alignof__(page)!=256 ||
+                __alignof__(more)!=1024) return r;
+            if (!check_address(large,65536) || !check_address(&x,64) ||
+                !check_address(&cache,128) || !check_address(&page,256) ||
+                !check_address(&more,1024)) return r;
+            {
+                _Alignas(4096) unsigned short v[n];
+                long y[n] __attribute__((aligned(32768)));
+                if (__alignof__(v)!=4096 || sizeof(v)!=n*2 || sizeof(y)!=n*8 ||
+                    !check_address(v,4096) || !check_address(y,32768)) return r;
+                v[n-1]=n; y[n-1]=saved;
+                r.a=v[n-1]+y[n-1];
+            }
+            r.b=x+cache+page+more;
+            r.c=large[0]+large[70000];
+            return r;
+        }
+    """)
+    stats = run("--check", "realign.i")
+    assert int(stats["gpu_parsed"]) == (2 if metal else 0)
+    aligned_obj = (work / "realign.o").read_bytes()
+    run("--cpu", "realign.i")
+    assert aligned_obj == (work / "realign.o").read_bytes()
+    run("--check", "realign.i")
+    if metal and platform.machine() == "arm64":
+        (work / "align_check.c").write_text(aligned_decls + r"""
+            int check_address(void *p, unsigned long n) { return !((unsigned long)p & (n-1)); }
+            __attribute__((noinline)) int vary(int i) {
+                volatile unsigned char pad[i*16];
+                pad[0]=i;
+                long n=1+i*211;
+                Triple t=aligned_result(1,2,3,4,5,6,7,8,n);
+                return pad[0]==i && small_aligned(i) &&
+                       t.a==36+n && t.b==n+21 && t.c==8;
+            }
+            int main(void) {
+                for (int i=1; i<=127; i++) if (!vary(i)) return 1;
+                return 0;
+            }
+        """)
+        subprocess.run(["clang", "-O0", "align_check.c", "realign.o", "-o", "align_check"],
+                       cwd=work, check=True)
+        subprocess.run(["./align_check"], cwd=work, check=True, timeout=20)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -3167,7 +3237,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(){__builtin_trap(1);}",
                 '_Static_assert(0,"failure"); int x;',
                 'int f(void){ _Static_assert(sizeof(long)==4,"failure"); return 0; }',
-                'int f(){_Alignas(32) int x; return x;}',
+                'int f(){_Alignas(2097152) int x; return x;}',
                 '_Alignas(3) int x;',
                 'long f(){return sizeof(long[2147483648][2147483648]);}',
                 'struct X { int len; char v[]; }; long f(struct X *p){return sizeof(p->v);}',
@@ -3213,7 +3283,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(){struct A{int a[2];} x={{1,2,3}};return x.a[0];}",
                 "struct TooLarge{char a[1<<27];char b;}; int f(){return sizeof(struct TooLarge);}",
                 "int f(){int __attribute__((aligned(3))) x=2;return x;}",
-                "int f(){int x __attribute__((aligned(32))); return sizeof(x);}",
+                "int f(){int x __attribute__((aligned(2097152))); return sizeof(x);}",
                 "int f(){return __builtin_parity(1,2);}",
                 "int f(){return ((int[1+1]){1,2,3})[0];}",
                 "int f(int (*arr)[]){return sizeof *arr;}",

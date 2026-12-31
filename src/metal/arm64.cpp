@@ -316,7 +316,7 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
             continue;
         }
         p.pos = attrs.parse(ts,p.pos,p.end);
-        if (attrs.unsupported || attrs.align > 1 || !attrs.section.empty() ||
+        if (attrs.unsupported || !attrs.section.empty() ||
             !attrs.alias.empty() || attrs.descriptor) return;
     }
     for (uint32_t k = start; k < end; ++k)
@@ -411,9 +411,15 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
             t = (t & 1) ? ARM_U128 : ARM_I128;
             p.pos += 9;
         }
+        auto item = attrs;
+        while (p.peek() == TK_ATTRIBUTE && p.pos+3 < p.end &&
+               (spelling(ts,p.pos+3) == "aligned" || spelling(ts,p.pos+3) == "__aligned__")) {
+            p.pos = item.parse(ts,p.pos,p.end);
+            if (item.unsupported || item.descriptor || !item.section.empty() || !item.alias.empty()) return;
+        }
         if (p.peek() != TK_COMMA && p.peek() != TK_SEMI) return;
         auto key = spelling(ts, name);
-        auto alignment = attrs.align ? attrs.align : p.specified_align(spec,t);
+        auto alignment = item.align ? item.align : p.specified_align(spec,t);
         auto result = aliases.emplace(key, ArmAlias{t, name,alignment});
         if ((!result.second && result.first->second.type != t) || symbols.count(key) || global_names.count(key))
             throw runtime_error("conflicting ARM64 typedef " + std::string(key));
@@ -1204,7 +1210,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                     ArmAttributes attr;
                     while (decl.peek() == TK_ATTRIBUTE) {
                         decl.pos = attr.parse(ts,decl.pos,decl.end);
-                        if (attr.unsupported || attr.align > 1 || attr.descriptor ||
+                        if (attr.unsupported || attr.descriptor ||
                             !attr.section.empty() || !attr.alias.empty())
                             throw runtime_error("unsupported ARM64 local typedef attributes");
                     }
@@ -1238,6 +1244,11 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
                         bounds.end = j;
                         t = row_type(bounds,t);
                         decl.pos = bounds.pos;
+                    }
+                    while (decl.peek() == TK_ATTRIBUTE) {
+                        decl.pos = attr.parse(ts,decl.pos,decl.end);
+                        if (attr.unsupported || attr.descriptor || !attr.section.empty() || !attr.alias.empty())
+                            throw runtime_error("unsupported ARM64 local typedef attributes");
                     }
                     if (t == ARM_INVALID || name == UINT32_MAX || decl.peek() != TK_SEMI)
                         throw runtime_error("unsupported ARM64 local typedef at byte " + std::to_string(ts.d_off[k]));
