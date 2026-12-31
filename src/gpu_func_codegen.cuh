@@ -6137,8 +6137,11 @@ struct FuncCompilerT {
                         sr.type_id = decl_tid;
                         sr.kind = (env->types[decl_tid].kind == TY_FUNC) ? SYM_FUNC : SYM_VAR;
                         sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
-                        tu_add_sym(*env, env->sym_hash, sr);
+                        sid = tu_add_sym(*env, env->sym_hash, sr);
                     }
+                    // It hides a local of the same name
+                    if (sid >= 0 && env->types[decl_tid].kind != TY_FUNC && find_local(nh, cur.ts->d_src + no, nl) >= 0)
+                        add_local(nh, no, nl, decl_tid, sid, 1);
                 } else if (flags & SF_STATIC) {
                     // Static local variable -> emit into TU .data / .bss with unique synthetic name!
                     bool has_init = cur.match(TK_ASSIGN);
