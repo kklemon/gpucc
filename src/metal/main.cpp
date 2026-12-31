@@ -174,7 +174,9 @@ double median(std::vector<double> v) {
 struct Slot {
     Batch batch;
     std::vector<UnitIR> programs;
+    ArmBatch arm;
     std::vector<ArmCode> scalar_leaves;
+    std::vector<ArmFlowCode> scalar_flow;
 #ifdef __APPLE__
     std::unique_ptr<MetalBackend> gpu;
 #endif
@@ -246,7 +248,7 @@ struct BuildRequest {
         size_t bytes = 0, tokens = 0, ir_ops = 0, staged_ops = 0, selected = 0;
         size_t allocations = 0, submissions = 0, fused = 0, headers = 0, hits = 0, candidates = 0;
         size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
-        size_t lex_hits = 0, lex_tokens = 0;
+        size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
         bool has_raw = false;
     } times;
 
@@ -558,43 +560,72 @@ void BuildRequest::build(Input& in, bool prefetched) {
         });
         auto t1 = Clock::now();
         if (!metal) prepare_codegen();
-        std::vector<ArmJob> leaves;
-        auto& scalar = in.slot.scalar_leaves;
-        const ArmCode* encoded = nullptr;
+        auto& arm = in.slot.arm;
+        auto& leaves = arm.leaves;
+        auto& flow = arm.flow;
+        auto parse_flow = [&](size_t j, ArmFlowCode& code) {
+            ArmFlowParser parser{b.ts.d_src, b.ts.d_kind, b.ts.d_off, b.ts.d_len, &flow[j], &code};
+            parser.compile();
+        };
         auto parse_arm = [&](size_t j, ArmCode& code) {
             ArmParser parser{b.ts.d_src, b.ts.d_kind, b.ts.d_off, b.ts.d_len, &code};
             parser.compile(leaves[j]);
         };
         if (arm64 && codegen) {
             std::vector<ArmUnit> units(n);
+            auto per_unit = [&](auto fn) {
+                auto process = [&](size_t i) {
+                    try {
+                        fn(i);
+                    } catch (const std::exception& e) {
+                        throw runtime_error(files[i % files.size()] + ": " + e.what());
+                    }
+                };
+                // Avoid three pool wakeups for tiny native requests.
+                if (b.ts.src_size < 32768) {
+                    for (size_t i = 0; i < n; ++i) process(i);
+                } else workers.run(n, process);
+            };
+            per_unit([&](size_t i){ units[i].collect(b.ts, b.units[i]); });
+            size_t simple = 0, wide = 0;
             for (size_t i = 0; i < n; ++i) {
-                try {
-                    units[i].collect(b.ts, b.units[i], leaves);
-                    counts[in.first+i].functions = leaves.size() - units[i].first;
-                } catch (const std::exception& e) {
-                    throw runtime_error(files[i % files.size()] + ": " + e.what());
-                }
+                auto& u = units[i];
+                u.first = simple;
+                u.flow_first = wide;
+                simple += u.leaves;
+                wide += u.statements;
+                counts[in.first+i].functions = u.definitions.size();
             }
+            if (simple + wide > (1u << 20) || wide > (1u << 17))
+                throw runtime_error("too many ARM64 functions in batch");
+            if (!pass) times.arm_flow += wide;
+            leaves.resize(simple);
+            flow.resize(wide);
+            arm.compact = nullptr;
+            arm.extended = nullptr;
+            per_unit([&](size_t i){ units[i].stage(b.ts, arm); });
 #ifdef __APPLE__
-            if (metal && !host_codegen) encoded = in.slot.gpu->arm_leaf(leaves, gpu, lower_ms);
+            if (metal && !host_codegen) lower_ms = in.slot.gpu->arm_compile(arm, gpu);
 #endif
-            if (!encoded) {
-                if (scalar.size() < leaves.size()) scalar.resize(leaves.size());
-                // Amortize the atomic work queue across several functions.
-                workers.run((leaves.size()+63)/64, [&](size_t block){
-                    size_t end = std::min(leaves.size(), (block+1)*64);
+            if (simple && !arm.compact) {
+                auto& scalar = in.slot.scalar_leaves;
+                if (scalar.size() < simple) scalar.resize(simple);
+                workers.run((simple+63)/64, [&](size_t block){
+                    size_t end = std::min(simple, (block+1)*64);
                     for (size_t j = block*64; j < end; ++j) parse_arm(j, scalar[j]);
                 });
-                encoded = scalar.data();
+                arm.compact = scalar.data();
             }
-            workers.run(n, [&](size_t i) {
-                try {
-                    objects[in.first+i] = units[i].object(b.ts, b.units[i], encoded + units[i].first,
-                                                            counts[in.first+i].functions);
-                } catch (const std::exception& e) {
-                    throw runtime_error(files[i % files.size()] + ": " + e.what());
-                }
-            });
+            if (wide && !arm.extended) {
+                auto& results = in.slot.scalar_flow;
+                if (results.size() < wide) results.resize(wide);
+                workers.run((wide+15)/16, [&](size_t block){
+                    size_t end = std::min(wide, (block+1)*16);
+                    for (size_t j = block*16; j < end; ++j) parse_flow(j, results[j]);
+                });
+                arm.extended = results.data();
+            }
+            per_unit([&](size_t i){ objects[in.first+i] = units[i].object(b.ts, b.units[i], arm); });
         } else if (codegen) workers.run(n, [&](size_t k){
             auto i = schedule ? order[k] : k;
             auto start_unit = schedule ? Clock::now() : t1;
@@ -637,11 +668,20 @@ void BuildRequest::build(Input& in, bool prefetched) {
             workers.run(leaves.size(), [&](size_t j) {
                 ArmCode ref;
                 parse_arm(j, ref);
-                auto& got = encoded[j];
+                auto& got = arm.compact[j];
                 if (got.name != ref.name || got.count != ref.count ||
                     got.callee != ref.callee || got.arity != ref.arity ||
                     memcmp(got.words, ref.words, ref.count * 4))
                     throw runtime_error("ARM64 parser or instruction mismatch");
+            });
+            if (!flow.empty()) workers.run(flow.size(), [&](size_t j) {
+                ArmFlowCode ref;
+                parse_flow(j, ref);
+                auto& got = arm.extended[j];
+                if (got.name != ref.name || got.count != ref.count || got.calls != ref.calls ||
+                    memcmp(got.sites, ref.sites, ref.calls * sizeof(ArmCall)) ||
+                    memcmp(got.words, ref.words, ref.count * 4))
+                    throw runtime_error("ARM64 statement, call site or instruction mismatch");
             });
         }
         if (!pass && check) workers.run(n, [&](size_t i){
@@ -816,7 +856,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
-                         "Default --target=x86_64-linux (ELF). --target=arm64-darwin (Mach-O) supports integer expressions and direct tail calls.\n"
+                         "Default --target=x86_64-linux (ELF). --target=arm64-darwin (Mach-O) supports integer functions, control flow and direct calls.\n"
                          "--bench skips object writes.\n";
             return;
         } else if (arg[0] == '-') throw runtime_error("unknown option " + arg);
@@ -997,7 +1037,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
            times.setup, ms(start,Clock::now()), times.allocations, metal && !host_codegen ? functions-assembled : size_t(0), functions, assembled, external, times.lowering, write_ms, check ? " verified" : "");
     result = line;
     if (arm64) result.insert(result.size()-1, " target=arm64-darwin gpu_parsed=" +
-                             std::to_string(metal && !host_codegen ? functions : 0));
+                             std::to_string(metal && !host_codegen ? functions : 0) +
+                             " arm_flow=" + std::to_string(times.arm_flow));
     snprintf(line, sizeof(line), " metal_submits=%zu metal_wait_ms=%.3f pp_fused=%zu batches=%zu",
              times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);

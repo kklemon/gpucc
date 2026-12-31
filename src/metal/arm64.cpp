@@ -1,4 +1,5 @@
 #include "arm64.hpp"
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_set>
@@ -6,102 +7,190 @@
 namespace gpucc {
 using std::runtime_error;
 
-// Use the existing delimiter index to skip whole parameter lists and
-// bodies. The lane must consume the entire range, including its signature.
-void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, std::vector<ArmJob>& jobs) {
+static std::string_view spelling(const TokenStreamSoA& ts, uint32_t token) {
+    return {ts.d_src + ts.d_off[token], ts.d_len[token]};
+}
+
+// The low byte holds the arity. Bits 8..16 record signedness of the
+// result and each argument so incompatible redeclarations cannot slip in.
+void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, uint32_t symbol) {
+    ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
+    p.pos = start;
+    p.end = end;
+    auto expect = [](bool ok) {
+        if (!ok) throw runtime_error("expected integer function signature for arm64-darwin");
+    };
+    bool prototype = symbol == UINT32_MAX;
+    if (prototype) p.take(TK_EXTERN);
+    uint32_t type = p.peek() == TK_UNSIGNED ? 256 : 0;
+    expect(p.int_type() && p.peek() == TK_IDENT);
+    auto name = p.pos++;
+    expect(p.take(TK_LPAREN));
+    uint32_t arity = 0;
+    if (!p.take(TK_VOID) && (prototype || p.peek() != TK_RPAREN)) {
+        do {
+            if (p.peek() == TK_UNSIGNED) type |= 512u << arity;
+            expect(arity < 8 && p.int_type());
+            if (!p.take(TK_IDENT)) expect(prototype);
+            ++arity;
+        } while (p.take(TK_COMMA));
+    }
+    expect(p.take(TK_RPAREN) && p.take(prototype ? TK_SEMI : TK_LBRACE));
+    if (prototype) expect(p.pos == end);
+    auto key = spelling(ts, name);
+    type |= arity;
+    auto entry = symbols.emplace(key, ArmSignature{type, name, symbol});
+    if (!entry.second) {
+        auto& old = entry.first->second;
+        if (type != old.type || (!prototype && old.symbol != UINT32_MAX))
+            throw runtime_error("conflicting ARM64 declaration or definition of " + std::string(key));
+        old.declared = std::min(old.declared, name);
+        if (!prototype) old.symbol = symbol;
+    }
+}
+
+ArmSignature& ArmUnit::resolve(const TokenStreamSoA& ts, uint32_t token) {
+    auto name = spelling(ts, token);
+    auto found = symbols.find(name);
+    if (found == symbols.end() || found->second.declared >= token)
+        throw runtime_error("undeclared ARM64 callee " + std::string(name));
+    return found->second;
+}
+
+void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
     uint32_t prev = td.pp_off;
     auto gap = [&](uint32_t next) {
         if (!arm_space(ts.d_src, prev, next))
             throw runtime_error("arm64-darwin requires directive-free C (use -E -P)");
     };
-    first = jobs.size();
+    bool need_types = false;
     uint32_t start = td.tok_start, end = start + td.tok_count - 1;
-    // Only leading explicit external prototypes with 32-bit parameter
-    // and return types. The linker resolves the target in another object.
-    ArmParser p{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, nullptr};
-    p.pos = start;
-    p.end = end;
-    auto expect = [](bool ok) {
-        if (!ok) throw runtime_error("expected extern integer prototype for arm64-darwin");
-    };
-    while (p.take(TK_EXTERN)) {
-        expect(p.int_type() && p.peek() == TK_IDENT);
-        auto name = p.pos++;
-        expect(p.take(TK_LPAREN));
-        uint32_t arity = 0;
-        if (!p.take(TK_VOID)) {
-            do {
-                expect(arity < 8 && p.int_type());
-                p.take(TK_IDENT);
-                ++arity;
-            } while (p.take(TK_COMMA));
-        }
-        expect(p.take(TK_RPAREN) && p.take(TK_SEMI));
-        std::string_view key(ts.d_src + ts.d_off[name], ts.d_len[name]);
-        expect(imports.emplace(key, ArmImport{arity, 0}).second);
-        for (; start < p.pos; ++start) {
-            gap(ts.d_off[start]);
-            prev = ts.d_off[start] + ts.d_len[start];
-        }
-    }
     for (uint32_t j = start; j < end; ++j) {
         if (ts.d_kind[j] == TK_LPAREN) j = ts.d_match[j];
-        else if (ts.d_kind[j] == TK_LBRACE) {
+        else if (ts.d_kind[j] == TK_SEMI) {
+            declare(ts, start, j+1, UINT32_MAX);
+            for (; start <= j; ++start) {
+                gap(ts.d_off[start]);
+                prev = ts.d_off[start] + ts.d_len[start];
+            }
+        } else if (ts.d_kind[j] == TK_LBRACE) {
             gap(ts.d_off[start]);
+            uint32_t body = j;
             j = ts.d_match[j];
             prev = ts.d_off[j] + ts.d_len[j];
-            if (jobs.size() >= (1u << 20)) throw runtime_error("too many ARM64 functions in batch");
-            jobs.push_back({start, j+1});
+            if (j+1-start > 1024) throw runtime_error("ARM64 function exceeds 1024 tokens");
+            // Route before submission. Both kernels share one command
+            // buffer, with no CPU readback between parsing passes.
+            // Up to two words per token, with room for return/argument moves.
+            bool flow = ts.d_kind[body+1] != TK_RETURN || j+1-start > 48;
+            bool calls = false;
+            for (uint32_t k = body+1; k < j; ++k) {
+                auto op = ts.d_kind[k];
+                if (op == TK_LAND || op == TK_LOR || (op == TK_SEMI && k+1 != j)) flow = true;
+                if (op == TK_IDENT && ts.d_kind[k+1] == TK_LPAREN) {
+                    calls = true;
+                    if (k != body+2 || ts.d_match[k+1]+2 != j) flow = true;
+                }
+            }
+            need_types |= calls;
+            definitions.push_back({{start, j+1}, body, 0, flow, calls});
+            if (flow) ++statements;
+            else ++leaves;
             start = j+1;
         }
     }
-    if (start != end || jobs.size() == first)
+    if (start != end || definitions.empty())
         throw runtime_error("arm64-darwin expects integer function definitions");
     gap(td.pp_off + td.pp_len);
+    // Pure arithmetic requires no host type pass. Declarations are also
+    // needed to distinguish signed and unsigned results of nested calls.
+    if (need_types || !symbols.empty()) {
+        symbols.reserve(definitions.size() + symbols.size());
+        for (size_t i = 0; i < definitions.size(); ++i) {
+            auto range = definitions[i].range;
+            declare(ts, range.first, range.end, i);
+        }
+    }
+}
+
+void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
+    size_t simple = first, wide = flow_first;
+    for (auto& def : definitions) {
+        if (!def.flow) {
+            def.index = simple++;
+            batch.leaves[def.index] = def.range;
+            continue;
+        }
+        def.index = wide++;
+        auto& job = batch.flow[def.index];
+        job.range = def.range;
+        job.targets = 0;
+        if (!def.calls) continue;
+        for (uint32_t k = def.body+1; k+1 < job.range.end; ++k) {
+            if (ts.d_kind[k] != TK_IDENT || ts.d_kind[k+1] != TK_LPAREN) continue;
+            if (job.targets == 32) throw runtime_error("too many direct calls in ARM64 function");
+            job.signatures[job.targets++] = resolve(ts, k).type;
+        }
+    }
 }
 
 // Little-endian MH_OBJECT with a single instruction section. Fields follow
 // Apple's mach-o/loader.h and mach-o/nlist.h. Emit explicit widths so the
 // Linux scalar path can build the same object without a macOS SDK.
-Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmCode* code, size_t count) {
+Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch& batch) {
     constexpr uint32_t cmds = 152 + 24 + 24 + 80;
     constexpr uint32_t text = 32 + cmds;
+    size_t count = definitions.size();
     std::unordered_set<std::string_view> names;
-    names.reserve(count);
+    if (symbols.empty()) names.reserve(count);
     struct Branch { uint32_t addr, symbol; };
     std::vector<Branch> branches;
     std::vector<std::string_view> undefined;
-    auto spelling = [&](uint32_t token) {
+    auto check_token = [&](uint32_t token) {
         if (token < td.tok_start || token >= td.tok_start + td.tok_count)
             throw runtime_error("invalid ARM64 token index");
-        return std::string_view(ts.d_src + ts.d_off[token], ts.d_len[token]);
     };
     uint32_t size = 0, strings = 1;
-    for (size_t i = 0; i < count; ++i) {
-        auto& f = code[i];
-        auto name = spelling(f.name);
-        if (f.count == 0 || f.count > ArmCode::capacity)
-            throw runtime_error("unsupported arm64-darwin function or expression at byte " +
-                                std::to_string(ts.d_off[f.name] - td.pp_off));
-        if (!names.insert(name).second || imports.count(name))
-            throw runtime_error("duplicate definition or prototype of " + std::string(name));
-        strings += name.size() + 2; // leading underscore and trailing NUL
-        size += f.count * 4;
-        if (f.callee) {
-            auto key = spelling(f.callee);
-            auto it = imports.find(key);
-            if (it == imports.end() || it->second.arity != f.arity)
-                throw runtime_error("no matching extern prototype for " + std::string(key));
-            auto& symbol = it->second.symbol;
-            if (!symbol) {
-                symbol = count + undefined.size();
-                undefined.push_back(key);
-                strings += key.size() + 2;
+    auto site = [&](uint32_t offset, uint32_t token, uint32_t arity) {
+        check_token(token);
+        auto& sig = resolve(ts, token);
+        if (arity != UINT32_MAX && (sig.type & 255) != arity)
+            throw runtime_error("wrong number of arguments for " + std::string(spelling(ts, token)));
+        if (sig.symbol == UINT32_MAX) {
+            sig.symbol = count + undefined.size();
+            auto key = spelling(ts, token);
+            undefined.push_back(key);
+            strings += key.size() + 2;
+        }
+        branches.push_back({offset, sig.symbol});
+    };
+    for (const auto& def : definitions) {
+        auto* f = def.flow ? nullptr : &batch.compact[def.index];
+        auto* wide = def.flow ? &batch.extended[def.index] : nullptr;
+        uint32_t id = wide ? wide->name : f->name;
+        check_token(id);
+        if ((f && (!f->count || f->count > ArmCode::capacity)) ||
+            (wide && (!wide->count || wide->calls > 32 || wide->count > ArmFlowCode::capacity)))
+            throw runtime_error("unsupported arm64-darwin statement or expression at byte " +
+                                std::to_string(ts.d_off[id] - td.pp_off));
+        auto name = spelling(ts, id);
+        if (symbols.empty() && !names.insert(name).second)
+            throw runtime_error("duplicate definition of " + std::string(name));
+        strings += name.size() + 2;
+        if (wide) {
+            for (uint32_t j = 0; j < wide->calls; ++j) {
+                auto call = wide->sites[j];
+                if (call.word >= wide->count || wide->words[call.word] != 0x94000000u)
+                    throw runtime_error("invalid ARM64 call relocation");
+                site(size + call.word*4, call.token, UINT32_MAX);
             }
-            branches.push_back({size - 4, symbol});
+            size += wide->count * 4;
+        } else {
+            size += f->count * 4;
+            if (f->callee) site(size - 4, f->callee, f->arity);
         }
     }
-    // At most 2^20 functions with 96 instructions each, source < 1 GiB.
+    // At most 2^20 compact and 2^17 extended functions, source < 1 GiB.
     uint32_t reloc = (text + size + 7) & ~7u, symbols = count + undefined.size();
     uint32_t sym = reloc + 8 * branches.size(), str = sym + 16 * symbols;
     strings = (strings + 7) & ~7u;
@@ -144,11 +233,14 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmCode*
         memcpy(out.data()+str+offset+1, name.data(), name.size());
         offset += name.size() + 2;
     };
-    for (size_t i = 0; i < count; ++i) {
-        auto& f = code[i];
+    auto copy = [&](const auto& f) {
         memcpy(out.data()+text+addr, f.words, f.count*4);
-        symbol(spelling(f.name), 0x10f, addr); // N_SECT | N_EXT, section 1
+        symbol(spelling(ts, f.name), 0x10f, addr); // N_SECT | N_EXT, section 1
         addr += f.count*4;
+    };
+    for (const auto& def : definitions) {
+        if (def.flow) copy(batch.extended[def.index]);
+        else copy(batch.compact[def.index]);
     }
     for (auto name : undefined) symbol(name, 1, 0); // N_UNDF | N_EXT
     return out;

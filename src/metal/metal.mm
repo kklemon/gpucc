@@ -35,8 +35,8 @@ struct MetalBackend::Impl {
     std::vector<uint32_t> ends;
     Pipeline prefixPair, addPair;
     id<MTLLibrary> library;
-    Pipeline armLeaf;
-    Buffer armJobs, armOutput;
+    Pipeline armLeaf, armFlow;
+    Buffer armJobs, armOutput, armFlowJobs, armFlowOutput;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
         std::vector<Buffer> levels;
@@ -423,6 +423,16 @@ struct MetalBackend::Impl {
         }
     }
 
+    template<class Result, class Job>
+    const Result* arm_dispatch(id<MTLComputeCommandEncoder> enc, const std::vector<Job>& jobs,
+                               Pipeline kernel, Buffer __strong& input, Buffer __strong& output) {
+        reserve(input, jobs.size()*sizeof(Job));
+        reserve(output, jobs.size()*sizeof(Result));
+        memcpy(input.contents, jobs.data(), jobs.size()*sizeof(Job));
+        dispatch(enc, kernel, jobs.size(), {src, kind, off, len, input, output});
+        return static_cast<const Result*>(output.contents);
+    }
+
     double run(MetalStats& stats, const std::function<void()>& work) {
         @autoreleasepool {
             auto& t = batch.ts;
@@ -535,22 +545,22 @@ struct MetalBackend::Impl {
 
 MetalBackend::MetalBackend(Batch& b) { @autoreleasepool { impl = new Impl(b); } }
 MetalBackend::~MetalBackend() { delete impl; }
-const ArmCode* MetalBackend::arm_leaf(const std::vector<ArmJob>& jobs, MetalStats& stats, double& gpu_ms) {
+double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats) {
     @autoreleasepool {
         auto& p = *impl;
-        if (!p.armLeaf) p.armLeaf = p.pipeline(@"arm_leaf");
+        if (!batch.leaves.empty() && !p.armLeaf) p.armLeaf = p.pipeline(@"arm_leaf");
+        if (!batch.flow.empty() && !p.armFlow) p.armFlow = p.pipeline(@"arm_flow");
         size_t before = p.allocations;
-        p.reserve(p.armJobs, jobs.size()*sizeof(ArmJob));
-        p.reserve(p.armOutput, jobs.size()*sizeof(ArmCode));
-        stats.allocations += p.allocations-before;
-        memcpy(p.armJobs.contents, jobs.data(), jobs.size()*sizeof(ArmJob));
         auto cmd = [p.queue commandBuffer];
         auto enc = [cmd computeCommandEncoder];
-        p.dispatch(enc, p.armLeaf, jobs.size(), {p.src, p.kind, p.off, p.len, p.armJobs, p.armOutput});
+        if (!batch.leaves.empty())
+            batch.compact = p.arm_dispatch<ArmCode>(enc, batch.leaves, p.armLeaf, p.armJobs, p.armOutput);
+        if (!batch.flow.empty())
+            batch.extended = p.arm_dispatch<ArmFlowCode>(enc, batch.flow, p.armFlow, p.armFlowJobs, p.armFlowOutput);
         [enc endEncoding];
+        stats.allocations += p.allocations-before;
         p.submit(cmd, stats);
-        gpu_ms = (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
-        return static_cast<const ArmCode*>(p.armOutput.contents);
+        return (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
     }
 }
 

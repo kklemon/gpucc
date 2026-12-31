@@ -1,7 +1,7 @@
 #pragma once
 
 // One bounded function definition per lane. Input offsets and token indices
-// are absolute in the batch. Only direct tail calls need relocations.
+// are absolute in the batch. The compact pass handles single returns.
 #ifdef GPUCC_METAL_SHADER
 #define ARM_DEVICE device
 #else
@@ -24,12 +24,13 @@ inline bool arm_space(ARM_DEVICE const char* src, uint32_t start, uint32_t end) 
     return true;
 }
 
-struct ArmParser {
+template<class Output>
+struct ArmEmitter {
     ARM_DEVICE const char* src;
     ARM_DEVICE const uint8_t* kind;
     ARM_DEVICE const uint32_t* off;
     ARM_DEVICE const uint32_t* len;
-    ARM_DEVICE ArmCode* out;
+    ARM_DEVICE Output* out;
     uint32_t pos, end, nargs, depth, top, used;
     uint32_t args[8];
     bool arg_unsigned[8];
@@ -38,9 +39,9 @@ struct ArmParser {
     uint8_t ops[24];
     enum : uint8_t { neg = 253, plus = 254 };
 
-    ArmParser(ARM_DEVICE const char* source, ARM_DEVICE const uint8_t* kinds,
+    ArmEmitter(ARM_DEVICE const char* source, ARM_DEVICE const uint8_t* kinds,
               ARM_DEVICE const uint32_t* offsets, ARM_DEVICE const uint32_t* lengths,
-              ARM_DEVICE ArmCode* output)
+              ARM_DEVICE Output* output)
         : src(source), kind(kinds), off(offsets), len(lengths), out(output) {}
 
     uint8_t peek() const { return pos < end ? kind[pos] : uint8_t(TK_EOF); }
@@ -66,7 +67,7 @@ struct ArmParser {
         return nargs;
     }
     bool emit(uint32_t word) {
-        if (used == ArmCode::capacity) return false;
+        if (used == Output::capacity) return false;
         out->words[used++] = word;
         return true;
     }
@@ -168,11 +169,11 @@ struct ArmParser {
         return emit(insn | regs | dst);
     }
 
-    bool parse(ArmJob job) {
+    bool signature(ArmJob job, uint32_t limit) {
         pos = job.first;
         end = job.end;
         used = nargs = depth = top = 0;
-        if (end - pos > 256 || !int_type()) return false;
+        if (end - pos > limit || !int_type()) return false;
         // The shared lexer can skip unknown bytes. This fast path must
         // decline any gap other than whitespace, including directives.
         for (uint32_t j = job.first+1; j < end; ++j)
@@ -188,7 +189,11 @@ struct ArmParser {
                 args[nargs++] = pos++;
             } while (take(TK_COMMA));
         }
-        if (!take(TK_RPAREN) || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        return take(TK_RPAREN) && take(TK_LBRACE);
+    }
+
+    bool parse(ArmJob job) {
+        if (!signature(job, 256) || !take(TK_RETURN)) return false;
         out->callee = out->arity = 0;
         bool call = peek() == TK_IDENT && pos+1 < end && kind[pos+1] == TK_LPAREN;
         if (call) {
@@ -212,7 +217,7 @@ struct ArmParser {
         } else if (!expression()) return false;
         if (!take(TK_SEMI) || !take(TK_RBRACE) || pos != end) return false;
         if (call) return emit(0x14000000u); // b <symbol>, ARM64_RELOC_BRANCH26
-        return finish_return();
+        return result_to_w0() && emit(0xd65f03c0u); // ret
     }
 
     bool expression() {
@@ -258,7 +263,7 @@ struct ArmParser {
         return depth == base + 1;
     }
 
-    bool finish_return() {
+    bool result_to_w0() {
         uint32_t r = values[0].reg;
         if (r >= 8) {
             // Retarget the final result to w0. A two-part constant also
@@ -271,7 +276,7 @@ struct ArmParser {
             }
             out->words[used-1] = last & ~31u;
         } else if (r && !emit(0x2a0003e0u | (r << 16))) return false;
-        return emit(0xd65f03c0u); // ret
+        return true;
     }
 
     void compile(ArmJob job) {
@@ -280,6 +285,9 @@ struct ArmParser {
         else out->name = pos < end ? pos : end-1;
     }
 };
+
+using ArmParser = ArmEmitter<ArmCode>;
+#include "arm64_flow.hpp"
 #undef ARM_DEVICE
 
 #ifdef GPUCC_METAL_SHADER
@@ -295,12 +303,30 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 }
 #else
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-struct ArmImport { uint32_t arity, symbol; };
+static_assert(sizeof(ArmFlowCode) == 2316 && sizeof(ArmFlowJob) == 140 && sizeof(ArmCall) == 8);
+struct ArmSignature { uint32_t type, declared, symbol; };
+struct ArmBatch {
+    std::vector<ArmJob> leaves;
+    std::vector<ArmFlowJob> flow;
+    const ArmCode* compact = nullptr;
+    const ArmFlowCode* extended = nullptr;
+};
 struct ArmUnit {
-    size_t first = 0;
-    std::unordered_map<std::string_view, ArmImport> imports;
-    void collect(const TokenStreamSoA&, const TuDesc&, std::vector<ArmJob>&);
-    Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmCode* code, size_t count);
+    struct Definition {
+        ArmJob range;
+        uint32_t body, index;
+        bool flow, calls;
+    };
+    std::vector<Definition> definitions;
+    size_t leaves = 0, statements = 0;
+    size_t first = 0, flow_first = 0;
+    std::unordered_map<std::string_view, ArmSignature> symbols;
+    void collect(const TokenStreamSoA&, const TuDesc&);
+    void stage(const TokenStreamSoA&, ArmBatch&);
+    Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
+private:
+    void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol);
+    ArmSignature& resolve(const TokenStreamSoA&, uint32_t token);
 };
 } // namespace gpucc
 #endif

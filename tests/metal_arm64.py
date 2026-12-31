@@ -107,20 +107,154 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "entry.o", "basic.o", "-o", "direct"], cwd=work, check=True)
         subprocess.run([work / "direct"], check=True, timeout=10)
 
+    # A mixture of the compact and statement paths with both external and
+    # local call targets. Clang compiles a separately named reference copy.
+    flow_source = """
+        extern int bump(int);
+        extern unsigned high(unsigned);
+        extern int touch(int);
+        int mix(int x, int y);
+        int square(int x) { return x*x; }
+        int recurse(int n) {
+            if (n < 2) return 1;
+            return recurse(n-1) + recurse(n-2);
+        }
+        int walk(int x, int n) {
+            int s = 1, i = x;
+            for (int i=0; i<n; ++i) {
+                if ((i & 3) == 2) continue;
+                if (i>12) break;
+                int j = 0;
+                while (j < 6) {
+                    j++;
+                    if (j == 2) continue;
+                    if (j == 5) break;
+                    s += mix(i,j);
+                }
+            }
+            do {
+                --n;
+                if (n > 5) continue;
+                if (n == 1) break;
+                s -= n;
+            } while (n > 0);
+            { int s = 9; i += s; }
+            return bump(square(3)) + s + i;
+        }
+        int mix(int x, int y) { return x*7-y; }
+        int branch(int x, int y) {
+            if (x)
+                if (x < 0) return -y;
+                else if (x == y) return 23;
+                else return x;
+            else return y-7;
+        }
+        int nested(int x, int y) {
+            int old = x;
+            x = bump(y);
+            y += mix(bump(old), bump(x+2)) + mix(old, bump(x));
+            return y + square(x) + bump(old);
+        }
+        unsigned bits(unsigned x, unsigned y) {
+            unsigned a;
+            a = high(x) >> 4;
+            a += y; a -= 33u; a *= 13u; a /= 3u; a %= 101u;
+            a <<= 8; a >>= 2; a ^= high(y); a &= 0xff00u; a |= 8;
+            return a;
+        }
+        int guard(int a, int b) {
+            int c = a && touch(b) || (b && touch(a));
+            if (a || (b && touch(1))) c += 7;
+            if (b) touch(b);
+            return c;
+        }
+        int indices(int n) {
+            int i = 0, s = 0;
+            for (;;) {
+                if (i == n) break;
+                s += i;
+                i++;
+            }
+            for (i = 1; i<n; i += 2) s -= i;
+            return s;
+        }
+        int simple(int x) { return square(x); }
+    """
+    (work / "flow.c").write_text(flow_source)
+    run("--cpu", "flow.c")
+    obj = (work / "flow.o").read_bytes()
+    reloc, count = struct.unpack_from("<II", obj, 32+72+56)
+    instructions = 32 + struct.unpack_from("<I", obj, 20)[0]
+    entries = [struct.unpack_from("<II", obj, reloc+i*8) for i in range(count)]
+    assert len(entries) >= 16 and entries == sorted(entries, reverse=True)
+    opcodes = [struct.unpack_from("<I", obj, instructions+addr)[0] for addr, _ in entries]
+    assert set(opcodes) == {0x14000000, 0x94000000}
+    for flags in (["--host-codegen"], []):
+        stats = run(*flags, "--check", *inputs, "flow.c")
+        assert (work / "flow.o").read_bytes() == obj
+        assert int(stats["arm_flow"]) >= 7
+        if metal:
+            assert int(stats["metal_submits"]) == (1 if flags else 2)
+    stats = run("--bench", "3", "--copies", "5", "-j", "3", "--check", "flow.c")
+    assert int(stats["arm_flow"]) == 35
+    if metal and platform.machine() == "arm64":
+        names = ["square", "recurse", "walk", "mix", "branch", "nested", "bits",
+                 "guard", "indices", "simple"]
+        subprocess.run(["clang", "-O2", *(f"-D{x}=ref_{x}" for x in names),
+                        "-c", "flow.c", "-o", "ref.o"], cwd=work, check=True)
+        (work / "compare.c").write_text("""
+            static int hits;
+            int touch(int x) { ++hits; return x; }
+            int bump(int x) { return x+3; }
+            unsigned high(unsigned x) { return x | 0x80000000u; }
+            int branch(int,int), walk(int,int), nested(int,int), guard(int,int);
+            int ref_branch(int,int), ref_walk(int,int), ref_nested(int,int), ref_guard(int,int);
+            int recurse(int), indices(int), simple(int), ref_recurse(int), ref_indices(int), ref_simple(int);
+            unsigned bits(unsigned,unsigned), ref_bits(unsigned,unsigned);
+            int main(void) {
+                for (int a=-25; a<=25; ++a) for(int b=0; b<20; ++b) {
+                    if (walk(a,b)!=ref_walk(a,b)) return 1;
+                    if (branch(a,b)!=ref_branch(a,b)) return 2;
+                    if (nested(a,b)!=ref_nested(a,b)) return 3;
+                    if (bits(a,b)!=ref_bits(a,b)) return 4;
+                    hits=0;
+                    int actual=guard(a,b), seen=hits;
+                    hits=0;
+                    int expected=ref_guard(a,b);
+                    if (actual!=expected || seen!=hits) return 5;
+                    if (indices(b)!=ref_indices(b)) return 6;
+                    if (simple(a)!=ref_simple(a)) return 7;
+                }
+                for (int n=0; n<18; ++n) if (recurse(n)!=ref_recurse(n)) return 8;
+            }
+        """)
+        subprocess.run(["clang", "compare.c", "ref.o", "flow.o", "-o", "compare"], cwd=work, check=True)
+        subprocess.run([work / "compare"], check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", "int global;", "int f(int a, int a){return a;}",
                 "int f(){return 1;} int f(){return 2;}", "int f(){return 1;} int g;",
                 "int f(){return 2;} #pragma weak f", "int f(int *p){return *p;}",
-                "int f(int a){if(a)return 1; return 0;}", "int f(){return foo();}",
+                "int f(int a){if(a)return 1;}", "int f(){return foo();}",
+                "int f(int x){int x=3;return x;}", "int f(){break; return 1;}",
+                "int f(){continue; return 1;}", "int f(){if (0) int i=1;return 0;}",
+                "int f(){for(int i=0; i<3; i++){} return i;}",
+                "int f(){ {int x=3;} return x;}", "int f(){return 0 && missing();}",
+                "int f(int); int f(unsigned x){return x;}",
+                "int f(int x){return g(x)+1;} int g(int y){return y;}",
+                "int f(int x){return x;} int g(int a){return 1+f(a,2);}",
+                "int f(){return 0;} int g(){int f=1; return f()+2;}",
+                "int f(){" + "{ "*24 + "return 0;" + "}"*25,
+                "int f(){" + "".join(f"int a{i}=0;" for i in range(33)) + "return 0;}",
+                "int g(void); int f(){return " + "+".join(["g()"]*33) + ";}",
                 "extern int f(int); int g(void){return f();}",
-                "extern int f(int); int g(void){return f(1)+2;}",
                 "extern int f(int); int g(void){return f(1,2);}",
                 "extern int f(int); int g(int f){return f(1);}",
                 "extern int f(int); int g(void){return f(());}",
                 "long f(){return 0;}", "int f(){return 1 + ;}",
                 "int f(){return " + "(" * 26 + "1" + ")" * 26 + ";}",
-                "int f(){return " + "+".join(["1"]*60) + ";}",
+                "int f(){return " + "+".join(["1"]*300) + ";}",
                 *("int f(){return " + val + ";}" for val in
                   ["x", "08", "42garbage", "0xfffffffffU", "1L", "2147483648", "$4", "1.0"])]:
         (work / "bad.i").write_text(bad)
@@ -135,6 +269,8 @@ with tempfile.TemporaryDirectory() as d:
     def request(*args):
         return subprocess.check_output([exe.with_name("gpucc-client"), *args], cwd=work, env=env, timeout=90)
     try:
+        request(target, "--check", "flow.c")
+        assert (work / "flow.o").read_bytes() == obj
         request(target, "--check", *inputs)
         assert (work / "basic.o").read_bytes() == expected[0]
         (work / "simple.i").write_text("int main(void){return 0;}")
