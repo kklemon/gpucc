@@ -56,7 +56,7 @@ struct CliOpts {
     bool compile_only = false;
     bool nostdinc = false;
     bool preprocess_only = false;
-    long stdc_version = 199901L;
+    long stdc_version = 201710L;
     bool show_help = false;
     uint32_t compile_flags = CF_NONE;
 };
@@ -132,12 +132,13 @@ static bool has_suffix(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
-// __STDC_VERSION__ for the argument of -std=. Unknown and older standards keep the C99 default.
+// __STDC_VERSION__ for the argument of -std=. C89 is compiled as C99.
 static long stdc_version_of(const std::string& std_name) {
     std::string y = std_name.rfind("gnu", 0) == 0 ? std_name.substr(3) : std_name.rfind("c", 0) == 0 ? std_name.substr(1) : "";
+    if (std_name.rfind("iso9899:", 0) == 0) y = std_name.substr(std_name.size() - 2);
     if (y == "11" || y == "1x") return 201112L;
     if (y == "17" || y == "18") return 201710L;
-    if (y == "23" || y == "2x") return 202311L;
+    if (y == "23" || y == "24" || y == "2x") return 202311L;
     if (y == "2y") return 202500L;
     return 199901L;
 }

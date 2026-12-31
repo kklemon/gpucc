@@ -1773,7 +1773,7 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        long stdc_version = 199901L,
+        long stdc_version = 201710L,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
         DaemonVfsCache* dcache = nullptr)
@@ -2058,7 +2058,7 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        long stdc_version = 199901L,
+        long stdc_version = 201710L,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0)
     {
