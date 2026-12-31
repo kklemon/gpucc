@@ -17,7 +17,7 @@ namespace gpucc {
 #include "arm64_types.hpp"
 
 #ifndef GPUCC_METAL_SHADER
-struct ArmAlias { uint32_t type, declared; };
+struct ArmAlias { uint32_t type, declared, alignment = 0; };
 using ArmAliases = std::unordered_map<std::string_view, ArmAlias>;
 #endif
 
@@ -69,7 +69,7 @@ struct ArmEmitter {
         ++pos;
         return true;
     }
-    __attribute__((noinline)) uint32_t alias_type(uint32_t id) const {
+    __attribute__((noinline)) uint32_t alias_type(uint32_t id, bool alignment = false) const {
 #ifndef GPUCC_METAL_SHADER
         if (host_aliases) {
             bool tagged = id && (kind[id-1] == TK_STRUCT || kind[id-1] == TK_UNION);
@@ -77,7 +77,7 @@ struct ArmEmitter {
             if (!names) return ARM_INVALID;
             auto it = names->find({src + off[id], len[id]});
             if (it == names->end() || it->second.declared >= id) return ARM_INVALID;
-            return it->second.type;
+            return alignment ? it->second.alignment : it->second.type;
         }
 #endif
         // The host resolves file-scope typedef names in source order.
@@ -90,7 +90,13 @@ struct ArmEmitter {
         }
         if (lo == binding_count || bindings[lo].token != id || bindings[lo].index != ARM_ALIAS)
             return ARM_INVALID;
-        return bindings[lo].type;
+        return alignment ? bindings[lo].upper : bindings[lo].type;
+    }
+    // Alignment on a typedef applies to the named type, not a pointer to it.
+    uint32_t specified_align(uint32_t first, uint32_t t) const {
+        while (first < end && arm_qualifier(kind[first])) ++first;
+        if (first >= end || kind[first] != TK_IDENT || t == ARM_INVALID || alias_type(first) != t) return 0;
+        return alias_type(first,true);
     }
     bool type_at(uint32_t id) const {
         return id < end && (arm_type_start(kind[id]) ||
@@ -331,6 +337,44 @@ struct ArmEmitter {
         }
         return true;
     }
+    bool parameter_attributes() {
+        while (take(TK_ATTRIBUTE)) {
+            if (!take(TK_LPAREN) || !take(TK_LPAREN) || peek() != TK_IDENT) return false;
+            ARM_DEVICE const char* c = src+off[pos];
+            uint32_t n = len[pos++];
+            if (n == 12 && c[0] == '_' && c[1] == '_' && c[10] == '_' && c[11] == '_') {
+                n -= 4;
+                c += 2;
+            }
+            if (n != 8 || c[0] != 'n' || c[1] != 'o' || c[2] != 'e' || c[3] != 's' ||
+                c[4] != 'c' || c[5] != 'a' || c[6] != 'p' || c[7] != 'e' ||
+                !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+        }
+        return true;
+    }
+    // An outer array bound does not affect the adjusted pointer type.
+    // Only skip bounds without side effects.
+    bool parameter_bound() {
+        bool required = take(TK_STATIC);
+        while (arm_qualifier(peek())) ++pos;
+        if (!required) required = take(TK_STATIC);
+        if (!required && take(TK_RBRACK)) return true;
+        uint32_t level = 0;
+        bool operand = true;
+        while (peek() != TK_RBRACK && pos < end) {
+            uint8_t op = kind[pos++];
+            if (operand) {
+                if (op == TK_LPAREN) ++level;
+                else if (op == TK_IDENT || op == TK_INT || op == PENDING_LITERAL) operand = false;
+                else if (op != TK_PLUS && op != TK_MINUS && op != TK_TILDE && op != TK_BANG) return false;
+            } else if (op == TK_RPAREN) {
+                if (!level) return false;
+                --level;
+            } else if (precedence(op) && precedence(op) <= 8) operand = true;
+            else return false;
+        }
+        return !operand && !level && take(TK_RBRACK);
+    }
     bool parameters(bool prototype) {
         if (!take(TK_LPAREN)) return false;
         nargs = proto.variadic = 0;
@@ -342,7 +386,7 @@ struct ArmEmitter {
                     proto.variadic = 1;
                     break;
                 }
-                if (nargs == (Output::typed ? 32u : 8u)) return false;
+                if (nargs == (Output::typed ? 32u : 8u) || !parameter_attributes()) return false;
                 uint32_t t = arm_pointer(*this, arm_specifier(*this));
                 uint32_t after = 0;
                 if (Output::typed && !prototype && peek() == TK_LPAREN) {
@@ -364,8 +408,7 @@ struct ArmEmitter {
                     if (pos >= after || !take(TK_RPAREN)) return false;
                     pos = after;
                 } else if (take(TK_LBRACK)) {
-                    if (peek() == TK_INT || peek() == PENDING_LITERAL) ++pos;
-                    if (!take(TK_RBRACK) || !arm_deeper(t)) return false;
+                    if (!parameter_bound() || !arm_deeper(t)) return false;
                     t = arm_pointer_to(t);
                 }
                 proto.args[nargs++] = uint16_t(t);
@@ -607,7 +650,7 @@ struct ArmUnit {
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
 private:
     void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local);
-    bool integer_expr(ArmParser&, uint64_t&, unsigned = 1, unsigned = 0, uint32_t* = nullptr) const;
+    bool integer_expr(ArmParser&, uint64_t&, unsigned = 1, unsigned = 0, uint32_t* = nullptr, bool = true) const;
     void enumeration(const TokenStreamSoA&, uint32_t, uint32_t, bool);
     void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
     void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false,

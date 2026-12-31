@@ -1991,6 +1991,67 @@ with tempfile.TemporaryDirectory() as d:
             subprocess.run(["clang","-O2","thread_main.c",*group,"-o","thread_main"],cwd=work,check=True)
             subprocess.run([work / "thread_main"],cwd=work,check=True,timeout=15)
 
+    # Portable compression code uses packed scalar aliases, variable type
+    # bounds, bit rotations, and callback tables local to a function.
+    (work / "portable.i").write_text("""
+        typedef __attribute__((aligned(1))) unsigned int byteword;
+        typedef struct { char tag; byteword v; unsigned short x; } Header;
+        _Static_assert(_Alignof(byteword)==1 && sizeof(byteword)==4, "typedef");
+        _Static_assert(sizeof(Header)==8 && __builtin_offsetof(Header,v)==1, "header");
+        _Static_assert(1 || (4 / 0), "short circuit");
+        enum { cols = (0 && 1/0) ? 1/0 : 1+2 };
+        typedef int (*Callback)(int);
+        static int bump(int x){ return x+1; }
+        static int back(int x){ return x-1; }
+        int table(int i, int j, int v) {
+            Callback const t[2][cols] = { {bump,back}, {back,bump,bump} };
+            if (sizeof t!=48 || sizeof t[1]!=24 || t[0][2]) return -1;
+            if (i>1) { ((void)0), __builtin_unreachable(); }
+            return t[i][j](v);
+        }
+        __attribute__((pure,visibility("default")))
+        unsigned long rotate(unsigned long x, unsigned n) {
+            return __builtin_rotateleft64(x,n) ^ __builtin_rotateright64(x,n+4) ^
+                   __builtin_rotateleft32(x,n+2) ^ __builtin_rotateright32(x,n);
+        }
+        int shapes(__attribute__((noescape)) int v[2+2], int n) {
+            struct { int x; short y; } pairs[1+1] = {{2,3},{4,5}};
+            unsigned a[2][1+2] = {{1,2}, {4,5,6}};
+            byteword b = 7;
+            unsigned *p = &b;
+            __builtin_assume(++n > 0);
+            if (__alignof__(b)!=1 || _Alignof(byteword)!=1 || __alignof__(p)!=8) return -1;
+            if (n!=7 || sizeof(int[n++])!=28 || n!=8 || sizeof(char[(sizeof a==24)?1:-1])!=1) return -2;
+            switch (v[0]) {
+                case 0: v[1]++; __attribute__((__fallthrough__));
+                default: do { return a[1][2]+a[0][2]+pairs[1].y+v[1]+*p; } while (0);
+            }
+        }
+    """)
+    run("--cpu","portable.i")
+    portable = (work / "portable.o").read_bytes()
+    run("--check","portable.i")
+    assert (work / "portable.o").read_bytes() == portable
+    if metal:
+        (work / "portable_ref.c").write_text("""
+            unsigned long rotate(unsigned long,unsigned);
+            int table(int,int,int), shapes(int *,int);
+            int main(void) {
+                unsigned long x=0x89abcdef01234567ul;
+                for (unsigned i=0; i<256; ++i) {
+                    unsigned long want=__builtin_rotateleft64(x,i) ^ __builtin_rotateright64(x,i+4) ^
+                                       __builtin_rotateleft32(x,i+2) ^ __builtin_rotateright32(x,i);
+                    if (rotate(x,i)!=want) return 1;
+                    x=x*123456789ul+i;
+                }
+                if (table(0,0,4)!=5 || table(1,0,4)!=3 || table(1,2,5)!=6) return 2;
+                int v[4]={0,3};
+                if (shapes(v,7)!=22 || v[1]!=4) return 3;
+            }
+        """)
+        subprocess.run(["clang","portable_ref.c","portable.o","-o","portable"],cwd=work,check=True)
+        subprocess.run([work / "portable"],cwd=work,check=True,timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -2022,6 +2083,14 @@ with tempfile.TemporaryDirectory() as d:
                 "_Thread_local int f(){return 1;}",
                 'static __thread int bad __attribute__((section("custom")));',
                 "int f(void){ _Thread_local int i; return ++i; }",
+                "int f(int x[3+]){return 0;}",
+                "int f(int n,int x[n++]){return n;}",
+                "int f(void){int x[1][2]={{1,2,3}}; return x[0][0];}",
+                "int f(void){return __builtin_rotateleft32(1);}",
+                "int f(void){return __builtin_rotateright64(1,2,3);}",
+                "int f(void){return __builtin_assume(1);}",
+                "int f(void){return sizeof(int[0]);}",
+                "_Static_assert(1 && 1/0,\"invalid\"); int f(void){return 0;}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",

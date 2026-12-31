@@ -188,3 +188,23 @@ __attribute__((noinline)) bool stack_builtin(uint32_t i, uint8_t op) {
     p.values[i] = {r,ARM_PTR+ARM_VOID};
     return true;
 }
+
+bool special_value(Mark m) {
+    uint32_t i = m.base;
+    if (m.signature == ARM_ASSUME) {
+        if (p.depth != i+1 || !read(i) || arm_record(p.values[i].type)) return false;
+        // Assumptions are hints, and their arguments are unevaluated.
+        p.used = m.site;
+        p.out->calls = m.first;
+        p.values[i] = {8+i,ARM_VOID};
+        return true;
+    }
+    bool wide = m.signature == ARM_ROL64 || m.signature == ARM_ROR64;
+    uint32_t t = wide ? ARM_ULONG : ARM_UINT;
+    if (p.depth != i+2 || !read(i+1) || !p.convert(i,t) || !p.convert(i+1,t)) return false;
+    --p.depth;
+    uint32_t r = 8+i, sf = wide ? 0x80000000u : 0;
+    if ((m.signature == ARM_ROL32 || m.signature == ARM_ROL64) &&
+        !p.emit(sf | 0x4b0003e0u | ((r+1) << 16) | (r+1))) return false;
+    return p.emit(sf | 0x1ac02c00u | ((r+1) << 16) | (r << 5) | r);
+}

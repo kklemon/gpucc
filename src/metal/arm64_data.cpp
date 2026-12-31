@@ -72,16 +72,18 @@ static uint64_t normalize(uint64_t value, uint32_t type) {
 }
 
 bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
-                           unsigned depth, uint32_t* result) const {
+                           unsigned depth, uint32_t* result, bool evaluate) const {
     if (depth > 32) return false;
     uint32_t t = ARM_INT;
     if (p.take(TK_SIZEOF) || p.take(TK_ALIGNOF)) {
         bool alignment = p.kind[p.pos-1] == TK_ALIGNOF;
         if (!p.take(TK_LPAREN)) return false;
+        uint32_t spec = p.pos;
         uint32_t arg = arm_pointer(p,arm_specifier(p));
         if (arg == ARM_INVALID || arg == ARM_VOID) return false;
         value = arm_record(arg) ? (alignment ? records.at(arg-ARM_RECORD).align : records.at(arg-ARM_RECORD).size)
                                 : arm_size(arg);
+        if (alignment && p.specified_align(spec,arg)) value = p.specified_align(spec,arg);
         while (p.take(TK_LBRACK)) {
             uint64_t count;
             if (!integer_expr(p,count,1,depth+1) || !count || !p.take(TK_RBRACK) ||
@@ -119,11 +121,11 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
         if (p.type_at(p.pos)) {
             t = arm_pointer(p,arm_specifier(p));
             if (t == ARM_INVALID || arm_fp(t) || arm_record(t) || t == ARM_VOID || !p.take(TK_RPAREN) ||
-                !integer_expr(p,value,9,depth+1)) return false;
-        } else if (!integer_expr(p,value,1,depth+1,&t) || !p.take(TK_RPAREN)) return false;
+                !integer_expr(p,value,11,depth+1,nullptr,evaluate)) return false;
+        } else if (!integer_expr(p,value,1,depth+1,&t,evaluate) || !p.take(TK_RPAREN)) return false;
     } else if (p.peek() == TK_TILDE || p.peek() == TK_MINUS || p.peek() == TK_PLUS || p.peek() == TK_BANG) {
         auto sign = p.kind[p.pos++];
-        if (!integer_expr(p,value,9,depth+1,&t) || t >= ARM_PTR) return false;
+        if (!integer_expr(p,value,11,depth+1,&t,evaluate) || t >= ARM_PTR) return false;
         t = arm_promote(t);
         if (sign == TK_TILDE) value = ~value;
         if (sign == TK_MINUS) value = 0-value;
@@ -142,19 +144,31 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
         t = literal.type;
     }
     value = normalize(value,t);
-    while (p.precedence(p.peek()) >= minimum) {
+    auto rank = [&](uint8_t op) {
+        if (op == TK_LOR) return 1u;
+        if (op == TK_LAND) return 2u;
+        auto prec = p.precedence(op);
+        return prec && prec <= 8 ? prec+2 : 0u;
+    };
+    while (rank(p.peek()) >= minimum) {
         auto op = p.kind[p.pos++];
         uint64_t rhs;
         uint32_t other;
-        if (!integer_expr(p,rhs,p.precedence(op)+1,depth+1,&other) ||
+        // Parse unselected operands for their types without executing
+        // out-of-range shifts or a division by zero.
+        bool right = evaluate && !(op == TK_LAND && !value) && !(op == TK_LOR && value);
+        if (!integer_expr(p,rhs,rank(op)+1,depth+1,&other,right) ||
             t >= ARM_PTR || other >= ARM_PTR) return false;
         bool shift = op == TK_SHL || op == TK_SHR;
         t = shift ? arm_promote(t) : arm_common(t,other);
         value = normalize(value,t);
         if (!shift) rhs = normalize(rhs,t);
+        if (!evaluate) rhs = 1;
         if (shift && rhs >= 8*arm_size(t)) return false;
         bool uns = t & 1;
         switch (op) {
+            case TK_LAND: value = value && rhs; t = ARM_INT; break;
+            case TK_LOR: value = value || rhs; t = ARM_INT; break;
             case TK_PLUS: value += rhs; break;
             case TK_MINUS: value -= rhs; break;
             case TK_STAR: value *= rhs; break;
@@ -177,6 +191,14 @@ bool ArmUnit::integer_expr(ArmParser& p, uint64_t& value, unsigned minimum,
             default: return false;
         }
         value = normalize(value,t);
+    }
+    if (minimum == 1 && p.take(TK_QUEST)) {
+        uint64_t yes, no;
+        uint32_t a, b;
+        if (!integer_expr(p,yes,1,depth+1,&a,evaluate && value) || !p.take(TK_COLON) ||
+            !integer_expr(p,no,1,depth+1,&b,evaluate && !value) || a >= ARM_PTR || b >= ARM_PTR) return false;
+        t = arm_common(a,b);
+        value = normalize(value ? yes : no,t);
     }
     if (result) *result = t;
     return true;
@@ -349,6 +371,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
             if (type == ARM_VOID) return ARM_INVALID;
             uint32_t size = arm_record(type) ? records[type-ARM_RECORD].size : arm_size(type);
             uint32_t align = arm_record(type) ? records[type-ARM_RECORD].align : size;
+            if (p.specified_align(spec,type)) align = p.specified_align(spec,type);
             if (!size || !align) return ARM_INVALID;
             if (range.pack && range.pack < align) align = range.pack;
             uint32_t unit = 8*align;
@@ -571,6 +594,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         }
         if (grouped && !p.take(TK_RPAREN)) throw runtime_error("invalid ARM64 grouped declarator");
         g.attrs = attrs;
+        if (!past && !g.attrs.align) g.attrs.align = p.specified_align(start,g.type);
         while (p.peek() == TK_ATTRIBUTE) p.pos = g.attrs.parse(ts,p.pos,p.end);
         if (g.attrs.unsupported || !g.attrs.alias.empty() || (g.attrs.tls && !g.attrs.section.empty()))
             throw runtime_error("unsupported ARM64 object attribute on " + g.name);

@@ -16,6 +16,7 @@ enum : uint32_t { ARM_ALIAS = 0xffffffffu, ARM_FUNCTION = 0x40000000u, ARM_CALLB
 // These result codes identify operations with a polymorphic pointer
 // parameter. The lane determines the access width from the operand.
 enum : uint32_t {
+    ARM_INTRINSIC = 32768, ARM_ASSUME = ARM_INTRINSIC, ARM_ROL32, ARM_ROL64, ARM_ROR32, ARM_ROR64,
     ARM_ATOMIC = ARM_INVALID+1, ARM_SYNC = 128, ARM_AFTER = 64, ARM_ATOMIC_KIND = 63,
     ARM_LOAD = 1, ARM_STORE, ARM_SWAP, ARM_TEST_SET, ARM_CLEAR, ARM_CAS, ARM_CAS_VALUE,
     ARM_FENCE, ARM_SIGNAL_FENCE, ARM_ADD, ARM_SUB, ARM_AND, ARM_OR, ARM_XOR, ARM_NAND
@@ -182,6 +183,7 @@ __attribute__((noinline)) uint32_t arm_specifier(ARM_THREAD Parser& p) {
         return ARM_INT;
     }
     bool tagged = p.take(TK_STRUCT) || p.take(TK_UNION);
+    if (tagged && p.peek() == TK_LBRACE) return p.alias_type(p.pos-1);
     if (tagged && p.peek() != TK_IDENT) return ARM_INVALID;
     if (p.peek() == TK_IDENT) {
         uint32_t t = p.alias_type(p.pos);
