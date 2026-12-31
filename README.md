@@ -59,6 +59,8 @@ make -j$(nproc)
 make GPU_ARCH=sm_89
 make BACKEND=hip GPU_ARCH=gfx1100
 
+# Optional: install to /usr/local (override with PREFIX=...; `make uninstall` removes it)
+sudo make install
 # Run the C99, kernel-features, and inline-asm torture suites
 make test
 
