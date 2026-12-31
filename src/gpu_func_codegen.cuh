@@ -2256,6 +2256,10 @@ struct FuncCompilerT {
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
     // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
     __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth) {
+        if (direct_sym >= 0 && cur.kind() == TK_LPAREN && is_builtin_alloca(env->syms[direct_sym])) {
+            cur.pos--;
+            return gen_primary_builtin(TK_BUILTIN_ALLOCA, depth);
+        }
         // Skip calls to empty `[static inline] void foo(...) {}` (`is_inline_asm == 3`) when args have no side effects!
         // Prevents references to undefined linker symbols like `__retpoline_sites` / `__cfi_sites` passed to disabled stubs!
         if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&

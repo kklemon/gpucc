@@ -385,6 +385,11 @@ __host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
     return h;
 }
 
+// alloca is a builtin, declared or not, unless the program defines its own
+__device__ __forceinline__ bool is_builtin_alloca(const SymRec& s) {
+    return s.name_hash == decl_fnv1a_cstr("alloca") && s.name_len == 6 && !s.is_defined;
+}
+
 // Skip GNU __attribute__((...)), __extension__, __asm__(...), _Alignas(...)
 __device__ inline void skip_gnu_attrs(
     TokCursor& cur, TuEnv& env, uint16_t& flags, uint16_t& align_ov,
