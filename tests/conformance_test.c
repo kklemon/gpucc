@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdio.h>
 
+extern void *alloca(size_t);
+
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
 
@@ -66,7 +68,7 @@ static int case_in_dead_branch(int x) {
     return r;
 }
 
-static int shadowed = 3;
+int shadowed = 3;
 static int extern_in_block(void) { int shadowed = 4; { extern int shadowed; return shadowed; } }
 
 static void vla_scopes(void) {
@@ -78,6 +80,37 @@ again:;
     if (n < 1000000) goto again;
     for (int i = 0; i < 100000; i++) { int y[1000]; int z[i % 7 + 1000]; z[3] = y[0] = i; if (i % 3) continue; }
 }
+
+// Floating-point constant expressions
+static const double fp_sum = 1024.0 - 1.0 / 32768.0;
+static const int fp_to_int = (int)(0.7f * 256.0f);
+static char fp_bound[(int)(4.0 * 2.0)];
+
+// Labels as values: a table, label differences, and `goto *`
+static int interpret(const char *code) {
+    static const void *const ops[] = { &&op_end, &&op_inc, &&op_double };
+    static const int diffs[] = { &&op_inc - &&op_end, &&op_double - &&op_end };
+    int v = 0;
+    goto *ops[*code++ - '0'];
+op_inc:
+    v++;
+    goto *ops[*code++ - '0'];
+op_double:
+    v *= 2;
+    code++;
+    goto *(code[-1] == '0' ? &&op_end : &&op_end + diffs[code[-1] - '1']);
+op_end:
+    return v;
+}
+
+struct big { int i[16384]; };
+static struct big big_arg;
+static int pick(struct big b, int k) { return b.i[k]; }
+
+static char pad1 = 1;
+static unsigned aligned_data[8] = { 1 };
+static char pad2;
+static unsigned aligned_bss[8];
 
 int main(void) {
     // va_arg of a struct in registers, then on the stack
@@ -102,6 +135,8 @@ int main(void) {
     CHECK(sizeof wide / sizeof *wide == 4 && wide[1] == 0x20ac);
     CHECK(sizeof u16 == 6 && u16[0] == 0xd83d && u16[1] == 0xde00);
     CHECK(sizeof "\u20ac" == 4 && (u8"\u00e9"[0] & 255) == 0xc3 && U'\U0001F600' == 0x1f600);
+    char high = '\377';
+    CHECK(high == '\377' && '\377' == -1);
     CHECK("\x{41}"[0] == 'A' && "\o{101}"[0] == 'A' && 0o52 == 42);
 
     CHECK(branch == 2);
@@ -114,6 +149,14 @@ int main(void) {
     CHECK(steps == 11 && duff(11) == 11 && case_in_dead_branch(1) == 1 && case_in_dead_branch(0) == 0);
     CHECK(extern_in_block() == 3);
     vla_scopes();
+
+    CHECK(fp_sum < 1024.0 && fp_sum > 1023.9 && fp_to_int == 179 && sizeof fp_bound == 8);
+    CHECK(interpret("11210") == 5);
+    int seven = 7, zero = 0;
+    CHECK((seven || zero) == 1 && (zero || seven) == 1 && (seven && seven) == 1);
+    big_arg.i[1] = 7;
+    CHECK(pick(big_arg, 0) + pick(big_arg, 1) == 7);
+    CHECK((unsigned long)aligned_data % 16 == 0 && (unsigned long)aligned_bss % 16 == 0 && pad1 + pad2 == 1);
     char *mem = alloca(100);
     mem[99] = 1;
     CHECK(mem[99] == 1);
