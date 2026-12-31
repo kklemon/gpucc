@@ -34,6 +34,14 @@ Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCP
 | **Linux 6.12.6 UP** (`x86_64`) | 695 | 614K | **~0.24 s** | ~11.6 s (`-O2`) | **~47×** | Boots live in QEMU |
 | **Linux 6.12.6 SMP** (`x86_64`) | 1,648 | 1.46M | **~0.56 s** | ~27.6 s (`-O2`) | **~49×** | Boots live in QEMU (`-smp 2`) |
 
+### Conformance
+
+The combined test suites of [rcc](https://github.com/rurban/rcc#test-results) (TCC compatibility, rcc unit tests, NCC compliance against GCC, c-testsuite, GCC torture and open GCC bugs), run with its `test-all-compilers.sh` on Linux `x86_64`:
+
+| Passed | Failed | Skipped | Notes |
+|---:|---:|---:|---|
+| 4,207 | 516 | 668 | 89%; 8 compile and 29 runtime failures |
+
 Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](docs/benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
 
 > [!WARNING]
