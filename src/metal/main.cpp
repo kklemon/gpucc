@@ -18,8 +18,10 @@
 #include <stdexcept>
 #include <thread>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../gnu_ar.hpp"
 #include "compiler.hpp"
 #include "daemon.hpp"
 #include "preprocess.hpp"
@@ -667,10 +669,44 @@ void BuildRequest::build(Input& in, bool prefetched) {
     in.plans.clear();
 }
 
+void publish_archive(const fs::path& path, const std::vector<fs::path>& outputs,
+                     const std::vector<Bytes>& objects) {
+    std::vector<string> names;
+    std::vector<const uint8_t*> data;
+    std::vector<size_t> sizes;
+    ArchiveSymbols symbols;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        names.push_back(outputs[i].string());
+        data.push_back(objects[i].data());
+        sizes.push_back(objects[i].size());
+        symbols.push_back(elf_definitions(objects[i]));
+    }
+    // The temporary file shares the destination filesystem. Failed writes,
+    // close errors and rename failures leave an existing archive intact.
+    string temp = (path.parent_path() / ".gpucc-XXXXXX").string();
+    int fd = mkstemp(temp.data());
+    if (fd < 0) throw runtime_error("cannot create temporary archive for " + path.string());
+    try {
+        auto status = fs::symlink_status(path);
+        if (fs::exists(status) && (!fs::is_regular_file(status) ||
+            fchmod(fd, static_cast<mode_t>(status.permissions()) & 0777)))
+            throw runtime_error("cannot replace archive " + path.string());
+        bool ok = write_gnu_ar_members(fd, names, data, sizes, false, &symbols);
+        int closed = close(fd);
+        fd = -1;
+        if (!ok || closed || rename(temp.c_str(), path.c_str()))
+            throw runtime_error("cannot write archive " + path.string());
+    } catch (...) {
+        if (fd >= 0) close(fd);
+        unlink(temp.c_str());
+        throw;
+    }
+}
+
 void BuildRequest::run(const Request& argv, string& result, string& diagnostics) {
     const size_t argc = argv.size();
     const auto start = Clock::now();
-    string out;
+    string out, archive;
     std::vector<string> files;
     for (size_t i = 1; i < argc; ++i) {
         string arg = argv[i];
@@ -686,7 +722,14 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             return unsigned(n);
         };
         if (arg == "--daemon-sock") { value(); continue; }
-        if (arg == "-o") out = value();
+        if (arg == "-o") {
+            out = value();
+            if (out.empty()) throw runtime_error("missing output name");
+        } else if (arg == "--emit-archive") {
+            if (!archive.empty()) throw runtime_error("duplicate --emit-archive");
+            archive = value();
+            if (archive.empty()) throw runtime_error("missing archive name");
+        }
         else if (arg == "-c") continue;
         else if (arg == "-j") jobs = number();
         else if (arg == "--cpu") metal = false;
@@ -712,7 +755,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg.rfind("-I", 0) == 0 || arg.rfind("-D", 0) == 0) cpp.push_back(arg);
         else if (arg == "-h" || arg == "--help") {
             result = "gpucc [--metal|--cpu] [--host-codegen] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
-                         "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char]\n"
+                         "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char] [--emit-archive FILE.a]\n"
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
@@ -734,6 +777,20 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     if (pipeline_mib && (!codegen || repeat || pipeline_mib >= 1024))
         throw runtime_error("--pipeline-mib requires object output and a target below 1024 MiB");
     if (!out.empty() && (files.size() != 1 || !codegen || repeat)) throw runtime_error("invalid -o");
+    if (!archive.empty()) {
+        if (!out.empty() || !codegen || repeat)
+            throw runtime_error("--emit-archive requires an object build without -o");
+        auto status = fs::symlink_status(archive);
+        if (fs::exists(status)) {
+            if (!fs::is_regular_file(status)) throw runtime_error("expected regular archive path");
+            auto protect = [&](const fs::path& input) {
+                if (fs::equivalent(archive, input))
+                    throw runtime_error("archive would overwrite input " + input.string());
+            };
+            if (!manifest.empty()) { protect(manifest); protect(profile); }
+            for (const auto& file : files) protect(fs::path(kernel_root) / file);
+        }
+    }
     if (!repeat && copies != 1) throw runtime_error("--copies requires --bench");
     if (jobs > 256) throw runtime_error("too many workers");
     std::vector<fs::path> outputs;
@@ -749,7 +806,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                 path = fs::path(flat).replace_extension(".o");
             }
             if (!unique.insert(path).second) throw runtime_error("duplicate output " + path.string());
-            if (fs::exists(path)) {
+            if (archive.empty() && fs::exists(path)) {
                 fresh = false;
                 if (fs::equivalent(fs::path(kernel_root) / file, path))
                     throw runtime_error("output would overwrite input " + file);
@@ -832,7 +889,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     }
     times.setup += ms(start, begin);
     const auto compiled = Clock::now();
-    if (codegen && !repeat) {
+    if (!archive.empty()) {
+        publish_archive(archive, outputs, objects);
+    } else if (codegen && !repeat) {
         // Only publish after all codegen and verification have succeeded.
         // Exclusive creation prevents aliases on case-insensitive volumes
         // from racing one another. Keep overwrites in input order.

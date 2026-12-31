@@ -36,6 +36,7 @@ The default socket is `/tmp/gpucc_metal_<uid>.sock`. Only the same user can conn
 * Use `--native-pp` to preprocess raw C in process and reuse parsed headers in the daemon. Supply all include paths explicitly. See [Native preprocessing](#native-preprocessing) for coverage.
 * Use `--kernel-manifest FILE` for a [configured Linux tree](#native-kernel-build). It selects native preprocessing, kernel code generation and directory-qualified object names. Set `--kernel-token-mib N` to adjust the daemon’s [header token cache](#reusing-header-tokens). For warm builds, the daemon can also retain [preprocessing plans](#reusing-preprocessing-plans) and [kernel compiler state](#reusing-kernel-compiler-state).
 * With multiple explicit inputs, use distinct basenames. Objects go to the current directory. `-o` works on a single input. Keep batches below 1 GiB of source. The worst-case token buffers use considerably more memory than the input.
+* `--emit-archive FILE.a` writes an [indexed static library](#indexed-archive-output) in place of loose ELF objects.
 * `--pipeline-mib N` splits a large object build into batches within one request. See [Pipelined batches](#pipelined-batches) for memory and timing details.
 * `--lex-only` stops before matching delimiters. `--index-only` includes matching parentheses, brackets and braces. The default produces ELF objects.
 * `--check` compares token counts, kinds, offsets, lengths, flags, meaningful values and any delimiter links against the scalar reference on the first pass. With Metal lowering it also checks every ELF byte against host code generation. The first verified Metal pass reports `gpu_integer_ops` for the selected integer casts and binary expressions that survived folding. Shared bugs can pass both checks.
@@ -62,6 +63,19 @@ The host records IR. Metal selects scalar load and store instructions by C type,
 The first build packs per-file IR into a shared Metal buffer. For subsequent builds the daemon remembers instruction counts, token counts and worker times for up to 4,096 file names. It uses those estimates to start expensive units early and assign disjoint slices of the existing buffer. Workers generate every function again. When a unit outgrows its slice or its token count changes, it uses host storage. Before submitting work, the driver checks the actual lengths and repacks the batch if any live slice moved or spilled. The same mechanism works when a project spans multiple batches.
 
 Once compilation and optional verification succeed, up to four workers write fresh output files with exclusive creation. Larger writer pools increased directory contention on the test Mac. Batches that overwrite existing files keep serial writes.
+
+### Indexed archive output
+
+Use one request for all members. The driver writes a deterministic GNU archive with a symbol index, so a Linux linker can pull individual definitions without a separate `ranlib` pass.
+
+```sh
+build/metal/gpucc --check --emit-archive build/libanswer.a build/answer.c
+python3 scripts/bench_metal.py build/kernel-native --kernel-manifest --kernel-batch 326 --jobs 32 --kernel-plan-mib 1024 --kernel-state-mib 5120 --requests 10 --steady --archive
+```
+
+The archive contains the same bytes and names as the loose objects in input order across batches. The driver rejects duplicate names, offsets beyond the 32-bit archive index, symbolic link destinations, `-o`, stage-only modes and `--bench`. A same-directory temporary file replaces the destination after a successful close. A new archive is private (0600). Replacement retains the original read, write and execute bits.
+
+On the M3 Ultra, ten warm requests per mode in alternating order took a median **256.9 ms for 978 fresh objects** and **217.5 ms for a fresh archive** (15.3% less client time). The write stage fell from 43.4 to 5.6 ms including indexing. Each trial used the kernel configuration above and a fresh output directory. Two archives matched byte for byte. GNU `ar` extracted all 978 reference objects in manifest order and GNU `ld -r --whole-archive` gave the same output as linking the ordered objects. This measures the C object build through publication. It excludes linking and boot.
 
 ### Pipelined batches
 

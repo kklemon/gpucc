@@ -88,6 +88,34 @@ with tempfile.TemporaryDirectory() as tmp:
         assert struct.unpack_from("<HH", data, 16) == (1, 62)
     assert "samples=3" in driver(BACKEND, "--bench", "3", "--copies", "4", "-j", "2", *sources)
 
+    # A normal linker must pull only the needed member. Include an unused
+    # object with an unsatisfied reference, plus long and spaced names.
+    (work / "unused long member.i").write_text("extern int missing(void); int unused(void){return missing();}")
+    (work / "a b.i").write_text("int n = 123;")
+    pack = [BACKEND, "--check", "--emit-archive", "test.a", "-DN=13",
+            "unused long member.i", "a b.i", "lib.c"]
+    driver(*pack)
+    archive = work / "test.a"
+    orig = archive.read_bytes()
+    assert orig.startswith(b"!<arch>\n/ ") and expected[0] in orig
+    assert not (work / "a b.o").exists()
+    driver(*pack)
+    assert archive.read_bytes() == orig
+    if sys.platform == "linux":
+        names = subprocess.check_output(["ar", "t", archive], text=True).splitlines()
+        assert names == ["unused long member.o", "a b.o", "lib.o"]
+        assert subprocess.check_output(["ar", "p", archive, "lib.o"]) == expected[0]
+        if platform.machine() == "x86_64":
+            subprocess.run(["cc", "-no-pie", "main.o", "test.a", "-o", "from-ar"], cwd=work, check=True)
+            assert subprocess.check_output([work / "from-ar"]) == b"ok\n"
+    (work / "link.a").symlink_to(archive)
+    for name in ("link.a", "lib.c", ".", ""):
+        driver(BACKEND, "--emit-archive", name, "-DN=13", "lib.c", fail=True)
+    for opts in (["--bench", "1"], ["--index-only"], ["--lex-only"], ["-o", "x.o"],
+                 ["--emit-archive", "other.a"], ["lib.c"]):
+        driver(*pack, *opts, fail=True)
+    assert archive.read_bytes() == orig and not list(work.glob(".gpucc-*"))
+
     # Check the in-process preprocessor independently of its own reference
     # renderer. Compare the resulting objects with Clang -E on the same tree.
     (work / "first").mkdir()

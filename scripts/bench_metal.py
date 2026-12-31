@@ -39,6 +39,8 @@ mode.add_argument("--emit", type=Path, help="write checked Metal objects to a ne
 parser.add_argument("--steady", action="store_true", help="time consecutive daemon rebuilds for each backend")
 parser.add_argument("--request-gap-ms", type=int, default=0,
                     help="pause before each timed traversal, outside the timer (requires --requests)")
+parser.add_argument("--archive", action="store_true",
+                    help="emit one indexed objects.a per --kernel-manifest or --pipeline request")
 args = parser.parse_args()
 if args.kernel_manifest:
     if args.pipeline or args.recursive or args.exclude or args.includes or args.defines:
@@ -62,6 +64,10 @@ if args.request_gap_ms < 0 or (args.request_gap_ms and not args.requests):
 if args.pipeline and (not args.objects or not (args.requests or args.emit) or args.mib >= 1024):
     parser.error("--pipeline needs --objects, --requests or --emit, and --mib below 1024")
 flags = ["-mcmodel=kernel", "-mno-sse", "-funsigned-char"] if args.kernel else []
+if args.archive:
+    if not (args.kernel_manifest or args.pipeline):
+        parser.error("--archive needs --kernel-manifest or --pipeline for one complete request")
+    flags += ["--emit-archive", "objects.a"]
 if args.pipeline:
     flags += ["--pipeline-mib", str(args.mib)]
 if args.native_pp:
@@ -149,7 +155,9 @@ def requests():
             options.append("--index-only" if args.index else "--lex-only")
 
         def traverse(binary, extra=(), gap_ms=0):
-            if args.sources:
+            if args.archive:
+                (Path(tmp) / "objects.a").unlink(missing_ok=True)
+            elif args.sources:
                 # Like bench.py, create fresh objects every trial. Cleanup
                 # takes place outside the timer in this private directory.
                 for obj in Path(tmp).glob("*.o"):

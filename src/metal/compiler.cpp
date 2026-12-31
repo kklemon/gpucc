@@ -11,6 +11,48 @@
 namespace gpucc {
 using std::runtime_error;
 
+// Read the final symbol table, including assembler definitions, aliases
+// and weak definitions. Names borrow storage from the completed object.
+std::vector<std::string_view> elf_definitions(const Bytes& object) {
+    auto require = [](bool valid) {
+        if (!valid) throw runtime_error("invalid ELF while building archive index");
+    };
+    auto read = [&](size_t offset, auto& value) {
+        require(offset <= object.size() && sizeof(value) <= object.size() - offset);
+        memcpy(&value, object.data() + offset, sizeof(value));
+    };
+    Elf64_Ehdr_Dev header;
+    read(0, header);
+    require(header.e_shentsize == sizeof(Elf64_Shdr_Dev) && header.e_shoff <= object.size());
+    auto section = [&](unsigned i) {
+        require(i < header.e_shnum);
+        Elf64_Shdr_Dev s;
+        read(header.e_shoff + i * sizeof(s), s);
+        require(s.sh_offset <= object.size() && s.sh_size <= object.size() - s.sh_offset);
+        return s;
+    };
+    std::vector<std::string_view> result;
+    for (unsigned i = 0; i < header.e_shnum; ++i) {
+        Elf64_Shdr_Dev s;
+        read(header.e_shoff + i * sizeof(s), s);
+        if (s.sh_type != 2) continue; // SHT_SYMTAB
+        const auto table = section(i);
+        const auto strings = section(table.sh_link);
+        require(table.sh_entsize == sizeof(Elf64_Sym_Dev) && !(table.sh_size % table.sh_entsize));
+        std::string_view names(reinterpret_cast<const char*>(object.data() + strings.sh_offset), strings.sh_size);
+        for (size_t j = table.sh_info; j < table.sh_size / table.sh_entsize; ++j) {
+            Elf64_Sym_Dev sym;
+            read(table.sh_offset + j * sizeof(sym), sym);
+            if (!sym.st_shndx || !(sym.st_info >> 4) || !sym.st_name) continue;
+            auto end = names.find('\0', sym.st_name);
+            require(end != names.npos);
+            result.push_back(names.substr(sym.st_name, end - sym.st_name));
+        }
+        return result;
+    }
+    throw runtime_error("missing ELF symbol table for archive");
+}
+
 void Batch::layout(const std::vector<size_t>& sizes, unsigned copies) {
     size_t bytes = 0;
     for (size_t n : sizes) {

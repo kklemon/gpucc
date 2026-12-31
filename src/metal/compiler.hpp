@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <type_traits>
@@ -18,6 +19,8 @@
 struct TuEnv;
 namespace gpucc {
 using Bytes = std::vector<uint8_t>;
+
+std::vector<std::string_view> elf_definitions(const Bytes& object);
 
 struct FunctionRange {
     uint32_t first, count;

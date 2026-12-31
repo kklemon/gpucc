@@ -287,12 +287,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             request("--cpu", "-mcmodel=kernel", "-mno-sse", "-funsigned-char", "expected.i")
             assert expected[i] == (root / "expected.o").read_bytes()
         assert request(*kernel, "--kernel-root", str(tree))["pp_hits"] == "3"
+        packed = [*kernel, "--emit-archive", "tree.a"]
+        assert request(*packed)["batches"] == "2"
+        archive = (root / "tree.a").read_bytes()
+        assert archive.startswith(b"!<arch>\n/ ") and all(obj in archive for obj in expected)
+        for name in ("tree/predefs.h", "tree/kernel.tsv", "tree/two/core.c"):
+            request(*kernel, "--emit-archive", name, fail=True)
         stamp = profile.stat()
         profile.write_text(profile.read_text().replace("TARGET 8", "TARGET 9"))
         os.utime(profile, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         bad = tree / "two/config.h"
         bad.rename(tree / "save.h")
         assert "header not found" in request(*kernel, fail=True)
+        assert "header not found" in request(*packed, fail=True)
+        assert (root / "tree.a").read_bytes() == archive
         assert [p.read_bytes() for p in targets] == expected
         (tree / "save.h").rename(bad)
         request(*kernel)
