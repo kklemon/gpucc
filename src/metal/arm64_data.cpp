@@ -395,6 +395,18 @@ static Bytes string_bytes(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end)
     return bytes;
 }
 
+uint32_t ArmUnit::file_assembly(const TokenStreamSoA& ts, uint32_t i, uint32_t end) {
+    if (i+3 >= end || ts.d_kind[i+1] != TK_LPAREN || ts.d_kind[i+2] != TK_STR)
+        throw runtime_error("expected file-scope ARM64 assembly string");
+    i += 2;
+    auto bytes = string_bytes(ts,i,end);
+    if (i+1 >= end || ts.d_kind[i] != TK_RPAREN || ts.d_kind[i+1] != TK_SEMI ||
+        memchr(bytes.data(),0,bytes.size()-1)) throw runtime_error("invalid ARM64 file assembly");
+    assembly.append(reinterpret_cast<const char*>(bytes.data()),bytes.size()-1);
+    assembly.push_back('\n');
+    return i+1;
+}
+
 uint32_t ArmUnit::string_literal(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end) {
     uint32_t index = globals.size();
     Global g{};

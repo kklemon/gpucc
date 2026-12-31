@@ -556,6 +556,7 @@ struct ArmUnit {
         std::vector<Address> addresses;
     };
     std::vector<Definition> definitions;
+    std::string assembly;
     std::vector<ArmAttributes> attributes;
     struct AliasSymbol { std::string_view name, target; uint16_t descriptor; };
     std::vector<AliasSymbol> alias_symbols;
@@ -595,6 +596,7 @@ private:
     void type_alias(const TokenStreamSoA&, uint32_t, uint32_t);
     void variable(const TokenStreamSoA&, uint32_t, uint32_t, bool, bool, bool block = false,
                   uint32_t type = ARM_INVALID, uint32_t past = 0, ArmAttributes attrs = {});
+    uint32_t file_assembly(const TokenStreamSoA&, uint32_t, uint32_t);
     uint32_t string_literal(const TokenStreamSoA&, uint32_t&, uint32_t);
     ArmSignature& resolve(const TokenStreamSoA&, uint32_t token);
 };

@@ -1517,9 +1517,109 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","-O2","stack_main.c","stack.o","-o","stack"], cwd=work, check=True)
         subprocess.run([work / "stack"], cwd=work, check=True, timeout=10)
 
+    # Each assembler translation unit is separate from the GPU-parsed C
+    # function count. Exercise code and data references in both directions.
+    (work / "mixed_asm.i").write_text(r"""
+        asm(".text\n.globl _add42\n.p2align 2\n_add42:\n add x0,x0,#42\n ret\n");
+        long add42(long);
+        asm(".text\n.globl _access_var\n_access_var:\n adrp x8, _val@PAGE\n ldr w0, [x8,_val@PAGEOFF]\n b _twice\n"
+            ".data\n.p2align 3\n.globl _fn\n_fn:\n .quad _add42\n");
+        int val = 123;
+        int twice(int x){return x*2;}
+        int access_var(void);
+        typedef long (*Fn)(long);
+        extern Fn fn;
+        int main(void) {
+          if(add42(-2)!=40 || fn(42)!=84) return 1;
+          if(access_var()!=246) return 2;
+          val=21;
+          if(access_var()!=42) return 3;
+          return 0;
+        }
+    """)
+    (work / "only_asm.i").write_text(r"""
+        asm(".text\n.globl _just_asm\n.p2align 2\n_just_asm:\n"
+            "mov w0,#5\n1: subs w0,w0,#1\nb.ne 1b\nret\n");
+    """)
+    templates = r"""
+        unsigned long scramble(unsigned long x, unsigned long y) {
+            unsigned long z;
+            asm volatile("add %x[out], %x[a], %x[b]\n\t"
+                         "ror %x[out], %x[out], #%c[shift]\n\t"
+                         "eor %x[out], %x[out], %x[b]"
+                         : [out] "=&r"(z) : [a] "r"(x), [b] "r"(y), [shift] "i"(7) : "cc");
+            return z;
+        }
+        unsigned tied(unsigned x) {
+            unsigned y;
+            asm("add %w0,%w0,#17\n\tlsl %w0,%w0,#2; add %w0,%w0,#4" : "=r"(y) : "0"(x));
+            return y;
+        }
+        unsigned access_word(unsigned *dst, unsigned value) {
+            unsigned current;
+            asm volatile("stlr %w1,[%x2]\n\tldar %w0,[%x2]" : "=&r"(current)
+                         : "r"(value), "r"(dst) : "memory");
+            return current;
+        }
+        unsigned memory_operand(unsigned value) {
+            unsigned a, b;
+            asm volatile("str %w1,%0" : "=m"(a) : "r"(value) : "memory");
+            asm volatile("ldr %w0,%1" : "=r"(b) : "m"(a));
+            asm volatile("dmb ish" ::: "memory");
+            return b;
+        }
+        unsigned long shift(unsigned long x,unsigned long v) {
+            asm("lsl %x0,%x0,%x1\n\trev16 %x0,%x0" : "+r"(x) : "r"(v));
+            return x;
+        }
+    """
+    (work / "templates.i").write_text(templates)
+    group = ["mixed_asm.i", "only_asm.i", "templates.i"]
+    run("--cpu", *group)
+    obj_files = [work / (Path(name).stem+".o") for name in group]
+    assembled = [path.read_bytes() for path in obj_files]
+    stats = run("--check", *group)
+    assert int(stats["gpu_parsed"]) == (7 if metal else 0)
+    assert stats["functions"] == "7" and stats["asm_external_tus"] == "2"
+    assert [path.read_bytes() for path in obj_files] == assembled
+    assert b"_just_asm\0" in assembled[1] and b"_access_var\0" in assembled[0]
+    if metal and platform.machine() == "arm64":
+        subprocess.run(["clang","mixed_asm.o","-o","mixed_asm"], cwd=work, check=True)
+        subprocess.run([work / "mixed_asm"], cwd=work, check=True, timeout=10)
+        names = ["scramble", "tied", "memory_operand", "access_word", "shift"]
+        for name in names:
+            templates = templates.replace(name+"(", "ref_"+name+"(")
+        (work / "asm_main.c").write_text(templates + """
+            int just_asm(void);
+            unsigned long scramble(unsigned long,unsigned long),shift(unsigned long,unsigned long);
+            unsigned tied(unsigned),memory_operand(unsigned),access_word(unsigned*,unsigned);
+            int main(void) {
+                if (just_asm()!=0) return 1;
+                unsigned long x=1;
+                for (unsigned k=0;k<4096;k++) {
+                    unsigned long y=x*6364136223846793005UL+77;
+                    if (scramble(x,y)!=ref_scramble(x,y) || tied(x)!=ref_tied(x)) return 2;
+                    if (memory_operand(x)!=ref_memory_operand(x) || shift(x,y)!=ref_shift(x,y)) return 3;
+                    unsigned a=0,b=0;
+                    if (access_word(&a,x)!=ref_access_word(&b,x) || a!=b || b!=(unsigned)x) return 4;
+                    x=y;
+                }
+            }
+        """)
+        subprocess.run(["clang","-O2","asm_main.c","templates.o","only_asm.o","-o","asm_main"],
+                       cwd=work, check=True)
+        subprocess.run([work / "asm_main"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
-    for bad in ["", "int f(int *x){return __atomic_load_n(x,3);}",
+    for bad in ["", 'asm("not_an_instruction");',
+                'void f(int x){asm("add %w0,%w0,#4096":"+r"(x));}',
+                'void f(int x){asm("rev %w0,%w1":"=r"(x):"2"(x));}',
+                'void f(int x){asm("add %w0,%w0,%w[bad]":"+r"(x));}',
+                'void f(int x){asm("add %w0,%w0,#1":"=r"(x));}',
+                'void f(char v,int x){asm("str %w1,%0":"=m"(v):"r"(x));}',
+                'void f(int x){asm("mov %w0,#1": "r"(x));}',
+                "int f(int *x){return __atomic_load_n(x,3);}",
                 "void f(int *x){__atomic_store_n(x,42,2);}",
                 "int f(int *x,int k){return __atomic_load_n(x,k);}",
                 "int f(void){ int a[3+1]; return a[0] + ; }",
@@ -1538,7 +1638,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int v[1<<32];", "int v[4/0];", "int a[][2]={{1,2,3}};", "int a[][0]={{}};", "extern int a[]; int f(){return sizeof(a);}",
                 "typedef struct O *P; int f(P p){return p->missing;}",
                 'void f(int v){asm("rev %x0, %x1":"=r"(v):"r"(v));}',
-                'void f(int v){asm("crc32b %w0, %w1, %w0":"+r"(v):"r"(v));}',
+                'void f(int v){asm("crc32b %w1, %w1, %w0":"+r"(v):"r"(v));}',
                 'void f(void){asm volatile("unknown");}', 'void f(void){asm volatile("nop":::"x1");}',
                 "struct X {int a;}; int f(struct X x){return x.b;}",
                 "struct X {int a:5;}; long f(struct X x){return (long)&x.a;}", "int f(int n){int a[n]={1};return a[0];}",

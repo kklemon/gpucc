@@ -410,6 +410,14 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             prev = ts.d_off[close]+ts.d_len[close];
             continue;
         }
+        if (ts.d_kind[start] == TK_ASM) {
+            uint32_t last = file_assembly(ts,start,end);
+            for (; start <= last; ++start) {
+                gap(ts.d_off[start]);
+                prev = ts.d_off[start]+ts.d_len[start];
+            }
+            continue;
+        }
         if (ts.d_kind[start] == TK_SEMI) {
             gap(ts.d_off[start]);
             prev = ts.d_off[start]+ts.d_len[start];
@@ -981,7 +989,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td) {
             start = j+1;
         }
     }
-    if (start != end || (definitions.empty() && globals.empty()))
+    if (start != end || (definitions.empty() && globals.empty() && assembly.empty()))
         throw runtime_error("arm64-darwin expects object or function definitions");
     gap(td.pp_off + td.pp_len);
     // Pointers have a known layout even when their referenced structure
@@ -1219,7 +1227,9 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
             image.sections[g.section].fixups.push_back({g.offset+addr.offset, MachImage::address, symbol});
         }
     }
-    Bytes out = image.layout();
+    Bytes extra;
+    if (!assembly.empty()) extra = assemble_text(assembly,"arm64-apple-macos11");
+    Bytes out = extra.empty() ? image.layout() : image.merge_assembly(extra);
     for (const auto& def : definitions) {
         auto sym = image.symbols[&def-definitions.data()];
         uint32_t pos = image.content+image.sections[sym.section].addr+sym.offset;

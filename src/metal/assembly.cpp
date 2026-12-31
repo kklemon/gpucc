@@ -82,16 +82,16 @@ void Assembly::add(const TuEnv& e, const char* src, uint32_t sid, const IrOp* op
     }
 }
 
-// Apple's system as produces Mach-O. Use clang's integrated x86 ELF assembler
-// for file-scope directives and syntax outside the in-process assembler.
+// Use Clang's integrated assembler for the requested object format.
+// The input is assembler text. There is no C front end in this step.
 // Anonymous files avoid pipe deadlocks and shared output filenames.
-static Bytes assemble_text(const std::string& source) {
+Bytes assemble_text(const std::string& source, const char* target) {
     auto close = [](FILE* f){ fclose(f); };
     using File = std::unique_ptr<FILE, decltype(close)>;
     File in(tmpfile(), close), out(tmpfile(), close), err(tmpfile(), close);
     if (!in || !out || !err || fwrite(source.data(), 1, source.size(), in.get()) != source.size() ||
         fseek(in.get(), 0, SEEK_SET)) throw runtime_error("cannot prepare assembler input");
-    const char* args[] = {"clang", "-target", "x86_64-linux-gnu", "-Wa,-L", "-c", "-x", "assembler", "-", "-o", "-", nullptr};
+    const char* args[] = {"clang", "-target", target, "-Wa,-L", "-c", "-x", "assembler", "-", "-o", "-", nullptr};
     posix_spawn_file_actions_t actions;
     int rc = posix_spawn_file_actions_init(&actions);
     pid_t pid;
@@ -154,7 +154,7 @@ Bytes Assembly::finish(TuEnv& e, const char* src, const std::vector<Alias>& reso
         if (host_asm::assemble_mini_funcs_inproc(pack, sl, funcs, aliases, obj)) return obj;
     }
     external = true;
-    return assemble_text(host_asm::serialize_mini_tu_to_gas(pack, sl));
+    return assemble_text(host_asm::serialize_mini_tu_to_gas(pack, sl), "x86_64-linux-gnu");
 }
 
 Bytes merge(Bytes main, const Bytes& extra) {

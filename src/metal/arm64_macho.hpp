@@ -28,6 +28,7 @@ struct MachImage {
         uint32_t section, offset;
         bool local;
         uint16_t descriptor;
+        bool raw = false;
     };
     std::vector<Section> sections = {
         {"__text", "__TEXT", 0x80000400, 2},
@@ -94,7 +95,8 @@ struct MachImage {
         return uint32_t(symbols.size()-1);
     }
 
-    Bytes layout() {
+    Bytes merge_assembly(const Bytes& object);
+    Bytes layout(bool subsections = true) {
         uint32_t nsects = 0;
         uint64_t memory = 0, file = 0;
         // All zero-fill sections follow file-backed sections.
@@ -125,7 +127,7 @@ struct MachImage {
         for (auto& s : symbols) {
             locals += s.local;
             defined += s.section != undefined;
-            len += s.name.size()+2;
+            len += s.name.size()+1+!s.raw;
         }
         uint32_t strings = checked((len+7) & ~uint64_t(7));
         Bytes out(checked(uint64_t(str)+strings));
@@ -136,7 +138,7 @@ struct MachImage {
 
         // mach_header_64, LC_SEGMENT_64 and the nonempty section_64 records.
         put(0xfeedfacf); put(0x0100000c); put(0); put(1);
-        put(4); put(cmds); put(0x2000); put(0); // MH_SUBSECTIONS_VIA_SYMBOLS
+        put(4); put(cmds); put(subsections ? 0x2000 : 0); put(0); // MH_SUBSECTIONS_VIA_SYMBOLS
         put(0x19); put(72+80*nsects); cursor += 16;
         wide(0); wide(memory); wide(content); wide(file);
         put(7); put(7); put(nsects); put(0);
@@ -167,9 +169,9 @@ struct MachImage {
             put(missing ? 1 : (uint32_t(s.descriptor) << 16) | (sections[s.section].number << 8) |
                               (s.local ? 0x0e : 0x0f));
             wide(missing ? 0 : uint64_t(sections[s.section].addr) + s.offset);
-            out[str+offset] = '_';
-            memcpy(out.data()+str+offset+1, s.name.data(), s.name.size());
-            offset += s.name.size()+2;
+            if (!s.raw) out[str+offset++] = '_';
+            memcpy(out.data()+str+offset, s.name.data(), s.name.size());
+            offset += s.name.size()+1;
         }
         for (auto& s : sections) {
             cursor = s.reloc;

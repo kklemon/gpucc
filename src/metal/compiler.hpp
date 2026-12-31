@@ -19,6 +19,7 @@
 struct TuEnv;
 namespace gpucc {
 using Bytes = std::vector<uint8_t>;
+Bytes assemble_text(const std::string& source, const char* target);
 
 std::vector<std::string_view> elf_definitions(const Bytes& object);
 

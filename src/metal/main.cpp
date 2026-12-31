@@ -603,6 +603,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 simple += u.leaves;
                 wide += u.statements;
                 counts[in.first+i].functions = u.definitions.size();
+                counts[in.first+i].external = !u.assembly.empty();
             }
             if (simple + wide > (1u << 20) || wide > (1u << 17))
                 throw runtime_error("too many ARM64 functions in batch");

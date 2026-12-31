@@ -2,7 +2,7 @@
 OUT := build/metal
 SRC := src/metal
 CXXFLAGS ?= -O3 -std=c++17
-OBJECTS := $(OUT)/arm64.o $(OUT)/arm64_data.o $(OUT)/compiler.o $(OUT)/assembly.o $(OUT)/preprocess.o $(OUT)/main.o $(OUT)/daemon.o
+OBJECTS := $(OUT)/arm64.o $(OUT)/arm64_data.o $(OUT)/arm64_assembly.o $(OUT)/compiler.o $(OUT)/assembly.o $(OUT)/preprocess.o $(OUT)/main.o $(OUT)/daemon.o
 ifeq ($(shell uname),Darwin)
 OBJECTS += $(OUT)/metal.o
 LIB := $(OUT)/lexer.metallib
