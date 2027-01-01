@@ -168,6 +168,7 @@ bool setup_vfs_and_snapshot(
     if (pvf_hit) {
         if (cuda_init_thr.joinable()) {
             cuda_init_thr.join();
+            cudaSetDevice(0);
             wall_t0 = Clock::now();
             t0 = wall_t0;
         }
@@ -244,6 +245,7 @@ bool setup_vfs_and_snapshot(
     // Join background CUDA init thread right before H2D upload
     if (cuda_init_thr.joinable()) {
         cuda_init_thr.join();
+        cudaSetDevice(0);
         wall_t0 = Clock::now();
         t0 = wall_t0;
     }

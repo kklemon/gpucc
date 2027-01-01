@@ -1271,27 +1271,39 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     static ParsedMetaShard s_parse_shards[32];
 
     auto full_hash_elf_128 = [](const uint8_t* p, size_t sz, uint64_t& lo, uint64_t& hi) {
-        uint64_t h0 = 14695981039346656037ULL ^ sz;
-        uint64_t h1 = 0x9e3779b97f4a7c15ULL ^ (sz << 1);
+        static constexpr uint64_t P0 = 0x9e3779b97f4a7c15ULL;
+        static constexpr uint64_t P1 = 0xbf58476d1ce4e5b9ULL;
+        static constexpr uint64_t P2 = 0x94d049bb133111ebULL;
+        static constexpr uint64_t P3 = 0x517cc1b727220a95ULL;
+        uint64_t a0 = 14695981039346656037ULL ^ sz;
+        uint64_t a1 = P0 ^ (sz << 1);
+        uint64_t a2 = P1 ^ (sz * P3);
+        uint64_t a3 = P2 ^ (sz >> 1);
         size_t k = 0;
-        for (; k + 16u <= sz; k += 16u) {
-            uint64_t v0 = 0, v1 = 0;
-            std::memcpy(&v0, p + k, 8u);
-            std::memcpy(&v1, p + k + 8u, 8u);
-            h0 = (h0 ^ v0) * 1099511628211ULL;
-            h1 = (h1 ^ (v1 + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
-            h0 ^= (h1 >> 29);
-            h1 ^= (h0 >> 31);
+        for (; k + 32u <= sz; k += 32u) {
+            uint64_t v0, v1, v2, v3;
+            std::memcpy(&v0, p + k,       8u);
+            std::memcpy(&v1, p + k + 8u,  8u);
+            std::memcpy(&v2, p + k + 16u, 8u);
+            std::memcpy(&v3, p + k + 24u, 8u);
+            a0 = (a0 ^ v0) * P0;
+            a1 = (a1 ^ v1) * P1;
+            a2 = (a2 ^ v2) * P2;
+            a3 = (a3 ^ v3) * P3;
         }
+        uint64_t h0 = a0 ^ ((a2 << 13) | (a2 >> 51));
+        uint64_t h1 = a1 ^ ((a3 << 17) | (a3 >> 47));
         for (; k < sz; k += 8u) {
             uint64_t v = 0;
             size_t rem = std::min<size_t>(8u, sz - k);
             std::memcpy(&v, p + k, rem);
-            h0 = (h0 ^ v) * 1099511628211ULL;
-            h1 = (h1 ^ (v + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
+            h0 = (h0 ^ v) * P0;
+            h1 = (h1 ^ (v + P3)) * P1;
         }
-        lo = h0;
-        hi = h1;
+        h0 ^= (h0 >> 33); h0 *= P1; h0 ^= (h0 >> 29);
+        h1 ^= (h1 >> 33); h1 *= P2; h1 ^= (h1 >> 29);
+        lo = h0 ^ h1;
+        hi = h1 + (h0 * P3);
     };
 
     const bool use_parse_cache = (std::getenv("GPUCC_NO_KLINK_PARSE_CACHE") == nullptr);
