@@ -175,6 +175,32 @@ static int outer_tags(void) {
     return s.x + LEVEL + (int)sizeof(union scoped_only) + (int)sizeof(shadowed_type);
 }
 
+static int static_inits(void) {
+    enum { LEVEL = 3, ONLY = 4, BITS = 16 };
+    struct scoped { char c[5]; };
+    static int list[] = { [LEVEL] = ONLY * 2 }, one = ONLY, sum = LEVEL + ONLY, nested[2][2] = { { LEVEL, -ONLY }, { ~LEVEL, LEVEL ? ONLY : 0 } };
+    static struct { int a, b : 5; } pair = { ONLY, LEVEL };
+    static unsigned long size = sizeof(struct scoped);
+    static int *where = &list[LEVEL], zeros[ONLY];
+    static struct scoped text = (struct scoped){ "ab" };
+    int autos[] = { [ONLY] = 9 }, aligned __attribute__((aligned(BITS))) = 1;
+    return sizeof list == 16 && list[3] == 8 && one == 4 && sum == 7 && nested[0][0] == 3 && nested[0][1] == -4 && nested[1][0] == -4 &&
+           nested[1][1] == 4 && pair.a == 4 && pair.b == 3 && size == 5 && *where == 8 && sizeof zeros == 16 && text.c[1] == 'b' &&
+           sizeof autos == 20 && autos[4] == 9 && (unsigned long)&aligned % 16 == 0;
+}
+
+// What a parameter list declares is visible in it and in the function body only
+static int param_proto(enum { LEVEL = 90, UNUSED } *p, struct scoped { char c[7]; } *q);
+static int param_scope(enum { LEVEL = 2, UPPER } *p, int (*a)[LEVEL], struct scoped { char c[3]; } *q) {
+    int v[UPPER];
+    return LEVEL * 1000 + (int)sizeof *a * 100 + (int)sizeof v + (int)sizeof(struct scoped) + (p == 0) + q->c[1];
+}
+static int param_scope2(enum { LEVEL = 3 } *p) { return LEVEL; }
+static int after_params(void) {
+    int inner(enum { LEVEL = 40 } *, struct scoped { double d; } *);
+    return LEVEL * 10 + (int)sizeof(struct scoped);
+}
+
 // Packed bit-fields can cross their storage units
 struct __attribute__((packed)) crossing { unsigned a : 5; unsigned b : 30; signed c : 31; _Bool t : 1; unsigned long long d : 62; };
 static struct crossing cross_init = { 31, 0x2aaaaaaa, -5, 1, 0x3edcba9876543210ULL };
@@ -316,6 +342,8 @@ int main(void) {
     float big = 1.01f * __FLT_MAX__;
     CHECK(__builtin_isinff(big) && __builtin_isnormal(1.0) && !__builtin_isnormal(0.0) && __INT64_MAX__ == __LONG_MAX__);
     CHECK(inner_tags() == 319316 && outer_tags() == 13 && sizeof(struct scoped) == 4);
+    CHECK(param_scope(0, 0, (void *)"abc") == 2816 + 98 && param_scope2(0) == 3 && after_params() == 14);
+    CHECK(static_inits());
     struct crossing cr;
     __builtin_memset(&cr, 0xff, sizeof cr);
     cr.a = 31; cr.b = 0x2aaaaaaa; cr.c = -5; cr.t = 2; cr.d = 0x3edcba9876543210ULL;
