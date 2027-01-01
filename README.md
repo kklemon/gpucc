@@ -54,7 +54,7 @@ build/metal/gpucc --target=arm64-darwin --native-pp --check tests/c99_torture.c 
 build/metal/c99
 ```
 
-For larger builds on Apple Silicon, add [`--arm-auto`](docs/metal.md#adaptive-arm64-scheduling) to split work between Metal and CPU workers. See the [SQLite and FFmpeg comparisons](docs/metal.md#matched-sqlite-and-ffmpeg-builds) for performance and GPU coverage.
+For larger builds on Apple Silicon, add [`--arm-auto`](docs/metal.md#adaptive-arm64-scheduling) to let the daemon learn when to split work between Metal and CPU workers. The [parser overview](docs/metal.md#whole-stream-grammar-and-name-resolution) covers the GPU syntax index, name lookup and instruction selection. See the [SQLite and FFmpeg comparisons](docs/metal.md#matched-sqlite-and-ffmpeg-builds) for performance and GPU coverage.
 
 On an M3 Ultra the example ran all 39 C99 checks. Metal parsed all 20 functions. Compare `gpu_parsed` with `functions` and `gpu_parse_tokens` with `definition_tokens` to measure GPU coverage. Metal also serializes Darwin objects. The host resolves types, computes layouts and writes files. Clang drives the system linker. Keep `gpucc-include` beside the macOS binary for [C99 generic math and SDK tests](docs/metal.md#c99-and-sdk-compatibility). Run `make test-metal` for the backend and ABI tests or [check real applications against Clang](docs/metal.md#application-coverage).
 
