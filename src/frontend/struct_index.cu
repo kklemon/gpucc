@@ -381,9 +381,9 @@ void run_gpu_structural_indexer(
     void* d_temp = I.cub_tmp.ensure<uint8_t>(tb + 16u);
 
     CUDA_CHECK(cudaEventRecord(I.e0));
-    CUDA_CHECK(cudaMemset(d_num_eofs, 0, sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemset(d_blk_delta + num_blocks, 0, sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(d_blk_bcnt  + num_blocks, 0, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemsetAsync(d_num_eofs, 0, sizeof(uint32_t), 0));
+    CUDA_CHECK(cudaMemsetAsync(d_blk_delta + num_blocks, 0, sizeof(int32_t), 0));
+    CUDA_CHECK(cudaMemsetAsync(d_blk_bcnt  + num_blocks, 0, sizeof(uint32_t), 0));
 
     k_idx_block_reduce<<<num_blocks, IDX_THREADS>>>(
         ts.d_kind, N, d_blk_delta, d_blk_bcnt, d_eof_raw, d_num_eofs, eof_cap);
