@@ -844,6 +844,7 @@ __global__ void k_par_stitch(
 
     __shared__ uint32_t s_ok;
     __shared__ uint32_t s_chunk_base[PAR_MAX_CHUNKS_PER_FUNC];
+    __shared__ int32_t  s_chunk_rbp_delta[PAR_MAX_CHUNKS_PER_FUNC];
     __shared__ uint8_t  s_chunk_drop[PAR_MAX_CHUNKS_PER_FUNC];
     __shared__ uint32_t s_j_after_body;
     __shared__ uint32_t s_disp_pos;
@@ -905,6 +906,35 @@ __global__ void k_par_stitch(
             }
 
             if (all_ok) {
+                // Disjoint cross-chunk frame layout at -O2+ (< 24 KB): isolate chunks with escaped/aggregate
+                // chunk-private locals into their own 16B-aligned slices so they NEVER poison pure-scalar chunks!
+                const TuEnv& st_env = d_envs[d_jobs[jid].tu_id];
+                bool isolate_esc = (cf_opt_level(st_env.compile_flags) >= 2u);
+                int32_t clean_max_fr = pd.skel_frame_used;
+                for (uint32_t c = 0; c < pd.num_chunks; c++) {
+                    s_chunk_rbp_delta[c] = 0;
+                    if (s_chunk_drop[c]) continue;
+                    const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
+                    if (cr.escaped_frame_hwm <= pd.skel_frame_used && cr.frame_used > clean_max_fr) {
+                        clean_max_fr = cr.frame_used;
+                    }
+                }
+                if (isolate_esc) {
+                    int32_t cur_esc_base = (clean_max_fr + 15) & ~15;
+                    for (uint32_t c = 0; c < pd.num_chunks; c++) {
+                        if (s_chunk_drop[c]) continue;
+                        const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
+                        if (cr.escaped_frame_hwm > pd.skel_frame_used && cr.frame_used > pd.skel_frame_used) {
+                            int32_t cspan = ((cr.frame_used - pd.skel_frame_used) + 15) & ~15;
+                            if (cur_esc_base + cspan <= 24576) {
+                                s_chunk_rbp_delta[c] = -(cur_esc_base - pd.skel_frame_used);
+                                cur_esc_base += cspan;
+                                if (cur_esc_base > max_fr) max_fr = cur_esc_base;
+                            }
+                        }
+                    }
+                }
+
                 uint32_t after_chunks = cur_pos;
                 if (pd.mode == PAR_SWITCH) {
                     s_j_after_body = after_chunks;
@@ -1024,16 +1054,33 @@ __global__ void k_par_stitch(
         dst[s_suffix_base + i] = o;
     }
 
-    // 3. Copy all K chunk IR arrays with chunk-base branch shifting
+    // 3. Copy all K chunk IR arrays with chunk-base branch shifting & disjoint escaped-chunk RBP shifting
+    const int32_t skel_neg = -pd.skel_frame_used;
     for (uint32_t c = 0; c < pd.num_chunks; c++) {
         if (s_chunk_drop[c]) continue;
         const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
         const IrOp* c_ops = d_ir_arena + cr.ir_off;
         uint32_t cbase = s_chunk_base[c];
+        int32_t  rbp_d = s_chunk_rbp_delta[c];
         for (uint32_t i = tid; i < cr.ir_len; i += blockDim.x) {
             IrOp o = c_ops[i];
             if ((o.op == IR_JMP || o.op == IR_JCC || (o.op == IR_LEA && o.r2 == 255u)) && o.imm != UINT32_MAX) {
                 o.imm += (uint64_t)cbase;
+            } else if (rbp_d != 0 && (o.flags & 0x30u) == 0u) {
+                uint8_t op = o.op;
+                bool is_rbp_slot =
+                    ((op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
+                      op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
+                      op == IR_MOVSD_XM || op == IR_MOVSS_XM || op == IR_LEA ||
+                      op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) && o.r2 == RBP) ||
+                    ((op == IR_MOV_MR64 || op == IR_MOV_MR32 || op == IR_MOV_MR16 || op == IR_MOV_MR8 ||
+                      op == IR_MOVSD_MX || op == IR_MOVSS_MX) && o.r1 == RBP);
+                if (is_rbp_slot) {
+                    int32_t d = (int32_t)(int64_t)o.imm;
+                    if (d < skel_neg) {
+                        o.imm = (uint64_t)(int64_t)(d + rbp_d);
+                    }
+                }
             }
             dst[cbase + i] = o;
         }

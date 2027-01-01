@@ -32,6 +32,7 @@ struct FuncCompilerT {
 
     int32_t      frame_used;     // positive bytes allocated below rbp
     int32_t      max_frame_used; // peak frame_used across scope/call slot reuse
+    int32_t      escaped_frame_hwm; // high-water mark of escaped/aggregate slots (never rewind below at -O2+)
     uint32_t     max_frame_align;// max alignment of any stack local (16 default, up to 4096)
     uint32_t     num_locals;
     uint32_t     num_ltypedefs;
@@ -109,6 +110,8 @@ struct FuncCompilerT {
     __device__ __forceinline__ void register_const_local(uint32_t idx);
     __device__ __noinline__ void invalidate_mutated_locals(uint32_t s, uint32_t e);
     __device__ inline int32_t alloc_stack(uint32_t size, uint32_t align);
+    __device__ inline int32_t alloc_stack_escaped(uint32_t size, uint32_t align);
+    __device__ inline bool    local_addr_taken_ahead(uint32_t start_p, uint64_t nh, uint32_t nl) const;
     __device__ inline uint32_t tag_cur_off(uint32_t off) const;
     __device__ inline void add_local(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0, uint8_t known_kind = 0, int32_t known_sym_id = -1);
     __device__ inline bool has_cleanup_in(uint32_t target) const;

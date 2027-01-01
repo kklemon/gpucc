@@ -88,7 +88,9 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             uint32_t cnt = count_init_array_len(cur, *env);
             tid = tu_make_array(*env, env->types[tid].base, cnt, true);
         }
-        int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
+        int32_t slot = (ty_is_agg(env->types[tid]) || env->types[tid].kind == TY_ARRAY || env->types[tid].size > 8u)
+                           ? alloc_stack_escaped(env->types[tid].size, env->types[tid].align)
+                           : alloc_stack(env->types[tid].size, env->types[tid].align);
         gen_local_init(tid, slot, false, depth + 1);
         if (ty_is_agg(env->types[tid]) || env->types[tid].kind == TY_ARRAY) a.lea(RAX, RBP, slot, env->types[tid].size ? env->types[tid].size : 8);
         else emit_load(tid, RBP, slot);

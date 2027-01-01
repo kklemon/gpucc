@@ -910,7 +910,11 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     add_local(cur.vals[nt], cur.offs[nt], cur.lens[nt], decl_tid, (int32_t)sym_idx, 1);
                     if (num_locals > 0) sc->local_const_mask[num_locals - 1] = acm;
                 } else {
-                    int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                    bool is_esc_a = ty_is_agg(vt) || vt.kind == TY_ARRAY || vt.kind == TY_VA_LIST ||
+                                    vt.size > 8u || vt.is_atomic ||
+                                    local_addr_taken_ahead(cur.pos, cur.vals[nt], cur.lens[nt]);
+                    int32_t slot = is_esc_a ? alloc_stack_escaped(vt.size ? vt.size : 8, vt.align ? vt.align : 8)
+                                            : alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
                     emit_store(decl_tid, RBP, slot);
                     int64_t l_kval = 0; uint8_t l_kk = 0;
                     if (at_constexpr) {
@@ -959,7 +963,9 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             if (fk_after == TK_SEMI) {
                 check_dup_local(fp);
                 const TypeRec& vt = env->types[ftid];
-                int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                bool is_esc_fp = local_addr_taken_ahead(fp + 2u, __ldg(cur.vals + fp), __ldg(cur.lens + fp));
+                int32_t slot = is_esc_fp ? alloc_stack_escaped(vt.size ? vt.size : 8, vt.align ? vt.align : 8)
+                                         : alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
                 add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                 if (num_locals > 0) {
                     if (fp_const) sc->local_const_mask[num_locals - 1] = 1u;
@@ -977,7 +983,9 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     (ftid != TID_BOOL || r_iv == 0 || r_iv == 1)) {
                     check_dup_local(fp);
                     const TypeRec& vt = env->types[ftid];
-                    int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                    bool is_esc_fp = local_addr_taken_ahead(r_next + 1u, __ldg(cur.vals + fp), __ldg(cur.lens + fp));
+                    int32_t slot = is_esc_fp ? alloc_stack_escaped(vt.size ? vt.size : 8, vt.align ? vt.align : 8)
+                                             : alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
                     uint8_t l_kk = (!ty_is_float(vt)) ? 1u : 0u;
                     add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, r_iv, l_kk, -1);
                     if (num_locals > 0) {
@@ -998,7 +1006,9 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                         check_assign_compat(ftid, fp_const ? 1u : 0u, pev, fp + 2u, false);
                     }
                     const TypeRec& vt = env->types[ftid];
-                    int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                    bool is_esc_fp = local_addr_taken_ahead(r_next + 1u, __ldg(cur.vals + fp), __ldg(cur.lens + fp));
+                    int32_t slot = is_esc_fp ? alloc_stack_escaped(vt.size ? vt.size : 8, vt.align ? vt.align : 8)
+                                             : alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
                     add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                     if (num_locals > 0) {
                         if (fp_const) sc->local_const_mask[num_locals - 1] = 1u;
@@ -1730,7 +1740,11 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 }
                 const TypeRec& vt = env->types[decl_tid];
                 uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 8);
-                int32_t slot = alloc_stack(vt.size ? vt.size : 8, al);
+                bool is_esc_loc = ty_is_agg(vt) || vt.kind == TY_ARRAY || vt.kind == TY_VA_LIST ||
+                                  vt.size > 8u || (dflags & SF_VOLATILE) != 0 || vt.is_atomic ||
+                                  local_addr_taken_ahead(cur.pos, nh, nl);
+                int32_t slot = is_esc_loc ? alloc_stack_escaped(vt.size ? vt.size : 8, al)
+                                          : alloc_stack(vt.size ? vt.size : 8, al);
                 if ((dflags & SF_VOLATILE) || vt.is_atomic) {
                     // Mark volatile / _Atomic slot as address-taken so GPU RegAlloc NEVER promotes it!
                     a.lea(R11, RBP, slot, vt.size ? vt.size : 8);

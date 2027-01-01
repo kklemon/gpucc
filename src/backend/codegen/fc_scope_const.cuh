@@ -989,6 +989,49 @@ __device__ inline int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::
 
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ inline int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::alloc_stack_escaped(uint32_t size, uint32_t align) {
+    if (cf_opt_level(env->compile_flags) >= 2u && max_frame_used < 24576) {
+        if (frame_used < max_frame_used) frame_used = max_frame_used;
+        int32_t s = alloc_stack(size, align);
+        if (max_frame_used > escaped_frame_hwm && max_frame_used < 24576) escaped_frame_hwm = max_frame_used;
+        return s;
+    }
+    return alloc_stack(size, align);
+}
+
+
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ inline bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::local_addr_taken_ahead(
+    uint32_t start_p, uint64_t nh, uint32_t nl) const
+{
+    if (cf_opt_level(env->compile_flags) < 2u || scope_depth < 2u ||
+        frame_used >= max_frame_used || max_frame_used >= 24576) {
+        return false;
+    }
+    uint32_t scan_lim = start_p + 128u;
+    if (scan_lim > cur.end) scan_lim = cur.end;
+    int bdep = 0;
+    for (uint32_t sp = start_p; sp < scan_lim; sp++) {
+        uint8_t sk = __ldg(cur.kinds + sp);
+        if (sk == TK_LBRACE) { bdep++; continue; }
+        if (sk == TK_RBRACE) { if (bdep == 0) break; bdep--; continue; }
+        if (sk == TK_AMP) {
+            uint32_t np = sp + 1u;
+            while (np < scan_lim && __ldg(cur.kinds + np) == TK_LPAREN) np++;
+            if (np < scan_lim && __ldg(cur.kinds + np) == TK_IDENT &&
+                __ldg(cur.vals + np) == nh && __ldg(cur.lens + np) == nl) {
+                uint32_t ap = np + 1u;
+                while (ap < scan_lim && __ldg(cur.kinds + ap) == TK_RPAREN) ap++;
+                uint8_t ak = (ap < scan_lim) ? __ldg(cur.kinds + ap) : TK_EOF;
+                if (ak != TK_ARROW && ak != TK_LBRACK) return true;
+            }
+        }
+    }
+    return false;
+}
+
+
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ inline uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::tag_cur_off(uint32_t off) const {
     if (pch_ts && cur.ts == pch_ts && !(off & 0xC0000000u)) return off | 0x40000000u;
     return off;
@@ -1102,11 +1145,17 @@ __device__ inline void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::pop
             num_local_labels--;
         }
         if (reclaim_frame && scope_depth >= 1u &&
-            num_labels == sc->scope_label_base[scope_depth] &&
-            frame_used > sc->scope_frame_base[scope_depth]) {
-            frame_used = sc->scope_frame_base[scope_depth];
-            for (int d = 0; d < 4; d++) {
-                if (lv_addr_slots[d] < -frame_used) lv_addr_slots[d] = 0;
+            num_labels == sc->scope_label_base[scope_depth]) {
+            int32_t target_frame = sc->scope_frame_base[scope_depth];
+            if (cf_opt_level(env->compile_flags) >= 2u &&
+                escaped_frame_hwm > target_frame && escaped_frame_hwm < 24576) {
+                target_frame = escaped_frame_hwm;
+            }
+            if (frame_used > target_frame) {
+                frame_used = target_frame;
+                for (int d = 0; d < 4; d++) {
+                    if (lv_addr_slots[d] < -frame_used) lv_addr_slots[d] = 0;
+                }
             }
         }
     }

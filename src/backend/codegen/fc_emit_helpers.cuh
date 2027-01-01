@@ -1458,7 +1458,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             int32_t inl_ret_slot = 0;
             SysvClass inl_rc{};
             if (inl_is_agg) {
-                inl_ret_slot = alloc_stack(inl_rt.size, inl_rt.align);
+                inl_ret_slot = alloc_stack_escaped(inl_rt.size, inl_rt.align);
                 inl_rc = classify_sysv_agg(*env, hft.base);
                 if (inl_rc.n_eightbytes == 0) {
                     int32_t sret_ptr_slot = alloc_stack(8, 8);

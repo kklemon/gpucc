@@ -456,7 +456,23 @@ struct LeanCompiler {
             a.pos = ir_before;
             a.lea(RAX, RBP, v.local_slot, type_size(v.ty));
         } else {
-            if (!a.try_pop_rax_load(ir_before)) fail(7u);
+            if (!a.try_pop_rax_load(ir_before)) {
+                if (!a.overflow && a.pos > ir_before && a.pos <= a.cap) {
+                    const IrOp& lo = a.ops[a.pos - 1u];
+                    bool is_rax_ld =
+                        ((lo.op == IR_MOV_RM64 || lo.op == IR_MOV_RM32 || lo.op == IR_MOVSXD_RM ||
+                          lo.op == IR_MOVSX_RM8 || lo.op == IR_MOVZX_RM8 || lo.op == IR_MOVSX_RM16 || lo.op == IR_MOVZX_RM16) &&
+                         lo.r1 == RAX && lo.r2 == RAX) ||
+                        ((lo.op == IR_MOVSD_XM || lo.op == IR_MOVSS_XM) && lo.r1 == XMM0 && lo.r2 == RAX);
+                    if (is_rax_ld && lo.imm != 0ULL && (lo.flags & 0x30u) == 0u) {
+                        a.ops[a.pos - 1u] = {IR_ADD_RI64, RAX, 0, 0, 0, lo.imm};
+                    } else {
+                        fail(7u);
+                    }
+                } else {
+                    fail(7u);
+                }
+            }
         }
     }
 
@@ -843,10 +859,10 @@ struct LeanCompiler {
                     fail(12u); return v;
                 }
                 pos++;
-                if (off != 0u) a.add_ri64(RAX, (int32_t)off);
                 const TypeRec& ft = env->types[ftid];
                 if (ft.addr_space != 0) { fail(12u); return v; }
                 if (ft.kind == TY_ARRAY) {
+                    if (off != 0u) a.add_ri64(RAX, (int32_t)off);
                     LeanType et = norm_tid(ft.base);
                     et.ptr++;
                     v = {et, false, 0};
@@ -854,9 +870,22 @@ struct LeanCompiler {
                     LeanType flt = norm_tid(ftid);
                     if (is_scalar(flt)) {
                         ir0 = a.pos;
-                        emit_load(flt, RAX, 0);
+                        if (off <= 0x7FFFFFFFu) {
+                            emit_load(flt, RAX, (int32_t)off);
+                            const TypeRec& st_tr = env->types[stid];
+                            uint32_t fl_sz = type_size(flt);
+                            if (is_arr && st_tr.kind == TY_STRUCT && st_tr.size > 0u && st_tr.size <= 64u &&
+                                fl_sz > 0u && off + fl_sz <= st_tr.size &&
+                                !a.overflow && a.pos > 0u && a.pos <= a.cap) {
+                                a.ops[a.pos - 1u].aux = st_tr.size;
+                            }
+                        } else {
+                            if (off != 0u) a.add_ri64(RAX, (int32_t)off);
+                            emit_load(flt, RAX, 0);
+                        }
                         v = {flt, true, 0};
                     } else {
+                        if (off != 0u) a.add_ri64(RAX, (int32_t)off);
                         v = {flt, true, 0};
                     }
                 }

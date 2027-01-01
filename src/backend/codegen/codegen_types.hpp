@@ -279,6 +279,7 @@ struct ParChunkResult {
     uint32_t ir_off;
     uint32_t ir_len;
     int32_t  frame_used;
+    int32_t  escaped_frame_hwm;
     int32_t  default_pos;
     uint32_t num_cases;
     uint32_t num_breaks;

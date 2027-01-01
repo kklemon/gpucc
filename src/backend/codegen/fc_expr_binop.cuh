@@ -1302,8 +1302,19 @@ fetch_operand:
                                 if (!new_as) new_as = ft.addr_space;
                                 if (is_arr) {
                                     a.mov_rm64(RAX, RBP, sc->locals[li].rbp_off);
-                                    if (off > 0) a.add_ri64(RAX, (int32_t)off);
-                                    emit_load(f.type_id, RAX, 0, new_as);
+                                    if (!new_as && (k3 < TK_ASSIGN || k3 > TK_OR_ASSIGN) && off <= 0x7FFFFFFFu) {
+                                        emit_load(f.type_id, RAX, (int32_t)off, 0);
+                                        const TypeRec& st_tr = env->types[stid];
+                                        uint32_t fl_sz = (ft.kind == TY_PTR) ? 8u : ft.size;
+                                        if (st_tr.kind == TY_STRUCT && st_tr.size > 0u && st_tr.size <= 64u &&
+                                            fl_sz > 0u && off + fl_sz <= st_tr.size &&
+                                            !a.overflow && a.pos > 0u && a.pos <= a.cap) {
+                                            a.ops[a.pos - 1u].aux = st_tr.size;
+                                        }
+                                    } else {
+                                        if (off > 0) a.add_ri64(RAX, (int32_t)off);
+                                        emit_load(f.type_id, RAX, 0, new_as);
+                                    }
                                 } else {
                                     emit_load(f.type_id, RBP, sc->locals[li].rbp_off + (int32_t)off);
                                 }
@@ -2017,8 +2028,19 @@ fetch_operand:
                                     a.mov_rr64(RCX, RAX);
                                     if (is_ar) {
                                         a.mov_rm64(RAX, RBP, sc->locals[mli].rbp_off);
-                                        if (off > 0) a.add_ri64(RAX, (int32_t)off);
-                                        emit_load(f.type_id, RAX, 0, new_as);
+                                        if (!new_as && off <= 0x7FFFFFFFu) {
+                                            emit_load(f.type_id, RAX, (int32_t)off, 0);
+                                            const TypeRec& st_tr = env->types[stid];
+                                            uint32_t fl_sz = (ft.kind == TY_PTR) ? 8u : ft.size;
+                                            if (st_tr.kind == TY_STRUCT && st_tr.size > 0u && st_tr.size <= 64u &&
+                                                fl_sz > 0u && off + fl_sz <= st_tr.size &&
+                                                !a.overflow && a.pos > 0u && a.pos <= a.cap) {
+                                                a.ops[a.pos - 1u].aux = st_tr.size;
+                                            }
+                                        } else {
+                                            if (off > 0) a.add_ri64(RAX, (int32_t)off);
+                                            emit_load(f.type_id, RAX, 0, new_as);
+                                        }
                                     } else {
                                         emit_load(f.type_id, RBP, sc->locals[mli].rbp_off + (int32_t)off);
                                     }
@@ -2640,6 +2662,23 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         if (prof) { prof->clk_assign_rw += (clock64() - pt_rw0); prof->cnt_assign_rw++; }
     }
     cur.pos++; // consume assignment operator
+    if (op == TK_ASSIGN && !env->types[lv.type_id].is_atomic && lv.bit_width == 0 && lv.addr_space == 0 &&
+        !ty_is_agg(env->types[lv.type_id]) && env->types[lv.type_id].kind != TY_ARRAY &&
+        !a.overflow && a.pos == save_code + 1u && a.pos <= a.cap &&
+        a.ops[save_code].op == IR_LEA && a.ops[save_code].r1 == RAX &&
+        a.ops[save_code].r2 == RBP && (a.ops[save_code].flags & 0x31u) == 0u &&
+        (int32_t)(int64_t)a.ops[save_code].imm < 0 &&
+        env->types[lv.type_id].size > 0u && env->types[lv.type_id].size == a.ops[save_code].aux) {
+        int32_t direct_slot = (int32_t)(int64_t)a.ops[save_code].imm;
+        a.pos = save_code;
+        ExprVal rhs = gen_assign(depth + 1);
+        uint32_t lv_unqual = tu_strip_atomic(*env, lv.type_id);
+        check_assign_compat(lv.type_id, lv.const_mask, rhs, op_tok, false);
+        uint32_t rtid = ty_decay(*env, rhs.type_id);
+        emit_cast(rtid, lv_unqual);
+        emit_store(lv.type_id, RBP, direct_slot);
+        return {lv_unqual, false, 0, 0};
+    }
     uint32_t push_pos = a.pos;
     a.push(RAX); // save lvalue address on stack
 

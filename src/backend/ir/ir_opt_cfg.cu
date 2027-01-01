@@ -13,9 +13,10 @@ static constexpr uint32_t WARPS_PER_BLOCK = 4u;
 static constexpr uint32_t BLOCK_THREADS   = WARPS_PER_BLOCK * 32u;
 static constexpr uint32_t SLOT_HT_CAP     = 256u;
 static constexpr uint32_t MAX_CLEAN_SLOTS = 192u;
-static constexpr uint32_t GVN_HT_CAP      = 512u;
-static constexpr uint32_t MAX_GVN_VNS     = 384u;
+static constexpr uint32_t GVN_HT_CAP      = 1024u;
+static constexpr uint32_t MAX_GVN_VNS     = 480u;
 static constexpr uint32_t MAX_PEND_PTRS   = 16u;
+static constexpr uint32_t MEM_CACHE_CAP   = 8u;
 static constexpr int      FWD_STK_CAP     = 16;
 
 static constexpr uint8_t TU_VOL_TYPE   = 1u << 0; // TK_VOLATILE / TK_ATOMIC in typedef or struct/union
@@ -78,6 +79,16 @@ struct PendPtrStore {
     int32_t  off;
     uint8_t  width;
     uint8_t  pad[3];
+};
+
+struct MemCacheEnt {
+    uint16_t base_vn;
+    uint16_t val_vn;
+    int32_t  disp;
+    uint8_t  width;
+    uint8_t  load_op; // 0 = from store, else exact IR_MOV_RM* / IR_MOVSD_XM / IR_MOVSS_XM
+    uint8_t  is_xmm;
+    uint8_t  valid;
 };
 
 // ============================================================
@@ -143,6 +154,7 @@ struct CfgWarpSmem {
             uint8_t      slot_vn_w[SLOT_HT_CAP];
             uint8_t      bb_slot_cvalid[SLOT_HT_CAP];
             uint8_t      bb_slot_cw[SLOT_HT_CAP];
+            MemCacheEnt  mc[MEM_CACHE_CAP];
             VnInfo       vn[MAX_GVN_VNS];
         };
     };
@@ -1140,7 +1152,7 @@ __device__ __noinline__ bool run_bb_liveness_and_dce(
     static constexpr uint16_t RET_XMM = (uint16_t)((1u << XMM0) | (1u << XMM1));
 
     bool any_killed = false;
-    uint32_t max_passes = (do_dce && n <= 2048u) ? 2u : 1u;
+    uint32_t max_passes = (do_dce && n <= MAX_OPT_IR_OPS) ? 2u : 1u;
 
     for (uint32_t pass = 0u; pass < max_passes; pass++) {
         // 32-lane parallel per-op use/def precomputation (eliminates serial lane-0 calls on giant BBs!)
@@ -1522,10 +1534,93 @@ struct FwdCtx {
     uint32_t          cfg_chg;
     uint32_t          ir_chg;
     uint8_t           add_cf_width;  // 0=invalid, 4=32-bit ADD CF valid, 8=64-bit ADD CF valid
+    uint8_t           mc_rr;
+    bool              allow_strict_alias;
     uint16_t          add_cf_sum_vn;
     uint16_t          add_cf_op1_vn;
     uint16_t          add_cf_op2_vn;
     uint16_t          reg_def_idx[16]; // current-BB IR index of shift op that defined GP reg `r` (0xFFFF=none)
+
+    __device__ __forceinline__ void clear_mem_cache() {
+        #pragma unroll
+        for (uint32_t k = 0u; k < MEM_CACHE_CAP; k++) sm.mc[k].valid = 0u;
+    }
+
+    __device__ __forceinline__ void normalize_ptr_off(uint16_t p_vn, int32_t d, uint16_t& out_bvn, int32_t& out_disp) const {
+        int64_t acc = (int64_t)d;
+        uint16_t cur = p_vn;
+        for (int step = 0; step < 2 && cur > 0u && cur < MAX_GVN_VNS; step++) {
+            if (wsc.vn_tag[cur] == GVN_ADD_IMM64 && wsc.vn_v1[cur] > 0u) {
+                int64_t nxt = acc + (int64_t)wsc.vn_imm[cur];
+                if (nxt < -2147483648LL || nxt > 2147483647LL) break;
+                acc = nxt;
+                cur = wsc.vn_v1[cur];
+            } else {
+                break;
+            }
+        }
+        out_bvn  = cur;
+        out_disp = (int32_t)acc;
+    }
+
+    __device__ __forceinline__ void mc_insert(uint16_t bvn, int32_t disp, uint8_t width, uint8_t load_op, uint8_t is_xmm, uint16_t val_vn) {
+        if (bvn == 0u || val_vn == 0u || val_vn >= MAX_GVN_VNS) return;
+        int empty_idx = -1;
+        #pragma unroll
+        for (uint32_t k = 0u; k < MEM_CACHE_CAP; k++) {
+            if (sm.mc[k].valid) {
+                if (sm.mc[k].base_vn == bvn && sm.mc[k].disp == disp &&
+                    sm.mc[k].width == width && sm.mc[k].is_xmm == is_xmm) {
+                    sm.mc[k].val_vn  = val_vn;
+                    sm.mc[k].load_op = load_op;
+                    return;
+                }
+            } else if (empty_idx < 0) {
+                empty_idx = (int)k;
+            }
+        }
+        uint32_t slot = (empty_idx >= 0) ? (uint32_t)empty_idx : (uint32_t)(mc_rr++ & (MEM_CACHE_CAP - 1u));
+        sm.mc[slot] = {bvn, val_vn, disp, width, load_op, is_xmm, 1u};
+    }
+
+    __device__ __forceinline__ void mc_on_non_rbp_store(uint16_t st_bvn, int32_t st_disp, uint8_t mw, bool is_xmm, uint16_t val_vn) {
+        int64_t st_lo = (int64_t)st_disp;
+        int64_t st_hi = st_lo + (int64_t)mw;
+        #pragma unroll
+        for (uint32_t k = 0u; k < MEM_CACHE_CAP; k++) {
+            if (!sm.mc[k].valid) continue;
+            if (st_bvn != 0u && sm.mc[k].base_vn == st_bvn) {
+                int64_t e_lo = (int64_t)sm.mc[k].disp;
+                int64_t e_hi = e_lo + (int64_t)sm.mc[k].width;
+                if (e_hi <= st_lo || st_hi <= e_lo) continue; // provably disjoint fields of same base!
+                sm.mc[k].valid = 0u;
+            } else {
+                bool no_alias = allow_strict_alias &&
+                    ((mw == 2u && (sm.mc[k].width == 4u || sm.mc[k].width == 8u)) ||
+                     ((mw == 4u || mw == 8u) && sm.mc[k].width == 2u));
+                if (!no_alias) sm.mc[k].valid = 0u;
+            }
+        }
+        if (st_bvn != 0u && val_vn != 0u && (mw == 8u || mw == 4u)) {
+            mc_insert(st_bvn, st_disp, mw, 0u, is_xmm ? 1u : 0u, val_vn);
+        }
+    }
+
+    __device__ __forceinline__ uint16_t mc_lookup(uint16_t ld_bvn, int32_t ld_disp, uint8_t mw, uint8_t load_op, bool is_xmm) const {
+        if (ld_bvn == 0u) return 0u;
+        uint8_t xmm_b = is_xmm ? 1u : 0u;
+        #pragma unroll
+        for (uint32_t k = 0u; k < MEM_CACHE_CAP; k++) {
+            const MemCacheEnt& e = sm.mc[k];
+            if (!e.valid || e.base_vn != ld_bvn || e.disp != ld_disp || e.width != mw || e.is_xmm != xmm_b) continue;
+            if (e.load_op == load_op) return e.val_vn;
+            if (e.load_op == 0u &&
+                (load_op == IR_MOV_RM64 || load_op == IR_MOV_RM32 || load_op == IR_MOVSD_XM || load_op == IR_MOVSS_XM)) {
+                return e.val_vn;
+            }
+        }
+        return 0u;
+    }
 
     __device__ __forceinline__ void clear_reg_defs() {
         #pragma unroll
@@ -1575,6 +1670,7 @@ struct FwdCtx {
         add_cf_op1_vn = 0u;
         add_cf_op2_vn = 0u;
         clear_reg_defs();
+        clear_mem_cache();
         npend      = 0u;
         uint64_t* p_cv  = reinterpret_cast<uint64_t*>(sm.c_valid);
         uint64_t* p_z32 = reinterpret_cast<uint64_t*>(sm.zext32);
@@ -2508,6 +2604,7 @@ __device__ __forceinline__ void fwd_handle_mem_store(
             if (is_esc) {
                 ctx.ensure_slot_esc(s);
                 ctx.mem_epoch++;
+                ctx.clear_mem_cache();
                 ctx.npend = 0u;
             } else {
                 ctx.ensure_slot_ebb(s);
@@ -2569,6 +2666,11 @@ __device__ __forceinline__ void fwd_handle_mem_store(
     ctx.bump_esc_pend_epoch();
     if (allow_non_rbp_mem_opt && o.r1 != RBP && o.r1 != RSP) {
         uint16_t p_vn = ctx.get_gp_vn(o.r1);
+        uint16_t st_bvn = 0u;
+        int32_t  st_disp = d;
+        ctx.normalize_ptr_off(p_vn, d, st_bvn, st_disp);
+        uint16_t st_val_vn = is_xmm ? ctx.get_xmm_vn(o.r2) : ctx.get_gp_vn(o.r2);
+        ctx.mc_on_non_rbp_store(st_bvn, st_disp, mw, is_xmm, st_val_vn);
         if (p_vn != 0u) {
             bool matched = false;
             uint32_t out_k = 0u;
@@ -2589,6 +2691,8 @@ __device__ __forceinline__ void fwd_handle_mem_store(
             }
             return;
         }
+    } else {
+        ctx.clear_mem_cache();
     }
     ctx.npend = 0u;
 }
@@ -2701,12 +2805,19 @@ __device__ __forceinline__ void fwd_handle_mem_load(
         (is_xmm || (o.r1 != RSP && o.r1 != RBP)))
     {
         uint16_t bvn = ctx.get_gp_vn(o.r2);
+        uint16_t nbvn = 0u;
+        int32_t  ndisp = d;
+        ctx.normalize_ptr_off(bvn, d, nbvn, ndisp);
+        bool is_32_zext = (op == IR_MOV_RM32 || op == IR_MOVSS_XM);
+        uint16_t mc_vn = ctx.mc_lookup(nbvn, ndisp, mw, op, is_xmm);
+        if (mc_vn != 0u && ctx.try_gvn_replace(o, i, o.r1, is_xmm, is_32_zext, mc_vn, true, true)) {
+            return;
+        }
         bool hit = false;
         uint8_t z32 = (!is_xmm && (op == IR_MOV_RM32 || op == IR_MOVZX_RM8 || op == IR_MOVZX_RM16)) ? 1u : 0u;
         uint8_t s32 = (!is_xmm && (op == IR_MOVSXD_RM || op == IR_MOVSX_RM8 || op == IR_MOVSX_RM16 ||
                                    op == IR_MOVZX_RM8 || op == IR_MOVZX_RM16)) ? 1u : 0u;
         uint16_t rvn = bvn ? ctx.gvn_lookup_or_insert(GVN_MEM_LOAD, op, bvn, ctx.mem_epoch, (uint64_t)(int64_t)d, z32, s32, hit) : 0u;
-        bool is_32_zext = (op == IR_MOV_RM32 || op == IR_MOVSS_XM);
         if (ctx.try_gvn_replace(o, i, o.r1, is_xmm, is_32_zext, rvn, hit, true)) return;
         if (!is_xmm) {
             ctx.clobber_gp(o.r1);
@@ -2715,6 +2826,9 @@ __device__ __forceinline__ void fwd_handle_mem_load(
         } else {
             ctx.clobber_xmm(o.r1);
             ctx.bind_vn_to_reg(rvn, (uint8_t)(16u + o.r1));
+        }
+        if (nbvn != 0u && rvn != 0u) {
+            ctx.mc_insert(nbvn, ndisp, mw, op, is_xmm ? 1u : 0u, rvn);
         }
         return;
     }
@@ -2735,7 +2849,7 @@ __device__ __forceinline__ void fwd_handle_mem_load(
 // ============================================================
 __device__ __noinline__ void run_forward_cfg_dataflow(
     IrOp* ops, uint32_t n, uint32_t num_bbs, uint32_t num_rpo,
-    uint32_t lane, bool allow_non_rbp_mem_opt,
+    uint32_t lane, bool allow_non_rbp_mem_opt, bool allow_strict_alias,
     CfgWarpSmem& sm, CfgWorkerScratch& wsc,
     bool& out_cfg_changed, bool& out_ir_changed)
 {
@@ -2787,7 +2901,8 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
         }
         wsc.persist_fn_epoch = fn_ep;
 
-        FwdCtx ctx{sm, wsc, 0, false, 0u, 1u, wsc.persist_gvn_epoch, 1u, 1u, 1u, fn_ep, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, {0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu}};
+        FwdCtx ctx{sm, wsc, 0, false, 0u, 1u, wsc.persist_gvn_epoch, 1u, 1u, 1u, fn_ep, 1u, 1u, 0u, 0u, 0u, 0u, 0u, allow_strict_alias, 0u, 0u, 0u, {0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu}};
+        ctx.clear_mem_cache();
         int16_t prev_bb = -1;
 
         for (uint32_t ri = 0u; ri < num_rpo; ri++) {
@@ -2836,9 +2951,12 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
                 }
             } else if (wsc.succ1[prev_bb] >= 0) {
                 ctx.npend = 0u;
-                // Do not carry RAX/RCX expression temps across conditional branch edges (downstream RA peepholes fold CMP/ALU temps!)
-                ctx.clobber_gp(RAX);
-                ctx.clobber_gp(RCX);
+                // Do not carry RAX/RCX stack/ALU expression temps across conditional branch edges (downstream RA peepholes fold CMP/ALU temps!),
+                // EXCEPT preserve live heap-load VNs (`GVN_MEM_LOAD`) so repeated field loads across branches (e.g. BST `cur->key`, zlib `s->strstart`) are eliminated!
+                uint16_t rax_vn = sm.reg_vn[RAX];
+                uint16_t rcx_vn = sm.reg_vn[RCX];
+                if (rax_vn == 0u || rax_vn >= MAX_GVN_VNS || wsc.vn_tag[rax_vn] != GVN_MEM_LOAD) ctx.clobber_gp(RAX);
+                if (rcx_vn == 0u || rcx_vn >= MAX_GVN_VNS || wsc.vn_tag[rcx_vn] != GVN_MEM_LOAD) ctx.clobber_gp(RCX);
                 ctx.bump_pend_epoch(); // O(1) invalidation of all pending stores (replaces 256-slot loop!)
                 ctx.bump_esc_pend_epoch();
             }
@@ -2856,6 +2974,7 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
                 if ((o.flags & 0x30u) != 0u) {
                     ctx.npend = 0u;
                     ctx.mem_epoch++;
+                    ctx.clear_mem_cache();
                     ctx.bump_esc_epoch();
                     ctx.bump_esc_pend_epoch();
                     if (wsc.op_fl[i] & 1u) { ctx.fl_valid = false; ctx.add_cf_width = 0u; }
@@ -3124,6 +3243,13 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
                     ctx.resolve_gp_src(o.r2);
                     if (op == IR_MOVSXD_RR && o.r1 == o.r2 && sm.sext32[o.r1]) {
                         o = {IR_NOP, 0, 0, fl, 0u, 0ULL}; ctx.ir_chg = 1u; break;
+                    }
+                    if (o.r1 == o.r2 && sm.reg_vn[o.r1] > 0u && sm.reg_vn[o.r1] < MAX_GVN_VNS) {
+                        uint8_t etag = wsc.vn_tag[sm.reg_vn[o.r1]];
+                        if ((op == IR_MOVZX_RR8 && etag == GVN_ZEXT8) ||
+                            (op == IR_MOVZX_RR16 && (etag == GVN_ZEXT16 || etag == GVN_ZEXT8))) {
+                            o = {IR_NOP, 0, 0, fl, 0u, 0ULL}; ctx.ir_chg = 1u; break;
+                        }
                     }
                     if (sm.c_valid[o.r2]) {
                         uint64_t cv = sm.c_val[o.r2], res = 0ULL;
@@ -3441,6 +3567,7 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
                             op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR ||
                             op == IR_REP_MOVSB || op == IR_REP_STOSB) {
                             ctx.mem_epoch++;
+                            ctx.clear_mem_cache();
                             ctx.bump_esc_epoch();
                             ctx.bump_esc_pend_epoch();
                             ctx.stk_sp = 0;
@@ -3723,6 +3850,32 @@ __device__ inline uint8_t classify_volatile_token(
     return 0u;
 }
 
+__device__ __forceinline__ bool is_pthread_spinlock_ident(const TokenStreamSoA& ts, uint32_t q) {
+    if (!ts.d_src || !ts.d_off || !ts.d_len) return false;
+    if (__ldg(ts.d_len + q) != 18u) return false;
+    uint32_t off = __ldg(ts.d_off + q);
+    if (off + 18u > ts.src_size) return false;
+    const char* s = ts.d_src + off;
+    static constexpr const char kName[19] = "pthread_spinlock_t";
+    #pragma unroll
+    for (int i = 0; i < 18; i++) {
+        if (s[i] != kName[i]) return false;
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool is_glibc_spinlock_typedef_vol(
+    const TokenStreamSoA& ts, uint32_t t_s, uint32_t t_e, uint32_t p)
+{
+    return p > t_s && p + 3u < t_e &&
+           (!ts.d_depth || __ldg(ts.d_depth + p) == 0) &&
+           __ldg(ts.d_kind + p - 1u) == TK_TYPEDEF &&
+           __ldg(ts.d_kind + p + 1u) == TK_INT_KW &&
+           __ldg(ts.d_kind + p + 2u) == TK_IDENT &&
+           __ldg(ts.d_kind + p + 3u) == TK_SEMI &&
+           is_pthread_spinlock_ident(ts, p + 2u);
+}
+
 __global__ void k_scan_tu_volatile(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
@@ -3745,8 +3898,16 @@ __global__ void k_scan_tu_volatile(
         for (uint32_t p = sub * blockDim.x + tid; p < pch_ts.total_tokens; p += stride) {
             uint8_t k = __ldg(pch_ts.d_kind + p);
             if (k == TK_VOLATILE || k == TK_ATOMIC) {
+                if (k == TK_VOLATILE && is_glibc_spinlock_typedef_vol(pch_ts, 0u, pch_ts.total_tokens, p)) continue;
                 my_fl |= (uint32_t)classify_volatile_token(pch_ts.d_kind, pch_ts.d_depth, 0u, p);
                 if (my_fl == (TU_VOL_TYPE | TU_VOL_GLOBAL)) break;
+            } else if (k == TK_IDENT && pch_ts.d_len && __ldg(pch_ts.d_len + p) == 18u &&
+                       is_pthread_spinlock_ident(pch_ts, p)) {
+                if (!(p >= 3u && p + 1u < pch_ts.total_tokens &&
+                      is_glibc_spinlock_typedef_vol(pch_ts, 0u, pch_ts.total_tokens, p - 2u))) {
+                    my_fl |= TU_VOL_TYPE;
+                    if (my_fl == (TU_VOL_TYPE | TU_VOL_GLOBAL)) break;
+                }
             }
         }
         if (my_fl) atomicOr(d_pch_vol_flag, my_fl);
@@ -3769,8 +3930,16 @@ __global__ void k_scan_tu_volatile(
     for (uint32_t p = t_s + sub * blockDim.x + tid; p < t_e; p += stride) {
         uint8_t k = __ldg(ts.d_kind + p);
         if (k == TK_VOLATILE || k == TK_ATOMIC) {
+            if (k == TK_VOLATILE && is_glibc_spinlock_typedef_vol(ts, t_s, t_e, p)) continue;
             my_fl |= (uint32_t)classify_volatile_token(ts.d_kind, ts.d_depth, t_s, p);
             if (my_fl == (TU_VOL_TYPE | TU_VOL_GLOBAL)) break;
+        } else if (k == TK_IDENT && ts.d_len && __ldg(ts.d_len + p) == 18u &&
+                   is_pthread_spinlock_ident(ts, p)) {
+            if (!(p >= t_s + 3u && p + 1u < t_e &&
+                  is_glibc_spinlock_typedef_vol(ts, t_s, t_e, p - 2u))) {
+                my_fl |= TU_VOL_TYPE;
+                if (my_fl == (TU_VOL_TYPE | TU_VOL_GLOBAL)) break;
+            }
         }
     }
     if (my_fl) atomicOr(&d_tu_vol_flags[t], my_fl);
@@ -3889,8 +4058,13 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
         }
         bool fn_vol = detect_fn_has_volatile(fj, d_tus[fj.tu_id], ts, pch_ts, ops, n, tu_vfl, lane);
         bool allow_non_rbp_mem_opt = ((tu_vfl & TU_VOL_TYPE) == 0u) && !fn_vol;
+        bool allow_strict_alias    = ((cfl & CF_NO_STRICT_ALIASING) == 0u);
+        if (lane == 0u && ops[0].op == IR_PUSH && ops[0].r1 == RBP) {
+            ops[0].aux = allow_non_rbp_mem_opt ? 0x5A01u : 0u;
+        }
+        __syncwarp();
 
-        const uint32_t max_rounds = (n > 2048u) ? 1u : 2u;
+        const uint32_t max_rounds = 2u;
         for (uint32_t round = 0u; round < max_rounds; round++) {
             refresh_branch_targets(ops, n, lane);
 
@@ -3904,7 +4078,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
 
             bool cfg_chg = false, ir_chg = false;
             run_forward_cfg_dataflow(
-                ops, n, num_bbs, num_rpo, lane, allow_non_rbp_mem_opt, sm, wsc, cfg_chg, ir_chg);
+                ops, n, num_bbs, num_rpo, lane, allow_non_rbp_mem_opt, allow_strict_alias, sm, wsc, cfg_chg, ir_chg);
 
             bool cfg_pruned_bb = false;
             if (cfg_chg) {
@@ -3945,7 +4119,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
             }
             bool did_pp   = run_push_pop_elim(ops, n, lane);
             bool did_dce2 = false;
-            if (did_pp && n <= 1024u) {
+            if (did_pp && n <= 4096u) {
                 did_dce2 = run_bb_liveness_and_dce(ops, n, num_bbs, lane, sm, wsc, true, true);
             }
 
@@ -3953,7 +4127,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
                 n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
             }
 
-            if (!cfg_pruned_bb && !(ir_chg && n <= 2048u)) break;
+            if (!cfg_pruned_bb && !(ir_chg && n <= MAX_OPT_IR_OPS)) break;
         }
 
         if (lane == 0u && n != fm.ir_len) {

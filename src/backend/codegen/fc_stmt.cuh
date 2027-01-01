@@ -1335,6 +1335,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     ret_tid = ft.base;
     frame_used = 0;
     max_frame_used = 0;
+    escaped_frame_hwm = 0;
     max_frame_align = 16u;
     num_locals = num_ltypedefs = num_ltags = scope_depth = num_breaks = num_conts = num_cases = 0;
     sc->bin_sp = 0;
@@ -1744,6 +1745,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     va_overflow_off       = pd.va_overflow_off;
     frame_used            = pd.skel_frame_used;
     max_frame_used        = pd.skel_frame_used;
+    escaped_frame_hwm     = pd.skel_frame_used;
     max_frame_align       = 16u;
     num_locals            = pd.snap_num_locals;
     num_ltypedefs         = pd.snap_num_ltypedefs;
@@ -1912,8 +1914,36 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         return;
     }
 
-    res.ir_len      = a.pos;
-    res.frame_used  = max_frame_used;
+    if (escaped_frame_hwm <= pd.skel_frame_used && cf_opt_level(env->compile_flags) >= 2u && !a.overflow) {
+        int32_t skel_neg = -pd.skel_frame_used;
+        for (uint32_t k = 0u; k < a.pos; k++) {
+            const IrOp& o = a.ops[k];
+            if ((o.flags & 0x30u) != 0u) continue;
+            uint8_t op = o.op;
+            if ((op == IR_LEA || op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) &&
+                o.r2 == RBP && (int32_t)(int64_t)o.imm < skel_neg) {
+                escaped_frame_hwm = max_frame_used;
+                break;
+            }
+            bool is_rbp_mem =
+                ((op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
+                  op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
+                  op == IR_MOVSD_XM || op == IR_MOVSS_XM) && o.r2 == RBP) ||
+                ((op == IR_MOV_MR64 || op == IR_MOV_MR32 || op == IR_MOV_MR16 || op == IR_MOV_MR8 ||
+                  op == IR_MOVSD_MX || op == IR_MOVSS_MX) && o.r1 == RBP);
+            if (is_rbp_mem) {
+                int32_t d = (int32_t)(int64_t)o.imm;
+                if (d < skel_neg && ((-d) & 7) != 0) {
+                    escaped_frame_hwm = max_frame_used;
+                    break;
+                }
+            }
+        }
+    }
+
+    res.ir_len            = a.pos;
+    res.frame_used        = max_frame_used;
+    res.escaped_frame_hwm = escaped_frame_hwm;
     res.default_pos = (pd.mode == PAR_SWITCH) ? sc->switches[0].default_pos : -1;
     res.num_cases   = nc;
     res.num_breaks  = num_breaks;
