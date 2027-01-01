@@ -54,7 +54,7 @@ build/metal/gpucc --target=arm64-darwin --native-pp --check tests/c99_torture.c 
 build/metal/c99
 ```
 
-On an M3 Ultra this ran all 39 C99 checks. Metal parsed all 20 functions. Compare `gpu_parsed` with `functions` and `gpu_parse_tokens` with `definition_tokens` to measure GPU coverage. The host resolves types, lays out records and writes objects. Clang drives the system linker. Run `make test-metal` for the backend and ABI tests or [check real applications against Clang](docs/metal.md#application-coverage).
+On an M3 Ultra this ran all 39 C99 checks. Metal parsed all 20 functions. Compare `gpu_parsed` with `functions` and `gpu_parse_tokens` with `definition_tokens` to measure GPU coverage. Metal also serializes Darwin objects. The host resolves types, computes layouts and writes files. Clang drives the system linker. Keep `gpucc-include` beside the macOS binary for [C99 generic math and SDK tests](docs/metal.md#c99-and-sdk-compatibility). Run `make test-metal` for the backend and ABI tests or [check real applications against Clang](docs/metal.md#application-coverage).
 
 ### Linux with CUDA
 

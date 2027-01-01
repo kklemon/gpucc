@@ -198,6 +198,31 @@ int main(void) {
 }
 
 
+def generic_math():
+    # Keep the list independent of the compiler header so a missing macro
+    # fails even if the underlying double function would still link.
+    both = """acos asin atan acosh asinh atanh cos sin tan cosh sinh tanh exp log sqrt fabs
+              pow carg cimag conj cproj creal""".split()
+    real = """cbrt ceil erf erfc exp2 expm1 floor ilogb lgamma llrint llround log10 log1p log2
+              logb lrint lround nearbyint rint round tgamma trunc frexp ldexp scalbn scalbln
+              nexttoward atan2 copysign fdim fmax fmin fmod hypot nextafter remainder remquo fma""".split()
+    binary = set("pow nexttoward atan2 copysign fdim fmax fmin fmod hypot nextafter remainder".split())
+    args = dict(frexp="x,&expo", remquo="x,x,&expo", ldexp="x,2", scalbn="x,2", scalbln="x,2", fma="x,x,x")
+    source = ['#include <tgmath.h>', '#include <stdio.h>']
+    types = ["int","float","double","float _Complex","double _Complex"]
+    for i, t in enumerate(types):
+        source.append(f"static void test{i}(void) {{ int expo; {t} x=1;")
+        for fn in both + ([] if "_Complex" in t else real):
+            call = fn+"("+args.get(fn,"x,x" if fn in binary else "x")+")"
+            source.append(f'printf("{fn} %lu %.6f\\n",sizeof({call}),(double)({call}));')
+        source.append("}")
+    source.append("int main(void) {"+"".join(f"test{i}();" for i in range(len(types)))+"return 0;}")
+    return "\n".join(source)+"\n"
+
+
+cases["generic_math"] = (generic_math(), [])
+
+
 def command(*args):
     result = subprocess.run(args, cwd=root, text=True, capture_output=True, timeout=90)
     if result.returncode:
@@ -236,11 +261,14 @@ with tempfile.TemporaryDirectory() as tmp:
         for name, (source, libs) in cases.items():
             if not darwin and name not in ("dialect","matrix","complex99"):
                 continue
-            std = "c99" if name in ("dialect","matrix","complex99","libc","math99") else "gnu17"
+            std = "c99" if name in ("dialect","matrix","complex99","libc","math99","generic_math") else "gnu17"
             (root / (name+".c")).write_text(source)
             stats = build(mode,std,[name+".c"])
             if native:
                 command("clang","-target","arm64-apple-macos11","-std="+std,name+".c",*libs,"-o","ref")
                 command("clang",name+".o",*libs,"-o","test")
-                assert command(root/"test") == command(root/"ref")
+                actual = command(root/"test")
+                assert actual == command(root/"ref")
+                if name == "generic_math":
+                    assert len(actual.splitlines()) == 224
             print(pp, name, stats["gpu_parsed"], "GPU functions")
