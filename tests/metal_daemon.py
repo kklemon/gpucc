@@ -629,6 +629,55 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             subprocess.run([program], cwd=root, check=True)
             assert not list(root.glob(".gpucc-link-*"))
 
+        # Function parsing can use multiple workers for one large .i.
+        target = "--target=arm64-darwin"
+        large = root / "wide.i"
+        large.write_text("".join(
+            f"unsigned f{i}(unsigned x){{" + "x=x*3u+1u;"*12 + "return x;}\n"
+            for i in range(256)))
+        serial = request(target, "--cpu", "-j", "1", large)
+        expected = (root/"wide.o").read_bytes()
+        parallel = request(target, "--cpu", "-j", "4", "--check", large)
+        assert serial["arm_workers"] == "1" and parallel["arm_workers"] == "4"
+        assert (root/"wide.o").read_bytes() == expected
+        for extra in (["--cpu"], ["--host-codegen"], ["--arm-gpu-limit", "96"], ["--lex-only"]):
+            request(target, "--arm-auto", *extra, large, fail=True)
+        request("--arm-auto", large, fail=True)
+
+        if metal:
+            adaptive = [target, "--native-pp", "--arm-auto", "--check", "-j", "8"]
+            small = request(*adaptive, large)
+            assert small["arm_auto"] == small["arm_cpu_units"] == "1"
+            assert small["gpu_parsed"] == "0" and (root/"wide.o").read_bytes() == expected
+            paths = [root/f"part{i}.c" for i in range(256)]
+            for i, path in enumerate(paths):
+                path.write_text(f"unsigned small{i}(unsigned x){{return x+{i}u;}}\n"
+                                f"unsigned large{i}(unsigned x){{" + "x+=3u;"*32 + "return x;}\n")
+            request(target, "--native-pp", "--cpu", *paths)
+            objects = [path.with_suffix(".o") for path in paths]
+            baseline = [path.read_bytes() for path in objects]
+            result = request(*adaptive, *paths)
+            assert result["batches"] == "2" and result["arm_cpu_units"] == "32", result
+            assert result["gpu_parsed"] == "224" and result["functions"] == "512", result
+            assert int(result["gpu_declarations"]) == 448 and result["arm_declarations"] == "512"
+            assert result["gpu_macho_objects"] == "0" and int(result["arm_workers"]) <= 8
+            assert [path.read_bytes() for path in objects] == baseline
+            # A failed CPU suffix must drain the concurrent Metal command
+            # and leave every previously published object intact.
+            prior = paths[-1].read_text()
+            paths[-1].write_text("#error tail_failed\n")
+            assert "tail_failed" in request(*adaptive, *paths, fail=True)
+            assert [path.read_bytes() for path in objects] == baseline
+            paths[-1].write_text(prior.replace("255u", "256u"))
+            request(*adaptive, *paths)
+            assert objects[-1].read_bytes() != baseline[-1]
+            paths[-1].write_text(prior)
+            request(*adaptive, *paths)
+            assert [path.read_bytes() for path in objects] == baseline
+            # Reuse both slots with a different backend and dispatch size.
+            request(target, "--native-pp", "--check", *paths)
+            assert [path.read_bytes() for path in objects] == baseline
+
         # Separately submitted requests must respect each client's cwd.
         def build(i):
             d = root / str(i)

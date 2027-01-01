@@ -230,10 +230,10 @@ with tempfile.TemporaryDirectory() as d:
     # many short, otherwise identical jobs. Exercise the last lane of
     # partial groups, each change of width and both kinds of flow pass.
     if metal:
-        small = ["unsigned s%d(unsigned x){ x+=%du; return x; }" % (i,i+1) for i in range(8192)]
-        for count in (2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193):
+        small = ["unsigned s%d(unsigned x){ x+=%du; return x; }" % (i,i+1) for i in range(16384)]
+        for count in (2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 16383, 16384, 16385):
             body = "x=x*3u+1u;"*48 if count % 2 else "x+=" + "x+"*148 + "1u;"
-            if count in (2049, 4097, 8193):
+            if count in (2049, 4097, 8193, 16385):
                 # A call within the operand prevents both tree and list splitting.
                 body = "x+=" + "x+"*148 + "mix(x);"
             path = work / "grid.i"
@@ -242,7 +242,7 @@ with tempfile.TemporaryDirectory() as d:
             stats = run("--metal", "--check", path)
             assert int(stats["arm_flow"]) == int(stats["gpu_parsed"]) == count, stats
             assert int(stats["gpu_parse_tokens"]) == int(stats["definition_tokens"]), stats
-            if count in (2049, 4097, 8193):
+            if count in (2049, 4097, 8193, 16385):
                 assert not int(stats["gpu_parallel_blocks"]), stats
             elif count % 2:
                 assert int(stats["gpu_statement_lists"]), stats

@@ -41,8 +41,8 @@ def compare(args, work, stack):
     expected = [obj.read_bytes() for obj in objects]
     builds["cpu"] = daemon("cpu", args.after)
     if args.trees:
-        # All tree functions exceed the cutoff. Hybrid mode assigns
-        # single functions to host workers, whereas --cpu groups 16.
+        # All tree functions exceed the cutoff. This control keeps the
+        # Metal front end and runs all body parsing on CPU workers.
         builds["host"] = daemon("host", args.after)
     samples = {name: [] for name in builds}
     coverage = None

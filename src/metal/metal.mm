@@ -614,13 +614,14 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
             // Long unrelated functions in the same SIMD group serialize
             // their distinct paths through the grammar. Spread a small
             // mixed batch across the machine. Keep dense groups for
-            // short functions, uniform tree jobs and throughput batches.
+            // uniform tree jobs and very large throughput batches.
             auto flowGrid = [&](uint32_t count) {
                 uint32_t width = 32;
-                if (!batch.type_tiles.empty() && batch.trees.size() != batch.gpu_flow && count > 1) {
+                if (batch.trees.size() != batch.gpu_flow && count > 1) {
                     if (count <= 2048) width = 1;
                     else if (count <= 4096) width = 2;
                     else if (count <= 8192) width = 4;
+                    else if (count <= 16384) width = 8;
                 }
                 [enc setBytes:&width length:sizeof(width) atIndex:17];
                 // Stop at the last active lane, including a partial group.
@@ -762,7 +763,7 @@ double MetalBackend::arm_write(std::vector<MachPacket>& packets, Bytes* objects,
     }
 }
 
-void MetalBackend::prefetch(MetalStats& stats) {
+void MetalBackend::prefetch(MetalStats& stats, bool arm64) {
     // After an idle interval the first dispatch using large buffers can
     // stall before GPU execution. Request them during index initialization.
     // Only prepare a real build, with no submissions between requests.
@@ -774,6 +775,27 @@ void MetalBackend::prefetch(MetalStats& stats) {
         for (Buffer b : {impl->kind, impl->off, impl->len, impl->flags, impl->val, impl->links,
                          impl->dfa, impl->starts, impl->ol, impl->spans, impl->ranges, impl->src}) {
             if (b) [enc useResource:b usage:MTLResourceUsageRead];
+        }
+        if (arm64) {
+            for (Buffer b : {impl->armJobs,impl->armOutput,impl->armFlowJobs,impl->armFlowOutput,
+                             impl->armGaps,impl->armSignatures,impl->armRefs,impl->armSites,
+                             impl->armWords,impl->armRecords,impl->armFields})
+                if (b) [enc useResource:b usage:MTLResourceUsageRead];
+        }
+        // Bring retained statement pipelines back with the buffers.
+        // A zero lane count exits before any device access. This shares
+        // the index prefetch command and its completion.
+        if (arm64 && impl->armWords && impl->armFlowOutput) {
+            uint32_t zero = 0;
+            [enc setBytes:&zero length:sizeof(zero) atIndex:13];
+            [enc setBytes:&zero length:sizeof(zero) atIndex:17];
+            for (unsigned index : {14,15,16}) [enc setBuffer:impl->val offset:0 atIndex:index];
+            for (unsigned split = 0; split < 2; ++split) {
+                if (!impl->armFlow[split] || (split && !impl->armBlocks)) continue;
+                Impl::dispatch(enc,impl->armFlow[split],1,{impl->src,impl->kind,impl->off,impl->len,
+                               impl->armFlowJobs,impl->armFlowOutput,impl->armSignatures,impl->armRefs,
+                               impl->armSites,impl->armWords,impl->armRecords,impl->armFields,impl->armBlocks});
+            }
         }
         Impl::dispatch(enc, impl->reset, 1, {impl->error});
         [enc endEncoding];

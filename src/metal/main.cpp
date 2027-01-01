@@ -201,6 +201,7 @@ struct Input {
     std::vector<uint32_t> prefixes;
     std::vector<std::shared_ptr<const TokenPrefix>> replay;
     MetalStats gpu;
+    bool host_only = false;
     size_t headers = 0, hits = 0, candidates = 0;
     double setup = 0, pp_ms = 0, pp_gpu = 0, front_gpu = 0, front_wall = 0;
 
@@ -216,6 +217,7 @@ struct BuildRequest {
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     unsigned copies = 1, repeat = 0, pipeline_mib = 0;
     unsigned kernel_batch = 0, arm_limit = 0;
+    bool arm_auto = false;
     int token_mib = -1, plan_mib = -1, state_mib = -1;
     string manifest, kernel_root, profile;
     std::vector<std::vector<string>> per_file;
@@ -240,6 +242,8 @@ struct BuildRequest {
         size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
         size_t gpu_macho_objects = 0, gpu_macho_bytes = 0;
+        size_t arm_workers = 0, arm_cpu_units = 0;
+        double arm_tail_ms = 0;
         size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
         size_t type_candidates = 0, tree_blocks = 0, tree_operators = 0;
         size_t list_blocks = 0, expression_blocks = 0, scattered_blocks = 0;
@@ -294,6 +298,7 @@ void BuildRequest::read_kernel(std::vector<string>& files) {
 }
 
 void BuildRequest::load(Input& in, string& diagnostics) {
+    const bool metal = this->metal && !in.host_only;
     const auto start = Clock::now();
     const auto& files = in.files;
     auto& workers = session.workers;
@@ -316,7 +321,10 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         // Limit concurrent Clang processes and open descriptors. The
         // in-process path shares immutable headers among all workers.
         // Share one header snapshot across batches. Revalidate on every request.
-        const size_t width = std::min<size_t>({raw.size(), jobs, use_native ? jobs : 8u});
+        // Expanding many Darwin headers simultaneously can serialize
+        // workers on shared include paths. Limit just this phase.
+        const auto pp_limit = use_native ? (arm64 ? 16u : jobs) : 8u;
+        const size_t width = std::min<size_t>({raw.size(), jobs, pp_limit});
         const size_t headers = cache_started ? cache.headers() : 0;
         const size_t hits = cache_started ? cache.hits() : 0;
         if (use_native && !cache_started) {
@@ -484,6 +492,7 @@ double BuildRequest::submit_front(Input& in, const std::function<void()>& work) 
 }
 
 void BuildRequest::build(Input& in, bool prefetched) {
+    const bool metal = this->metal && !in.host_only;
     auto& workers = session.workers;
     auto& b = in.slot.batch;
     auto& gpu = in.gpu;
@@ -589,6 +598,11 @@ void BuildRequest::build(Input& in, bool prefetched) {
             };
             const bool device = metal && !host_codegen;
             arm.gpu_limit = device ? (arm_limit ? arm_limit : UINT32_MAX) : 0;
+            // Short functions fill the GPU while independent workers
+            // drain the long ones. A few very large files leave room
+            // for longer GPU jobs before the CPU workers finish.
+            if (arm_auto && device) arm.gpu_limit = n <= 8 ? 96 : 48;
+            if (!pass && !device) times.arm_cpu_units += n;
             per_unit([&](size_t i){
                 auto& u = units[i];
                 if (flags & CF_UNSIGNED_CHAR) u.plain_char = ARM_UCHAR;
@@ -601,7 +615,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                     } else if (def.flow) u.longest_gpu = std::max(u.longest_gpu,def.tokens());
                 }
             });
-            size_t simple = 0, wide = 0, host = 0;
+            size_t simple = 0, wide = 0, host = 0, host_tokens = 0;
             ArmPlan plan;
             // Avoid scheduling a split for a small function that already
             // finishes in the shadow of a much longer job.
@@ -615,6 +629,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 u.flow_first = wide-host;
                 u.host_first = host;
                 host += u.host_statements;
+                host_tokens += u.host_tokens;
                 if (!pass) {
                     times.definition_tokens += u.definition_tokens;
                     times.arm_declarations += u.declarations;
@@ -661,22 +676,41 @@ void BuildRequest::build(Input& in, bool prefetched) {
             arm.compact = nullptr;
             arm.extended = nullptr;
             per_unit([&](size_t i){ units[i].stage(b.ts, arm); });
+            if (arm.gpu_flow && host) {
+                // Flow jobs are already grouped by backend. Pack GPU
+                // instructions into a prefix so CPU-only code does not
+                // consume Metal buffer space or residency bandwidth.
+                uint32_t offset = 0;
+                for (size_t j = 0; j < wide; ++j) {
+                    flow[j].first_word = offset;
+                    offset += flow[j].capacity;
+                    if (j+1 == arm.gpu_flow) arm.word_count = offset;
+                }
+            }
             arm.schedule_blocks(units);
             if (host || (wide && check && !pass)) {
                 arm.scalar_sites.resize(arm.site_count);
-                arm.scalar_words.resize(arm.word_count);
+                arm.scalar_words.resize(plan.words);
             }
             if (arm.scalar_flow.size() < host) arm.scalar_flow.resize(host);
+            // Function jobs own separate output ranges, even when the
+            // entire build is a single translation unit. Keep the pool
+            // small for tiny requests and amortize wakeups over tokens.
+            const auto unit_workers = std::min<size_t>(jobs,n);
+            const auto compact_tasks = device ? 0 : (simple+63)/64;
+            const auto tasks = std::max(compact_tasks,std::min(host,(host_tokens+4095)/4096));
+            const auto parse_workers = std::min<size_t>(jobs,tasks);
+            if (host || compact_tasks)
+                times.arm_workers = std::max(times.arm_workers,
+                    std::min(std::max(host,compact_tasks),std::max(unit_workers,parse_workers)));
+            if (parse_workers > unit_workers) workers.reserve(parse_workers);
             arm_staged = Clock::now();
             auto host_work = [&] {
                 if (!host) return;
-                // A small number of long functions can dominate the GPU
-                // dispatch. Give those functions to individual CPU workers.
-                size_t block = device ? 1 : 16;
-                workers.run((host+block-1)/block, [&](size_t k){
-                    size_t end = std::min(host, (k+1)*block);
-                    for (size_t j = k*block; j < end; ++j)
-                        parse_flow(arm.gpu_flow+j, arm.scalar_flow[j]);
+                // Dynamic single-function scheduling keeps one long
+                // definition from delaying its neighbours in a batch.
+                workers.run(host, [&](size_t j){
+                    parse_flow(arm.gpu_flow+j,arm.scalar_flow[j]);
                 });
             };
 #ifdef __APPLE__
@@ -694,9 +728,10 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 });
                 arm.compact = scalar.data();
             }
+            if (parse_workers > unit_workers) workers.reserve(unit_workers);
             arm_emitted = Clock::now();
             std::vector<MachPacket> packets;
-            if (device && !host_macho) packets.resize(n);
+            if (device && !host_macho && !arm_auto) packets.resize(n);
             per_unit([&](size_t i){
                 objects[in.first+i] = units[i].object(b.ts,b.units[i],arm,
                     packets.empty() ? nullptr : &packets[i],check && !pass);
@@ -942,6 +977,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "--target=arm64-darwin") arm64 = true;
         else if (arg == "--target=x86_64-linux") arm64 = false;
         else if (arg == "-std=c99" || arg == "-std=gnu99" || arg == "-std=gnu11" || arg == "-std=gnu17") standard = arg;
+        else if (arg == "--arm-auto") arm_auto = true;
         else if (arg == "--arm-gpu-limit") arm_limit = number(48);
         else if (arg == "--native-pp") native = true;
         else if (arg == "--kernel-manifest") manifest = value();
@@ -974,6 +1010,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "On macOS, use -o PROGRAM or --link with arm64-darwin for an executable. -c or -o FILE.o emits objects.\n"
                          "Darwin linking accepts .o, .a, .dylib, -l, -L, -framework, -F, -pthread and -Wl,-dead_strip.\n"
                          "Darwin preprocessing accepts -std=c99, -std=gnu99 (default), -std=gnu11 or -std=gnu17.\n"
+                         "--arm-auto chooses CPU or mixed Metal/CPU parsing for Darwin with host Mach-O output.\n"
                          "--arm-gpu-limit N sends ARM64 definitions over N tokens to CPU workers (N >= 48).\n"
                          "--bench skips object writes.\n";
             return;
@@ -985,6 +1022,11 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         cpp.push_back(standard);
     }
     if (host_macho && (!arm64 || lex_only || index_only)) throw runtime_error("--host-macho requires ARM64 object output");
+#ifndef __APPLE__
+    if (arm_auto) throw runtime_error("--arm-auto requires Metal on macOS");
+#endif
+    if (arm_auto && (!metal || !arm64 || arm_limit || host_codegen || lex_only || index_only))
+        throw runtime_error("--arm-auto requires Metal ARM64 object output without --arm-gpu-limit or --host-codegen");
     if (arm_limit && (!arm64 || arm_limit > ARM_BODY_TOKENS || lex_only || index_only))
         throw runtime_error("--arm-gpu-limit requires arm64-darwin object compilation and at most " +
                             std::to_string(ARM_BODY_TOKENS) + " tokens");
@@ -1062,7 +1104,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     if (flags & CF_KERNEL_MODEL) cpp.push_back("-mcmodel=kernel");
 
     const size_t n = files.size() * copies;
-    jobs = std::min<size_t>(jobs, n);
+    if (!arm64 || !codegen) jobs = std::min<size_t>(jobs, n);
     // Leave C indices dense so the pipeline and both retained slots see
     // only C sources. Restore command-line order before publication.
     struct AsmInput { size_t index; string name; };
@@ -1081,16 +1123,33 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         }
         files.resize(kept);
     }
+    // For small requests, a pair of Metal submissions often costs more
+    // than the available work. A large individual file still benefits
+    // from parallel lexing even when it is the only input.
+    if (arm_auto && files.size() < 128) {
+        metal = false;
+        for (const auto& path : files) {
+            if (fs::file_size(path) >= (512u<<10)) { metal = true; break; }
+        }
+    }
     // Keep each translation unit intact. The limit applies to input bytes,
     // while Batch::layout checks the expanded length of every batch.
     const size_t target = size_t(pipeline_mib) << 20;
     const size_t cap = kernel_batch ? kernel_batch : (target ? 512 : 0);
+    // During Metal expansion and lexing the host pool would be idle.
+    // Give it an independent suffix in the other slot. Keep explicit
+    // pipelines, repeated passes and mixed .i/.c requests unchanged.
+    size_t cpu_tail = 0;
+    if (arm_auto && metal && native && !target && !repeat && files.size() >= 256 &&
+        std::none_of(files.begin(), files.end(), [](const string& f){ return fs::path(f).extension() == ".i"; }))
+        cpu_tail = files.size()/8;
     std::vector<Input> batches;
     size_t bytes = 0;
     for (size_t i = 0; i < files.size(); ++i) {
         bool raw = fs::path(files[i]).extension() != ".i";
         size_t length = raw && !target ? 0 : fs::file_size(fs::path(kernel_root) / files[i]);
-        if (!i || (target && bytes + length + 1 > target) || (cap && batches.back().files.size() == cap)) {
+        if (!i || i == files.size()-cpu_tail || (target && bytes + length + 1 > target) ||
+            (cap && batches.back().files.size() == cap)) {
             batches.emplace_back(session.slots[metal ? batches.size() % 2 : 0], i);
             bytes = 0;
         }
@@ -1102,16 +1161,21 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     }
 
     auto& workers = session.workers;
-    const bool pipeline = metal && batches.size() > 1;
+    const bool pipeline = metal && batches.size() > 1 && !cpu_tail;
     const bool preload = pipeline && !manifest.empty();
     const auto begin = Clock::now();
 #ifdef __APPLE__
-    // Start preparing both retained slots while the CPU reads headers.
+    // Paged-out buffers can stall an entire dispatch after a long
+    // idle period. Prepare retained storage during header expansion.
     if (metal && !manifest.empty()) {
         for (size_t i = 0; i < std::min<size_t>(2, batches.size()); ++i) {
             auto& in = batches[i];
             if (in.slot.gpu) in.slot.gpu->prefetch(in.gpu);
         }
+    } else if (arm64 && metal && native && codegen && !repeat && !pipeline &&
+               files.size() >= 128 && batches[0].raw.size() == batches[0].files.size()) {
+        auto& in = batches[0];
+        if (in.slot.gpu) in.slot.gpu->prefetch(in.gpu, !host_codegen);
     }
 #endif
     for (size_t i = 0; i < batches.size(); ++i) {
@@ -1121,6 +1185,27 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             // Validate the size and copy count before allocating per-unit results.
             objects.resize(n);
             counts.resize(n);
+        }
+        if (cpu_tail) {
+            // The second slot owns its lexer and all host scratch.
+            // submit_front drains the first slot even if this work
+            // fails. No object is published until both batches pass.
+            auto& tail = batches[1];
+            tail.host_only = true;
+            auto start = Clock::now();
+            double overlap = 0;
+            current.front_gpu = submit_front(current,[&]{
+                auto t = Clock::now();
+                load(tail,diagnostics);
+                build(tail,false);
+                overlap = ms(t,Clock::now());
+            });
+            // The suffix contributes its own setup, codegen and unit
+            // counters. Charge only the exposed front-end time here.
+            current.front_wall = ms(start,Clock::now())-overlap;
+            times.arm_tail_ms = overlap;
+            build(current,true);
+            break;
         }
         if (pipeline) {
             // The previous slot is ready. Consume it while this slot's
@@ -1244,6 +1329,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
              times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);
     if (arm64 && codegen) {
+        snprintf(line, sizeof(line), " arm_workers=%zu arm_auto=%u arm_cpu_units=%zu arm_tail_ms=%.3f",
+                 times.arm_workers, unsigned(arm_auto), times.arm_cpu_units, times.arm_tail_ms);
+        result.insert(result.size()-1, line);
         snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu gpu_parallel_blocks=%zu gpu_parallel_tokens=%zu"
                  " gpu_statement_lists=%zu gpu_expression_parts=%zu gpu_scattered_blocks=%zu gpu_expression_trees=%zu gpu_typed_operators=%zu gpu_type_candidates=%zu",
                  times.record, times.staging, times.lower_wall, times.assembly, times.arm_record_bytes, times.arm_fields, times.parallel_blocks, times.parallel_tokens,

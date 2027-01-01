@@ -114,6 +114,13 @@ with tempfile.TemporaryDirectory() as tmp:
     share = dict(x.split("=", 1) for x in mixed.split() if "=" in x)
     assert 0 < int(share["gpu_parse_tokens"]) < int(share["definition_tokens"])
     assert [obj.read_bytes() for obj in objects] == expected
+    adaptive = run(cc, target, *pp, "--arm-auto", "--check", *sources).decode()
+    share = dict(x.split("=",1) for x in adaptive.split() if "=" in x)
+    assert share["arm_auto"] == "1" and share["arm_cpu_units"] == "0"
+    assert share["gpu_macho_objects"] == "0"
+    assert 0 < int(share["gpu_parsed"]) < int(share["functions"])
+    assert share["gpu_declarations"] == share["arm_declarations"]
+    assert [obj.read_bytes() for obj in objects] == expected
     # Cross-link the translation units to check both sides of their ABI.
     for src in sources:
         run("clang", "-O1", "-c", src, "-o", "ref_"+src.stem+".o")
