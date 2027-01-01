@@ -4646,7 +4646,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         if (k == TK_LPAREN) bd++;
         else if (k == TK_RPAREN) { if (bd == 0) break; bd--; }
         else if (k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE || (k == TK_COMMA && bd == 0)) break;
-        has_fp = (k == TK_FLOAT || k == TK_INT128 || k == TK_IMAG_LIT || k == TK_REAL || k == TK_IMAG);
+        has_fp = (k == TK_FLOAT || k == TK_BUILTIN_INF || k == TK_BUILTIN_NAN || k == TK_INT128 || k == TK_IMAG_LIT || k == TK_REAL || k == TK_IMAG);
     }
     if (has_fp) {
         bool failed = false;

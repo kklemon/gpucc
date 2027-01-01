@@ -309,7 +309,9 @@ static const char *gen_str = (_Generic((char *)0, int *: "int", char *: "char"))
 static int gen_arr[] = { _Generic(1L, int: 1, long: 2), 1 + _Generic(1.0f, double: 10, default: 20) * 2 };
 static double gen_dbl = _Generic(gen_sel, int: 1.5, default: 2.5) + 1;
 static struct { int a; struct gen_s *p; } gen_struct = { _Generic(gen_sel, default: 7), _Generic(&gen_obj, struct gen_s *: &gen_obj) };
+static float nan_inits[] = { __builtin_nanf(""), -__builtin_inff(), 3 };
 static int generic_inits(void) {
+    if (nan_inits[0] == nan_inits[0] || nan_inits[1] > -1e38f || nan_inits[2] != 3) return 0;
     static struct gen_s *lp = _Generic(1u, unsigned: &gen_obj);
     return gen_ptr == &gen_obj && gen_str[0] == 'c' && gen_arr[0] == 2 && gen_arr[1] == 41 && gen_dbl == 2.5 && gen_struct.a == 7 &&
            gen_struct.p == &gen_obj && lp == &gen_obj;
