@@ -366,7 +366,10 @@ __device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
 __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t tid) {
     uint8_t k = env.types[tid].kind;
     if (k == TY_BOOL || k == TY_I8 || k == TY_U8 || k == TY_I16 || k == TY_U16) return TID_I32;
-    if (k == TY_ENUM) return env.types[tid].is_unsigned ? TID_U32 : TID_I32;
+    if (k == TY_ENUM) {
+        if (env.types[tid].size >= 8) return env.types[tid].is_unsigned ? TID_U64 : TID_I64;
+        return env.types[tid].is_unsigned ? TID_U32 : TID_I32;
+    }
     return tid;
 }
 
