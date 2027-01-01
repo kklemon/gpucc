@@ -120,14 +120,22 @@ uint32_t ArmUnit::intern_callback(const ArmPrototype& prototype) {
 // For a definition, record the bounds of the inner declarators only.
 bool ArmUnit::callback_parameters(ArmEmitter<ArmFlowCode>& p, ArmPrototype& sig, unsigned depth, bool bind) {
     if (depth > 16 || !p.take(TK_LPAREN)) return false;
-    if (p.peek() == TK_VOID && p.pos+1 < p.end && p.kind[p.pos+1] == TK_RPAREN) ++p.pos;
+    if (p.peek() == TK_RPAREN && !bind) sig.variadic = ARM_UNPROTOTYPED;
+    else if (p.peek() == TK_VOID && p.pos+1 < p.end && p.kind[p.pos+1] == TK_RPAREN) ++p.pos;
     else if (p.peek() != TK_RPAREN) do {
         if (sig.arity && p.take(TK_ELLIPSIS)) { sig.variadic = 1; break; }
         p.take(TK_REGISTER);
         if (!p.parameter_attributes()) return false;
         auto t = arm_pointer(p,arm_specifier(p));
         if (sig.arity == 32 || t == ARM_INVALID) return false;
-        if (p.peek() == TK_LPAREN) {
+        if (!bind && p.peek() == TK_LPAREN && p.pos+1 < p.end &&
+            (p.kind[p.pos+1] == TK_RPAREN || arm_type_start(p.kind[p.pos+1]))) {
+            // An abstract function parameter adjusts to a function pointer.
+            ArmPrototype arg{};
+            arg.result = uint16_t(t);
+            if (!callback_parameters(p,arg,depth+1)) return false;
+            t = intern_callback(arg);
+        } else if (p.peek() == TK_LPAREN) {
             uint32_t open = p.pos, id;
             bool grouped = open+1 < p.end && p.kind[open+1] == TK_LPAREN;
             if (grouped) ++p.pos;
@@ -446,6 +454,14 @@ void ArmUnit::alias_declarators(const TokenStreamSoA& ts, ArmEmitter<ArmFlowCode
             p.pos = ts.d_match[p.pos+1]+1;
             if (p.peek() != TK_SEMI) return;
         }
+        // In typedef R (*Table[N])(args), build the callback type
+        // before applying the array suffix inside the parentheses.
+        uint32_t array = 0;
+        if (pointer && p.peek() == TK_LBRACK) {
+            array = p.pos+1;
+            if (ts.d_match[p.pos] <= p.pos || ts.d_match[p.pos] >= p.end) return;
+            p.pos = ts.d_match[p.pos]+1;
+        }
         if (grouped && !p.take(TK_RPAREN)) return;
         bool row_pointer = pointer && p.peek() == TK_LBRACK;
         if (p.peek() == TK_LPAREN) {
@@ -454,7 +470,18 @@ void ArmUnit::alias_declarators(const TokenStreamSoA& ts, ArmEmitter<ArmFlowCode
             if (!callback_parameters(p,sig,0)) return;
             t = intern_callback(sig);
             if (!pointer) t |= ARM_FN_TYPE;
-        } else if (pointer && !row_pointer) {
+            if (array) {
+                ArmParser bounds{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                bounds.plain_char = plain_char;
+                bounds.host_aliases = &aliases;
+                bounds.host_tags = &tags;
+                bounds.pos = array;
+                bounds.end = ts.d_match[array-1]+1;
+                t = row_type(bounds,t,0,true);
+                if (t == ARM_INVALID || bounds.pos != bounds.end) return;
+            }
+        } else if (array) return;
+        else if (pointer && !row_pointer) {
             if (!arm_deeper(t)) return;
             t = arm_pointer_to(t);
         }
@@ -540,6 +567,8 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
         }
         // A declaration involving an asm label or calling convention
         // requires a corresponding target-specific lowering.
+        if (p.old_style)
+            for (uint32_t i = 0; i < p.nargs; ++i) p.proto.args[i] = arm_default_argument(p.proto.args[i]);
         p.proto.terminal = terminal;
         if (prototype) {
             while (p.peek() == TK_ASM || p.peek() == TK_ATTRIBUTE) {
@@ -574,10 +603,17 @@ void ArmUnit::declare(const TokenStreamSoA& ts, uint32_t start, uint32_t end, ui
         auto entry = symbols.emplace(key, ArmSignature{p.proto, name, symbol, local, hidden});
         if (!entry.second) {
             auto& old = entry.first->second;
-            if ((local && !old.local && old.declared < name) || p.proto.result != old.type.result || p.proto.arity != old.type.arity ||
-                p.proto.variadic != old.type.variadic ||
-                memcmp(p.proto.args, old.type.args, p.proto.arity*sizeof(p.proto.args[0])) || (!prototype && old.symbol != UINT32_MAX))
+            bool compatible = old.type.variadic == ARM_UNPROTOTYPED ? arm_default_signature(p.proto) :
+                              p.proto.variadic == ARM_UNPROTOTYPED ? arm_default_signature(old.type) :
+                              p.proto.arity == old.type.arity && p.proto.variadic == old.type.variadic &&
+                              !memcmp(p.proto.args,old.type.args,p.proto.arity*sizeof(p.proto.args[0]));
+            if ((local && !old.local && old.declared < name) || p.proto.result != old.type.result ||
+                !compatible || (!prototype && old.symbol != UINT32_MAX))
                 throw runtime_error("conflicting ARM64 declaration or definition of " + std::string(key));
+            if (old.type.variadic == ARM_UNPROTOTYPED) {
+                p.proto.terminal |= old.type.terminal;
+                old.type = p.proto;
+            }
             old.hidden |= hidden;
             old.type.terminal |= p.proto.terminal;
             old.declared = std::min(old.declared, name);
@@ -1232,7 +1268,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 if ((ts.d_kind[k] == TK_LPAREN && ts.d_kind[k+1] == TK_STAR) ||
                     (ts.d_kind[k] == TK_RBRACK && ts.d_kind[k+1] == TK_LBRACK)) nested_signature = true;
                 auto op = ts.d_kind[k];
-                if (op == TK_ELLIPSIS || (op == TK_COMMA && ++commas >= 8) ||
+                if (op == TK_SEMI || op == TK_ELLIPSIS || (op == TK_COMMA && ++commas >= 8) ||
                     op == TK_LBRACK || op == TK_STAR || arm_qualifier(op) ||
                     (arm_type_start(op) && op != TK_INT_KW && op != TK_SIGNED &&
                      op != TK_UNSIGNED && (op != TK_VOID || k == start))) flow = true;

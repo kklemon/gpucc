@@ -87,6 +87,7 @@ struct ArmEmitter {
     uint32_t args[Output::typed ? 32 : 8];
     uint32_t name;
     ArmPrototype proto{};
+    bool old_style = false;
     struct Value { uint32_t reg, type, bits; };
     Value values[8];
     uint8_t ops[Output::typed ? ARM_OPERATORS : 24];
@@ -446,11 +447,51 @@ struct ArmEmitter {
         }
         return !operand && !level && take(TK_RBRACK);
     }
+    // Keep the declared type of each local while using the promoted
+    // argument type for placement. Declaration order may differ from the
+    // identifier list, which alone determines the ABI order.
+    __attribute__((noinline)) bool identifier_list() {
+        old_style = true;
+        do {
+            if (nargs == 32 || peek() != TK_IDENT || len[pos] > 128 || lookup(pos) != nargs) return false;
+            args[nargs] = pos++;
+            proto.args[nargs++] = ARM_INVALID;
+        } while (take(TK_COMMA));
+        if (!take(TK_RPAREN)) return false;
+        uint32_t left = nargs;
+        while (left) {
+            take(TK_REGISTER);
+            auto base = arm_specifier(*this);
+            if (base == ARM_INVALID) return false;
+            do {
+                uint32_t t = arm_pointer(*this,base);
+                if (t == ARM_VOID || t == ARM_INVALID || peek() != TK_IDENT) return false;
+                auto index = lookup(pos++);
+                if (index >= nargs || proto.args[index] != ARM_INVALID) return false;
+                if (take(TK_LBRACK)) {
+                    if (!arm_deeper(t) || !parameter_bound()) return false;
+                    t = arm_pointer_to(t);
+                } else if (layouts && arm_record(t) && !layouts[t-ARM_RECORD].count) {
+                    auto row = fields[layouts[t-ARM_RECORD].first_field];
+                    if (!row.bits || !arm_deeper(row.type)) return false;
+                    t = arm_pointer_to(row.type);
+                }
+                proto.args[index] = uint16_t(t);
+                --left;
+            } while (take(TK_COMMA));
+            if (!take(TK_SEMI)) return false;
+        }
+        proto.arity = uint16_t(nargs);
+        return peek() == TK_LBRACE;
+    }
     bool parameters(bool prototype) {
         if (!take(TK_LPAREN)) return false;
         nargs = proto.variadic = 0;
-        if (peek() == TK_VOID && pos+1 < end && kind[pos+1] == TK_RPAREN) ++pos;
-        else if (prototype || peek() != TK_RPAREN) {
+        if (Output::typed && !prototype && peek() == TK_IDENT && pos+1 < end &&
+            (kind[pos+1] == TK_COMMA || kind[pos+1] == TK_RPAREN)) return identifier_list();
+        if (prototype && peek() == TK_RPAREN) proto.variadic = ARM_UNPROTOTYPED;
+        else if (peek() == TK_VOID && pos+1 < end && kind[pos+1] == TK_RPAREN) ++pos;
+        else if (peek() != TK_RPAREN) {
             do {
                 if (nargs && take(TK_ELLIPSIS)) {
                     if (!Output::typed) return false;

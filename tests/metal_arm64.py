@@ -4836,6 +4836,58 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "hidden_result.o", "-o", "hidden_result"], cwd=work, check=True)
         subprocess.run([work / "hidden_result"], cwd=work, check=True, timeout=10)
 
+    # The caller promotes float to double and narrow integer arguments
+    # to int, including those that cross the two register-bank limits.
+    (work / "old.i").write_text("""
+        typedef int (*Fn)();
+        typedef int (*Table[3])(int);
+        int get(Table a, int i) { return (*a[i])(i); }
+        int via(Fn f, float x, unsigned char y) { return f(x,y); }
+        int apple();
+        int call_apple(float x, short y) { return apple(x,y); }
+        int old(int, double, int, int *);
+        int old(a,b,c,v)
+            float b;
+            register unsigned char a;
+            int v[];
+            signed short c;
+        {
+            return (sizeof a==1 && sizeof b==4 && sizeof c==2) ? a + (int)(b*8) + c + v[0] : 0;
+        }
+        int stack(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s)
+            float j,k,l,m,n,o,p,q,r;
+            int a,b,c,d,e,f,g,h;
+            signed char i;
+            unsigned short s;
+        {
+            return a+b+c+d+e+f+g+h+i+s+(int)(j+k+l+m+n+o+p+q+r);
+        }
+        int from_local(void){int v[]={2}; return old(251,1.25f,-99,v);}
+    """)
+    run("--check","old.i")
+    if metal and platform.machine() == "arm64":
+        (work / "old_main.c").write_text("""
+            int old(int,double,int,int*);
+            int stack(int,int,int,int,int,int,int,int,int,double,double,double,
+                      double,double,double,double,double,double,int);
+            int from_local(void);
+            int via(int (*)(),float,unsigned char);
+            int call_apple(float,short);
+            int get(int (**a)(int), int);
+            int apple(double x,int y){return (int)(2*x)+y;}
+            int add(int i){return 17+i;}
+            int main(void){
+                int v[]={5};
+                int (*table[3])(int)={add,add,add};
+                if (old(250, 1.25, -123, v)!=142 || from_local()!=164) return 1;
+                if (stack(1,2,3,4,5,6,7,8,-120,1,2,3,4,5,6,7,8,9,60000)!=59961) return 2;
+                if (via(apple,3.5f,239)!=246 || call_apple(3.5f,-123)!=-116) return 3;
+                return get(table,2)!=19;
+            }
+        """)
+        subprocess.run(["clang","-std=c99","old_main.c","old.o","-o","old"],cwd=work,check=True)
+        subprocess.run([work / "old"],cwd=work,check=True,timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4988,6 +5040,13 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(void){extern int g(int);return g(1);} int h(void){return g(2);}",
                 "int f(void){typedef enum { x } T;return x;} int g(void){return x;}",
                 "struct S {int x[2];}; struct S s=1;",
+                "int f(a,b) int a; {return a;}",
+                "int f(a,b) int a,a; {return a;}",
+                "int f(a) int b; {return b;}",
+                "int f(a,a) int a; {return a;}",
+                "int f(double); int f(a) int a; {return a;}",
+                "int f(float); int (*bad)()=f;",
+                "int f(void); int g(void){return f(2);}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

@@ -57,7 +57,13 @@ __attribute__((noinline)) bool coerce(uint32_t i, uint32_t to) {
     if (arm_callback(from) && arm_callback(to)) {
         ARM_DEVICE const auto& a = signatures[job->first_callback+from-ARM_CALLBACK];
         ARM_DEVICE const auto& b = signatures[job->first_callback+to-ARM_CALLBACK];
-        if (a.arity != b.arity || a.variadic != b.variadic || a.result != b.result) return false;
+        if (a.result != b.result) return false;
+        if (a.variadic == ARM_UNPROTOTYPED || b.variadic == ARM_UNPROTOTYPED) {
+            if (!arm_default_signature(a) || !arm_default_signature(b)) return false;
+            p.values[i].type = to;
+            return true;
+        }
+        if (a.arity != b.arity || a.variadic != b.variadic) return false;
         for (uint32_t n = 0; n < a.arity; ++n) {
             if (a.args[n] == b.args[n]) continue;
             uint32_t x = arm_pointee(a.args[n]), y = arm_pointee(b.args[n]);

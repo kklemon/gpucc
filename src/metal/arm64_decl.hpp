@@ -16,12 +16,12 @@ inline uint32_t arm_declaration(ARM_DEVICE const char* src, ARM_DEVICE const uin
     while (spec < end && arm_qualifier(kind[spec])) ++spec;
     if (spec == end) return 0;
     bool tagged = kind[spec] == TK_STRUCT || kind[spec] == TK_UNION || kind[spec] == TK_ENUM;
-    bool initializer = false, function = false;
+    bool initializer = false, function = false, old_style = false;
     uint32_t j = start;
     for (; j < end; ++j) {
         auto op = kind[j];
         if (op == TK_EOF) return 0;
-        if (op == TK_SEMI || (!alias && !initializer && op == TK_LBRACE &&
+        if ((op == TK_SEMI && !old_style) || (!alias && !initializer && op == TK_LBRACE &&
                               (!tagged || function))) break;
         if (op == TK_ASSIGN) initializer = true;
         if (op == TK_LPAREN && !initializer && j > start && kind[j-1] != TK_ATTRIBUTE &&
@@ -29,6 +29,18 @@ inline uint32_t arm_declaration(ARM_DEVICE const char* src, ARM_DEVICE const uin
             function = true;
         if (op == TK_LPAREN || op == TK_LBRACE || op == TK_LBRACK) {
             if (match[j] <= j || match[j] >= end) return 0;
+            // f(a,b) int a; float b; { ... } is a single definition.
+            // Only cross a semicolon for an identifier list followed by
+            // a declaration specifier. Attributes can trail a prototype.
+            if (!alias && !initializer && !old_style && op == TK_LPAREN && j > start &&
+                kind[j-1] == TK_IDENT && kind[j+1] == TK_IDENT && match[j]+1 < end) {
+                auto next = kind[match[j]+1];
+                if (arm_type_start(next) || next == TK_REGISTER || next == TK_IDENT) {
+                    uint32_t at = j+1;
+                    while (at+1 < match[j] && kind[at] == TK_IDENT && kind[at+1] == TK_COMMA) at += 2;
+                    old_style = at+1 == match[j] && kind[at] == TK_IDENT;
+                }
+            }
             j = match[j];
         }
     }

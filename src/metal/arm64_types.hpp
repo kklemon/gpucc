@@ -39,6 +39,9 @@ inline bool arm_neon_immediate(uint32_t op) {
     return (op & ARM_VINDEX) || op == ARM_VGET || op == ARM_VSET || op == ARM_VLD_LANE ||
            op == ARM_VST_LANE || (op >= ARM_VSHRN && op <= ARM_VEXT);
 }
+// An unprototyped call uses default argument promotions but still passes
+// arguments in the ordinary register banks, unlike a Darwin ellipsis.
+enum : uint16_t { ARM_ELLIPSIS = 1, ARM_UNPROTOTYPED = 2 };
 struct ArmPrototype {
     uint16_t arity, result, variadic, args[32], terminal;
 };
@@ -130,6 +133,15 @@ inline uint32_t arm_hfa_width(uint32_t t) {
 }
 inline uint32_t arm_promote(uint32_t t) {
     return t >= ARM_SHORT && t < ARM_VOID ? uint32_t(ARM_INT) : t;
+}
+inline uint32_t arm_default_argument(uint32_t t) {
+    return t == ARM_FLOAT || t == ARM_HALF ? uint32_t(ARM_DOUBLE) : arm_promote(t);
+}
+inline bool arm_default_signature(ARM_DEVICE const ArmPrototype& sig) {
+    if (sig.variadic == ARM_ELLIPSIS) return false;
+    for (uint32_t i = 0; i < sig.arity; ++i)
+        if (sig.args[i] != arm_default_argument(sig.args[i])) return false;
+    return true;
 }
 inline uint32_t arm_common(uint32_t a, uint32_t b) {
     if (a == ARM_DOUBLE || b == ARM_DOUBLE) return ARM_DOUBLE;

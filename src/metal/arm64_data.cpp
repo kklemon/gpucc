@@ -1156,8 +1156,16 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     g.addresses.push_back({at, ARM_LABEL_VALUE | p.pos++});
                 } else if (arm_callback(type) && (p.peek() == TK_IDENT || p.peek() == TK_AMP)) {
                     p.take(TK_AMP);
-                    if (p.peek() != TK_IDENT || (!explicit_callback && callback_type(resolve(ts, p.pos).type) != type))
-                        throw runtime_error("incompatible ARM64 callback initializer for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
+                    if (p.peek() != TK_IDENT) throw runtime_error("expected ARM64 callback name");
+                    if (!explicit_callback) {
+                        auto& from = resolve(ts,p.pos).type;
+                        auto& to = callbacks.at(type-ARM_CALLBACK);
+                        bool compatible = from.result == to.result &&
+                            (from.variadic == ARM_UNPROTOTYPED || to.variadic == ARM_UNPROTOTYPED) &&
+                            arm_default_signature(from) && arm_default_signature(to);
+                        if (!compatible && callback_type(from) != type)
+                            throw runtime_error("incompatible ARM64 callback initializer for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
+                    }
                     g.addresses.push_back({at, ARM_FUNCTION | p.pos++});
                 } else if (type >= ARM_PTR && (p.peek() == TK_STR || p.peek() == TK_AMP || p.peek() == TK_IDENT)) {
                     uint32_t target, pointed = plain_char;

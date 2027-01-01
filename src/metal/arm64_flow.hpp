@@ -323,8 +323,7 @@ struct ArmFlowParser {
         auto type = signatures[mark.signature];
         uint32_t i = staged - mark.first;
         if (i >= type.arity && !type.variadic) return false;
-        uint32_t t = i < type.arity ? type.args[i] : arm_promote(p.values[mark.base].type);
-        if (i >= type.arity && (t == ARM_FLOAT || t == ARM_HALF)) t = ARM_DOUBLE;
+        uint32_t t = i < type.arity ? type.args[i] : arm_default_argument(p.values[mark.base].type);
         if (arm_record(t) && records[t-ARM_RECORD].numeric == ARM_POINTER_UNION &&
             p.values[mark.base].type != t) {
             auto rec = records[t-ARM_RECORD];
@@ -367,8 +366,8 @@ struct ArmFlowParser {
         if (stack_call) {
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t t = pending[mark.first+i].type;
-                if (arm_record(t)) record_location(t,loc,i >= type.arity);
-                else loc.next(t,i >= type.arity);
+                if (arm_record(t)) record_location(t,loc,type.variadic == ARM_ELLIPSIS && i >= type.arity);
+                else loc.next(t,type.variadic == ARM_ELLIPSIS && i >= type.arity);
             }
             outgoing = (loc.bytes+15) & ~15u;
             if (outgoing >= 4096) return false;
@@ -379,11 +378,11 @@ struct ArmFlowParser {
                 uint32_t t = arg.type;
                 uint32_t from = arg.end-staged_size(t);
                 if (arm_record(t)) {
-                    if (!frame_address(15,from) || !transfer_record(t,15,loc,false,i >= type.arity)) return false;
+                    if (!frame_address(15,from) || !transfer_record(t,15,loc,false,type.variadic == ARM_ELLIPSIS && i >= type.arity)) return false;
                     continue;
                 }
-                if (i >= type.arity) t = ARM_LONG;
-                uint32_t dst = loc.next(t, i >= type.arity);
+                if (type.variadic == ARM_ELLIPSIS && i >= type.arity) t = ARM_LONG;
+                uint32_t dst = loc.next(t, type.variadic == ARM_ELLIPSIS && i >= type.arity);
                 uint32_t reg = dst < 8 && !arm_fp(t) ? dst : 16u;
                 if (!memory(false, ARM_LONG, reg, 19, from)) return false;
                 if (dst >= 8) {
@@ -2339,11 +2338,16 @@ struct ArmFlowParser {
                     !transfer_record(t, 17, incoming, true)) return false;
                 continue;
             }
-            uint32_t loc = incoming.next(t);
-            uint32_t reg = loc < 8 && !arm_fp(t) ? loc : 16u;
+            uint32_t passed = p.old_style ? arm_default_argument(t) : t;
+            uint32_t loc = incoming.next(passed);
+            uint32_t reg = loc < 8 && !arm_fp(passed) ? loc : 16u;
             if (loc >= 8) {
-                if (!memory(false, t, 16, 29, 16 + loc-8)) return false;
-            } else if (arm_fp(t) && !p.from_fp(t, loc, 16)) return false;
+                if (!memory(false, passed, 16, 29, 16 + loc-8)) return false;
+            } else if (arm_fp(passed) && !p.from_fp(passed, loc, 16)) return false;
+            if (passed != t) {
+                p.values[0] = {reg,passed};
+                if (!p.convert(0,t)) return false;
+            }
             if (!bind(p.args[i], t, 0) || !memory(true, t, reg, 19, locals[i].offset)) return false;
         }
         // Capture adjusted matrix parameter strides after saving every
