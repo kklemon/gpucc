@@ -493,6 +493,7 @@ struct FuncCompilerT {
             lv.type_id      = tid;
             lv.rbp_off      = rbp_off;
             lv.kind         = kind;
+            if (known_kind == 1 && ty_is_bitint(env->types[tid])) known_kind = 0;  // the folding calculates with int
             lv.known_kind   = known_kind;
             if (known_kind == 1) register_const_local(idx);
             if (kind == 0 && known_kind == 4 && known_sym_id >= 0) has_any_cleanup = true;
@@ -1717,6 +1718,31 @@ struct FuncCompilerT {
 
     // ---- Load / Store helpers ----
     // Load scalar of type `tid` from address in `base_reg + disp` into RAX (int/ptr) or XMM0 (float/double)
+    // Extend the _BitInt in RAX from its N bits
+    __device__ __noinline__ void emit_bitint_wrap(uint32_t tid) {
+        const TypeRec& t = env->types[tid];
+        if (!ty_is_bitint(t) || t.array_len == t.size * 8u) return;
+        if (ty_is_128(t)) {
+            uint8_t sh = (uint8_t)(128u - t.array_len);
+            a.mov_rm64(RDX, RAX, 8);
+            a.mov_rm64(RAX, RAX, 0);
+            a.shl_i64(RDX, sh);
+            if (t.is_unsigned) a.shr_i64(RDX, sh); else a.sar_i64(RDX, sh);
+            emit_new_128();
+            return;
+        }
+        uint8_t sh = (uint8_t)(64u - t.array_len);
+        a.shl_i64(RAX, sh);
+        if (t.is_unsigned) a.shr_i64(RAX, sh); else a.sar_i64(RAX, sh);
+    }
+    // The bits above N are not defined in memory that other compilers wrote
+    __device__ __noinline__ void emit_load_bitint(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg) {
+        const TypeRec& t = env->types[tid];
+        if (ty_is_128(t)) { if (base_reg != RAX || disp != 0) a.lea(RAX, base_reg, disp, 16); return; }
+        uint32_t std_tid = TID_I8 + (uint32_t)(t.kind - TY_I8);
+        emit_load(std_tid, base_reg, disp, seg);
+        emit_bitint_wrap(tid);
+    }
     __device__ __noinline__ void emit_load_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         const TypeRec& t = env->types[tid];
         switch (t.kind) {
@@ -1743,6 +1769,7 @@ struct FuncCompilerT {
     }
     __device__ __forceinline__ void emit_load(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         uint8_t tk = env->types[tid].kind;
+        if (env->types[tid].array_len && ty_is_bitint(env->types[tid])) { emit_load_bitint(tid, base_reg, disp, seg); return; }
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_rm64(RAX, base_reg, disp); return; }
         if (tk == TY_I32) { if (seg) a.set_next_seg(seg); a.movsxd_rm(RAX, base_reg, disp); return; }
         if (tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_rm32(RAX, base_reg, disp); return; }
@@ -1907,6 +1934,10 @@ struct FuncCompilerT {
         emit_cast_slow(from_tid, to_tid);
     }
     __device__ __noinline__ void emit_cast_slow(uint32_t from_tid, uint32_t to_tid) {
+        emit_cast_std(from_tid, to_tid);
+        if (ty_is_bitint(env->types[to_tid])) emit_bitint_wrap(to_tid);
+    }
+    __device__ __noinline__ void emit_cast_std(uint32_t from_tid, uint32_t to_tid) {
         if (from_tid == to_tid) return;
         const TypeRec& f = env->types[from_tid];
         const TypeRec& t = env->types[to_tid];
@@ -3477,7 +3508,9 @@ struct FuncCompilerT {
             uint32_t tid = TID_I32;
             bool is_u = (fl & TF_UNSIGNED) != 0;
             bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
-            if (is_l) tid = is_u ? TID_U64 : TID_I64;
+            if (fl & TF_BOOL) tid = TID_BOOL;
+            else if (fl & TF_BITINT) tid = bitint_lit_type(*env, val, fl);
+            else if (is_l) tid = is_u ? TID_U64 : TID_I64;
             else if (is_u) tid = (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
             else if (val > 0x7FFFFFFFULL) tid = (val > 0xFFFFFFFFULL || !(fl & TF_HEX)) ? ((val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64) : TID_U32;
             return {tid, false, 0, 0};
@@ -3689,7 +3722,9 @@ struct FuncCompilerT {
                 uint32_t tid = TID_I32;
                 bool is_u = (fl & TF_UNSIGNED) != 0;
                 bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
-                if (is_l) tid = is_u ? TID_U64 : TID_I64;
+                if (fl & TF_BOOL) tid = TID_BOOL;
+                else if (fl & TF_BITINT) tid = bitint_lit_type(*env, val, fl);
+                else if (is_l) tid = is_u ? TID_U64 : TID_I64;
                 else if (is_u) tid = (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
                 else if (val > 0x7FFFFFFFULL) tid = (val > 0xFFFFFFFFULL || !(fl & TF_HEX)) ? ((val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64) : TID_U32;
                 if ((tid == TID_I32 || tid == TID_U32) && val <= 0xFFFFFFFFULL) a.mov_ri32(RAX, (uint32_t)val);
@@ -4574,6 +4609,7 @@ struct FuncCompilerT {
                 if (env->types[dt].size <= 4) { a.neg32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
                 else a.neg64(RAX);
             }
+            emit_bitint_wrap(dt);
             return {dt, false, 0, 0};
         }
         if (k == TK_TILDE) {
@@ -4591,11 +4627,13 @@ struct FuncCompilerT {
                 a.mov_rm64(RAX, RAX, 0);
                 a.not64(RAX); a.not64(RDX);
                 emit_new_128();
+                emit_bitint_wrap(dt);
                 return {dt, false, 0, 0};
             }
             emit_cast(v.type_id, dt);
             if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
             else a.not64(RAX);
+            emit_bitint_wrap(dt);
             return {dt, false, 0, 0};
         }
         if (k == TK_BANG) {
@@ -4942,6 +4980,11 @@ struct FuncCompilerT {
 
     // Binary operator helper (LHS in RCX/XMM1, RHS in RAX/XMM0 -> result in RAX/XMM0)
     __device__ __noinline__ uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid) {
+        uint32_t tid = emit_binary_op_std(op, ltid, rtid);
+        if (ty_is_bitint(env->types[tid])) emit_bitint_wrap(tid);
+        return tid;
+    }
+    __device__ __noinline__ uint32_t emit_binary_op_std(uint8_t op, uint32_t ltid, uint32_t rtid) {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
 
@@ -5139,6 +5182,8 @@ struct FuncCompilerT {
     __device__ __forceinline__ uint32_t int_lit_type(uint64_t val, uint16_t fl) const {
         bool is_u = (fl & TF_UNSIGNED) != 0;
         bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
+        if (fl & TF_BOOL) return TID_BOOL;
+        if (fl & TF_BITINT) return bitint_lit_type(*env, val, fl);
         if (is_l) return is_u ? TID_U64 : TID_I64;
         if (is_u) return (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
         if (val > 0x7FFFFFFFULL) return (val > 0xFFFFFFFFULL || !(fl & TF_HEX)) ? ((val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64) : TID_U32;
@@ -5266,7 +5311,7 @@ struct FuncCompilerT {
                                                     int64_t& out_v, uint32_t& out_tid) const {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
-        if (!ty_is_int(lt) || !ty_is_int(rt) || lt.size < 4 || rt.size < 4) return false;
+        if (!ty_is_int(lt) || !ty_is_int(rt) || lt.size < 4 || rt.size < 4 || ty_is_bitint(lt) || ty_is_bitint(rt)) return false;
         if (op == TK_SHL || op == TK_SHR) {
             uint32_t pt = ty_int_promote(*env, ltid);
             bool is64 = (env->types[pt].size == 8);
@@ -5318,7 +5363,7 @@ struct FuncCompilerT {
     __device__ __forceinline__ bool try_emit_binary_op_imm(uint8_t op, uint32_t ltid, int64_t rval, uint32_t rtid, uint32_t& out_tid) {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
-        if (!ty_is_int(rt)) return false;
+        if (!ty_is_int(rt) || ty_is_bitint(lt) || ty_is_bitint(rt)) return false;
         // Pointer +/- imm or ptr ==/!= 0
         if (lt.kind == TY_PTR) {
             if ((op == TK_PLUS || op == TK_MINUS) && rval >= -100000000LL && rval <= 100000000LL) {
@@ -5422,7 +5467,7 @@ struct FuncCompilerT {
     __device__ __forceinline__ uint32_t emit_binary_op_fast(uint8_t op, uint32_t ltid, uint32_t rtid) {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
-        if (ty_is_int(lt) && ty_is_int(rt)) {
+        if (ty_is_int(lt) && ty_is_int(rt) && !ty_is_bitint(lt) && !ty_is_bitint(rt)) {
             if (op == TK_SHL || op == TK_SHR) {
                 uint32_t pt = ty_int_promote(*env, ltid);
                 a.mov_rr64(RDX, RAX);
@@ -5672,7 +5717,7 @@ struct FuncCompilerT {
                 if (uk == TK_TILDE || uk == TK_BANG || uk == TK_MINUS || uk == TK_PLUS) {
                     uint32_t save_up = cur.pos;
                     cur.pos++;
-                    if (try_peek_imm_leaf(next_p, iv_f, tid_f) && ty_is_int(env->types[tid_f])) {
+                    if (try_peek_imm_leaf(next_p, iv_f, tid_f) && ty_is_int(env->types[tid_f]) && !ty_is_bitint(env->types[tid_f])) {
                         uint32_t pt = ty_int_promote(*env, tid_f);
                         bool is64 = (env->types[pt].size == 8);
                         bool is_u = (env->types[pt].is_unsigned != 0);
@@ -5709,6 +5754,7 @@ struct FuncCompilerT {
                             bool is_u = (env->types[pt].is_unsigned != 0);
                             if (uk == TK_MINUS) { if (is64) a.neg64(RAX); else { a.neg32(RAX); if (!is_u) a.movsxd_rr(RAX, RAX); } }
                             else if (uk == TK_TILDE) { if (is64) a.not64(RAX); else { a.not32(RAX); if (!is_u) a.movsxd_rr(RAX, RAX); } }
+                            emit_bitint_wrap(pt);
                             lhs = {pt, false, 0, 0};
                         }
                         cur_is_imm = false;
@@ -6283,7 +6329,7 @@ struct FuncCompilerT {
                                 rhs = gen_assign(depth + 1);
                             }
                             uint32_t re = cur.pos;
-                            if (branch_depth == 0 && !ty_is_float(lt)) {
+                            if (branch_depth == 0 && !ty_is_float(lt) && !ty_is_bitint(lt)) {
                                 int64_t rcv = 0;
                                 if (fast_imm) {
                                     sc->locals[li].known_kind = 1;

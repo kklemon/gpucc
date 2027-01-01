@@ -131,6 +131,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__alignof__"):           return (len == 11) ? TK_ALIGNOF : TK_IDENT;
         case lex_kw_hash("__thread"):              return (len == 8)  ? TK_THREAD : TK_IDENT;
         case lex_kw_hash("__int128"):              return (len == 8)  ? TK_INT128 : TK_IDENT;
+        case lex_kw_hash("_BitInt"):               return (len == 7)  ? TK_BITINT : TK_IDENT;
         case lex_kw_hash("__int128_t"):            return (len == 10) ? TK_INT128 : TK_IDENT;
         case lex_kw_hash("__builtin_va_list"):     return (len == 17) ? TK_BUILTIN_VA_LIST : TK_IDENT;
         case lex_kw_hash("__builtin_va_start"):    return (len == 18) ? TK_BUILTIN_VA_START : TK_IDENT;
@@ -448,6 +449,7 @@ __device__ __forceinline__ void parse_number_token(
             char c = s[i++];
             if (c == 'u' || c == 'U') fl |= TF_UNSIGNED;
             else if (c == 'l' || c == 'L') lcnt++;
+            else if (c == 'w' || c == 'W') fl |= TF_BITINT;
             else if (c == 'i' || c == 'j' || c == 'I' || c == 'J') out_kind = TK_IMAG_LIT;
         }
         if (lcnt >= 2) fl |= TF_LLONG;

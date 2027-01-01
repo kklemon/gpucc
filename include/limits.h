@@ -33,6 +33,7 @@
 
 #if __STDC_VERSION__ >= 202311L
 #define __STDC_VERSION_LIMITS_H__ 202311L
+#define BITINT_MAXWIDTH __BITINT_MAXWIDTH__
 #define BOOL_MAX     1
 #define BOOL_WIDTH   1
 #define CHAR_WIDTH   8

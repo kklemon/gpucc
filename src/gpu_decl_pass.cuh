@@ -1124,7 +1124,7 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
         }
         if (tc.kind() == TK_INT) {
             uint16_t fl = tc.tok_flags();
-            res_tid = (fl & (TF_LONG | TF_LLONG)) ? ((fl & TF_UNSIGNED) ? TID_U64 : TID_I64)
+            res_tid = (fl & TF_BOOL) ? TID_BOOL : (fl & TF_BITINT) ? bitint_lit_type(env, tc.tok_val(), fl) : (fl & (TF_LONG | TF_LLONG)) ? ((fl & TF_UNSIGNED) ? TID_U64 : TID_I64)
                                                   : ((fl & TF_UNSIGNED) ? TID_U32 : TID_I32);
             tc.pos++;
             break;
@@ -4078,6 +4078,29 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
 // ============================================================
 // Declaration Specifiers Parser
 // ============================================================
+// The tokens [s, e) are a type that is not supported. This is reported as an error of the file.
+static __device__ __noinline__ void set_bad_type(TuEnv& env, const TokCursor& cur, uint32_t s, uint32_t e) {
+    if (env.bad_type_len || s >= e || (cur.ts->d_src == env.pch_src && env.pch_src)) return;
+    env.bad_type_off = cur.offs[s];
+    env.bad_type_len = cur.offs[e - 1u] + cur.lens[e - 1u] - cur.offs[s];
+}
+
+// `auto x = init`, with the cursor at `x`: the type of the initializer
+static __device__ __noinline__ uint32_t deduce_auto_type(const TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
+    uint32_t s = UINT32_MAX, e = cur.pos;
+    for (int pd = 0; e < cur.end; e++) {
+        uint8_t k = __ldg(cur.kinds + e);
+        if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) pd++;
+        else if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) pd--;
+        else if (k == TK_ASSIGN && pd == 0 && s == UINT32_MAX) s = e + 1u;
+        else if (k == TK_SEMI || (k == TK_COMMA && pd == 0)) break;
+    }
+    if (s == UINT32_MAX) return TID_I32;
+    TokCursor ic{cur.ts, s, e, cur.dscr};
+    uint32_t tid = resolve_expr_type_id(ic, env, ltabs, depth + 1);
+    return (tid != UINT32_MAX) ? ty_decay(env, tid) : TID_I32;
+}
+
 static __device__ __noinline__ uint32_t parse_type_specifiers(
     TokCursor& cur, TuEnv& env, uint16_t& out_flags, uint16_t& out_align, int depth,
     const LocalTypedefTable* ltabs, DeclAttrInfo* attr)
@@ -4085,7 +4108,8 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
     uint16_t fl = 0, al = 0;
     bool has_void = false, has_bool = false, has_char = false, has_short = false;
     bool has_int = false, has_float = false, has_double = false;
-    bool has_signed = false, has_unsigned = false, has_int128 = false, has_complex = false;
+    bool has_signed = false, has_unsigned = false, has_int128 = false, has_complex = false, has_auto = false;
+    uint32_t bit_n = 0;
     int  long_cnt = 0;
     uint32_t custom_tid = UINT32_MAX;
     DeclAttrInfo own_attr{};
@@ -4230,7 +4254,8 @@ done_specs:
         res_tid = apply_int_mode(env, has_unsigned ? TID_U32 : (custom_tid != UINT32_MAX) ? custom_tid : TID_I32, *attr);
     } else if (custom_tid != UINT32_MAX) {
         res_tid = custom_tid;
-    } else if (has_void)   res_tid = TID_VOID;
+    } else if (bit_n)      res_tid = tu_make_bitint(env, bit_n, has_unsigned);
+    else if (has_void)   res_tid = TID_VOID;
     else if (has_bool)   res_tid = TID_BOOL;
     else if (has_float)  res_tid = TID_F32;
     else if (has_double) res_tid = (long_cnt > 0) ? TID_F80 : TID_F64;
@@ -4907,6 +4932,10 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
     } else {
         uint64_t u = (uint64_t)v.ival;
         if (t.kind == TY_BOOL) u = (u != 0) ? 1 : 0;
+        if (ty_is_bitint(t) && t.array_len < 64u) {
+            uint32_t sh = 64u - t.array_len;
+            u = t.is_unsigned ? (u << sh) >> sh : (uint64_t)((int64_t)(u << sh) >> sh);
+        }
         for (uint32_t i = 0; i < t.size && i < 8; i++) dst[i] = (uint8_t)((u >> (i * 8)) & 0xFF);
     }
 }
@@ -4936,6 +4965,8 @@ static __device__ __noinline__ void emit_global_wide(TokCursor& cur, TuEnv& env,
         } else {
             memcpy(env.data + off, &v.i, 16);
         }
+    } else if (failed) {
+        set_bad_type(env, cur, start, cur.pos > start ? cur.pos : start + 1u);
     }
     if (braced) { cur.match(TK_COMMA); cur.match(TK_RBRACE); }
 }

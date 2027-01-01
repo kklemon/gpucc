@@ -2336,6 +2336,7 @@ __device__ inline bool icf_hash_type_deep(
                     ((uint64_t)t.size << 32);
     icf_mix(h0, h1, meta);
     icf_mix(h0, h1, ((uint64_t)t.align << 32) | (uint64_t)t.members_count);
+    if (ty_is_bitint(t)) icf_mix(h0, h1, t.array_len);
     if (t.kind == TY_PTR) {
         return icf_hash_type_deep(env, t.base, depth + 1, h0, h1);
     }
@@ -4630,6 +4631,21 @@ __global__ void k_post_ir_mark(
 static constexpr uint32_t MAX_FAILED_FUNCS = 16;
 struct FailedFuncList { uint32_t count; FailedFunc func[MAX_FAILED_FUNCS]; };
 
+// Collects the files that use a type which is not supported
+__global__ void k_find_bad_types(const char* __restrict__ d_src, const TuEnv* __restrict__ d_envs, uint32_t num_tus, FailedFuncList* __restrict__ d_failed) {
+    uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tu >= num_tus || d_envs[tu].bad_type_len == 0) return;
+    uint32_t i = atomicAdd(&d_failed->count, 1u);
+    if (i >= MAX_FAILED_FUNCS) return;
+    FailedFunc& out = d_failed->func[i];
+    const TuEnv& env = d_envs[tu];
+    uint32_t n = (env.bad_type_len < sizeof(out.name)) ? env.bad_type_len : sizeof(out.name) - 1u;
+    for (uint32_t c = 0; c < n; c++) out.name[c] = d_src[env.bad_type_off + c];
+    out.name[n] = 0;
+    out.tu_id = tu;
+    out.error = FERR_TYPE;
+}
+
 // Collects the live functions whose code generation failed
 __global__ void k_find_failed_funcs(const char* __restrict__ d_src, const TuEnv* __restrict__ d_envs, const FuncJob* __restrict__ d_jobs,
                                     uint32_t total_funcs, FailedFuncList* __restrict__ d_failed) {
@@ -6242,6 +6258,7 @@ void gpu_run_backend_arch_d(
         if (!d_failed) CUDA_CHECK(cudaMalloc(&d_failed, sizeof(FailedFuncList)));
         uint32_t n_failed = 0;
         CUDA_CHECK(cudaMemsetAsync(d_failed, 0, sizeof(uint32_t)));
+        k_find_bad_types<<<(num_tus + 255u) / 256u, 256>>>(ts.d_src, d_envs, num_tus, d_failed);
         k_find_failed_funcs<<<mark_blocks, 256>>>(ts.d_src, d_envs, d_jobs, total_funcs, d_failed);
         CUDA_CHECK(cudaMemcpy(&n_failed, &d_failed->count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         if (n_failed > 0) {

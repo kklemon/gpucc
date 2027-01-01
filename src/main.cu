@@ -895,6 +895,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         auto tw_s3 = std::chrono::high_resolution_clock::now();
         if (!obj_out.failed_funcs.empty()) {
             for (const FailedFunc& f : obj_out.failed_funcs) {
+                if (f.error == FERR_TYPE) {
+                    fprintf(stderr, "%s: error: the type '%s' is not supported\n", wave_names[f.tu_id].c_str(), f.name);
+                    continue;
+                }
                 const char* why = "is too large";
                 if (f.error == FERR_CASES)   why = "has too many case labels";
                 if (f.error == FERR_NESTING) why = "is nested too deeply";

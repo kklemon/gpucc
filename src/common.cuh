@@ -380,6 +380,8 @@ enum TokFlags : uint16_t {
     TF_STR32U   = TF_UNSIGNED, // with TF_WIDE: U"", U'' (unsigned 4-byte elements)
     TF_STR_U8   = TF_HEX,      // u8"", u8''
     TF_IMAG_FP  = TF_WIDE,     // floating TK_IMAG_LIT
+    TF_BOOL     = 1 << 8,      // TK_INT: C23 `true` and `false`
+    TF_BITINT   = 1 << 9,      // TK_INT: suffix wb
 };
 
 // Offset of the first character inside a string or character literal token.
@@ -536,7 +538,7 @@ struct TokenStreamSoA {
 // Function Compilation Job (Phase 3 -> Phase 4/5)
 // ============================================================
 // FuncJob::error_code of a function that could not be compiled
-enum FuncError : int32_t { FERR_CASES = 1, FERR_NESTING = 2, FERR_ARGS = 3, FERR_LIMIT = 4, FERR_IR_SPACE = -98, FERR_ARENA = -99 };
+enum FuncError : int32_t { FERR_CASES = 1, FERR_NESTING = 2, FERR_ARGS = 3, FERR_LIMIT = 4, FERR_LABEL = 5, FERR_TYPE = 6, FERR_IR_SPACE = -98, FERR_ARENA = -99 };
 
 struct FuncJob {
     uint32_t tu_id;

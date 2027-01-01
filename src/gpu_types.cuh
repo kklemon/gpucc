@@ -256,6 +256,10 @@ struct TuEnv {
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_arch_d_decl_pass!
     const char*     wave_src;       // always points to current wave's ts.d_src!
     const char*     pch_src;        // points to shared Multi-PCH pch_ts.d_src (for 0x40000000u offsets!)
+    TokenStreamSoA  pch_toks;       // its tokens
+    uint32_t        bad_type_off;   // source text of a type that is not supported, 0 length if none
+    uint32_t        bad_type_len;
+    uint32_t        max_align;      // largest alignment of an object in .rodata, .data and .bss
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
@@ -374,6 +378,28 @@ __device__ __forceinline__ bool ty_is_ptr(const TypeRec& t) {
 __device__ __forceinline__ bool ty_is_scalar(const TypeRec& t) {
     return ty_is_arith(t) || t.kind == TY_PTR;
 }
+// _BitInt(N) is the integer type that holds N bits, with array_len = N. Values are extended to that type.
+__device__ __forceinline__ bool ty_is_bitint(const TypeRec& t) {
+    return t.array_len != 0 && ((t.kind >= TY_I8 && t.kind <= TY_U64) || t.kind == TY_I128 || t.kind == TY_U128);
+}
+static constexpr uint32_t BITINT_MAX = 128;
+__device__ inline uint32_t tu_make_bitint(TuEnv& env, uint32_t bits, bool is_unsigned) {
+    TypeRec t{};
+    t.kind = bits <= 8 ? TY_I8 : bits <= 16 ? TY_I16 : bits <= 32 ? TY_I32 : bits <= 64 ? TY_I64 : TY_I128;
+    if (is_unsigned) t.kind++;
+    t.is_unsigned = is_unsigned; t.is_complete = 1;
+    t.size = bits <= 8 ? 1 : bits <= 16 ? 2 : bits <= 32 ? 4 : bits <= 64 ? 8 : 16;
+    t.align = t.size > 8 ? 8 : (uint16_t)t.size;
+    t.array_len = bits;
+    t.ptr_tid = UINT32_MAX;
+    return tu_alloc_type(env, t);
+}
+// Type of a literal with the suffix wb: the smallest one that has its value
+__device__ inline uint32_t bitint_lit_type(TuEnv& env, uint64_t v, uint16_t fl) {
+    uint32_t n = v ? 64u - (uint32_t)__clzll(v) : 0u;
+    return (fl & TF_UNSIGNED) ? tu_make_bitint(env, n ? n : 1u, true) : tu_make_bitint(env, n ? n + 1u : 2u, false);
+}
+
 // A number of several words. Its value is the address of its memory, as with structs, but it converts and calculates.
 __device__ __forceinline__ bool ty_is_128(const TypeRec& t) {
     return t.kind == TY_I128 || t.kind == TY_U128;
@@ -394,8 +420,13 @@ __device__ __forceinline__ bool ty_is_indexed(const TypeRec& t) { return t.kind 
 // C99 Integer Promotion
 __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t tid) {
     uint8_t k = env.types[tid].kind;
+    if (ty_is_bitint(env.types[tid])) return tid;
     if (k == TY_BOOL || k == TY_I8 || k == TY_U8 || k == TY_I16 || k == TY_U16) return TID_I32;
-    if (k == TY_ENUM) return env.types[tid].is_unsigned ? TID_U32 : TID_I32;
+    if (k == TY_ENUM) {
+        const TypeRec& t = env.types[tid];
+        if (t.size == 8) return t.is_unsigned ? TID_U64 : TID_I64;
+        return (t.is_unsigned && t.size == 4) ? TID_U32 : TID_I32;
+    }
     return tid;
 }
 
@@ -862,9 +893,12 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
     if (depth > 8 || t1 >= env.max_types || t2 >= env.max_types) return false;
     const TypeRec& a = env.types[t1];
     const TypeRec& b = env.types[t2];
-    if (a.kind == TY_ENUM && b.kind == (a.is_unsigned ? TY_U32 : TY_I32)) return true;
-    if (b.kind == TY_ENUM && a.kind == (b.is_unsigned ? TY_U32 : TY_I32)) return true;
+    if ((a.kind == TY_ENUM) != (b.kind == TY_ENUM)) {  // an enum and its integer type
+        const TypeRec& i = (a.kind == TY_ENUM) ? b : a;
+        return i.kind >= TY_I8 && i.kind <= TY_U64 && !ty_is_bitint(i) && a.size == b.size && a.is_unsigned == b.is_unsigned;
+    }
     if (a.kind != b.kind) return false;
+    if (ty_is_bitint(a) || ty_is_bitint(b)) return a.array_len == b.array_len;
     if (a.kind == TY_PTR) return ty_are_compatible(env, a.base, b.base, depth + 1);
     if (a.kind == TY_ARRAY) {
         if (a.is_complete && b.is_complete && a.array_len != b.array_len) return false;
