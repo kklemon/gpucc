@@ -137,6 +137,7 @@ struct MetalStats {
 struct PpInput;
 struct ArmBatch;
 struct ArmPlan;
+struct MachPacket;
 using StagePlans = std::function<void(std::function<void(size_t)>)>;
 struct LowerStats {
     double gpu_ms, stage_ms;
@@ -156,6 +157,7 @@ public:
                       bool allow_fusion, MetalStats& stats, const StagePlans& stage);
     void map_ir(std::vector<UnitIR>& units);
     void map_arm(ArmBatch&, const ArmPlan&, size_t wide, MetalStats&);
+    double arm_write(std::vector<MachPacket>& packets, Bytes* objects, bool check, MetalStats& stats);
     double arm_compile(ArmBatch& batch, MetalStats& stats, const std::function<void()>& work);
     LowerStats lower(std::vector<UnitIR>& units, MetalStats& stats, const std::function<void()>& work);
     double run(MetalStats& stats, const std::function<void()>& work);

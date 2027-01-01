@@ -320,3 +320,4 @@ kernel void compact(device const char* src [[buffer(0)]],
 #include "codegen.metal"
 #include "preprocess.metal"
 #include "arm64.hpp"
+#include "arm64_writer.metal"

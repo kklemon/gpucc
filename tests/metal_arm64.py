@@ -78,6 +78,22 @@ with tempfile.TemporaryDirectory() as d:
         assert expected == [(work / obj).read_bytes() for obj in ("basic.o", "expressions.o")]
     assert run("--bench", "2", "--copies", "3", "--check", "expressions.i")["units"] == "3"
 
+    # More than one tile of fixups, a multi-chunk unaligned literal,
+    # and a unit with zero-fill data and no function buffers.
+    (work / "payload.i").write_text(
+        'const char text[]="' + 'x'*32780 + '";\n'
+        'const char *slots[]={' + ','.join('text+'+str(i) for i in range(513)) + '};\n')
+    (work / "storage.i").write_text("int reserved[8192];\n")
+    payloads = ["payload.i", "storage.i"]
+    run("--cpu", *payloads)
+    images = [(work / n).with_suffix(".o").read_bytes() for n in payloads]
+    for opts in (["--host-macho"], [], ["--check"]):
+        stats = run(*opts, *payloads)
+        assert images == [(work / n).with_suffix(".o").read_bytes() for n in payloads]
+        writing = metal and "--host-macho" not in opts
+        assert int(stats["gpu_macho_objects"]) == (2 if writing else 0)
+        assert int(stats["gpu_macho_bytes"]) == (sum(map(len,images)) if writing else 0)
+
     # Three distinct imports, two references to add, swapped operands,
     # zero arguments, and all eight incoming integer registers in use.
     (work / "calls.i").write_text("""
@@ -207,12 +223,16 @@ with tempfile.TemporaryDirectory() as d:
     assert len(entries) >= 16 and entries == sorted(entries, reverse=True)
     opcodes = [struct.unpack_from("<I", obj, instructions+addr)[0] for addr, _ in entries]
     assert set(opcodes) == {0x14000000, 0x94000000}
-    for flags in (["--host-codegen"], []):
+    for flags in (["--host-codegen"], ["--host-macho"], []):
         stats = run(*flags, "--check", *inputs, "flow.c")
+        writing = metal and not flags
+        assert int(stats["gpu_macho_objects"]) == (3 if writing else 0)
+        assert int(stats["gpu_macho_bytes"]) == (sum(map(len,expected))+len(obj) if writing else 0)
+        assert bool(int(stats["gpu_parsed"])) == (metal and "--host-codegen" not in flags)
         assert (work / "flow.o").read_bytes() == obj
         assert int(stats["arm_flow"]) >= 7
         if metal:
-            assert int(stats["metal_submits"]) == (1 if flags else 2)
+            assert int(stats["metal_submits"]) == (1 if "--host-codegen" in flags else 2 if flags else 3)
     stats = run("--bench", "3", "--copies", "5", "-j", "3", "--check", "flow.c")
     assert int(stats["arm_flow"]) == 35
     if metal and platform.machine() == "arm64":
@@ -5020,7 +5040,7 @@ with tempfile.TemporaryDirectory() as d:
     coverage(counts,6)
     assert counts["functions"]=="12"
     if metal:
-        assert only_host["metal_submits"] == "1"
+        assert only_host["metal_submits"] == "2"
     run("--arm-gpu-limit","47","mixed_jobs.i",fail=True)
     run("--arm-gpu-limit","131073","mixed_jobs.i",fail=True)
     run("--arm-gpu-limit","128","--lex-only","mixed_jobs.i",fail=True)
@@ -5061,7 +5081,7 @@ with tempfile.TemporaryDirectory() as d:
         if backend == "--metal":
             # The host fills the .i slice between preprocessing and lexing.
             assert pp["gpu_parsed"] == pp["functions"] and pp["pp_fused"] == "0"
-            assert pp["metal_submits"] == "3"
+            assert pp["metal_submits"] == "4"
         assert (work / "native.o").read_bytes() == raw
 
     # Retained buffers and native mode must not leak into the default target.

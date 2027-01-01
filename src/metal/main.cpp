@@ -211,7 +211,7 @@ struct BuildRequest {
     std::vector<std::vector<string>> per_file;
     bool cache_started = false;
     uint32_t flags = 0;
-    bool native = false, check = false, lex_only = false, index_only = false, host_codegen = false;
+    bool native = false, check = false, lex_only = false, index_only = false, host_codegen = false, host_macho = false;
 #ifdef __APPLE__
     bool metal = true;
 #else
@@ -229,6 +229,7 @@ struct BuildRequest {
         size_t allocations = 0, submissions = 0, fused = 0, headers = 0, hits = 0, candidates = 0;
         size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
+        size_t gpu_macho_objects = 0, gpu_macho_bytes = 0;
         size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
         size_t arm_record_bytes = 0, arm_fields = 0, parallel_blocks = 0, parallel_tokens = 0;
         size_t arm_declarations = 0, gpu_declarations = 0, gpu_declaration_tokens = 0;
@@ -678,7 +679,21 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 arm.compact = scalar.data();
             }
             arm_emitted = Clock::now();
-            per_unit([&](size_t i){ objects[in.first+i] = units[i].object(b.ts, b.units[i], arm); });
+            std::vector<MachPacket> packets;
+            if (device && !host_macho) packets.resize(n);
+            per_unit([&](size_t i){
+                objects[in.first+i] = units[i].object(b.ts,b.units[i],arm,
+                    packets.empty() ? nullptr : &packets[i],check && !pass);
+            });
+#ifdef __APPLE__
+            if (!packets.empty()) {
+                gpu_ms += in.slot.gpu->arm_write(packets,objects.data()+in.first,check && !pass,gpu);
+                if (!pass) {
+                    times.gpu_macho_objects += n;
+                    for (auto& packet : packets) times.gpu_macho_bytes += packet.job.length;
+                }
+            }
+#endif
             if (!pass) {
                 times.arm_record_bytes += plan.records*sizeof(ArmRecord)+plan.fields*sizeof(ArmField);
                 times.arm_fields += plan.fields;
@@ -912,6 +927,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "--kernel-state-mib") state_mib = number(0);
         else if (arg == "--kernel-plan-mib") plan_mib = number(0);
         else if (arg == "--kernel-token-mib") token_mib = number(0);
+        else if (arg == "--host-macho") host_macho = true;
         else if (arg == "--host-codegen") host_codegen = true;
         else if (arg == "-mcmodel=kernel") flags |= CF_KERNEL_MODEL;
         else if (arg == "-mno-sse") flags |= CF_NO_SSE;
@@ -925,7 +941,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "-I" || arg == "-D") cpp.push_back(arg + value());
         else if (arg.rfind("-I", 0) == 0 || arg.rfind("-D", 0) == 0) cpp.push_back(arg);
         else if (arg == "-h" || arg == "--help") {
-            result = "gpucc [--metal|--cpu] [--host-codegen] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
+            result = "gpucc [--metal|--cpu] [--host-codegen] [--host-macho] [--native-pp] [-j N] [-Ipath] [-Dname] [-c] file.c|file.i ... [-o file.o]\n"
                          "      [-mcmodel=kernel] [-mno-sse] [-funsigned-char] [--emit-archive FILE.a]\n"
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
@@ -945,6 +961,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         if (!arm64) throw runtime_error("GNU11 and GNU17 preprocessing require arm64-darwin");
         cpp.push_back(standard);
     }
+    if (host_macho && (!arm64 || lex_only || index_only)) throw runtime_error("--host-macho requires ARM64 object output");
     if (arm_limit && (!arm64 || arm_limit > ARM_BODY_TOKENS || lex_only || index_only))
         throw runtime_error("--arm-gpu-limit requires arm64-darwin object compilation and at most " +
                             std::to_string(ARM_BODY_TOKENS) + " tokens");
@@ -1187,6 +1204,8 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     }
     if (arm64) result.insert(result.size()-1, " target=arm64-darwin gpu_parsed=" +
                              std::to_string(times.gpu_parsed) +
+                             " gpu_macho_objects=" + std::to_string(times.gpu_macho_objects) +
+                             " gpu_macho_bytes=" + std::to_string(times.gpu_macho_bytes) +
                              " gpu_parse_tokens=" + std::to_string(times.gpu_parse_tokens) +
                              " definition_tokens=" + std::to_string(times.definition_tokens) +
                              " arm_flow=" + std::to_string(times.arm_flow) +

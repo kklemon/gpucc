@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include "compiler.hpp"
 #include "arm64.hpp"
+#include "arm64_macho.hpp"
 #include "preprocess.hpp"
 
 namespace gpucc {
@@ -35,6 +36,8 @@ struct MetalBackend::Impl {
     std::vector<uint32_t> ends;
     Pipeline prefixPair, addPair;
     id<MTLLibrary> library;
+    Pipeline armWriter;
+    Buffer machJobs, machTiles, machInput, machOutput;
     Pipeline armLeaf, armFlow[2]{}, armDeclarations;
     Buffer armJobs, armOutput, armFlowJobs, armFlowOutput, armBlocks;
     Buffer armSignatures, armRefs, armSites, armWords, armRecords, armFields;
@@ -618,6 +621,87 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
             }
         }
         return (cmd.GPUEndTime - cmd.GPUStartTime)*1000;
+    }
+}
+
+double MetalBackend::arm_write(std::vector<MachPacket>& packets, Bytes* objects,
+                               bool check, MetalStats& stats) {
+    @autoreleasepool {
+        auto& p = *impl;
+        if (!p.armWriter) p.armWriter = p.pipeline(@"arm_macho");
+        size_t before = p.allocations;
+        size_t input = 0, output = 0, groups = 0;
+        auto checked = MachImage::checked;
+        for (auto& packet : packets) {
+            auto& j = packet.job;
+            j.base = checked(input);
+            j.output = checked(output);
+            j.nsects = checked(packet.sections.size());
+            j.nsyms = checked(packet.symbols.size());
+            j.nfixups = checked(packet.fixups.size());
+            j.ncopies = checked(packet.copies.size());
+            auto add = [&](const auto& rows) {
+                uint32_t offset = checked(input-j.base);
+                input += rows.size()*sizeof(rows[0]);
+                return offset;
+            };
+            j.sections = add(packet.sections);
+            j.symbols = add(packet.symbols);
+            j.fixups = add(packet.fixups);
+            j.copies = add(packet.copies);
+            j.pool = add(packet.pool);
+            input = (input+3) & ~size_t(3);
+            output += j.length;
+            size_t work = std::max({packet.symbols.size(),packet.fixups.size(),packet.copies.size()*32});
+            j.lanes = uint32_t(std::clamp<size_t>((work+255)/256,1,128))*256;
+            groups += j.lanes/256;
+        }
+        p.reserve(p.machJobs,packets.size()*sizeof(MachJob));
+        p.reserve(p.machTiles,groups*sizeof(MachTile));
+        p.reserve(p.machInput,checked(input));
+        p.reserve(p.machOutput,checked(output));
+        auto jobs = static_cast<MachJob*>(p.machJobs.contents);
+        auto tiles = static_cast<MachTile*>(p.machTiles.contents);
+        for (size_t i = 0; i < packets.size(); ++i) {
+            auto& packet = packets[i];
+            auto& j = packet.job;
+            jobs[i] = j;
+            for (uint32_t first = 0; first < j.lanes; first += 256)
+                *tiles++ = {uint32_t(i),first};
+            auto base = static_cast<uint8_t*>(p.machInput.contents)+j.base;
+            auto stage = [&](uint32_t offset, const auto& rows) {
+                if (!rows.empty()) memcpy(base+offset,rows.data(),rows.size()*sizeof(rows[0]));
+            };
+            stage(j.sections,packet.sections);
+            stage(j.symbols,packet.symbols);
+            stage(j.fixups,packet.fixups);
+            stage(j.copies,packet.copies);
+            stage(j.pool,packet.pool);
+        }
+        auto cmd = [p.queue commandBuffer];
+        auto clear = [cmd blitCommandEncoder];
+        [clear fillBuffer:p.machOutput range:NSMakeRange(0,output) value:0];
+        [clear endEncoding];
+        auto enc = [cmd computeCommandEncoder];
+        p.dispatch(enc,p.armWriter,checked(groups*256),{p.machJobs,p.machTiles,p.machInput,
+                   p.armOutput ?: p.src,p.armWords ?: p.src,p.machOutput});
+        [enc endEncoding];
+        stats.allocations += p.allocations-before;
+        p.submit(cmd,stats);
+        for (size_t i = 0; i < packets.size(); ++i) {
+            auto& j = packets[i].job;
+            auto data = static_cast<const uint8_t*>(p.machOutput.contents)+j.output;
+            auto& object = objects[i];
+            if (check) {
+                if (object.size() != j.length) throw runtime_error("ARM64 Mach-O size mismatch");
+                auto pos = std::mismatch(object.begin(),object.end(),data).first;
+                if (pos != object.end())
+                    throw runtime_error("ARM64 Mach-O mismatch in unit "+std::to_string(i)+
+                                        " at byte "+std::to_string(pos-object.begin()));
+            }
+            object.assign(data,data+j.length);
+        }
+        return (cmd.GPUEndTime-cmd.GPUStartTime)*1000;
     }
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "compiler.hpp"
+#include "arm64_writer.hpp"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -124,8 +125,17 @@ struct MachImage {
         return uint32_t(symbols.size()-1);
     }
 
-    Bytes merge_assembly(const Bytes& object);
-    Bytes layout(bool subsections = true) {
+    struct Fragment {
+        uint32_t section, start, size, data, relocs, count;
+        uint64_t address;
+    };
+    std::vector<Fragment> merge_assembly(const Bytes& object);
+    struct Layout {
+        std::vector<uint32_t> order;
+        uint64_t memory, file;
+        uint32_t sym, str, locals, defined, strings, length;
+    };
+    Layout plan() {
         uint32_t nsects = 0;
         uint64_t memory = 0, file = 0;
         // All zero-fill sections follow file-backed sections.
@@ -160,7 +170,14 @@ struct MachImage {
             len += s.name.size()+1+!s.raw;
         }
         uint32_t strings = checked((len+7) & ~uint64_t(7));
-        Bytes out(checked(uint64_t(str)+strings));
+        return {std::move(order),memory,file,sym,str,locals,defined,strings,checked(uint64_t(str)+strings)};
+    }
+
+    void stage(const Layout&, bool subsections, MachPacket&) const;
+    Bytes layout(const Layout& plan, bool subsections) const {
+        auto& [order,memory,file,sym,str,locals,defined,strings,length] = plan;
+        uint32_t nsects = uint32_t(order.size()), cmds = content-32;
+        Bytes out(length);
         size_t cursor = 0;
         auto put = [&](uint32_t v) { memcpy(out.data()+cursor, &v, 4); cursor += 4; };
         auto wide = [&](uint64_t v) { put(uint32_t(v)); put(uint32_t(v >> 32)); };

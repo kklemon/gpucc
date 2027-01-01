@@ -770,7 +770,7 @@ struct ArmUnit {
     std::unordered_map<std::string_view, uint32_t> global_names;
     void collect(const TokenStreamSoA&, const TuDesc&, const uint32_t* shapes, bool check);
     void stage(const TokenStreamSoA&, ArmBatch&);
-    Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&);
+    Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&, struct MachPacket*, bool check);
 private:
     void declare(const TokenStreamSoA&, uint32_t start, uint32_t end, uint32_t symbol, bool local, bool hidden = false, bool terminal = false);
     using Constant = unsigned __int128;

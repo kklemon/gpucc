@@ -5,15 +5,11 @@ namespace gpucc {
 
 // Allocate assembly fragments after C code and storage in each section.
 // The combined image retains a single symbol namespace and relocation table.
-Bytes MachImage::merge_assembly(const Bytes& blob) {
+std::vector<MachImage::Fragment> MachImage::merge_assembly(const Bytes& blob) {
     using std::runtime_error;
     MachReader obj{blob};
     if (obj.word(0) != 0xfeedfacf || obj.word(4) != 0x0100000c || obj.word(12) != 1)
         throw runtime_error("expected an ARM64 Mach-O assembler object");
-    struct Fragment {
-        uint32_t section, start, size, data, relocs, count;
-        uint64_t address;
-    };
     std::vector<Fragment> fragments;
     uint32_t sym = 0, count = 0, str = 0, strings = 0;
     uint64_t cmd = 32, commands = cmd+obj.word(20);
@@ -106,13 +102,6 @@ Bytes MachImage::merge_assembly(const Bytes& blob) {
             fixups.push_back({f.start+offset,kind,handles[target]});
         }
     }
-    // A file-scope assembler block can use local relative branches across
-    // labels. Preserve that adjacency when the linker performs dead stripping.
-    Bytes result = layout(false);
-    for (auto& f : fragments) {
-        if (f.section != bss && f.size)
-            memcpy(result.data()+content+sections[f.section].addr+f.start,blob.data()+f.data,f.size);
-    }
-    return result;
+    return fragments;
 }
 } // namespace gpucc

@@ -2164,14 +2164,10 @@ struct ArmInitializers {
             image.sections[MachImage::module_init].fixups.push_back({slot,MachImage::address,e.symbol});
         }
     }
-    void write(const MachImage& image, Bytes& out) const {
-        if (names.empty()) return;
-        auto* data = out.data()+image.content+image.sections[section].addr+start;
-        for (size_t i = 0; i < names.size(); ++i) memcpy(data+i*sizeof(thunk),thunk,sizeof(thunk));
-    }
 };
 
-Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch& batch) {
+Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch& batch,
+                      MachPacket* packet, bool check) {
     MachImage image;
     ArmInitializers initializers;
     const ArmAttributes defaults{};
@@ -2334,21 +2330,43 @@ Bytes ArmUnit::object(const TokenStreamSoA& ts, const TuDesc& td, const ArmBatch
     initializers.prepare(image);
     Bytes extra;
     if (!assembly.empty()) extra = assemble_text(assembly,"arm64-apple-macos11");
-    Bytes out = extra.empty() ? image.layout() : image.merge_assembly(extra);
-    initializers.write(image,out);
+    // File-scope assembly can branch across labels, so preserve adjacency
+    // even if the linker performs dead stripping.
+    std::vector<MachImage::Fragment> fragments;
+    if (!extra.empty()) fragments = image.merge_assembly(extra);
+    auto layout = image.plan();
+    if (packet) image.stage(layout,extra.empty(),*packet);
+    bool scalar = !packet || check;
+    Bytes out;
+    if (scalar) out = image.layout(layout,extra.empty());
+    auto literal = [&](uint32_t section, uint32_t offset, const void* bytes, size_t length) {
+        uint32_t pos = image.content+image.sections[section].addr+offset;
+        if (packet) packet->literal(pos,bytes,length);
+        if (scalar) memcpy(out.data()+pos,bytes,length);
+    };
+    for (auto& f : fragments)
+        if (f.section != MachImage::bss && f.size)
+            literal(f.section,f.start,extra.data()+f.data,f.size);
+    for (size_t i = 0; i < initializers.names.size(); ++i)
+        literal(initializers.section,initializers.start+i*sizeof(initializers.thunk),
+                initializers.thunk,sizeof(initializers.thunk));
     for (const auto& def : definitions) {
         auto sym = image.symbols[&def-definitions.data()];
         uint32_t pos = image.content+image.sections[sym.section].addr+sym.offset;
         auto index = def.index;
         auto* code = def.flow ? batch.instructions(index) : batch.compact[index].words;
-        auto count = def.flow ? batch.code(index).count : batch.compact[index].count;
-        memcpy(out.data()+pos, code, count*4);
-
+        size_t size = 4ull*(def.flow ? batch.code(index).count : batch.compact[index].count);
+        if (packet) {
+            if (!def.flow)
+                packet->copy(pos,size,MachCopy::leaf,index*sizeof(ArmCode)+offsetof(ArmCode,words));
+            else if (index < batch.gpu_flow)
+                packet->copy(pos,size,MachCopy::flow,size_t(batch.flow[index].first_word)*4);
+            else packet->literal(pos,code,size); // hybrid host function
+        }
+        if (scalar) memcpy(out.data()+pos,code,size);
     }
-    for (const auto& g : globals) {
-        if (!g.bytes.empty())
-            memcpy(out.data()+image.content+image.sections[g.section].addr+g.offset, g.bytes.data(), g.bytes.size());
-    }
+    for (const auto& g : globals)
+        if (!g.bytes.empty()) literal(g.section,g.offset,g.bytes.data(),g.bytes.size());
     return out;
 }
 } // namespace gpucc
