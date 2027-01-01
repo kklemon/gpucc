@@ -533,13 +533,14 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
     p.host_tags = &tags;
     p.pos = first+1;
     p.end = end;
-    p.take(TK_IDENT);
+    bool named = p.take(TK_IDENT);
     auto spelling = [&](uint32_t id) { return std::string_view(p.src+p.off[id], p.len[id]); };
     if (p.take(TK_LBRACE)) {
         // Each enumerator is visible to the expressions that follow it.
         // Roll back partial additions for unsupported header declarations.
         std::vector<std::string_view> added;
         uint64_t value = 0;
+        bool nonnegative = true;
         do {
             if (p.peek() != TK_IDENT) break;
             auto name = spelling(p.pos++);
@@ -552,6 +553,7 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
                 for (auto key : added) enumerators.erase(key);
                 return;
             }
+            nonnegative &= value <= 0xffffffffu;
             if (!enumerators.emplace(name,value++).second)
                 throw runtime_error("duplicate ARM64 enumerator");
             added.push_back(name);
@@ -560,6 +562,7 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
             for (auto key : added) enumerators.erase(key);
             return;
         }
+        if (named && nonnegative) unsigned_enums.insert(spelling(first+1));
     }
     if (alias && p.pos+1 == end && p.peek() == TK_IDENT)
         aliases.emplace(spelling(p.pos), ArmAlias{ARM_INT, p.pos});
@@ -632,10 +635,9 @@ uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth, bool all
     return ARM_RECORD+uint32_t(i);
 }
 
-uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned depth) {
+uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned depth, uint32_t reserved) {
     if (range.type != ARM_INVALID) return range.type;
     if (depth >= 32) return ARM_INVALID;
-    uint32_t reserved = UINT32_MAX;
     if (ts.d_kind[range.open-1] == TK_IDENT && sources.count(range.first)) {
         uint32_t id = range.open-1;
         reserve_tag(ts,id);
@@ -802,6 +804,10 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
                 cursor += uint32_t(elements)*size*8;
                 bits = ARM_ARRAY_FIELD | uint32_t(elements);
             } else if (p.take(TK_COLON)) {
+                // The sign of a narrow enum bit-field follows the compatible
+                // integer type of the enumeration, even for values above 127.
+                if (p.kind[spec] == TK_ENUM && p.kind[spec+1] == TK_IDENT &&
+                    unsigned_enums.count({p.src+p.off[spec+1],p.len[spec+1]})) type = ARM_UINT;
                 if (size != align || type >= ARM_PTR || arm_fp(type) ||
                     (p.peek() != TK_INT && p.peek() != PENDING_LITERAL)) return ARM_INVALID;
                 auto width = arm_number(p.src+p.off[p.pos], p.len[p.pos]);
@@ -849,6 +855,8 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
         if (!p.take(TK_SEMI)) return ARM_INVALID;
     }
     if (!rec.count || !p.take(TK_RBRACE) || p.pos != range.end) return ARM_INVALID;
+    if (overlay)
+        for (uint32_t i = 0; i < rec.count; ++i) members[i].alternatives = rec.count-i-1;
     rec.size = ((extent+7)/8+rec.align-1) & ~(rec.align-1);
     if (rec.size > ARM_LAYOUT_LIMIT) return ARM_INVALID;
     if (homogeneous && rec.size <= 4*arm_hfa_width(scalar)) rec.hfa = scalar;
@@ -1208,7 +1216,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                 return value;
             };
             auto init = [&](auto& self, Global& g, uint32_t t, uint32_t at, uint32_t count,
-                            bool suffix = false) -> void {
+                            bool suffix = false, bool nested = true) -> void {
                 if (!count && arm_record(t) && !records[t-ARM_RECORD].count) {
                     auto row = fields[records[t-ARM_RECORD].first_field];
                     count = row.bits & ~ARM_ARRAY_FIELD;
@@ -1256,7 +1264,11 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                     memcpy(g.bytes.data()+at,&v,arm_size(t));
                     return;
                 }
-                if (!suffix && !p.take(TK_LBRACE)) throw runtime_error("expected aggregate initializer for " + g.name + " at byte " + std::to_string(p.off[p.pos]));
+                // Without enclosing braces, consume exactly this subobject.
+                // A following designator belongs to the nearest braced list.
+                bool implicit = !suffix && !p.take(TK_LBRACE);
+                if (implicit && !nested) throw runtime_error("expected aggregate initializer for " + g.name);
+                uint32_t limit = count ? count : records.at(t-ARM_RECORD).count;
                 uint32_t next = 0;
                 while (p.peek() != TK_RBRACE) {
                     uint32_t type = t, base = at, length = count;
@@ -1333,6 +1345,9 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         } else self(self,g,type,dest,length);
                     }
                     if (suffix) return;
+                    if (implicit && (next >= limit || p.peek() != TK_COMMA || p.pos+1 >= p.end ||
+                        p.kind[p.pos+1] == TK_DOT || p.kind[p.pos+1] == TK_LBRACK ||
+                        p.kind[p.pos+1] == TK_RBRACE)) return;
                     if (!p.take(TK_COMMA)) break;
                 }
                 if (!p.take(TK_RBRACE)) throw runtime_error("unterminated aggregate initializer");
@@ -1377,7 +1392,7 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
                         if (record && !records[g.type-ARM_RECORD].count) {
                             auto row = fields[records[g.type-ARM_RECORD].first_field];
                             init(init,g,row.type,at,row.bits & ~ARM_ARRAY_FIELD,suffix);
-                        } else init(init,g,g.type,at,0,suffix);
+                        } else init(init,g,g.type,at,0,suffix,array);
                     }
                 } while (braces && p.take(TK_COMMA) && p.peek() != TK_RBRACE);
                 if (!g.addresses.empty()) {

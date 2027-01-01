@@ -4768,6 +4768,74 @@ with tempfile.TemporaryDirectory() as d:
             assert int(stats["gpu_parsed"]) == int(stats["functions"]) == 2
             subprocess.run(["./atomic_sdk"], cwd=work, check=True, timeout=10)
 
+    # File and block tags have distinct identities. A prototype local to
+    # a block can also introduce an import or refer to an existing function.
+    (work / "scope.i").write_text("""
+        struct S { long file; };
+        struct { enum { first = 10, second } code; } flags;
+        struct Callback { int (*run)(); };
+        enum Code { High = 148 };
+        enum Signed { Low = -1 };
+        struct Codes { enum Code x:8; enum Signed y:8; };
+        struct Tuple { int a[2]; int b; } rows[] = {1,2,3, 4,5,6, 7, [3]={8,9,10}};
+        union Choice { int a; long b; } choices[] = {11,12};
+        int run(){return second;}
+        int f(int *x){return *x;}
+        int ignored(int *p){if (*p) return 5; *p=7;}
+        int main(void){
+            struct S file = {63};
+            int n = 0;
+            ignored(&n);
+            {
+                struct S { struct S *p; int x; } s;
+                s.x = n; s.p = &s;
+                typedef struct Link { struct Link *next; int v; } Link;
+                Link a;
+                a.next = &a; a.v=3;
+                if (s.p->p->x != 7 || a.next->next->v != 3) return 1;
+            }
+            struct S again = {99};
+            if (file.file+again.file != 162) return 2;
+            {
+                typedef enum { first=32, next=first+1 } E;
+                E v = next;
+                if(v != 33) return 3;
+            }
+            if(first != 10) return 4;
+            int f(int *);
+            extern int abs(int);
+            if (abs(-7)!=f(&n)) return 5;
+            struct Callback handler;
+            handler.run=run;
+            if (handler.run()!=11) return 6;
+            struct Codes c;
+            c.x=High; c.y=Low;
+            if(c.x!=148 || c.y!=-1) return 7;
+            if (sizeof rows != 48 || rows[1].a[0]!=4 || rows[2].b || rows[3].b!=10) return 8;
+            return choices[0].a!=11 || choices[1].a!=12;
+        }
+    """)
+    run("--check", "scope.i")
+    if metal and platform.machine() == "arm64":
+        subprocess.run(["clang", "scope.o", "-o", "scope"], cwd=work, check=True)
+        subprocess.run([work / "scope"], cwd=work, check=True, timeout=10)
+
+    # An indirect return must preserve the caller's frame base even when
+    # no arguments or automatic objects otherwise require space.
+    (work / "hidden_result.i").write_text("""
+        struct Large { char bytes[17]; } source = {"abcdefghijklmnopq"};
+        struct Large get(void) { return source; }
+        int main(void) {
+            int before = 42;
+            struct Large value = get();
+            return before != 42 || value.bytes[0]!='a' || value.bytes[16]!='q';
+        }
+    """)
+    run("--check", "hidden_result.i")
+    if metal and platform.machine() == "arm64":
+        subprocess.run(["clang", "hidden_result.o", "-o", "hidden_result"], cwd=work, check=True)
+        subprocess.run([work / "hidden_result"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -4834,7 +4902,7 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(int n){ int a[n]={0}; return a[0]; }",
                 "double x = 2.0f & 4;",
                 "int x = (int)1e90;",
-                "_Noreturn void stop(void); int f(int x){if(x)stop();}",
+                "int f(int x){if(x)return;}",
                 "int *x=(int[1]){1,2};",
                 "int *x=(int[]){[300000000]=1};",
                 "#pragma GCC visibility pop\nint x;",
@@ -4916,6 +4984,10 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(float x,__int128 *p){return __builtin_mul_overflow(x,2,p);}",
                 "unsigned __int128 f(unsigned __int128 *p){return __atomic_load_n(p,3);}",
                 "int f(__int128 *p){return __atomic_test_and_set(p,5);}",
+                "int f(void){{int only_here(int);} return only_here(1);}",
+                "int f(void){extern int g(int);return g(1);} int h(void){return g(2);}",
+                "int f(void){typedef enum { x } T;return x;} int g(void){return x;}",
+                "struct S {int x[2];}; struct S s=1;",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",
@@ -4964,7 +5036,7 @@ with tempfile.TemporaryDirectory() as d:
                 "long f(unsigned long); long f(int a){return a;}", "int f(int a, int a){return a;}",
                 "int f(){return 1;} int f(){return 2;}", "int f(){return 1;} int g",
                 "int f(){return 2;} #pragma weak f", "int f(int *p){return **p;}",
-                "int f(int a){if(a)return 1;}", "int f(){return foo();}",
+                "int f(){return foo();}",
                 "int f(int x){int x=3;return x;}", "int f(){break; return 1;}",
                 "int f(){continue; return 1;}", "int f(){if (0) int i=1;return 0;}",
                 "int f(){for(int i=0; i<3; i++){} return i;}",

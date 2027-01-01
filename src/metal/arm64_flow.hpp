@@ -2325,7 +2325,12 @@ struct ArmFlowParser {
         has_vla = has_label_values = indirect_jump = false;
         if (!p.emit(0xa9bf7bfdu) || !p.emit(0x910003fdu) || !p.emit(0xf81f0ff3u) ||
             !p.emit(0xd2800013u) || !p.emit(0xcb3363ffu) || !p.emit(0x910003f3u)) return false;
-        if (by_address(p.proto.result) && !memory(true, ARM_LONG, 8, 19)) return false;
+        // The hidden result pointer occupies a slot even with no locals.
+        // A zero-sized frame here would overwrite the caller's saved x19.
+        if (by_address(p.proto.result)) {
+            high = 8;
+            if (!memory(true, ARM_LONG, 8, 19)) return false;
+        }
         Placement incoming{};
         for (uint32_t i = 0; i < p.nargs; ++i) {
             auto t = p.proto.args[i];
@@ -2398,7 +2403,13 @@ struct ArmFlowParser {
                 if (!loop_for()) return false;
                 continue;
             }
-            if (p.take(TK_RBRACE)) {
+            while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
+            if (binding < job->bindings && refs[binding].token == p.pos && refs[binding].index == ARM_EVAL &&
+                refs[binding].type == ARM_INVALID) {
+                if (stack[level-1].kind != TK_LBRACE) return false;
+                p.pos = refs[binding++].upper;
+                if (!p.take(TK_SEMI)) return false;
+            } else if (p.take(TK_RBRACE)) {
                 if (stack[level-1].kind != TK_LBRACE) return false;
                 if (falls && !restore_arrays(stack[level-1].scope)) return false;
                 live = stack[--level].scope;
@@ -2465,12 +2476,10 @@ struct ArmFlowParser {
         if (has_label_values && !label_values()) return false;
         if (high > frame_limit || staged || (has_vla && (indirect_jump || has_label_values))) return false;
         if (falls) {
-            if (p.proto.result != ARM_VOID) {
-                // In hosted C99 reaching the end of main returns zero.
-                ARM_DEVICE const char* name = p.src+p.off[p.name];
-                if (p.proto.result != ARM_INT || p.len[p.name] != 4 || name[0] != 'm' ||
-                    name[1] != 'a' || name[2] != 'i' || name[3] != 'n' || !p.emit(0x52800000u)) return false;
-            }
+            // Only main has a defined implicit result. Other functions may
+            // fall off the end when the caller discards the return value.
+            if (p.proto.result == ARM_INT && arm_word(p.src+p.off[p.name],p.len[p.name],"main") &&
+                !p.emit(0x52800000u)) return false;
             if (!epilogue()) return false;
         }
         uint32_t frame = (high+15) & ~15u;

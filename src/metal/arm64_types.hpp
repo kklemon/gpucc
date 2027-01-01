@@ -281,8 +281,11 @@ __attribute__((noinline)) uint32_t arm_base_specifier(ARM_THREAD Parser& p) {
     if (tagged && p.peek() != TK_IDENT) return ARM_INVALID;
     if (p.peek() == TK_IDENT) {
         uint32_t t = p.alias_type(p.pos);
-        if (tagged && t == ARM_INVALID && p.pos+1 < p.end && p.kind[p.pos+1] == TK_STAR)
-            t = ARM_VOID;
+        if (tagged && t == ARM_INVALID) {
+            uint32_t next = p.pos+1;
+            while (next < p.end && arm_qualifier(p.kind[next])) ++next;
+            if (next < p.end && p.kind[next] == TK_STAR) t = ARM_VOID;
+        }
         if (t == ARM_INVALID) return t;
         ++p.pos;
         while (arm_qualifier(p.peek())) ++p.pos;

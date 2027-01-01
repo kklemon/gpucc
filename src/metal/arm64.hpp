@@ -9,6 +9,7 @@
 #include "compiler.hpp"
 #include "preprocess.hpp"
 #include <unordered_map>
+#include <unordered_set>
 #endif
 #include "literal.hpp"
 #ifndef GPUCC_METAL_SHADER
@@ -717,8 +718,9 @@ struct ArmUnit {
         bool extended_math = false;
         uint32_t extra_sites() const { return extended_math ? 2+tokens()/2 : 0; }
         uint32_t capacity() const {
+            // Reserve extra copies and spills for aggregate-heavy calls.
             // Two-word arithmetic can include a signed division loop.
-            uint32_t words = (extended_math ? 64 + 10*tokens() : 32 + 3*tokens()) + 3*tls_uses;
+            uint32_t words = (extended_math ? 64 + 10*tokens() : 32 + 3*tokens() + (calls ? 8*bindings : 0)) + 3*tls_uses;
             return words < 262144u ? words : 262143u;
         }
     };
@@ -748,6 +750,7 @@ struct ArmUnit {
     ArmAliases aliases, tags;
     // Preserve whether the high bit was a negative int or a positive unsigned int.
     std::unordered_map<std::string_view, uint64_t> enumerators;
+    std::unordered_set<std::string_view> unsigned_enums;
     struct Tag { uint32_t first, open, end, pack, alias, type = ARM_INVALID; };
     std::unordered_map<uint32_t, Tag> sources;
     std::unordered_map<std::string_view, uint32_t> layouts, alias_records;
@@ -757,7 +760,7 @@ struct ArmUnit {
     std::vector<ArmRecord> records;
     std::vector<ArmField> fields{ArmField{}};
     uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0, bool allow_incomplete = false, bool variable = false);
-    uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
+    uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0, uint32_t reserved = UINT32_MAX);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
     uint32_t literal_count(const TokenStreamSoA&, ArmParser, unsigned depth = 0) const;
     void reserve_tag(const TokenStreamSoA&, uint32_t id);
@@ -769,6 +772,7 @@ struct ArmUnit {
                              const TokenStreamSoA* field = nullptr);
     bool callback_prototype(ArmEmitter<ArmFlowCode>&, uint32_t, bool);
     std::unordered_map<std::string_view, ArmSignature> symbols;
+    std::unordered_map<std::string_view, std::vector<ArmJob>> block_prototypes;
     std::vector<Global> globals;
     std::vector<ArmBinding> refs;
     std::vector<uint32_t> call_tokens;

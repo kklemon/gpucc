@@ -665,9 +665,14 @@ static std::string_view callee(const TokenStreamSoA& ts, uint32_t token) {
 ArmSignature& ArmUnit::resolve(const TokenStreamSoA& ts, uint32_t token) {
     auto name = callee(ts, token);
     auto found = symbols.find(name);
-    if (found == symbols.end() || found->second.declared >= token)
-        throw runtime_error("undeclared ARM64 callee " + std::string(name));
-    return found->second;
+    if (found != symbols.end()) {
+        if (found->second.declared < token) return found->second;
+        auto scoped = block_prototypes.find(name);
+        if (scoped != block_prototypes.end())
+            for (auto range : scoped->second)
+                if (range.first < token && token < range.end) return found->second;
+    }
+    throw runtime_error("undeclared ARM64 callee " + std::string(name));
 }
 
 // SDK inline helpers have matching inline prototypes and often call
@@ -1021,6 +1026,13 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                                (ts.d_kind[after] == TK_STAR || ts.d_kind[after] == TK_LPAREN ||
                                 (ts.d_kind[after] == TK_IDENT && (ts.d_kind[after+1] == TK_LBRACK ||
                                  ts.d_kind[after+1] == TK_COMMA || ts.d_kind[after+1] == TK_LPAREN)));
+            // File-scope member lists can introduce enumerators even when
+            // the same declaration also defines an object.
+            if (body) {
+                for (uint32_t e = open+1; e < ts.d_match[open]; ++e)
+                    if (ts.d_kind[e] == TK_ENUM && ts.d_kind[e+1] == TK_LBRACE)
+                        enumeration(ts,e,ts.d_match[e+1]+1,false);
+            }
             if (transparent) {
                 // Darwin's dispatch_object_t passes any member pointer in
                 // one integer register. Preserve the union for explicit
@@ -1046,12 +1058,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 enumeration(ts, head, j, alias);
             } else if (body && (declarators || (alias && after+1 == j && ts.d_kind[j-1] == TK_IDENT) ||
                          (!alias && after == j))) {
-                // Enumerators declared inside a file-scope record are in
-                // scope outside it, even before the first use of the tag.
                 std::vector<uint32_t> completions;
                 for (uint32_t e = open+1; e < ts.d_match[open]; ++e) {
-                    if (ts.d_kind[e] == TK_ENUM && ts.d_kind[e+1] == TK_LBRACE)
-                        enumeration(ts,e,ts.d_match[e+1]+1,false);
                     // File-scope tags declared inside a member list can
                     // also be used without ever referring to the outer tag.
                     if ((ts.d_kind[e] == TK_STRUCT || ts.d_kind[e] == TK_UNION) &&
@@ -1253,6 +1261,45 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     else enumerators.erase(old.name);
                 }
             };
+            auto block_enum = [&](uint32_t open, uint32_t close, uint32_t scope) {
+                ArmParser e{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+                e.plain_char = plain_char;
+                e.host_aliases = &aliases;
+                e.host_tags = &tags;
+                e.pos = open+1;
+                e.end = close;
+                uint64_t value = 0;
+                do {
+                    if (e.peek() != TK_IDENT) throw runtime_error("invalid ARM64 enumerator");
+                    auto name = spelling(ts,e.pos++);
+                    if ((e.take(TK_ASSIGN) && !integer_expr(e,value)) ||
+                        (value > 0xffffffffu && value < 0xffffffff80000000ull))
+                        throw runtime_error("invalid ARM64 enumerator value");
+                    auto old = enumerators.find(name);
+                    saved.push_back({name,ts.d_match[scope],old == enumerators.end() ? 0u : old->second,
+                                     old != enumerators.end()});
+                    enumerators[name] = value++;
+                } while (e.take(TK_COMMA) && e.pos < close);
+                if (e.pos != close) throw runtime_error("unsupported ARM64 enumerator");
+            };
+            // A tag is visible inside its own definition. Temporarily shadow
+            // both the file-scope layout and any incomplete forward tag.
+            auto block_record = [&](Tag& layout, uint32_t past) {
+                if (layout.open == layout.first+1) return build_layout(ts,layout);
+                auto key = spelling(ts,layout.open-1);
+                auto tag = tags.extract(key);
+                auto prior = opaque.extract(key);
+                auto outer = layouts.extract(key);
+                reserve_tag(ts,layout.open-1);
+                auto type = build_layout(ts,layout,0,opaque.at(key));
+                tags.erase(key);
+                opaque.erase(key);
+                if (tag) tags.insert(std::move(tag));
+                if (prior) opaque.insert(std::move(prior));
+                if (outer) layouts.insert(std::move(outer));
+                local_tags.push_back({key,type,past});
+                return type;
+            };
             // Recover the shared specifier of a local declarator, including
             // "int a[2][3] = {{1}}, *b, (*c)[3]". Skip balanced prior
             // dimensions and initializers, then apply only this item's stars.
@@ -1352,15 +1399,13 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     if ((decl.peek() == TK_STRUCT || decl.peek() == TK_UNION) &&
                         open < j && ts.d_kind[open] == TK_LBRACE && ts.d_match[open] > open && ts.d_match[open] < j) {
                         Tag layout{decl.pos,open,ts.d_match[open]+1,pack,UINT32_MAX};
-                        if (open == decl.pos+2) {
-                            auto key = spelling(ts,open-1);
-                            auto prior = tags.extract(key);
-                            t = build_layout(ts,layout);
-                            tags.erase(key);
-                            if (prior) tags.insert(std::move(prior));
-                            local_tags.push_back({key,t,ts.d_match[scope]});
-                        } else t = build_layout(ts,layout);
+                        t = block_record(layout,ts.d_match[scope]);
                         decl.pos = layout.end;
+                    } else if (decl.peek() == TK_ENUM && open < j && ts.d_kind[open] == TK_LBRACE &&
+                               ts.d_match[open] > open && ts.d_match[open] < j) {
+                        block_enum(open,ts.d_match[open],scope);
+                        t = ARM_INT;
+                        decl.pos = ts.d_match[open]+1;
                     } else {
                         // A block-scope type can shadow a file-scope name.
                         // Look up the innermost still-visible declaration.
@@ -1477,25 +1522,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                         while (scope > body && (ts.d_kind[scope] != TK_LBRACE || ts.d_match[scope] < k)) --scope;
                         if (close <= open || close+1 >= j)
                             throw runtime_error("invalid ARM64 enum statement");
-                        ArmParser e{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
-                        e.plain_char = plain_char;
-                        e.host_aliases = &aliases;
-                        e.host_tags = &tags;
-                        e.pos = open+1;
-                        e.end = close;
-                        uint64_t value = 0;
-                        do {
-                            if (e.peek() != TK_IDENT) throw runtime_error("invalid ARM64 enumerator");
-                            auto name = spelling(ts,e.pos++);
-                            if ((e.take(TK_ASSIGN) && !integer_expr(e,value)) ||
-                                (value > 0xffffffffu && value < 0xffffffff80000000ull))
-                                throw runtime_error("invalid ARM64 enumerator value");
-                            auto old = enumerators.find(name);
-                            saved.push_back({name,ts.d_match[scope],old == enumerators.end() ? 0u : old->second,
-                                             old != enumerators.end()});
-                            enumerators[name] = value++;
-                        } while (e.take(TK_COMMA) && e.pos < close);
-                        if (e.pos != close) throw runtime_error("unsupported ARM64 enumerator");
+                        block_enum(open,close,scope);
                         refs.push_back({k,ARM_EVAL,0,close+1});
                         k = close;
                         flow = true;
@@ -1528,14 +1555,9 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     uint32_t scope = k;
                     while (scope > body && (ts.d_kind[scope] != TK_LBRACE || ts.d_match[scope] < k)) --scope;
                     Tag object{k,k+2,close+1,pack,UINT32_MAX};
-                    auto key = spelling(ts,k+1);
-                    auto prior = tags.extract(key);
-                    auto type = build_layout(ts,object);
-                    tags.erase(key);
-                    if (prior) tags.insert(std::move(prior));
+                    auto type = block_record(object,ts.d_match[scope]);
                     if (type == ARM_INVALID) throw runtime_error("unsupported ARM64 local record");
                     refs.push_back({k+1, ARM_ALIAS, type, 0});
-                    local_tags.push_back({key,type,ts.d_match[scope]});
                     k = close;
                     flow = true;
                     continue;
@@ -1659,6 +1681,36 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     flow = true;
                     continue;
                 }
+                // A block prototype shares the linked function's ABI, but
+                // does not introduce a file-scope declaration of its name.
+                if ((op == TK_EXTERN || arm_type_start(op) ||
+                     (op == TK_IDENT && aliases.count(spelling(ts,k)))) &&
+                    (ts.d_kind[k-1] == TK_LBRACE || ts.d_kind[k-1] == TK_SEMI || ts.d_kind[k-1] == TK_RBRACE)) {
+                    uint32_t begin = k + (op == TK_EXTERN), id = begin;
+                    while (id < j && (arm_type_start(ts.d_kind[id]) || ts.d_kind[id] == TK_STAR ||
+                           (id == begin && ts.d_kind[id] == TK_IDENT && aliases.count(spelling(ts,id))))) {
+                        if ((ts.d_kind[id] == TK_STRUCT || ts.d_kind[id] == TK_UNION || ts.d_kind[id] == TK_ENUM)
+                            && id+1 < j && ts.d_kind[id+1] == TK_IDENT) ++id;
+                        ++id;
+                    }
+                    if (id > begin && id+1 < j && ts.d_kind[id] == TK_IDENT && ts.d_kind[id+1] == TK_LPAREN &&
+                        ts.d_match[id+1] > id+1 && ts.d_match[id+1] < j-1 && ts.d_kind[ts.d_match[id+1]+1] == TK_SEMI) {
+                        uint32_t scope = k, semi = ts.d_match[id+1]+1;
+                        while (scope > body && (ts.d_kind[scope] != TK_LBRACE || ts.d_match[scope] < k)) --scope;
+                        declare_pending();
+                        auto key = spelling(ts,id);
+                        auto it = symbols.find(key);
+                        auto prior = it == symbols.end() ? UINT32_MAX : it->second.declared;
+                        declare(ts,begin,semi+1,UINT32_MAX,false,false,false);
+                        if (!symbols.count(key)) throw runtime_error("unsupported block prototype");
+                        symbols.at(key).declared = prior;
+                        if (prior == UINT32_MAX) block_prototypes[key].push_back({id,ts.d_match[scope]});
+                        refs.push_back({k,ARM_EVAL,ARM_INVALID,semi});
+                        k = semi;
+                        flow = true;
+                        continue;
+                    }
+                }
                 if (op == TK_EXTERN) {
                     // Share the Mach-O import with any later file-scope
                     // declaration. Only the block binding is visible now.
@@ -1718,14 +1770,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                         after = ts.d_match[open]+1;
                         if (after <= open || after >= past) throw runtime_error("invalid ARM64 static layout");
                         Tag object{head,open,after,pack,UINT32_MAX};
-                        if (open == head+2) {
-                            auto key = spelling(ts,head+1);
-                            auto prior = tags.extract(key);
-                            type = build_layout(ts,object);
-                            tags.erase(key);
-                            if (prior) tags.insert(std::move(prior));
-                            local_tags.push_back({key,type,past});
-                        } else type = build_layout(ts,object);
+                        type = block_record(object,past);
                         if (type == ARM_INVALID) throw runtime_error("unsupported ARM64 static layout");
                         k = after;
                     } else if (head+1 < past && (ts.d_kind[head] == TK_STRUCT || ts.d_kind[head] == TK_UNION) &&
@@ -1871,6 +1916,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     }
                 }
                 if (op == TK_IDENT && ts.d_kind[k+1] != TK_LPAREN && (!callbacks.empty() || address)) {
+                    declare_pending();
                     auto found = symbols.find(spelling(ts, k));
                     if (found != symbols.end()) {
                         uint32_t t = callback_type(found->second.type);
