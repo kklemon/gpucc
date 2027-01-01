@@ -3199,7 +3199,8 @@ struct FuncCompilerT {
                 cur.match(TK_RPAREN);
                 if (cur.kind() == TK_LBRACE) {
                     if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
+                        LocalTypedefTable lt_n = get_ltabs();
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base, &lt_n);
                         tid = tu_make_array(*env, env->types[tid].base, cnt, true);
                     }
                     int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -3585,7 +3586,8 @@ struct FuncCompilerT {
         if (cur.kind() == TK_RPAREN && cur.kind(1) == TK_LBRACE) {
             cur.pos++; // consume ')'
             if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
-                uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base);
+                LocalTypedefTable lt_n = get_ltabs();
+                uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base, &lt_n);
                 tid = tu_make_array(*env, env->types[tid].base, cnt, true);
             }
             int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
@@ -6701,7 +6703,7 @@ struct FuncCompilerT {
             decl_tid = parse_declarator(cur, *env, base_tid, name_tok, false, 0, &lt);
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags, dalign = align_ov;
-            skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+            skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr, &lt);
             decl_tid = apply_int_mode(*env, decl_tid, dattr);
 
             if (name_tok != UINT32_MAX) {
@@ -6735,7 +6737,8 @@ struct FuncCompilerT {
                         uint32_t cnt = 0;
                         const TypeRec& bt = env->types[env->types[decl_tid].base];
                         if ((!ty_is_int(bt) && !ty_is_float(bt)) || !try_count_static_int_array_fast(cnt)) {
-                            cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
+                            LocalTypedefTable lt_n = get_ltabs();
+                            cnt = count_init_array_len(cur, *env, env->types[decl_tid].base, &lt_n);
                         }
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
@@ -6841,7 +6844,8 @@ struct FuncCompilerT {
                     // Normal stack local variable
                     bool has_init = cur.match(TK_ASSIGN);
                     if (has_init && env->types[decl_tid].kind == TY_ARRAY && !env->types[decl_tid].is_complete) {
-                        uint32_t cnt = count_init_array_len(cur, *env, env->types[decl_tid].base);
+                        LocalTypedefTable lt_n = get_ltabs();
+                        uint32_t cnt = count_init_array_len(cur, *env, env->types[decl_tid].base, &lt_n);
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
                     const TypeRec& vt = env->types[decl_tid];
