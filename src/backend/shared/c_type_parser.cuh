@@ -296,7 +296,8 @@ __device__ __forceinline__ void apply_func_proto_flags(uint8_t& sym_flags, uint8
 // tokens on a function declaration/definition `[start_p, decl_s)` (shared specifiers) + `[decl_s, end_p)`,
 // skipping inline `{...}` aggregate definitions and the function's own `(params)` list.
 __device__ inline uint8_t scan_func_inline_attrs_dev(
-    const TokenStreamSoA& ts, uint32_t start_p, uint32_t decl_s, uint32_t end_p, uint32_t name_tok)
+    const TokenStreamSoA& ts, uint32_t start_p, uint32_t decl_s, uint32_t end_p, uint32_t name_tok,
+    uint8_t* out_sf2 = nullptr)
 {
     using namespace decl_attr_hash;
     const uint8_t*  kinds = ts.d_kind;
@@ -329,6 +330,7 @@ __device__ inline uint8_t scan_func_inline_attrs_dev(
             out_sf |= SYMF_NOINLINE;
         } else if (h == H_ALWAYS_INL || h == H_PALWAYS_INL) {
             out_sf |= SYMF_INLINE;
+            if (out_sf2) *out_sf2 |= SYMF2_ALWAYS_INLINE;
         }
     };
 

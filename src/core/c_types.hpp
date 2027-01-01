@@ -166,6 +166,12 @@ enum SymExtraFlags : uint8_t {
     SYMF_INLINE    = 1u << 7, // inline / __inline__ / __attribute__((always_inline))
 };
 
+enum SymExtraFlags2 : uint8_t {
+    SYMF2_NONE          = 0,
+    // bits 0..1 reserved for PENDF_CTOR / PENDF_DTOR in decl_top_fast.cuh
+    SYMF2_ALWAYS_INLINE = 1u << 2, // __attribute__((always_inline)) / __always_inline__ / [[gnu::always_inline]]
+};
+
 struct SymRec {
     uint64_t name_hash;
     uint32_t name_off;
