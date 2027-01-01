@@ -46,7 +46,7 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 ### Apple Silicon
 
-The experimental [Metal backend](docs/metal.md#native-arm64-objects) builds separately with Xcode and the Metal toolchain. Select `--target=arm64-darwin` to generate and link native Mach-O code. The Metal driver defaults to Linux x86-64 object output.
+The experimental [Metal backend](docs/metal.md#native-arm64-objects) builds separately with Xcode and the Metal toolchain. Select `--target=arm64-darwin` to generate and link native Mach-O code. The Metal driver defaults to Linux x86-64 object output. Use `--target=arm64-linux` for freestanding AArch64 ELF. The [ARM64 Linux kernel experiment](docs/metal-arm64-linux.md) combines a Clang front end with Metal code generation and boots Linux 6.12.6 under SMP QEMU.
 
 ```sh
 make -j4 metal

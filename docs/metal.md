@@ -1,6 +1,6 @@
 # Experimental Apple Silicon backend
 
-The macOS driver defaults to **Linux x86-64 ELF relocatable objects**. Link and execute those on Linux x86-64. An optional [ARM64 Darwin target](#native-arm64-objects) emits native Mach-O for a subset of C99 and GNU C. The CUDA build stays independent.
+The macOS driver defaults to **Linux x86-64 ELF relocatable objects**. Link and execute those on Linux x86-64. An optional [ARM64 Darwin target](#native-arm64-objects) emits native Mach-O for a subset of C99 and GNU C. The [ARM64 Linux target](metal-arm64-linux.md) adds direct ELF output and an optional LLVM bridge for mixed Linux 6.12.6 kernel builds. The CUDA build stays independent.
 
 ## Quick start
 
