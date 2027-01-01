@@ -11,19 +11,24 @@ struct ArmFlowJob {
     uint32_t first_target, first_ref, first_word, capacity;
     uint32_t first_callback, callbacks;
     uint32_t first_record, records, plain_char, extra_sites;
-    uint32_t first_block = 0, blocks = 0;
+    uint32_t first_block = 0, blocks = 0, scratch = 0;
 };
 inline uint32_t arm_memory_word(bool write, uint32_t t, uint32_t reg, uint32_t addr, uint32_t offset) {
     uint32_t size = arm_size(t);
+#ifdef GPUCC_METAL_SHADER
+    return arm_access(write,size,!(t&1),reg,addr,offset/size);
+#else
     uint32_t insn = size == 8 ? 0xf9000000u : size == 4 ? 0xb9000000u :
             size == 2 ? 0x79000000u : 0x39000000u;
     if (!write) insn |= (size < 4 && !(t & 1)) ? 0x00c00000u : 0x00400000u;
     return insn | ((offset/size) << 10) | (addr << 5) | reg;
+#endif
 }
 
 inline bool arm_tree_leaf(uint8_t k) {
     return k == TK_IDENT || k == TK_INT || k == TK_CHAR || k == TK_FLOAT || k == PENDING_LITERAL;
 }
+#include "arm64_syntax.hpp"
 // Skip the extra dispatch for short definitions with few repeated
 // queries. All scheduled trees cross the same 256-token threshold.
 inline bool arm_parallel_types(ArmJob range) { return range.end-range.first > 256; }
@@ -31,7 +36,7 @@ struct ArmTypeTile { uint32_t owner, first, count; };
 struct ArmCall { uint32_t word, token; };
 struct ArmFlowCode {
     enum : uint32_t { typed = 1 };
-    uint32_t name, count, calls;
+    uint32_t name, count, calls, indexed, confirmed;
 };
 
 enum : uint32_t { ARM_BRACED, ARM_LIST, ARM_EXPRESSION, ARM_TREE };
@@ -48,6 +53,47 @@ struct ArmBlock {
     uint32_t frame, alignment, flags, events, consumed, locals;
     uint32_t mode = ARM_BRACED, site_capacity = 0, leaves = 0;
     uint32_t offset = 0, span = 0, destination = 0, entries = 0;
+};
+
+// Each SIMD lane has exclusive use of a slice of a shared device arena.
+// A fresh wave can reuse all slices. Small definitions cannot exhaust the
+// language limits, so size those slices by token count, with room for
+// temporary objects and the enclosing scope of a speculative interval.
+enum : uint32_t { ARM_WAVE = 65536 };
+struct ArmScratch {
+    uint32_t names, arguments, levels, labels, cases;
+    explicit ArmScratch(uint32_t packed) {
+        names = 16*((packed>>28)+1);
+        arguments = ((packed>>21)&127)+1;
+        levels = (packed>>15)&63;
+        labels = ((packed>>8)&127)+1;
+        cases = 2*((packed&255)+1);
+    }
+#ifndef GPUCC_METAL_SHADER
+    static uint32_t plan(const uint8_t* kind, ArmJob range, bool extended) {
+        // Count possible pushes rather than reserving a full parser per
+        // function. Keep room for implicit scopes, temporary aggregate
+        // objects, matrix bounds and callbacks. Integer-pair and complex
+        // arithmetic can allocate anonymous temporaries at every operator.
+        uint32_t names = 8, arguments = 1, levels = 2, labels = 1, cases = 1;
+        if (extended) names += 2*(range.end-range.first);
+        for (uint32_t i = range.first; i < range.end; ++i) {
+            auto k = kind[i];
+            names += k == TK_IDENT || k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK;
+            arguments += k == TK_COMMA || k == TK_LPAREN;
+            levels += k == TK_LBRACE || k == TK_IF || k == TK_ELSE || k == TK_DO ||
+                      k == TK_WHILE || k == TK_FOR || k == TK_SWITCH;
+            labels += k == TK_COLON;
+            cases += k == TK_CASE;
+        }
+        return ((std::min(names,256u)-1)/16<<28) | ((std::min(arguments,128u)-1)<<21) |
+               (std::min(levels,48u)<<15) | ((std::min(labels,128u)-1)<<8) | (std::min(cases,256u)-1);
+    }
+#endif
+    // Word offsets, with the 64-bit case array first and an aligned end.
+    uint32_t words() const {
+        return (16 + 2*cases + 5*names + 2*arguments + 12*levels + 4*labels + 1) & ~1u;
+    }
 };
 
 #ifdef GPUCC_METAL_SHADER
@@ -67,9 +113,7 @@ struct ArmFlowParser {
         matrix_parameter = 0x100000u, saved_bound = 0x200000u
     };
     struct Local { uint32_t name, type, offset, count, alignment; };
-    Local locals[slots];
     struct Argument { uint32_t end, type; };
-    Argument pending[128];
     uint32_t live, high, frame_align, target, staged, binding, join;
     uint32_t vector_end, site_capacity;
     // Call and short-circuit operators use the corresponding slot in
@@ -83,12 +127,46 @@ struct ArmFlowParser {
         uint32_t known, fixups, entries, first_range;
     };
     enum : uint32_t { control_limit = 48 };
-    Control stack[control_limit];
     uint32_t level, entries;
     struct Label { uint32_t name, addr, chain, region; };
     uint32_t statement_regions[ARM_OPERATORS];
+#ifdef GPUCC_METAL_SHADER
+    device const ArmSyntax* syntax = nullptr;
+    device ushort* recent;
+    device Local* locals;
+    device Argument* pending;
+    device Control* stack;
+    device Label* labels;
+    device ulong* cases;
+    uint name_limit, argument_limit, level_limit, label_limit, case_limit;
+
+    void attach(device uint* arena) {
+        static_assert(sizeof(Local)==20 && sizeof(Argument)==8 && sizeof(Control)==48 && sizeof(Label)==16);
+        ArmScratch space(job->scratch);
+        name_limit = space.names;
+        argument_limit = space.arguments;
+        level_limit = space.levels;
+        label_limit = space.labels;
+        case_limit = space.cases;
+        recent = reinterpret_cast<device ushort*>(arena);
+        if (syntax) {
+            for (uint k = 0; k < 16; ++k) arena[k] = 0;
+        }
+        cases = reinterpret_cast<device ulong*>(arena+16);
+        locals = reinterpret_cast<device Local*>(cases+case_limit);
+        pending = reinterpret_cast<device Argument*>(locals+name_limit);
+        stack = reinterpret_cast<device Control*>(pending+argument_limit);
+        labels = reinterpret_cast<device Label*>(stack+level_limit);
+    }
+#else
+    enum : uint32_t { name_limit = slots, argument_limit = 128, level_limit = control_limit,
+                      label_limit = ARM_LABELS, case_limit = ARM_CASES };
+    Local locals[slots];
+    Argument pending[128];
+    Control stack[control_limit];
     Label labels[ARM_LABELS];
     uint64_t cases[ARM_CASES];
+#endif
     uint32_t nlabels, ncases, ranges;
     bool falls, has_vla, has_label_values, indirect_jump;
 #ifdef GPUCC_METAL_SHADER
@@ -122,7 +200,34 @@ struct ArmFlowParser {
         site_capacity = input->targets+input->bindings+input->extra_sites;
     }
 
+    // The index is only a hint. Check that the most recently installed
+    // slot in this bucket is still live and holds the selected token.
+    // A popped shadow, a collision or an inferred declaration can miss.
+    void remember(uint32_t id) {
+#ifdef GPUCC_METAL_SHADER
+        if (syntax && id != no_site) recent[hashes[id]&31] = ushort(live);
+#endif
+    }
     uint32_t lookup(uint32_t id) const {
+#ifdef GPUCC_METAL_SHADER
+        if (syntax) {
+            uint slot = recent[hashes[id]&31];
+            if (!slot) return live;
+            if (slot <= live) {
+                uint key = locals[slot-1].name;
+                if (key != no_site) {
+                    if (p.kind[id] == TK_IDENT && syntax[id].link == key+1) {
+                        ++p.out->confirmed;
+                        return slot-1;
+                    }
+                    if (p.same(id,key)) {
+                        ++p.out->indexed;
+                        return slot-1;
+                    }
+                }
+            }
+        }
+#endif
         for (uint32_t i = live; i; --i) {
             uint32_t key = locals[i-1].name;
             if (key == no_site) continue;
@@ -165,7 +270,7 @@ struct ArmFlowParser {
         return staged && pending[staged-1].end > bytes ? pending[staged-1].end : bytes;
     }
     bool bind(uint32_t name, uint32_t type, uint32_t count, uint32_t alignment = 0) {
-        if (type == ARM_INVALID || type == ARM_VOID || live == slots || count > frame_limit) return false;
+        if (type == ARM_INVALID || type == ARM_VOID || live == name_limit || count > frame_limit) return false;
         if (arm_record(type) && (type-ARM_RECORD >= job->records || !size_of(type) || uint64_t(size_of(type))*(count ? count : 1u) > frame_limit)) return false;
         uint32_t start = temporary_base();
         if (!alignment && arm_record(type)) alignment = align_of(type);
@@ -175,6 +280,7 @@ struct ArmFlowParser {
             start = (start+alignment-1) & ~(alignment-1);
         }
         locals[live++] = Local{name, type, start, count, alignment};
+        remember(name);
         uint32_t bytes = extent();
         if (bytes > frame_limit) return false;
         if (bytes > high) high = bytes;
@@ -270,7 +376,7 @@ struct ArmFlowParser {
                 if ((v.bits >> 8) < 32) p.values[i].type = ARM_INT;
                 return memory(false, t, v.reg, v.reg) && extract(t, v.reg, v.bits);
             }
-            auto last = p.words[p.used-1];
+            auto last = p.instruction(p.used-1);
             // Fold the immediately preceding add xN,x19,#local into ldr.
             if ((last & 0xffc003ffu) == (0x91000260u | v.reg)) {
                 --p.used;
@@ -348,7 +454,7 @@ struct ArmFlowParser {
     __attribute__((noinline)) bool argument(Mark mark) {
         if (p.depth <= mark.base || !read(p.depth-1)) return false;
         if (!stage_args(mark)) return true;
-        if (p.depth != mark.base+1 || staged >= 128) return false;
+        if (p.depth != mark.base+1 || staged >= argument_limit) return false;
         auto type = signatures[mark.signature];
         uint32_t i = staged - mark.first;
         if (i >= type.arity && !type.variadic) return false;
@@ -444,7 +550,11 @@ struct ArmFlowParser {
         } else {
             if (p.out->calls >= site_capacity) return false;
             sites[p.out->calls++] = ArmCall{p.used, mark.site};
+#ifdef GPUCC_METAL_SHADER
+            if (!p.emit(arm_op(AI_CALL))) return false;
+#else
             if (!p.emit(0x94000000u)) return false;
+#endif
         }
         if (outgoing && !p.emit(0x910003ffu | (outgoing << 10))) return false;
         if (arm_record(type.result)) {
@@ -454,7 +564,7 @@ struct ArmFlowParser {
         } else if (arm_fp(type.result)) {
             if (!p.from_fp(type.result, 0, 8+result)) return false;
         } else if (type.result != ARM_VOID &&
-            !p.emit((arm_wide(type.result) ? 0xaa0003e0u : 0x2a0003e0u) | (8+result))) return false;
+            !p.move_reg(arm_wide(type.result),8+result,0)) return false;
         for (uint32_t i = 0; i < result; ++i)
             if (!memory(false, ARM_LONG, 8+i, 19, spill+i*8)) return false;
         p.depth = result+1;
@@ -555,7 +665,11 @@ struct ArmFlowParser {
 
     // The instruction limit keeps conditional branch spans below 1 MiB.
     uint32_t branch(uint32_t from, uint32_t to) const {
+#ifdef GPUCC_METAL_SHADER
+        return AI_JUMP | ((to-from) & 0xffffffu);
+#else
         return 0x14000000u | ((to-from) & 0x03ffffffu);
+#endif
     }
     void patch_test(uint32_t from) {
         p.words[from] |= ((p.used-from) & 0x7ffffu) << 5;
@@ -604,7 +718,7 @@ struct ArmFlowParser {
             // The RHS took the first spilled register. Move it above the
             // destination address and the optional compound-assignment value.
             uint32_t n = mark.site;
-            if (p.depth != i+1 || i+n >= 8 || !p.emit(0xaa0003e0u | (r << 16) | (r+n))) return false;
+            if (p.depth != i+1 || i+n >= 8 || !p.move_reg(true,r+n,r)) return false;
             p.values[i+n] = {r+n,p.values[i].type,p.values[i].bits};
             for (uint32_t j = n; j; --j)
                 if (!p.emit(0xf84107e0u | (r+j-1))) return false;
@@ -626,14 +740,14 @@ struct ArmFlowParser {
             !store_field(mark.signature, r, r+1, mark.first)) return false;
         --p.depth;
         p.values[i] = {r, mark.signature};
-        return p.emit(0xaa0003e0u | ((r+1) << 16) | r);
+        return p.move_reg(true,r,r+1);
     }
 
     // Only a single MOVZ with no incoming branch at its end proves the
     // result of a test. More complicated expressions still branch normally.
     uint32_t known_truth(uint32_t i) const {
         if (!p.used || p.used == join || p.values[i].type >= ARM_VOID) return no_site;
-        uint32_t w = p.words[p.used-1];
+        uint32_t w = p.instruction(p.used-1);
         if ((w & 0x7fe0001fu) != (0x52800000u | (8+i))) return no_site;
         return (w >> 5 & 65535u) != 0;
     }
@@ -800,7 +914,7 @@ struct ArmFlowParser {
                 if (mark.site == no_site) {
                     // Restore a left operand saved across a deep right subtree.
                     if (i != mark.base || i >= 7 ||
-                        !p.emit(0xaa0003e0u | ((8+i) << 16) | (9+i)) ||
+                        !p.move_reg(true,9+i,8+i) ||
                         !p.emit(0xf84107e0u | (8+i))) return false;
                     p.values[i+1] = {9+i,p.values[i].type,p.values[i].bits};
                     p.values[i] = {8+i,mark.signature,mark.first};
@@ -1408,7 +1522,7 @@ struct ArmFlowParser {
                 if (op != TK_ASSIGN && !atomic_object(t)) {
                     uint32_t reg = 8+p.depth;
                     if (integer128(t) || complex_type(t) || vector_type(t)) {
-                        if (!p.emit(0xaa0003e0u | ((reg-1) << 16) | reg)) return false;
+                        if (!p.move_reg(true,reg,reg-1)) return false;
                     } else if (arm_record(t) || !memory(false, t, reg, reg-1) || !extract(t, reg, bits)) return false;
                     p.values[p.depth++] = {reg, t};
                 }
@@ -1453,7 +1567,7 @@ struct ArmFlowParser {
     uint32_t fixed_bound(uint32_t start) const {
         uint32_t left = no_site, right = no_site;
         for (uint32_t i = start; i < p.used; ++i) {
-            uint32_t insn = p.words[i];
+            uint32_t insn = p.instruction(i);
             if ((insn & 0x7fe0001eu) == 0x52800008u) {
                 uint32_t n = (insn >> 5) & 65535;
                 if (left == no_site && !(insn & 1)) left = n;
@@ -2026,9 +2140,10 @@ struct ArmFlowParser {
                 continue;
             }
             auto old = lookup(ref.token);
-            if (ref.upper != past || (old < live && old >= scope) || live == slots) return false;
+            if (ref.upper != past || (old < live && old >= scope) || live == name_limit) return false;
             uint32_t next = extent();
             locals[live++] = Local{ref.token, static_storage, next, 0};
+            remember(ref.token);
         }
         p.pos = past;
         return true;
@@ -2052,7 +2167,7 @@ struct ArmFlowParser {
         uint32_t i = 0;
         while (i < nlabels && !p.same(labels[i].name,id)) ++i;
         if (i == nlabels) {
-            if (nlabels == ARM_LABELS) return no_site;
+            if (nlabels == label_limit) return no_site;
             labels[nlabels++] = Label{id,no_site,0,region};
         } else if (labels[i].region != region) return no_site;
         return i;
@@ -2144,7 +2259,7 @@ struct ArmFlowParser {
         uint32_t parent = level;
         while (parent > floor && stack[parent-1].kind != TK_SWITCH) --parent;
         if (parent == floor) return false;
-        ARM_THREAD auto& c = stack[parent-1];
+        ARM_DEVICE auto& c = stack[parent-1];
         if (array_scope(c.scope)) return false;
         if (other) {
             if (c.exit != no_site) return false;
@@ -2230,14 +2345,14 @@ struct ArmFlowParser {
                (p.type_at(p.pos) && (p.peek() != TK_IDENT || lookup(p.pos) == live));
     }
     bool push(uint32_t k) {
-        if (level == control_limit) return false;
+        if (level == level_limit) return false;
         stack[level++] = Control{k, live, p.used, no_site, 0, 0, falls, 0, no_site};
         return true;
     }
     // A trailing cset w8,cc follows a comparison. Branch on its flags
     // directly. The encoded CSINC condition is the inverse of cc.
     uint32_t condition(bool nonzero) {
-        auto word = p.words[p.used-1];
+        auto word = p.instruction(p.used-1);
         // A ternary branch may already target the next instruction.
         // Removing cset there would skip this test for its true arm.
         if (p.used != join && (word & 0xffff0fffu) == 0x1a9f07e8u) {
@@ -2330,7 +2445,7 @@ struct ArmFlowParser {
                     // No braces or other statements can intervene here.
                     if (level && stack[level-1].kind == TK_ELSE && stack[level-1].known != 1 &&
                         c.known != 1) {
-                        ARM_THREAD auto& parent = stack[level-1];
+                        ARM_DEVICE auto& parent = stack[level-1];
                         if (jump != no_site) { p.words[jump] = parent.breaks; parent.breaks = jump+1; }
                         parent.entry = parent.entry || falls;
                         falls = c.entry;
@@ -2381,8 +2496,13 @@ struct ArmFlowParser {
     }
 
     bool epilogue() {
+#ifdef GPUCC_METAL_SHADER
+        return p.emit(arm_op(AI_FREE)) && p.emit(arm_op(AI_POP_BASE)) &&
+               p.emit(arm_op(AI_RESTORE)) && p.emit(arm_op(AI_RET));
+#else
         return p.emit(0xd10043bfu) && p.emit(0xf84107f3u) &&
                p.emit(0xa8c17bfdu) && p.emit(0xd65f03c0u);
+#endif
     }
 #ifdef GPUCC_METAL_SHADER
     #include "arm64_blocks.hpp"
@@ -2412,11 +2532,16 @@ struct ArmFlowParser {
         frame_align = 16;
         level = high = vector_end = target = staged = binding = join = entries = 0;
         live = ncases = nlabels = 0;
-        ranges = ARM_CASES;
+        ranges = case_limit;
         falls = true;
         has_vla = has_label_values = indirect_jump = false;
+#ifdef GPUCC_METAL_SHADER
+        if (!p.emit(arm_op(AI_SAVE)) || !p.emit(arm_op(AI_FRAME)) || !p.emit(arm_op(AI_PUSH_BASE)) ||
+            !p.emit(arm_const(true,19,0)) || !p.emit(arm_op(AI_ALLOC)) || !p.emit(arm_op(AI_BASE))) return false;
+#else
         if (!p.emit(0xa9bf7bfdu) || !p.emit(0x910003fdu) || !p.emit(0xf81f0ff3u) ||
             !p.emit(0xd2800013u) || !p.emit(0xcb3363ffu) || !p.emit(0x910003f3u)) return false;
+#endif
         // The hidden result pointer occupies a slot even with no locals.
         // A zero-sized frame here would overwrite the caller's saved x19.
         if (by_address(p.proto.result)) {
@@ -2631,6 +2756,7 @@ struct ArmFlowParser {
         return !level && p.pos == p.end && target == job->targets;
     }
     void compile() {
+        p.out->indexed = p.out->confirmed = 0;
         p.out->count = p.out->calls = 0;
         if (parse()) p.out->count = p.used;
         else p.out->name = p.pos < p.end ? p.pos : p.end-1;
@@ -2741,10 +2867,18 @@ kernel void arm_flow(device const char* src [[buffer(0)]],
                      device const ulong* hashes [[buffer(15)]],
                      device const uint* specifiers [[buffer(16)]],
                      constant uint& width [[buffer(17)]],
+                     device uint* arena [[buffer(18)]],
+                     device const uint* offsets [[buffer(19)]],
+                     constant uint& base [[buffer(20)]],
+                     device const ArmSyntax* syntax [[buffer(21)]],
+                     constant uint& indexed [[buffer(22)]],
                      uint tid [[thread_position_in_grid]]) {
     if ((tid & 31) >= width) return;
-    uint i = (tid >> 5)*width + (tid & 31);
+    uint slot = (tid >> 5)*width + (tid & 31);
+    uint i = base+slot;
     ArmFlowParser<false> parser{src, kind, off, len, jobs+i, output+i, signatures, refs, sites, words, records, fields};
+    if (indexed) parser.syntax = syntax;
+    parser.attach(arena+offsets[slot]);
     parser.gaps = gaps;
     parser.hashes = hashes;
     if (arm_parallel_types(parser.job->range)) parser.p.specifiers = specifiers;
@@ -2769,9 +2903,15 @@ kernel void arm_block_flow(device const char* src [[buffer(0)]],
                      device const ulong* hashes [[buffer(15)]],
                      device const uint* specifiers [[buffer(16)]],
                      constant uint& width [[buffer(17)]],
+                     device uint* arena [[buffer(18)]],
+                     device const uint* offsets [[buffer(19)]],
+                     constant uint& base [[buffer(20)]],
+                     device const ArmSyntax* syntax [[buffer(21)]],
+                     constant uint& indexed [[buffer(22)]],
                      uint tid [[thread_position_in_grid]]) {
     if ((tid & 31) >= width) return;
-    uint i = (tid >> 5)*width + (tid & 31);
+    uint slot = (tid >> 5)*width + (tid & 31);
+    uint i = base+slot;
     bool worker = i < phase;
     device ArmBlock* part = worker ? blocks+i : nullptr;
     uint owner = worker ? part->owner : i-phase;
@@ -2797,6 +2937,8 @@ kernel void arm_block_flow(device const char* src [[buffer(0)]],
             parser.remaining = job->blocks;
         }
     }
+    if (indexed) parser.syntax = syntax;
+    parser.attach(arena+offsets[slot]);
     parser.gaps = gaps;
     parser.hashes = hashes;
     if (arm_parallel_types(parser.job->range)) parser.p.specifiers = specifiers;

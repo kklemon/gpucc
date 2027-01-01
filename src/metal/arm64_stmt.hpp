@@ -30,13 +30,13 @@ bool statement_test() {
     p.ops[p.top++] = stmt_test;
     return true;
 }
-bool finish_update(ARM_THREAD Control& c) {
+bool finish_update(ARM_DEVICE Control& c) {
     if (!p.take(TK_RPAREN) || !p.emit(branch(p.used,c.first_case))) return false;
     p.words[c.fixups] = branch(c.fixups,p.used);
     c.known = for_body;
     return true;
 }
-bool start_update(ARM_THREAD Control& c) {
+bool start_update(ARM_DEVICE Control& c) {
     // Skip the update on entry. Continue branches to it on later trips.
     c.known = for_update;
     c.fixups = p.used;
@@ -46,7 +46,7 @@ bool start_update(ARM_THREAD Control& c) {
 }
 __attribute__((noinline)) bool finish_statement_test() {
     if (!level) return false;
-    ARM_THREAD auto& c = stack[level-1];
+    ARM_DEVICE auto& c = stack[level-1];
     uint32_t i = marks[p.top-1].base;
     if (p.depth != i+1 || (p.values[i].type != ARM_VOID && !read(i))) return false;
     --p.depth;
@@ -198,7 +198,7 @@ __attribute__((noinline)) bool statement_end(ARM_THREAD bool& operand) {
     }
     if (level > m.site) {
         result = false;
-        ARM_THREAD auto& c = stack[level-1];
+        ARM_DEVICE auto& c = stack[level-1];
         if (c.kind == TK_FOR && c.known == for_initial) {
             p.depth = i;
             operand = true;

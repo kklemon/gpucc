@@ -48,6 +48,8 @@ clean:
 metal:
 	$(MAKE) -f src/metal/Makefile
 test-metal: metal
+	$(CXX) -std=c++17 tests/metal_arm64_arch.cpp -o build/metal/check-arch
+	build/metal/check-arch
 	$(CXX) -std=c++17 tests/metal_arm64_types.cpp -o build/metal/check-types
 	build/metal/check-types > build/metal/check-types.c
 	$(CC) -std=c99 -pedantic-errors -fsyntax-only build/metal/check-types.c

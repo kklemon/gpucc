@@ -15,7 +15,7 @@ __attribute__((noinline)) bool begin_block() {
     p.used = 1;
     p.words[0] = 0;
     level = nlabels = ncases = entries = join = p.out->calls = 0;
-    ranges = ARM_CASES;
+    ranges = case_limit;
     indirect_jump = has_label_values = false;
     recording = true;
     // A list of complete statements has an enclosing scope on both

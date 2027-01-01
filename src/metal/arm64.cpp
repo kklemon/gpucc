@@ -2272,7 +2272,7 @@ void ArmUnit::find_blocks(const TokenStreamSoA& ts, const Definition& def, uint3
 // the complete interval, leave no pending control and restore the live
 // locals before its owner can use the result. Never split an else from
 // its if. The owner handles any ambiguous or unsupported boundaries.
-void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, uint32_t first_call) {
+void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, uint32_t first_call, const ArmSyntax* syntax) {
     const auto* kind = ts.d_kind;
     uint32_t end = def.range.end-1;
     uint32_t limit = def.range.first+std::min(1024u,def.tokens()/4);
@@ -2303,6 +2303,12 @@ void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, u
         uint32_t chunk = open+1, start = chunk;
         bool cases = false;
         for (uint32_t i = start; i < close; ++i) {
+            // Use the GPU sibling span when it ends inside this block.
+            // Case labels and incomplete candidates retain the usual walk.
+            if (syntax && !cases && i == start) {
+                auto past = syntax[i].span & AS_POS;
+                if (past > i && past <= close) i = past-1;
+            }
             if (kind[i] == TK_LPAREN || kind[i] == TK_LBRACK || kind[i] == TK_LBRACE) {
                 uint32_t past = ts.d_match[i];
                 if (past <= i || past >= close) break;
@@ -2325,9 +2331,8 @@ void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, u
             }
             if ((kind[i] != TK_SEMI && kind[i] != TK_RBRACE) || kind[i+1] == TK_ELSE) continue;
             uint8_t k = kind[start];
-            bool declaration = arm_type_start(k) || k == TK_REGISTER || k == TK_STATIC ||
-                k == TK_EXTERN || k == TK_TYPEDEF || k == TK_AUTO || k == TK_ATTRIBUTE ||
-                (k == TK_IDENT && start < i && (kind[start+1] == TK_IDENT || kind[start+1] == TK_STAR));
+            bool declaration = syntax && syntax[start].span ? (syntax[start].span & AS_DECL) != 0 :
+                arm_declaration_start(k,start < i ? kind[start+1] : uint8_t(TK_EOF));
             if (declaration || i+1-start > def.tokens()/3) {
                 finish();
                 chunk = i+1;
@@ -2357,6 +2362,11 @@ void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, u
         } else if (prev != TK_RETURN && prev != TK_COMMA && prev != TK_SEMI &&
                    prev != TK_LAND && prev != TK_LOR && prev != TK_QUEST && prev != TK_COLON &&
                    !(prev >= TK_ASSIGN && prev <= TK_OR_ASSIGN) && !(left >= 4 && left <= 6)) continue;
+        // A comparison or shift only owns its right operand through
+        // the next equal or weaker operator. Reject a known short span
+        // before walking candidate casts and checking the type grammar.
+        if (syntax && left >= 4 && left <= 6 && syntax[k].link &&
+            syntax[k].link-k <= 2*64-1) continue;
         uint32_t i = k+1, n = 0, depth = 0, rank = 9;
         bool operand = true;
         for (; i < end && n <= ARM_TREE_LIMIT; ++i) {
@@ -2452,6 +2462,7 @@ void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, u
 // Scratch exhaustion must leave a prefix, never a hole in an expression.
 void ArmBatch::schedule_blocks(const std::vector<ArmUnit>& units) {
     blocks.clear();
+    ir_ops = ir_literals = scratch_bytes = confirmed = indexed = 0;
     list_blocks = expression_blocks = scattered_blocks = 0;
     type_tiles.clear();
     type_candidates = 0;
@@ -2529,10 +2540,12 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
                uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity(),
                uint32_t(base.targets), uint32_t(callbacks.size()), uint32_t(base.records), uint32_t(records.size()), plain_char, def.extra_sites()};
+        if (def.index < batch.gpu_flow)
+            job.scratch = ArmScratch::plan(ts.d_kind,def.range,def.extended_math);
         if (def.index < batch.gpu_flow && def.tokens() >= split_min) {
             auto prior = blocks.size();
             if (def.tokens() >= 8192) find_blocks(ts,def,first_call);
-            if (blocks.size() == prior) find_statements(ts,def,first_call);
+            if (blocks.size() == prior) find_statements(ts,def,first_call,batch.syntax);
         }
         cursor.append({def.calls, def.bindings+def.extra_sites(), def.capacity()});
         for (uint32_t i = 0; i < def.bindings; ++i) {

@@ -23,6 +23,7 @@
 #include "../gnu_ar.hpp"
 #include "compiler.hpp"
 #include "arm64.hpp"
+#include "arm64_schedule.hpp"
 #include "arm64_macho.hpp"
 #include "daemon.hpp"
 #include "preprocess.hpp"
@@ -185,6 +186,7 @@ struct Session {
     // File names can refer to different source trees. A token candidate
     // is always validated against this request's expanded bytes.
     std::unordered_map<string, Estimate> hints;
+    std::unordered_map<size_t, ArmSchedule> schedules;
     Workers workers;
 };
 
@@ -218,6 +220,8 @@ struct BuildRequest {
     unsigned copies = 1, repeat = 0, pipeline_mib = 0;
     unsigned kernel_batch = 0, arm_limit = 0;
     bool arm_auto = false;
+    ArmSchedule::Mode policy = ArmSchedule::modes;
+    size_t longest = 0;
     int token_mib = -1, plan_mib = -1, state_mib = -1;
     string manifest, kernel_root, profile;
     std::vector<std::vector<string>> per_file;
@@ -242,7 +246,9 @@ struct BuildRequest {
         size_t expansions = 0, reused = 0, reused_bytes = 0, retained = 0;
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
         size_t gpu_macho_objects = 0, gpu_macho_bytes = 0;
-        size_t arm_workers = 0, arm_cpu_units = 0;
+        size_t grammar_tokens = 0, grammar_decls = 0, statements = 0, expressions = 0;
+        size_t resolved = 0, confirmed = 0, indexed = 0;
+        size_t arm_workers = 0, arm_cpu_units = 0, arm_ir_ops = 0, arm_ir_literals = 0, arm_scratch = 0;
         double arm_tail_ms = 0;
         size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
         size_t type_candidates = 0, tree_blocks = 0, tree_operators = 0;
@@ -469,6 +475,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
 double BuildRequest::submit_front(Input& in, const std::function<void()>& work) {
 #ifdef __APPLE__
     in.gpu.arm_declarations = arm64 && codegen && !host_codegen;
+    in.gpu.grammar = in.gpu.arm_declarations && (!arm_auto || policy == ArmSchedule::wide);
     return in.slot.gpu->run(in.gpu, [&] {
         // A full first-batch hit lets Metal read its staged copy while
         // we check headers. Never consume speculative tokens or start
@@ -597,11 +604,12 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 } else workers.run(n, process);
             };
             const bool device = metal && !host_codegen;
+            arm.syntax = device ? gpu.syntax : nullptr;
             arm.gpu_limit = device ? (arm_limit ? arm_limit : UINT32_MAX) : 0;
             // Short functions fill the GPU while independent workers
             // drain the long ones. A few very large files leave room
             // for longer GPU jobs before the CPU workers finish.
-            if (arm_auto && device) arm.gpu_limit = n <= 8 ? 96 : 48;
+            if (arm_auto && device) arm.gpu_limit = policy == ArmSchedule::wide ? 384 : n <= 8 ? 96 : 48;
             if (!pass && !device) times.arm_cpu_units += n;
             per_unit([&](size_t i){
                 auto& u = units[i];
@@ -609,6 +617,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 u.collect(b.ts, b.units[i], gpu.arm_shapes, check && !pass);
                 for (auto& def : u.definitions) {
                     u.definition_tokens += def.tokens();
+                    u.longest_definition = std::max(u.longest_definition,def.tokens());
                     if (def.flow && def.tokens() > arm.gpu_limit) {
                         ++u.host_statements;
                         u.host_tokens += def.tokens();
@@ -631,6 +640,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 host += u.host_statements;
                 host_tokens += u.host_tokens;
                 if (!pass) {
+                    longest = std::max<size_t>(longest,u.longest_definition);
                     times.definition_tokens += u.definition_tokens;
                     times.arm_declarations += u.declarations;
                     if (gpu.arm_shapes) {
@@ -746,6 +756,18 @@ void BuildRequest::build(Input& in, bool prefetched) {
             }
 #endif
             if (!pass) {
+                if (arm.syntax) {
+                    times.grammar_tokens += b.ts.total_tokens;
+                    times.grammar_decls += gpu.declarations;
+                    times.statements += gpu.statements;
+                    times.expressions += gpu.expressions;
+                    times.resolved += gpu.resolved;
+                    times.confirmed += arm.confirmed;
+                    times.indexed += arm.indexed;
+                }
+                times.arm_scratch = std::max(times.arm_scratch,arm.scratch_bytes);
+                times.arm_ir_ops += arm.ir_ops;
+                times.arm_ir_literals += arm.ir_literals;
                 times.arm_record_bytes += plan.records*sizeof(ArmRecord)+plan.fields*sizeof(ArmField);
                 times.arm_fields += plan.fields;
                 times.parallel_blocks += arm.parallel_blocks;
@@ -819,6 +841,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
         }
         if (!pass && check) workers.run(n, [&](size_t i){
             b.verify(i);
+            if (gpu.syntax) arm_check_syntax(b.ts,b.units[i],gpu.syntax,uint32_t(i));
             if (lower) {
                 // Count only final, submitted operations. Recording a count
                 // before constant folding would include discarded expressions.
@@ -1010,7 +1033,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "On macOS, use -o PROGRAM or --link with arm64-darwin for an executable. -c or -o FILE.o emits objects.\n"
                          "Darwin linking accepts .o, .a, .dylib, -l, -L, -framework, -F, -pthread and -Wl,-dead_strip.\n"
                          "Darwin preprocessing accepts -std=c99, -std=gnu99 (default), -std=gnu11 or -std=gnu17.\n"
-                         "--arm-auto chooses CPU or mixed Metal/CPU parsing for Darwin with host Mach-O output.\n"
+                         "--arm-auto chooses CPU, Metal front end or mixed parsing and learns from repeated daemon builds.\n"
                          "--arm-gpu-limit N sends ARM64 definitions over N tokens to CPU workers (N >= 48).\n"
                          "--bench skips object writes.\n";
             return;
@@ -1132,6 +1155,28 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
             if (fs::file_size(path) >= (512u<<10)) { metal = true; break; }
         }
     }
+    ArmSchedule* schedule = nullptr;
+    if (arm_auto) {
+        policy = metal ? ArmSchedule::mixed : ArmSchedule::cpu;
+        // Isolate compiler options, worker limits and input inventories.
+        // A hash collision can only change the schedule. Each request
+        // still reads, parses and compiles all files from scratch.
+        if (metal && session.daemon && !repeat && !pipeline_mib && !check) {
+            size_t key = jobs*2+native;
+            auto mix = [&](const string& s) {
+                key ^= std::hash<string>{}(s)+0x9e3779b9u+(key<<6)+(key>>2);
+            };
+            mix(fs::current_path().string());
+            for (const auto& flag : cpp) mix(flag);
+            for (const auto& path : files) mix(path);
+            auto& table = session.schedules;
+            if (table.size() >= 256 && !table.count(key)) table.clear();
+            schedule = &table[key];
+            policy = schedule->select();
+            metal = policy != ArmSchedule::cpu;
+            host_codegen = policy == ArmSchedule::front;
+        }
+    }
     // Keep each translation unit intact. The limit applies to input bytes,
     // while Batch::layout checks the expanded length of every batch.
     const size_t target = size_t(pipeline_mib) << 20;
@@ -1140,7 +1185,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     // Give it an independent suffix in the other slot. Keep explicit
     // pipelines, repeated passes and mixed .i/.c requests unchanged.
     size_t cpu_tail = 0;
-    if (arm_auto && metal && native && !target && !repeat && files.size() >= 256 &&
+    if (arm_auto && metal && !host_codegen && native && !target && !repeat && files.size() >= 256 &&
         std::none_of(files.begin(), files.end(), [](const string& f){ return fs::path(f).extension() == ".i"; }))
         cpu_tail = files.size()/8;
     std::vector<Input> batches;
@@ -1234,6 +1279,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         cache_started = false;
     }
     times.setup += ms(start, begin);
+    const double scheduling_ms = schedule ? ms(start,Clock::now()) : 0;
     double asm_ms = 0;
     if (!assembly.empty()) {
         auto start_asm = Clock::now();
@@ -1329,8 +1375,18 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
              times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);
     if (arm64 && codegen) {
-        snprintf(line, sizeof(line), " arm_workers=%zu arm_auto=%u arm_cpu_units=%zu arm_tail_ms=%.3f",
-                 times.arm_workers, unsigned(arm_auto), times.arm_cpu_units, times.arm_tail_ms);
+        if (schedule) schedule->observe(policy,scheduling_ms,times.definition_tokens,functions,longest,
+            std::min(jobs,std::max(1u,std::thread::hardware_concurrency())));
+        snprintf(line,sizeof(line)," arm_policy=%s arm_samples=%zu arm_schedule_ms=%.3f",
+                 ArmSchedule::name(policy),schedule ? schedule->rounds : size_t(0),scheduling_ms);
+        result.insert(result.size()-1,line);
+        snprintf(line, sizeof(line), " gpu_grammar_tokens=%zu gpu_decl_spans=%zu gpu_stmt_spans=%zu gpu_expr_spans=%zu"
+                 " gpu_name_candidates=%zu gpu_name_hits=%zu gpu_index_hits=%zu",
+                 times.grammar_tokens,times.grammar_decls,times.statements,times.expressions,
+                 times.resolved,times.confirmed,times.indexed);
+        result.insert(result.size()-1,line);
+        snprintf(line, sizeof(line), " arm_workers=%zu arm_auto=%u arm_cpu_units=%zu arm_tail_ms=%.3f arm_ir_ops=%zu arm_ir_literals=%zu arm_scratch_bytes=%zu",
+                 times.arm_workers, unsigned(arm_auto), times.arm_cpu_units, times.arm_tail_ms, times.arm_ir_ops, times.arm_ir_literals, times.arm_scratch);
         result.insert(result.size()-1, line);
         snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu gpu_parallel_blocks=%zu gpu_parallel_tokens=%zu"
                  " gpu_statement_lists=%zu gpu_expression_parts=%zu gpu_scattered_blocks=%zu gpu_expression_trees=%zu gpu_typed_operators=%zu gpu_type_candidates=%zu",

@@ -8,6 +8,8 @@
 #else
 #include "compiler.hpp"
 #include "preprocess.hpp"
+#include <cstring>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #endif
@@ -45,6 +47,7 @@ __attribute__((noinline)) inline bool arm_word(ARM_DEVICE const char* s, uint32_
 #undef ARM_CONSTANT
 
 #include "arm64_types.hpp"
+#include "arm64_ir.hpp"
 
 inline bool arm_space(ARM_DEVICE const char* src, uint32_t start, uint32_t end) {
     for (; start < end; ++start) {
@@ -183,6 +186,23 @@ struct ArmEmitter {
         return true;
     }
 
+    // Only peepholes that inspect existing operations need the encoding.
+    uint32_t instruction(uint32_t at) const {
+#ifdef GPUCC_METAL_SHADER
+        return arm_select(words[at]);
+#else
+        return words[at];
+#endif
+    }
+
+    bool move_reg(bool wide, uint32_t dst, uint32_t src_reg) {
+#ifdef GPUCC_METAL_SHADER
+        return emit(arm_op(AI_MOVE,wide,dst,src_reg));
+#else
+        return emit((wide ? 0xaa0003e0u : 0x2a0003e0u) | (src_reg<<16) | dst);
+#endif
+    }
+
     bool immediate(uint64_t v, uint32_t t) {
         if (depth == 8 || t == ARM_INVALID) return false;
         uint32_t r = 8 + depth;
@@ -191,11 +211,19 @@ struct ArmEmitter {
     }
     bool immediate_reg(uint64_t v, uint32_t t, uint32_t r) {
         uint32_t sf = arm_wide(t) ? 0x80000000u : 0u;
+#ifdef GPUCC_METAL_SHADER
+        if (!emit(arm_const(sf,r,uint32_t(v)))) return false;
+        for (uint i = 1; i < (sf ? 4u : 2u); ++i) {
+            uint part = (v >> (16*i)) & 65535;
+            if (part && !emit(arm_const(sf,r,part,i))) return false;
+        }
+#else
         if (!emit(sf | 0x52800000u | (uint32_t(v & 65535) << 5) | r)) return false;
         for (uint32_t i = 1; i < (sf ? 4u : 2u); ++i) {
             uint32_t part = (v >> (16*i)) & 65535;
             if (part && !emit(sf | 0x72800000u | (i << 21) | (part << 5) | r)) return false;
         }
+#endif
         return true;
     }
     bool literal(uint32_t id) {
@@ -225,8 +253,12 @@ struct ArmEmitter {
             return emit(((to & 1) ? 0x53000000u : 0x13000000u) |
                         ((arm_size(to)*8-1) << 10) | rr);
         if (arm_wide(to) && !arm_wide(v.type)) {
-            if (v.type == ARM_UINT) return emit(0x2a0003e0u | (v.reg << 16) | v.reg);
+            if (v.type == ARM_UINT) return move_reg(false,v.reg,v.reg);
+#ifdef GPUCC_METAL_SHADER
+            return emit(arm_op(AI_SIGN,true,v.reg,v.reg));
+#else
             return emit(0x93407c00u | rr); // sxtw
+#endif
         }
         return true;
     }
@@ -253,7 +285,9 @@ struct ArmEmitter {
         if (!depth) return false;
         auto b = values[depth-1];
         if (b.type == ARM_VOID || arm_record(b.type)) return false;
+#ifndef GPUCC_METAL_SHADER
         uint32_t m = b.reg << 16;
+#endif
         if (precedence(op) == 9) {
             if (Output::typed && arm_fp(b.type)) {
                 if (op == plus) return true;
@@ -270,9 +304,15 @@ struct ArmEmitter {
             values[depth-1] = Value{op == plus ? b.reg : dst, op == TK_BANG ? uint32_t(ARM_INT) : type};
             if (op == plus) return true;
             uint32_t sf = arm_wide(type) ? 0x80000000u : 0;
+#ifdef GPUCC_METAL_SHADER
+            if (op == TK_BANG)
+                return emit(arm_op(AI_ZERO,sf,0,b.reg)) && emit(arm_op(AI_SET,false,dst,0));
+            return emit(arm_op(op == neg ? AI_NEG : AI_NOT,sf,dst,b.reg));
+#else
             if (op == TK_BANG)
                 return emit(sf | 0x7100001fu | (b.reg << 5)) && emit(0x1a9f17e0u | dst);
             return emit(sf | (op == neg ? 0x4b0003e0u : 0x2a2003e0u) | m | dst);
+#endif
         }
         if (depth < 2) return false;
         --depth;
@@ -290,8 +330,26 @@ struct ArmEmitter {
             (!convert(depth-1, type) || !convert(depth, type))) return false;
         bool uns = pointer || (type & 1);
         uint32_t sf = arm_wide(type) ? 0x80000000u : 0;
-        uint32_t dst = 8 + depth-1, regs = m | (a.reg << 5);
+        uint32_t dst = 8 + depth-1;
+#ifndef GPUCC_METAL_SHADER
+        uint32_t regs = m | (a.reg << 5);
+#endif
         uint32_t insn = 0, cc = 16;
+#ifdef GPUCC_METAL_SHADER
+        switch (op) {
+            case TK_PLUS: insn = AI_ADD; break;
+            case TK_MINUS: insn = AI_SUB; break;
+            case TK_STAR: insn = AI_MUL; break;
+            case TK_SLASH: insn = uns ? AI_UDIV : AI_SDIV; break;
+            case TK_PERCENT:
+                if (!emit(arm_op(uns ? AI_UDIV : AI_SDIV,sf,16,a.reg,b.reg))) return false;
+                insn = AI_MOD; break;
+            case TK_AMP: insn = AI_AND; break;
+            case TK_PIPE: insn = AI_OR; break;
+            case TK_CARET: insn = AI_XOR; break;
+            case TK_SHL: insn = AI_SHL; break;
+            case TK_SHR: insn = uns ? AI_SHR : AI_ASR; break;
+#else
         switch (op) {
             case TK_PLUS: insn = 0x0b000000u; break;
             case TK_MINUS: insn = 0x4b000000u; break;
@@ -307,6 +365,7 @@ struct ArmEmitter {
             case TK_CARET: insn = 0x4a000000u; break;
             case TK_SHL: insn = 0x1ac02000u; break;
             case TK_SHR: insn = uns ? 0x1ac02400u : 0x1ac02800u; break;
+#endif
             case TK_EQ: cc = 0; break;
             case TK_NE: cc = 1; break;
             case TK_LT: cc = uns ? 3 : 11; break;
@@ -315,6 +374,12 @@ struct ArmEmitter {
             case TK_GE: cc = uns ? 2 : 10; break;
             default: return false;
         }
+#ifdef GPUCC_METAL_SHADER
+        values[depth-1] = Value{dst, cc == 16 ? type : uint32_t(ARM_INT)};
+        if (cc != 16)
+            return emit(arm_op(AI_CMP,sf,0,a.reg,b.reg)) && emit(arm_op(AI_SET,false,dst,cc));
+        return emit(arm_op(insn,sf,dst,a.reg,b.reg));
+#else
         if (cc != 16) {
             if (!emit(sf | 0x6b00001fu | regs)) return false; // cmp
             insn = 0x1a9f07e0u | ((cc ^ 1u) << 12); // cset
@@ -323,6 +388,7 @@ struct ArmEmitter {
         }
         values[depth-1] = Value{dst, type};
         return emit(sf | insn | regs | dst);
+#endif
     }
 
     bool pointer_math(uint8_t op, Value a, Value b) {
@@ -613,17 +679,22 @@ struct ArmEmitter {
                     uint32_t i = depth;
                     if (i == 8 || !expression()) return false;
                     uint32_t r = values[i].reg;
-                    if (r != 8+i && !emit(0x2a0003e0u | (r << 16) | (8+i))) return false;
+                    if (r != 8+i && !move_reg(false,8+i,r)) return false;
                 } while (take(TK_COMMA));
             }
             if (!take(TK_RPAREN)) return false;
             out->arity = depth;
             for (uint32_t i = 0; i < depth; ++i)
-                if (!emit(0x2a0003e0u | ((8+i) << 16) | i)) return false;
+                if (!move_reg(false,i,8+i)) return false;
         } else if (!expression()) return false;
         if (!take(TK_SEMI) || !take(TK_RBRACE) || pos != end) return false;
+#ifdef GPUCC_METAL_SHADER
+        if (call) return emit(arm_op(AI_TAIL));
+        return result_to_w0() && emit(arm_op(AI_RET));
+#else
         if (call) return emit(0x14000000u); // b <symbol>, ARM64_RELOC_BRANCH26
-        return result_to_w0() && emit(0xd65f03c0u); // ret
+        return result_to_w0() && emit(0xd65f03c0u);
+#endif
     }
 
     __attribute__((noinline)) bool expression() {
@@ -672,16 +743,16 @@ struct ArmEmitter {
     bool result_to_w0() {
         uint32_t r = values[0].reg;
         if (Output::typed && arm_fp(values[0].type)) return to_fp(values[0].type, r, 0);
-        if (arm_wide(values[0].type)) return emit(0xaa0003e0u | (r << 16));
-        if (Output::typed) return emit(0x2a0003e0u | (r << 16));
+        if (arm_wide(values[0].type)) return move_reg(true,0,r);
+        if (Output::typed) return move_reg(false,0,r);
         if (r >= 8) {
             // Retarget the final result unless it depends on a preceding movz.
             if (!used) return false;
-            auto last = words[used-1];
+            auto last = instruction(used-1);
             if ((last & 0x7f800000u) == 0x72800000u)
-                return emit(0x2a0003e0u | (r << 16));
-            words[used-1] = last & ~31u;
-        } else if (r && !emit(0x2a0003e0u | (r << 16))) return false;
+                return move_reg(false,0,r);
+            words[used-1] &= ~31u;
+        } else if (r && !move_reg(false,0,r)) return false;
         return true;
     }
 
@@ -701,6 +772,35 @@ using ArmParser = ArmEmitter<ArmCode>;
 #undef ARM_THREAD
 
 #ifdef GPUCC_METAL_SHADER
+// One SIMD group per definition. Read only published slots after the
+// owner's final control-flow fixups and all fragment copies have run.
+kernel void arm_lower(device ArmCode* leaves [[buffer(0)]],
+                      device const ArmFlowJob* jobs [[buffer(1)]],
+                      device const ArmFlowCode* code [[buffer(2)]],
+                      device uint* words [[buffer(3)]],
+                      device uint2* counts [[buffer(4)]],
+                      constant uint& simple [[buffer(5)]],
+                      uint id [[thread_position_in_grid]]) {
+    uint group = id>>5, lane = id&31, n;
+    device uint* out;
+    if (group < simple) {
+        out = leaves[group].words;
+        n = leaves[group].count;
+    } else {
+        uint i = group-simple;
+        out = words+jobs[i].first_word;
+        n = code[i].count;
+    }
+    uint converted = 0;
+    for (uint j = lane; j < n; j += 32) {
+        uint x = out[j];
+        converted += arm_is_ir(x);
+        out[j] = arm_select(x);
+    }
+    converted = simd_sum(converted);
+    if (!lane) counts[group] = uint2(converted,n-converted);
+}
+
 kernel void arm_leaf(device const char* src [[buffer(0)]],
                      device const uchar* kind [[buffer(1)]],
                      device const uint* off [[buffer(2)]],
@@ -714,7 +814,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 #else
 static_assert(sizeof(ArmRecord) == 28 && sizeof(ArmField) == 24);
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 64 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 20 && sizeof(ArmFlowJob) == 68 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 ArmNumber arm_imaginary(std::string_view spelling);
 struct ArmSignature {
@@ -768,6 +868,9 @@ struct ArmBatch {
     std::vector<ArmFlowCode> scalar_flow;
     // The first gpu_flow jobs run on Metal. Remaining jobs have disjoint
     // host output buffers. Offsets into both are in source order.
+    size_t ir_ops = 0, ir_literals = 0, scratch_bytes = 0;
+    const ArmSyntax* syntax = nullptr;
+    size_t confirmed = 0, indexed = 0;
     size_t gpu_flow = 0;
     uint32_t gpu_limit = UINT32_MAX, split_min = 0;
     size_t word_count = 0, site_count = 0;
@@ -826,10 +929,10 @@ struct ArmUnit {
         std::vector<Address> addresses;
         bool block_import = false;
     };
-    uint32_t longest_gpu = 0;
+    uint32_t longest_gpu = 0, longest_definition = 0;
     std::vector<Definition> definitions;
     std::vector<ArmBlock> blocks;
-    void find_statements(const TokenStreamSoA&, const Definition&, uint32_t first_call);
+    void find_statements(const TokenStreamSoA&, const Definition&, uint32_t first_call, const ArmSyntax*);
     void find_blocks(const TokenStreamSoA&, const Definition&, uint32_t first_call);
     std::string assembly;
     std::vector<ArmAttributes> attributes;

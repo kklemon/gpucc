@@ -38,8 +38,10 @@ struct MetalBackend::Impl {
     id<MTLLibrary> library;
     Pipeline armWriter;
     Buffer machJobs, machTiles, machInput, machOutput;
-    Pipeline armLeaf, armFlow[2]{}, armDeclarations, armPack, armCopy, armTree, armTypeNames;
-    Buffer armGaps, armJobs, armOutput, armFlowJobs, armFlowOutput, armBlocks, armTrees, armTypeTiles, armNames;
+    Pipeline armScopes, armGrammar, armBind;
+    Buffer armReach, armHeads, armSyntax, armRelations;
+    Pipeline armLower, armLeaf, armFlow[2]{}, armDeclarations, armPack, armCopy, armTree, armTypeNames;
+    Buffer armArena, armOffsets, armCounts, armGaps, armJobs, armOutput, armFlowJobs, armFlowOutput, armBlocks, armTrees, armTypeTiles, armNames;
     Buffer armSignatures, armRefs, armSites, armWords, armRecords, armFields;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
@@ -47,7 +49,7 @@ struct MetalBackend::Impl {
         std::vector<uint32_t> sizes;
         Buffer input() const { return levels[0]; }
         Buffer total() const { return levels[sizes.size()-1]; }
-    } tokens, positions, groups;
+    } tokens, positions, groups, scopes;
 
     std::chrono::steady_clock::time_point last_front{};
     size_t allocations = 0;
@@ -427,6 +429,26 @@ struct MetalBackend::Impl {
         }
     }
 
+    void grammar(id<MTLComputeCommandEncoder> enc, MetalStats& stats) {
+        if (!armScopes) armScopes = pipeline(@"arm_scope_tiles");
+        if (!armGrammar) armGrammar = pipeline(@"arm_grammar");
+        if (!armBind) armBind = pipeline(@"arm_bind_names");
+        size_t before = allocations;
+        size_t capacity = batch.ts.cap_tokens;
+        uint32_t tiles = uint32_t((capacity+31)/32);
+        prepare_scan(scopes,tiles,8);
+        reserve(armReach,tiles*4ull);
+        reserve(armHeads,tiles*16ull);
+        reserve(armSyntax,capacity*sizeof(ArmSyntax));
+        reserve(armRelations,tiles*16ull);
+        dispatch(enc,armScopes,tiles*32,{kind,links,tokens.total(),scopes.input(),armReach,armHeads});
+        scan(enc,scopes,true);
+        dispatch(enc,armGrammar,tiles*32,{kind,links,tokens.total(),scopes.input(),armReach,armHeads,val,armSyntax});
+        dispatch(enc,armBind,tiles*32,{kind,tokens.total(),val,armHeads,armSyntax,src,off,len,armRelations});
+        stats.syntax = static_cast<const ArmSyntax*>(armSyntax.contents);
+        stats.allocations += allocations-before;
+    }
+
     double run(MetalStats& stats, const std::function<void()>& work) {
         @autoreleasepool {
             auto& t = batch.ts;
@@ -480,6 +502,7 @@ struct MetalBackend::Impl {
                     reserve(armGaps, ((size_t(t.cap_tokens)+31)/32)*sizeof(uint32_t));
                     dispatch(enc, armDeclarations, t.cap_tokens, {src,kind,off,len,links,tokens.total(),ol,armGaps});
                     stats.arm_shapes = static_cast<const uint32_t*>(ol.contents);
+                    if (stats.grammar) grammar(enc,stats);
                 }
             };
             encode_output(enc);
@@ -535,6 +558,15 @@ struct MetalBackend::Impl {
                 if (bad != UINT32_MAX)
                     throw runtime_error("unbalanced delimiter at byte " + std::to_string(t.d_off[bad]));
             }
+            if (stats.syntax) {
+                auto* counts = static_cast<const uint32_t*>(armRelations.contents);
+                for (size_t i = 0; i < (size_t(t.total_tokens)+31)/32; ++i) {
+                    stats.declarations += counts[4*i];
+                    stats.statements += counts[4*i+1];
+                    stats.expressions += counts[4*i+2];
+                    stats.resolved += counts[4*i+3];
+                }
+            }
             uint32_t start = 0;
             for (auto& td : batch.units) {
                 uint32_t end = std::upper_bound(t.d_off + start, t.d_off + t.total_tokens,
@@ -575,6 +607,7 @@ void MetalBackend::map_arm(ArmBatch& batch, const ArmPlan& plan, size_t wide, Me
 double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::function<void()>& work) {
     @autoreleasepool {
         auto& p = *impl;
+        if (!p.armLower) p.armLower = p.pipeline(@"arm_lower");
         if (batch.leaf_count && !p.armLeaf) p.armLeaf = p.pipeline(@"arm_leaf");
         bool split = !batch.blocks.empty();
         if (batch.gpu_flow && !p.armFlow[split]) p.armFlow[split] = p.pipeline(split ? @"arm_block_flow" : @"arm_flow");
@@ -611,27 +644,63 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
             [enc setBuffer:(batch.type_tiles.empty() ? p.armGaps : p.armNames) offset:0 atIndex:16];
             [enc setBuffer:p.armGaps offset:0 atIndex:14];
             [enc setBuffer:p.val offset:0 atIndex:15];
-            // Long unrelated functions in the same SIMD group serialize
-            // their distinct paths through the grammar. Spread a small
-            // mixed batch across the machine. Keep dense groups for
-            // uniform tree jobs and very large throughput batches.
-            auto flowGrid = [&](uint32_t count) {
+            // The fragment pass and owner pass use different lane indices.
+            // Reserve the maximum slice needed by each lane in either pass.
+            uint32_t slots = std::min<size_t>(ARM_WAVE,batch.blocks.size()+batch.gpu_flow);
+            p.reserve(p.armOffsets,slots*sizeof(uint32_t));
+            auto* sizes = static_cast<uint32_t*>(p.armOffsets.contents);
+            std::fill_n(sizes,slots,0u);
+            auto include = [&](size_t index, size_t owner) {
+                auto& slot = sizes[index%ARM_WAVE];
+                slot = std::max(slot,ArmScratch(batch.flow[owner].scratch).words());
+            };
+            for (size_t i = 0; i < batch.blocks.size(); ++i) include(i,batch.blocks[i].owner);
+            uint32_t shortest = UINT32_MAX, longest = 0;
+            for (size_t i = 0; i < batch.gpu_flow; ++i) {
+                const auto& job = batch.flow[i];
+                include(i+(job.blocks ? 0 : batch.blocks.size()),i);
+                auto length = job.range.end-job.range.first;
+                shortest = std::min(shortest,length);
+                longest = std::max(longest,length);
+            }
+            uint32_t next = 0;
+            for (size_t i = 0; i < slots; ++i) {
+                auto size = sizes[i];
+                sizes[i] = next;
+                next += size;
+            }
+            batch.scratch_bytes = next*sizeof(uint32_t);
+            p.reserve(p.armArena,batch.scratch_bytes);
+            [enc setBuffer:p.armArena offset:0 atIndex:18];
+            [enc setBuffer:p.armOffsets offset:0 atIndex:19];
+            uint32_t indexed = batch.syntax != nullptr;
+            [enc setBuffer:(indexed ? p.armSyntax : p.val) offset:0 atIndex:21];
+            [enc setBytes:&indexed length:4 atIndex:22];
+            // Mixing long, unrelated functions serializes divergent
+            // grammar paths. Keep dense groups for trees and uniform
+            // definitions. Short jobs also benefit from packing, while
+            // large mixed batches can fill the device with one lane.
+            auto dispatchFlow = [&](uint32_t count) {
                 uint32_t width = 32;
-                if (batch.trees.size() != batch.gpu_flow && count > 1) {
+                if (batch.trees.size() != batch.gpu_flow && (split || shortest != longest)) {
                     if (count <= 2048) width = 1;
                     else if (count <= 4096) width = 2;
                     else if (count <= 8192) width = 4;
-                    else if (count <= 16384) width = 8;
+                    else if (longest <= 96) width = count <= 16384 ? 8 : 16;
+                    else width = count <= 24576 ? 4 : 1;
                 }
                 [enc setBytes:&width length:sizeof(width) atIndex:17];
-                // Stop at the last active lane, including a partial group.
-                return ((count-1)/width)*32+(count-1)%width+1;
+                for (uint32_t base = 0; base < count; base += ARM_WAVE) {
+                    uint32_t last = std::min<uint32_t>(count-base,ARM_WAVE)-1;
+                    [enc setBytes:&base length:4 atIndex:20];
+                    p.dispatch(enc,p.armFlow[split],(last/width)*32+last%width+1,
+                               {p.src,p.kind,p.off,p.len,p.armFlowJobs,p.armFlowOutput,
+                                p.armSignatures,p.armRefs,p.armSites,p.armWords,
+                                p.armRecords,p.armFields,split ? p.armBlocks : nil});
+                }
             };
-            if (!split) {
-                p.dispatch(enc, p.armFlow[0], flowGrid(batch.gpu_flow), {p.src, p.kind, p.off, p.len,
-                           p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords,
-                           p.armRecords, p.armFields});
-            } else {
+            if (!split) dispatchFlow(batch.gpu_flow);
+            else {
                 p.reserve(p.armBlocks, batch.blocks.size()*sizeof(ArmBlock));
                 memcpy(p.armBlocks.contents,batch.blocks.data(),batch.blocks.size()*sizeof(ArmBlock));
                 // The first pass also handles functions with no split.
@@ -639,10 +708,7 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
                 // defer their final word copies to parallel lanes.
                 for (uint32_t phase : {uint32_t(batch.blocks.size()),0u}) {
                     [enc setBytes:&phase length:4 atIndex:13];
-                    p.dispatch(enc, p.armFlow[1], flowGrid(phase + batch.gpu_flow),
-                               {p.src, p.kind, p.off, p.len, p.armFlowJobs, p.armFlowOutput,
-                                p.armSignatures, p.armRefs, p.armSites, p.armWords,
-                                p.armRecords, p.armFields, p.armBlocks});
+                    dispatchFlow(phase+batch.gpu_flow);
                     if (phase && !batch.trees.empty())
                         p.dispatch(enc,p.armTree,batch.trees.size()*256,
                                    {p.src,p.kind,p.off,p.len,p.armFlowJobs,p.armBlocks,
@@ -657,9 +723,26 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
             batch.sites = static_cast<const ArmCall*>(p.armSites.contents);
             batch.words = static_cast<const uint32_t*>(p.armWords.contents);
         }
+        uint32_t simple = batch.leaf_count;
+        size_t groups = batch.gpu_flow+simple;
+        p.reserve(p.armCounts,groups*2*sizeof(uint32_t));
+        [enc setBytes:&simple length:4 atIndex:5];
+        // A bound but unused argument must still have a valid buffer.
+        p.dispatch(enc,p.armLower,groups*32,{simple ? p.armOutput : p.val,
+                   batch.gpu_flow ? p.armFlowJobs : p.val,batch.gpu_flow ? p.armFlowOutput : p.val,
+                   batch.gpu_flow ? p.armWords : p.val,p.armCounts});
         [enc endEncoding];
         stats.allocations += p.allocations-before;
         p.submit(cmd, stats, work);
+        auto* counts = static_cast<const uint32_t*>(p.armCounts.contents);
+        for (size_t i = 0; i < groups; ++i) {
+            batch.ir_ops += counts[2*i];
+            batch.ir_literals += counts[2*i+1];
+        }
+        if (batch.syntax) for (size_t i = 0; i < batch.gpu_flow; ++i) {
+            batch.confirmed += batch.extended[i].confirmed;
+            batch.indexed += batch.extended[i].indexed;
+        }
         if (!batch.type_tiles.empty()) {
             auto* tiles = static_cast<const ArmTypeTile*>(p.armTypeTiles.contents);
             for (size_t i = 0; i < batch.type_tiles.size(); ++i) batch.type_candidates += tiles[i].count;
@@ -789,7 +872,9 @@ void MetalBackend::prefetch(MetalStats& stats, bool arm64) {
             uint32_t zero = 0;
             [enc setBytes:&zero length:sizeof(zero) atIndex:13];
             [enc setBytes:&zero length:sizeof(zero) atIndex:17];
-            for (unsigned index : {14,15,16}) [enc setBuffer:impl->val offset:0 atIndex:index];
+            [enc setBytes:&zero length:sizeof(zero) atIndex:20];
+            [enc setBytes:&zero length:4 atIndex:22];
+            for (unsigned index : {14,15,16,18,19,21}) [enc setBuffer:impl->val offset:0 atIndex:index];
             for (unsigned split = 0; split < 2; ++split) {
                 if (!impl->armFlow[split] || (split && !impl->armBlocks)) continue;
                 Impl::dispatch(enc,impl->armFlow[split],1,{impl->src,impl->kind,impl->off,impl->len,

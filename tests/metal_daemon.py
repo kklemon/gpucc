@@ -662,11 +662,26 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             assert int(result["gpu_declarations"]) == 448 and result["arm_declarations"] == "512"
             assert result["gpu_macho_objects"] == "0" and int(result["arm_workers"]) <= 8
             assert [path.read_bytes() for path in objects] == baseline
+            # Repeated requests learn per-inventory scheduling. The wide
+            # trial sends the larger definitions to the GPU as well.
+            learn = [arg for arg in adaptive if arg != "--check"]
+            for round_no in range(13):
+                trial = request(*learn, *paths)
+                assert int(trial["arm_samples"]) == round_no+1
+                if round_no < 12:
+                    assert trial["arm_policy"] == ("mixed","front","cpu","wide")[round_no%4], trial
+                if trial["arm_policy"] == "wide":
+                    assert trial["gpu_parsed"] == "448" and int(trial["gpu_grammar_tokens"]) > 0
+                if trial["arm_policy"] in ("cpu","front"):
+                    assert trial["gpu_parsed"] == "0"
+                assert [path.read_bytes() for path in objects] == baseline
             # A failed CPU suffix must drain the concurrent Metal command
             # and leave every previously published object intact.
             prior = paths[-1].read_text()
             paths[-1].write_text("#error tail_failed\n")
             assert "tail_failed" in request(*adaptive, *paths, fail=True)
+            assert [path.read_bytes() for path in objects] == baseline
+            assert "tail_failed" in request(*learn, *paths, fail=True)
             assert [path.read_bytes() for path in objects] == baseline
             paths[-1].write_text(prior.replace("255u", "256u"))
             request(*adaptive, *paths)
@@ -674,6 +689,29 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             paths[-1].write_text(prior)
             request(*adaptive, *paths)
             assert [path.read_bytes() for path in objects] == baseline
+            assert request(*learn, *paths)["arm_samples"] == "14"
+            assert [path.read_bytes() for path in objects] == baseline
+            # A parameter and a shadow across a skipped tile of siblings.
+            # x and X collide in the 32-slot local index. Each TU contains
+            # 131 tokens including EOF, so all 32 tile offsets are visited.
+            scope_paths = []
+            for i in range(32):
+                path = root/f"scope{i}.i"
+                path.write_text(f"int scope{i}(int x,int X){{" +
+                                "int n=x+1; { int x=X*n; n=x+X; } " +
+                                "n=n+1;"*12 +
+                                "for(int x=0;x<4;x++) n+=x; return x+n*X; }")
+                scope_paths.append(path)
+            request(target, "--cpu", *scope_paths)
+            def scope_bytes():
+                return [p.with_suffix(".o").read_bytes() for p in scope_paths]
+            scoped = scope_bytes()
+            result = request(target, "--check", *scope_paths)
+            assert result["gpu_grammar_tokens"] == result["tokens"]
+            for k in ("gpu_name_hits","gpu_name_candidates","gpu_expr_spans","gpu_stmt_spans",
+                      "gpu_decl_spans","arm_ir_ops","arm_scratch_bytes"):
+                assert int(result[k]) > 0, result
+            assert scope_bytes() == scoped
             # Reuse both slots with a different backend and dispatch size.
             request(target, "--native-pp", "--check", *paths)
             assert [path.read_bytes() for path in objects] == baseline

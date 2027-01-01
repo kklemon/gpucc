@@ -129,10 +129,15 @@ def benchmark(args, work, stack):
     reference = []
     coverage = {}
     samples = {name: [] for name in modes}
+    adaptive = []
 
     def run(name, warm=False):
         summed = dict.fromkeys((*TIMERS, "client_ms", "max_arm_workers"), 0.0)
         counts = dict.fromkeys((*TOTALS, *COVERAGE), 0)
+        decisions, costs = [], []
+        metrics = dict.fromkeys(("gpu_grammar_tokens", "gpu_decl_spans", "gpu_stmt_spans", "gpu_expr_spans",
+                                 "gpu_name_candidates", "gpu_name_hits", "gpu_index_hits", "arm_ir_ops",
+                                 "arm_ir_literals", "arm_scratch_bytes"), 0)
         for path in outputs:
             path.unlink(missing_ok=True)
         jobs = args.extra_cpu if name == "cpu_extra" else args.jobs
@@ -169,6 +174,12 @@ def benchmark(args, work, stack):
             for k in TIMERS:
                 summed[k] += float(stats[k])
             summed["max_arm_workers"] = max(summed["max_arm_workers"], int(stats["arm_workers"]))
+            for k in metrics:
+                value = int(stats.get(k, 0))
+                metrics[k] = max(value, metrics[k]) if k == "arm_scratch_bytes" else metrics[k]+value
+            if name == "auto":
+                decisions.append([stats.get("arm_policy", "mixed"), int(stats.get("arm_samples", 0))])
+                costs.append(float(stats.get("arm_schedule_ms", 0)))
             for k in counts:
                 counts[k] += int(stats[k])
             totals = {k: int(stats[k]) for k in TOTALS}
@@ -195,10 +206,12 @@ def benchmark(args, work, stack):
                 raise AssertionError((name, counts))
         elif counts["gpu_parsed"] or counts["gpu_macho_objects"]:
             raise AssertionError((name, counts))
-        if counts != coverage.setdefault(name, counts):
+        if counts != coverage.setdefault(name, counts) and name != "auto":
             raise AssertionError((name, "coverage changed", counts))
         if not warm:
-            samples[name].append(summed)
+            if name == "auto":
+                adaptive.append(dict(coverage=counts, batches=decisions, schedule_ms=costs))
+            samples[name].append({**summed, **metrics})
 
     for mode in modes:
         run(mode, warm=True)
@@ -218,7 +231,7 @@ def benchmark(args, work, stack):
                 extra_cpu=args.extra_cpu, modes=modes,
                 requests=args.requests, batch_sizes=[len(files) for _, files in batches],
                 programs=list(links), assembly_files=len(objects)-sum(len(b[1]) for b in batches),
-                coverage=coverage, medians=medians, samples=samples)
+                coverage=coverage, adaptive=adaptive, medians=medians, samples=samples)
 
 
 def main():

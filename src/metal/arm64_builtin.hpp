@@ -285,8 +285,8 @@ bool special_value(Mark m) {
         // Clang recognizes constant native widths including 16 bytes.
         // For a runtime width use Darwin's compiler-rt query, which
         // can report a smaller set than the target-specific compiler.
-        if (p.used == m.site+1 && (p.words[m.site] & 0x7fe0001fu) == (0x52800000u | r)) {
-            uint32_t n = (p.words[m.site] >> 5) & 65535;
+        if (p.used == m.site+1 && (p.instruction(m.site) & 0x7fe0001fu) == (0x52800000u | r)) {
+            uint32_t n = (p.instruction(m.site) >> 5) & 65535;
             if (n && n <= 16 && !(n & (n-1))) {
                 --p.used;
                 --p.depth;

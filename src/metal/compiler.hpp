@@ -122,11 +122,15 @@ public:
 Bytes compile(const TokenStreamSoA& ts, TuDesc td, uint32_t flags, UnitIR* ir, CompileStats& stats,
               DeclCache* cache = nullptr, uint32_t header_bytes = 0, const std::string* state_key = nullptr);
 
+struct ArmSyntax;
 struct MetalStats {
     size_t allocations = 0, submissions = 0;
     double wait_ms = 0;
     bool pp_fused = false, arm_declarations = false;
     const uint32_t* arm_shapes = nullptr;
+    bool grammar = false;
+    const ArmSyntax* syntax = nullptr;
+    size_t declarations = 0, statements = 0, expressions = 0, resolved = 0;
 #ifdef __APPLE__
     std::shared_ptr<struct MetalPrefetch> prefetch;
 #endif
