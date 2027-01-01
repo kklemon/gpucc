@@ -380,7 +380,7 @@ inline __device__ __noinline__ int pp_if_eval_special_func(
         out_val = {res, false};
         return 1;
     }
-    if (ifk == IFK_GNUC_PREREQ) {
+    if (ifk == IFK_GNUC_PREREQ || ifk == IFK_GLIBC_PREREQ) {
         uint32_t comma = arg_e;
         for (uint32_t q = arg_s; q < arg_e; q++) if (cs[q] == ',') { comma = q; break; }
         if (comma >= arg_e) return 0;
@@ -398,9 +398,13 @@ inline __device__ __noinline__ int pp_if_eval_special_func(
             }
             return false;
         };
-        int64_t gnuc = 0, gnuc_min = 0;
-        if (!get_int_macro("__GNUC__", 8u, gnuc) || !get_int_macro("__GNUC_MINOR__", 14u, gnuc_min)) return 0;
-        out_val = {(((gnuc << 16) + gnuc_min) >= ((majv.val << 16) + minv.val)) ? 1 : 0, false};
+        int64_t maj_v = 0, min_v = 0;
+        if (ifk == IFK_GNUC_PREREQ) {
+            if (!get_int_macro("__GNUC__", 8u, maj_v) || !get_int_macro("__GNUC_MINOR__", 14u, min_v)) return 0;
+        } else {
+            if (!get_int_macro("__GLIBC__", 9u, maj_v) || !get_int_macro("__GLIBC_MINOR__", 15u, min_v)) return 0;
+        }
+        out_val = {(((maj_v << 16) + min_v) >= ((majv.val << 16) + minv.val)) ? 1 : 0, false};
         return 1;
     }
     if (ifk == IFK_PREFIX_PASTE) {

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -11,6 +12,105 @@
 namespace gpu_linker {
 
 namespace {
+
+inline bool has_sys_prefix(const std::string& p, const char* pfx, size_t plen) {
+    return p.size() > plen && memcmp(p.data(), pfx, plen) == 0 && p[plen] == '/';
+}
+
+inline bool is_immutable_sys_lib_path(const std::string& p) {
+    if (p.empty() || p[0] != '/') return false;
+    return has_sys_prefix(p, "/usr/lib", 8) ||
+           has_sys_prefix(p, "/usr/lib64", 10) ||
+           has_sys_prefix(p, "/lib", 4) ||
+           has_sys_prefix(p, "/lib64", 6);
+}
+
+struct CachedFileSig {
+    dev_t  dev        = 0;
+    ino_t  ino        = 0;
+    off_t  size       = 0;
+    time_t mtime_sec  = 0;
+    long   mtime_nsec = 0;
+
+    static bool capture(const std::string& p, CachedFileSig& out) {
+        struct stat st{};
+        if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        out.dev        = st.st_dev;
+        out.ino        = st.st_ino;
+        out.size       = st.st_size;
+        out.mtime_sec  = st.st_mtim.tv_sec;
+        out.mtime_nsec = st.st_mtim.tv_nsec;
+        return true;
+    }
+    bool equals(const CachedFileSig& o) const {
+        return dev == o.dev && ino == o.ino && size == o.size &&
+               mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec;
+    }
+};
+
+struct CachedLinkArtifact {
+    enum Kind : uint8_t { NONE = 0, REL_OBJ, DSO, ARCHIVE, LD_SCRIPT };
+    Kind                                      kind = NONE;
+    CachedFileSig                             sig{};
+    std::shared_ptr<MappedFile>               mf;
+    std::shared_ptr<const CachedObjSyms>      obj_syms;
+    std::shared_ptr<const ParsedDsoData>      dso;
+    std::shared_ptr<const ParsedArchiveData>  archive;
+    std::vector<std::string>                  script_toks;
+};
+
+struct UserspaceLinkerCache {
+    std::mutex mtx;
+    bool       toolchain_inited = false;
+    SystemToolchainPaths toolchain;
+    std::unordered_map<std::string, CachedLinkArtifact> files;
+    std::unordered_map<std::string, std::string>        sys_lib_lookup; // key: (is_static?"S:":"D:") + lib_name
+};
+
+UserspaceLinkerCache& get_userspace_linker_cache() {
+    static UserspaceLinkerCache* s_cache = new UserspaceLinkerCache();
+    return *s_cache;
+}
+
+std::vector<std::string> tokenize_ld_script(const uint8_t* data, size_t size) {
+    std::vector<std::string> toks;
+    size_t i = 0;
+    while (i < size) {
+        unsigned char c = data[i];
+        if (std::isspace(c) || c == ',') { i++; continue; }
+        if (c == '/' && i + 1 < size && data[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < size && !(data[i] == '*' && data[i + 1] == '/')) i++;
+            i = (i + 1 < size) ? i + 2 : size;
+            continue;
+        }
+        if (c == '#') {
+            while (i < size && data[i] != '\n') i++;
+            continue;
+        }
+        if (c == '(' || c == ')' || c == ';') {
+            toks.emplace_back(1, (char)c);
+            i++;
+            continue;
+        }
+        if (c == '"') {
+            i++;
+            size_t start = i;
+            while (i < size && data[i] != '"') i++;
+            toks.emplace_back(reinterpret_cast<const char*>(data + start), i - start);
+            if (i < size) i++;
+            continue;
+        }
+        size_t start = i;
+        while (i < size) {
+            unsigned char d = data[i];
+            if (std::isspace(d) || d == '(' || d == ')' || d == ',' || d == ';') break;
+            i++;
+        }
+        toks.emplace_back(reinterpret_cast<const char*>(data + start), i - start);
+    }
+    return toks;
+}
 
 inline bool file_exists(const std::string& p) {
     struct stat st{};
@@ -162,9 +262,15 @@ bool MappedFile::open_readonly(const std::string& p, std::string& err) {
 }
 
 // ============================================================
-// System Toolchain Discovery
+// System Toolchain Discovery (cached once per process!)
 // ============================================================
 SystemToolchainPaths discover_system_toolchain() {
+    auto& cache = get_userspace_linker_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        if (cache.toolchain_inited) return cache.toolchain;
+    }
+
     SystemToolchainPaths sys;
     std::string gcc_dir = find_gcc_lib_dir();
 
@@ -209,6 +315,12 @@ SystemToolchainPaths discover_system_toolchain() {
     if (!gcc_dir.empty() && dir_exists(gcc_dir)) sys.sys_lib_dirs.push_back(gcc_dir);
     for (const char* d : crt_dirs) {
         if (dir_exists(d)) sys.sys_lib_dirs.push_back(d);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        cache.toolchain        = sys;
+        cache.toolchain_inited = true;
     }
     return sys;
 }
@@ -319,6 +431,29 @@ std::string InputLoader::find_library_file(const std::string& lib_name) const {
         }
         return {};
     }
+    if (req_.library_paths.empty()) {
+        std::string lkey = (req_.is_static ? "S:" : "D:") + lib_name;
+        auto& cache = get_userspace_linker_cache();
+        {
+            std::lock_guard<std::mutex> lk(cache.mtx);
+            auto it = cache.sys_lib_lookup.find(lkey);
+            if (it != cache.sys_lib_lookup.end()) return it->second;
+        }
+        std::string found;
+        for (const auto& d : search_dirs_) {
+            if (!req_.is_static) {
+                std::string so_cand = d + "/lib" + lib_name + ".so";
+                if (file_exists(so_cand)) { found = std::move(so_cand); break; }
+            }
+            std::string a_cand = d + "/lib" + lib_name + ".a";
+            if (file_exists(a_cand)) { found = std::move(a_cand); break; }
+        }
+        if (!found.empty() && is_immutable_sys_lib_path(found)) {
+            std::lock_guard<std::mutex> lk(cache.mtx);
+            cache.sys_lib_lookup.emplace(std::move(lkey), found);
+        }
+        return found;
+    }
     for (const auto& d : search_dirs_) {
         if (!req_.is_static) {
             std::string so_cand = d + "/lib" + lib_name + ".so";
@@ -330,10 +465,10 @@ std::string InputLoader::find_library_file(const std::string& lib_name) const {
     return {};
 }
 
-bool InputLoader::parse_archive(
+bool InputLoader::parse_archive_data(
     std::shared_ptr<MappedFile> mf,
     bool                        is_thin,
-    LoadedArchive&              ar,
+    ParsedArchiveData&          ar,
     std::string&                err)
 {
     ar.path    = mf->path;
@@ -419,7 +554,6 @@ bool InputLoader::parse_archive(
         off_to_member[mem_hdr_off] = midx;
 
         if (is_thin) {
-            // In GNU thin archives, payload is NOT stored inline for regular members!
             pos = payload_off;
         } else {
             if (payload_off + mem_size > size) break;
@@ -433,6 +567,7 @@ bool InputLoader::parse_archive(
         size_t ent_sz = symtab_64 ? 8 : 4;
         size_t offs_end = ent_sz + (size_t)nsyms * ent_sz;
         if (offs_end <= symtab_sz) {
+            ar.sym_to_member.reserve((size_t)nsyms);
             const char* names_cur = reinterpret_cast<const char*>(symtab_ptr + offs_end);
             const char* names_end = reinterpret_cast<const char*>(symtab_ptr + symtab_sz);
             for (uint64_t i = 0; i < nsyms && names_cur < names_end; i++) {
@@ -444,8 +579,7 @@ bool InputLoader::parse_archive(
                 size_t nlen = nul ? (size_t)(nul - names_cur) : (size_t)(names_end - names_cur);
                 auto it = off_to_member.find(moff);
                 if (it != off_to_member.end() && nlen > 0) {
-                    std::string sname(names_cur, nlen);
-                    ar.sym_to_member.emplace(std::move(sname), it->second);
+                    ar.sym_to_member.emplace(std::string(names_cur, nlen), it->second);
                 }
                 names_cur = nul ? (nul + 1) : names_end;
             }
@@ -453,14 +587,24 @@ bool InputLoader::parse_archive(
     } else if (!ar.members.empty()) {
         // Fallback: archive without '/' index — scan member symbol tables directly
         for (uint32_t mi = 0; mi < ar.members.size(); mi++) {
-            LoadedObj tmp;
-            std::string tmp_err;
-            if (!extract_archive_member(ar, mi, tmp, tmp_err)) continue;
+            const ArchiveMember& m = ar.members[mi];
+            const uint8_t* mptr = nullptr;
+            size_t msz = 0;
+            std::shared_ptr<MappedFile> tf;
+            if (m.is_thin) {
+                std::string full_path = m.raw_name;
+                if (full_path.empty() || full_path[0] != '/') full_path = ar.dir + "/" + full_path;
+                tf = std::make_shared<MappedFile>();
+                std::string tmp_err;
+                if (!tf->open_readonly(full_path, tmp_err)) continue;
+                mptr = tf->data; msz = tf->size;
+            } else if (m.data_off + m.data_size <= ar.file->size) {
+                mptr = ar.file->data + m.data_off; msz = (size_t)m.data_size;
+            }
+            if (!mptr || msz == 0) continue;
             std::vector<std::string> defs, us, uw;
-            if (scan_et_rel_symbols_host(tmp.h_bytes, tmp.size, defs, us, uw)) {
-                for (auto& d : defs) {
-                    ar.sym_to_member.emplace(std::move(d), mi);
-                }
+            if (scan_et_rel_symbols_host(mptr, msz, defs, us, uw)) {
+                for (auto& d : defs) ar.sym_to_member.emplace(std::move(d), mi);
             }
         }
     }
@@ -473,8 +617,8 @@ bool InputLoader::extract_archive_member(
     LoadedObj&     out_obj,
     std::string&   err)
 {
-    if (mem_idx >= ar.members.size()) return false;
-    ArchiveMember& m = ar.members[mem_idx];
+    if (!ar.data || mem_idx >= ar.data->members.size()) return false;
+    const ArchiveMember& m = ar.data->members[mem_idx];
     out_obj.name    = m.name;
     out_obj.d_bytes = nullptr;
     out_obj.is_crt  = false;
@@ -482,7 +626,7 @@ bool InputLoader::extract_archive_member(
     if (m.is_thin) {
         std::string full_path = m.raw_name;
         if (full_path.empty() || full_path[0] != '/') {
-            full_path = ar.dir + "/" + full_path;
+            full_path = ar.data->dir + "/" + full_path;
         }
         auto tf = std::make_shared<MappedFile>();
         if (!tf->open_readonly(full_path, err)) return false;
@@ -492,19 +636,18 @@ bool InputLoader::extract_archive_member(
         return true;
     }
 
-    if (m.data_off + m.data_size > ar.file->size) {
+    if (m.data_off + m.data_size > ar.data->file->size) {
         err = "archive member out of bounds: " + m.name;
         return false;
     }
-    out_obj.h_bytes = ar.file->data + m.data_off;
+    out_obj.h_bytes = ar.data->file->data + m.data_off;
     out_obj.size    = (size_t)m.data_size;
     return true;
 }
 
-bool InputLoader::parse_dso(
+bool InputLoader::parse_dso_data(
     const MappedFile& mf,
-    bool              as_needed,
-    LoadedDso&        dso,
+    ParsedDsoData&    dso,
     std::string&      err)
 {
     const uint8_t* buf = mf.data;
@@ -526,17 +669,15 @@ bool InputLoader::parse_dso(
         return false;
     }
 
-    dso.path      = mf.path;
-    dso.soname    = basename_of(mf.path);
-    dso.as_needed = as_needed;
-    dso.is_needed = !as_needed;
+    dso.path   = mf.path;
+    dso.soname = basename_of(mf.path);
 
     int dynsym_idx = -1;
     int versym_idx = -1;
     int dynamic_idx = -1;
     for (uint32_t i = 0; i < nsh; i++) {
-        if (sh[i].sh_type == SHT_DYNSYM)     dynsym_idx  = (int)i;
-        else if (sh[i].sh_type == SHT_GNU_VERSYM) versym_idx = (int)i;
+        if (sh[i].sh_type == SHT_DYNSYM)          dynsym_idx  = (int)i;
+        else if (sh[i].sh_type == SHT_GNU_VERSYM) versym_idx  = (int)i;
         else if (sh[i].sh_type == SHT_DYNAMIC)    dynamic_idx = (int)i;
     }
 
@@ -590,12 +731,10 @@ bool InputLoader::parse_dso(
         const char* nm = strtab + s.st_name;
         if (!nm[0]) continue;
 
-        // GNU versym: bit 15 (0x8000) means non-default legacy version (@GLIBC_2.2.5)
-        // Value 0 = local, 1 = global unversioned, >=2 = versioned (default if bit 15 == 0)
         bool is_default = true;
         if (versyms) {
             uint16_t v = versyms[i];
-            if (v == 0) continue; // local-only symbol
+            if (v == 0) continue;
             if (v & 0x8000u) is_default = false;
         }
 
@@ -612,14 +751,12 @@ bool InputLoader::parse_dso(
         if (it == dso.exports.end()) {
             dso.exports.emplace(exp.name, exp);
         } else {
-            // Prefer default version over hidden legacy version; among equal, strong over weak
             bool better = (!it->second.is_default_ver && exp.is_default_ver) ||
                           (it->second.is_default_ver == exp.is_default_ver &&
                            it->second.st_bind == elf64::STB_WEAK && exp.st_bind == elf64::STB_GLOBAL);
             if (better) it->second = exp;
         }
 
-        // Track STT_OBJECT address aliases (e.g., environ <-> __environ) for R_X86_64_COPY
         if (type == elf64::STT_OBJECT && s.st_size > 0 && is_default) {
             uint64_t akey = ((uint64_t)s.st_shndx << 48) ^ s.st_value;
             auto& vec = dso.obj_addr_aliases[akey];
@@ -631,60 +768,26 @@ bool InputLoader::parse_dso(
     return true;
 }
 
-bool InputLoader::parse_ld_script(
-    const std::string&        script_path,
-    const uint8_t*            data,
-    size_t                    size,
-    bool                      whole_archive,
-    bool                      as_needed,
-    int32_t                   parent_group_id,
-    std::vector<LoadedObj>&   direct_objs,
-    std::vector<GpuLinkDiag>& diags)
+bool InputLoader::parse_ld_script_tokens(
+    const std::string&              script_path,
+    const std::vector<std::string>& toks,
+    bool                            whole_archive,
+    bool                            as_needed,
+    int32_t                         parent_group_id,
+    std::vector<LoadedObj>&         direct_objs,
+    std::vector<GpuLinkDiag>&       diags)
 {
-    // Tokenize GNU ld ASCII script (OUTPUT_FORMAT, GROUP, INPUT, AS_NEEDED)
-    std::vector<std::string> toks;
-    size_t i = 0;
-    while (i < size) {
-        unsigned char c = data[i];
-        if (std::isspace(c) || c == ',') { i++; continue; }
-        if (c == '/' && i + 1 < size && data[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < size && !(data[i] == '*' && data[i + 1] == '/')) i++;
-            i = (i + 1 < size) ? i + 2 : size;
-            continue;
-        }
-        if (c == '#') {
-            while (i < size && data[i] != '\n') i++;
-            continue;
-        }
-        if (c == '(' || c == ')' || c == ';') {
-            toks.emplace_back(1, (char)c);
-            i++;
-            continue;
-        }
-        if (c == '"') {
-            i++;
-            size_t start = i;
-            while (i < size && data[i] != '"') i++;
-            toks.emplace_back(reinterpret_cast<const char*>(data + start), i - start);
-            if (i < size) i++;
-            continue;
-        }
-        size_t start = i;
-        while (i < size) {
-            unsigned char d = data[i];
-            if (std::isspace(d) || d == '(' || d == ')' || d == ',' || d == ';') break;
-            i++;
-        }
-        toks.emplace_back(reinterpret_cast<const char*>(data + start), i - start);
-    }
-
     std::string sdir = dirname_of(script_path);
     auto resolve_script_entry = [&](const std::string& tok) -> std::string {
         if (tok.size() > 2 && tok[0] == '-' && tok[1] == 'l') {
             return find_library_file(tok.substr(2));
         }
         if (!tok.empty() && tok[0] == '/') {
+            if (is_immutable_sys_lib_path(tok)) {
+                auto& cache = get_userspace_linker_cache();
+                std::lock_guard<std::mutex> lk(cache.mtx);
+                if (cache.files.count(tok)) return tok;
+            }
             if (file_exists(tok)) return tok;
         }
         std::string rel = sdir + "/" + tok;
@@ -764,67 +867,135 @@ bool InputLoader::process_file_path(
     std::vector<LoadedObj>&   direct_objs,
     std::vector<GpuLinkDiag>& diags)
 {
-    auto mf = std::make_shared<MappedFile>();
-    std::string err;
-    if (!mf->open_readonly(path, err)) {
-        diags.push_back({GpuLinkDiag::ERROR, err, path, "", 0, ""});
-        return false;
+    const bool sys_immut = is_immutable_sys_lib_path(path);
+    auto& cache = get_userspace_linker_cache();
+
+    CachedLinkArtifact art;
+    bool cache_hit = false;
+    CachedFileSig disk_sig{};
+    bool have_sig = false;
+
+    {
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        auto it = cache.files.find(path);
+        if (it != cache.files.end()) {
+            if (sys_immut) {
+                art = it->second;
+                cache_hit = true;
+            } else {
+                if (CachedFileSig::capture(path, disk_sig)) {
+                    have_sig = true;
+                    if (it->second.sig.equals(disk_sig)) {
+                        art = it->second;
+                        cache_hit = true;
+                    }
+                }
+            }
+        }
     }
 
-    if (is_elf_magic(mf->data, mf->size)) {
-        const auto* eh = reinterpret_cast<const elf64::Ehdr*>(mf->data);
-        if (eh->e_type == ET_REL) {
-            owned_files_.push_back(mf);
-            LoadedObj obj;
-            obj.name    = path;
-            obj.h_bytes = mf->data;
-            obj.size    = mf->size;
-            obj.is_crt  = is_crt;
-            uint32_t oidx = (uint32_t)direct_objs.size();
-            direct_objs.push_back(std::move(obj));
-            items_.push_back({InputItem::OBJ_DIRECT, oidx, false, group_id});
-            return true;
+    if (!cache_hit) {
+        if (!have_sig && !CachedFileSig::capture(path, disk_sig)) {
+            diags.push_back({GpuLinkDiag::ERROR, "cannot open file '" + path + "'", path, "", 0, ""});
+            return false;
         }
-        if (eh->e_type == ET_DYN) {
-            auto it = dso_path_to_idx_.find(path);
-            if (it != dso_path_to_idx_.end()) {
-                if (!as_needed) dsos_[it->second].is_needed = true;
-                items_.push_back({InputItem::DSO, it->second, false, group_id});
-                return true;
-            }
-            LoadedDso dso;
-            if (!parse_dso(*mf, as_needed, dso, err)) {
-                diags.push_back({GpuLinkDiag::ERROR, err, path, "", 0, ""});
-                return false;
-            }
-            uint32_t didx = (uint32_t)dsos_.size();
-            dso_path_to_idx_[path] = didx;
-            dsos_.push_back(std::move(dso));
-            items_.push_back({InputItem::DSO, didx, false, group_id});
-            return true;
-        }
-        diags.push_back({GpuLinkDiag::ERROR,
-            "unsupported ELF file type " + std::to_string(eh->e_type) + " in '" + path + "'",
-            path, "", 0, ""});
-        return false;
-    }
-
-    if (is_ar_magic(mf->data, mf->size) || is_thin_ar_magic(mf->data, mf->size)) {
-        bool is_thin = is_thin_ar_magic(mf->data, mf->size);
-        owned_files_.push_back(mf);
-        LoadedArchive ar;
-        if (!parse_archive(mf, is_thin, ar, err)) {
+        auto mf = std::make_shared<MappedFile>();
+        std::string err;
+        if (!mf->open_readonly(path, err)) {
             diags.push_back({GpuLinkDiag::ERROR, err, path, "", 0, ""});
             return false;
         }
+        art.sig = disk_sig;
+        art.mf  = mf;
+
+        if (is_elf_magic(mf->data, mf->size)) {
+            const auto* eh = reinterpret_cast<const elf64::Ehdr*>(mf->data);
+            if (eh->e_type == ET_REL) {
+                art.kind = CachedLinkArtifact::REL_OBJ;
+                if (is_crt || sys_immut) {
+                    auto syms = std::make_shared<CachedObjSyms>();
+                    scan_et_rel_symbols_host(mf->data, mf->size, syms->defined, syms->undef_strong, syms->undef_weak);
+                    art.obj_syms = std::move(syms);
+                }
+            } else if (eh->e_type == ET_DYN) {
+                auto dso_data = std::make_shared<ParsedDsoData>();
+                if (!parse_dso_data(*mf, *dso_data, err)) {
+                    diags.push_back({GpuLinkDiag::ERROR, err, path, "", 0, ""});
+                    return false;
+                }
+                art.kind = CachedLinkArtifact::DSO;
+                art.dso  = std::move(dso_data);
+                art.mf.reset(); // Parsed DSO tables no longer need mmap open
+            } else {
+                diags.push_back({GpuLinkDiag::ERROR,
+                    "unsupported ELF file type " + std::to_string(eh->e_type) + " in '" + path + "'",
+                    path, "", 0, ""});
+                return false;
+            }
+        } else if (is_ar_magic(mf->data, mf->size) || is_thin_ar_magic(mf->data, mf->size)) {
+            bool is_thin = is_thin_ar_magic(mf->data, mf->size);
+            auto ar_data = std::make_shared<ParsedArchiveData>();
+            if (!parse_archive_data(mf, is_thin, *ar_data, err)) {
+                diags.push_back({GpuLinkDiag::ERROR, err, path, "", 0, ""});
+                return false;
+            }
+            art.kind    = CachedLinkArtifact::ARCHIVE;
+            art.archive = std::move(ar_data);
+        } else {
+            art.kind        = CachedLinkArtifact::LD_SCRIPT;
+            art.script_toks = tokenize_ld_script(mf->data, mf->size);
+            art.mf.reset();
+        }
+
+        // Cache system libraries/CRTs/DSOs/archives/scripts (and user DSOs/non-thin archives validated by mtime+size+ino)
+        if (sys_immut || art.kind == CachedLinkArtifact::DSO ||
+            (art.kind == CachedLinkArtifact::ARCHIVE && art.archive && !art.archive->is_thin) ||
+            art.kind == CachedLinkArtifact::LD_SCRIPT) {
+            std::lock_guard<std::mutex> lk(cache.mtx);
+            cache.files[path] = art;
+        }
+    }
+
+    if (art.kind == CachedLinkArtifact::REL_OBJ) {
+        owned_files_.push_back(art.mf);
+        LoadedObj obj;
+        obj.name        = path;
+        obj.h_bytes     = art.mf->data;
+        obj.size        = art.mf->size;
+        obj.is_crt      = is_crt;
+        obj.cached_syms = art.obj_syms;
+        uint32_t oidx   = (uint32_t)direct_objs.size();
+        direct_objs.push_back(std::move(obj));
+        items_.push_back({InputItem::OBJ_DIRECT, oidx, false, group_id});
+        return true;
+    }
+    if (art.kind == CachedLinkArtifact::DSO) {
+        auto it = dso_path_to_idx_.find(path);
+        if (it != dso_path_to_idx_.end()) {
+            if (!as_needed) dsos_[it->second].is_needed = true;
+            items_.push_back({InputItem::DSO, it->second, false, group_id});
+            return true;
+        }
+        LoadedDso dso;
+        dso.data      = art.dso;
+        dso.as_needed = as_needed;
+        dso.is_needed = !as_needed;
+        uint32_t didx = (uint32_t)dsos_.size();
+        dso_path_to_idx_[path] = didx;
+        dsos_.push_back(std::move(dso));
+        items_.push_back({InputItem::DSO, didx, false, group_id});
+        return true;
+    }
+    if (art.kind == CachedLinkArtifact::ARCHIVE) {
+        LoadedArchive ar;
+        ar.data = art.archive;
+        ar.extracted.assign(art.archive->members.size(), 0u);
         uint32_t aidx = (uint32_t)archives_.size();
         archives_.push_back(std::move(ar));
         items_.push_back({InputItem::ARCHIVE, aidx, whole_archive, group_id});
         return true;
     }
-
-    // Try GNU ld ASCII linker script (e.g., /usr/lib/x86_64-linux-gnu/libc.so, libm.so, libm.a, libgcc_s.so)
-    return parse_ld_script(path, mf->data, mf->size, whole_archive, as_needed, group_id, direct_objs, diags);
+    return parse_ld_script_tokens(path, art.script_toks, whole_archive, as_needed, group_id, direct_objs, diags);
 }
 
 bool InputLoader::ingest_inputs(
@@ -846,7 +1017,7 @@ bool InputLoader::ingest_inputs(
     if (use_startfiles) {
         const std::string& crtbegin = req_.is_static ? sys_.crtbeginT : sys_.crtbegin;
         for (const auto& p : {sys_.crt1, sys_.crti, crtbegin}) {
-            if (!p.empty() && file_exists(p)) {
+            if (!p.empty()) {
                 if (!process_file_path(p, false, false, -1, true, direct_objs, diags)) return false;
             }
         }
@@ -939,22 +1110,45 @@ bool InputLoader::ingest_inputs(
     // 4. Post-CRT objects (crtend.o, crtn.o) MUST come LAST so .fini/.init/.tm_clone_table close properly!
     std::vector<LoadedObj> post_crt_objs;
     if (use_startfiles) {
+        auto& cache = get_userspace_linker_cache();
         for (const auto& p : {sys_.crtend, sys_.crtn}) {
-            if (!p.empty() && file_exists(p)) {
+            if (p.empty()) continue;
+            CachedLinkArtifact art;
+            bool hit = false;
+            {
+                std::lock_guard<std::mutex> lk(cache.mtx);
+                auto it = cache.files.find(p);
+                if (it != cache.files.end() && it->second.kind == CachedLinkArtifact::REL_OBJ) {
+                    art = it->second;
+                    hit = true;
+                }
+            }
+            if (!hit) {
                 auto mf = std::make_shared<MappedFile>();
                 std::string err;
                 if (!mf->open_readonly(p, err)) {
                     diags.push_back({GpuLinkDiag::ERROR, err, p, "", 0, ""});
                     return false;
                 }
-                owned_files_.push_back(mf);
-                LoadedObj obj;
-                obj.name    = p;
-                obj.h_bytes = mf->data;
-                obj.size    = mf->size;
-                obj.is_crt  = true;
-                post_crt_objs.push_back(std::move(obj));
+                art.kind = CachedLinkArtifact::REL_OBJ;
+                CachedFileSig::capture(p, art.sig);
+                art.mf = mf;
+                auto syms = std::make_shared<CachedObjSyms>();
+                scan_et_rel_symbols_host(mf->data, mf->size, syms->defined, syms->undef_strong, syms->undef_weak);
+                art.obj_syms = std::move(syms);
+                if (is_immutable_sys_lib_path(p)) {
+                    std::lock_guard<std::mutex> lk(cache.mtx);
+                    cache.files[p] = art;
+                }
             }
+            owned_files_.push_back(art.mf);
+            LoadedObj obj;
+            obj.name        = p;
+            obj.h_bytes     = art.mf->data;
+            obj.size        = art.mf->size;
+            obj.is_crt      = true;
+            obj.cached_syms = art.obj_syms;
+            post_crt_objs.push_back(std::move(obj));
         }
     }
 
@@ -969,6 +1163,20 @@ bool InputLoader::ingest_inputs(
     if (!req_.entry_symbol.empty()) undef_strong.insert(req_.entry_symbol);
 
     auto absorb_host_obj = [&](const LoadedObj& obj) {
+        if (obj.cached_syms) {
+            for (const auto& d : obj.cached_syms->defined) {
+                defined_syms.insert(d);
+                undef_strong.erase(d);
+                undef_weak.erase(d);
+            }
+            for (const auto& u : obj.cached_syms->undef_strong) {
+                if (defined_syms.find(u) == defined_syms.end()) undef_strong.insert(u);
+            }
+            for (const auto& u : obj.cached_syms->undef_weak) {
+                if (defined_syms.find(u) == defined_syms.end()) undef_weak.insert(u);
+            }
+            return;
+        }
         if (!obj.h_bytes || obj.size == 0) return;
         std::vector<std::string> defs, us, uw;
         if (scan_et_rel_symbols_host(obj.h_bytes, obj.size, defs, us, uw)) {
@@ -993,15 +1201,16 @@ bool InputLoader::ingest_inputs(
     std::unordered_set<std::string> dso_provided_syms;
 
     auto scan_archive_once = [&](LoadedArchive& ar, bool whole) -> bool {
+        if (!ar.data) return false;
         bool pulled_any = false;
         std::string err;
         if (whole) {
-            for (uint32_t mi = 0; mi < ar.members.size(); mi++) {
-                if (ar.members[mi].extracted) continue;
-                ar.members[mi].extracted = true;
+            for (uint32_t mi = 0; mi < ar.data->members.size(); mi++) {
+                if (ar.extracted[mi]) continue;
+                ar.extracted[mi] = 1u;
                 LoadedObj obj;
                 if (!extract_archive_member(ar, mi, obj, err)) {
-                    diags.push_back({GpuLinkDiag::ERROR, err, ar.path, "", 0, ""});
+                    diags.push_back({GpuLinkDiag::ERROR, err, ar.data->path, "", 0, ""});
                     return false;
                 }
                 absorb_host_obj(obj);
@@ -1011,7 +1220,6 @@ bool InputLoader::ingest_inputs(
             }
             return pulled_any;
         }
-        // Pull members matching currently unresolved strong symbols (and loop internally until fixed point for this archive)
         bool local_progress = true;
         while (local_progress) {
             local_progress = false;
@@ -1019,19 +1227,19 @@ bool InputLoader::ingest_inputs(
             for (const auto& sym : undef_strong) {
                 if (defined_syms.count(sym)) continue;
                 if (dso_provided_syms.count(sym)) continue;
-                auto it = ar.sym_to_member.find(sym);
-                if (it != ar.sym_to_member.end() && !ar.members[it->second].extracted) {
+                auto it = ar.data->sym_to_member.find(sym);
+                if (it != ar.data->sym_to_member.end() && !ar.extracted[it->second]) {
                     to_pull.push_back(it->second);
                 }
             }
             std::sort(to_pull.begin(), to_pull.end());
             to_pull.erase(std::unique(to_pull.begin(), to_pull.end()), to_pull.end());
             for (uint32_t mi : to_pull) {
-                if (ar.members[mi].extracted) continue;
-                ar.members[mi].extracted = true;
+                if (ar.extracted[mi]) continue;
+                ar.extracted[mi] = 1u;
                 LoadedObj obj;
                 if (!extract_archive_member(ar, mi, obj, err)) {
-                    diags.push_back({GpuLinkDiag::ERROR, err, ar.path, "", 0, ""});
+                    diags.push_back({GpuLinkDiag::ERROR, err, ar.data->path, "", 0, ""});
                     return false;
                 }
                 absorb_host_obj(obj);
@@ -1048,10 +1256,8 @@ bool InputLoader::ingest_inputs(
     while (idx < items_.size()) {
         int32_t gid = items_[idx].group_id;
         if (gid >= 0) {
-            // Find end of this group
             size_t g_end = idx;
             while (g_end < items_.size() && items_[g_end].group_id == gid) g_end++;
-            // First emit any direct objects in the group once
             for (size_t k = idx; k < g_end; k++) {
                 if (items_[k].kind == InputItem::OBJ_DIRECT) {
                     LoadedObj& o = direct_objs[items_[k].idx];
@@ -1059,7 +1265,6 @@ bool InputLoader::ingest_inputs(
                     out_objs.push_back(std::move(o));
                 }
             }
-            // Iterate archives & DSOs in the group until fixed point
             bool progress = true;
             while (progress) {
                 progress = false;
@@ -1067,7 +1272,7 @@ bool InputLoader::ingest_inputs(
                     if (items_[k].kind == InputItem::DSO) {
                         const auto& dso = dsos_[items_[k].idx];
                         for (const auto& u : undef_strong) {
-                            if (dso.exports.count(u)) dso_provided_syms.insert(u);
+                            if (dso.data->exports.count(u)) dso_provided_syms.insert(u);
                         }
                     } else if (items_[k].kind == InputItem::ARCHIVE) {
                         if (scan_archive_once(archives_[items_[k].idx], items_[k].whole_archive)) {
@@ -1087,7 +1292,7 @@ bool InputLoader::ingest_inputs(
             } else if (it.kind == InputItem::DSO) {
                 const auto& dso = dsos_[it.idx];
                 for (const auto& u : undef_strong) {
-                    if (dso.exports.count(u)) dso_provided_syms.insert(u);
+                    if (dso.data->exports.count(u)) dso_provided_syms.insert(u);
                 }
             } else if (it.kind == InputItem::ARCHIVE) {
                 scan_archive_once(archives_[it.idx], it.whole_archive);
@@ -1114,15 +1319,16 @@ bool InputLoader::pull_archive_members_for_undefs(
 {
     if (archives_.empty() || undef_names.empty()) return true;
 
-    // Build set of symbols already satisfied by loaded DSOs
-    std::unordered_set<std::string> dso_syms;
-    for (const auto& dso : dsos_) {
-        for (const auto& kv : dso.exports) dso_syms.insert(kv.first);
-    }
+    auto is_dso_sym = [&](const std::string& sym) -> bool {
+        for (const auto& dso : dsos_) {
+            if (dso.data && dso.data->exports.count(sym)) return true;
+        }
+        return false;
+    };
 
     std::unordered_set<std::string> pending;
     for (const auto& u : undef_names) {
-        if (!defined_set.count(u) && !dso_syms.count(u)) pending.insert(u);
+        if (!defined_set.count(u) && !is_dso_sym(u)) pending.insert(u);
     }
     if (pending.empty()) return true;
 
@@ -1131,20 +1337,21 @@ bool InputLoader::pull_archive_members_for_undefs(
     while (progress && !pending.empty()) {
         progress = false;
         for (auto& ar : archives_) {
+            if (!ar.data) continue;
             std::vector<uint32_t> to_pull;
             for (const auto& sym : pending) {
-                auto it = ar.sym_to_member.find(sym);
-                if (it != ar.sym_to_member.end() && !ar.members[it->second].extracted) {
+                auto it = ar.data->sym_to_member.find(sym);
+                if (it != ar.data->sym_to_member.end() && !ar.extracted[it->second]) {
                     to_pull.push_back(it->second);
                 }
             }
             std::sort(to_pull.begin(), to_pull.end());
             to_pull.erase(std::unique(to_pull.begin(), to_pull.end()), to_pull.end());
             for (uint32_t mi : to_pull) {
-                ar.members[mi].extracted = true;
+                ar.extracted[mi] = 1u;
                 LoadedObj obj;
                 if (!extract_archive_member(ar, mi, obj, err)) {
-                    diags.push_back({GpuLinkDiag::ERROR, err, ar.path, "", 0, ""});
+                    diags.push_back({GpuLinkDiag::ERROR, err, ar.data->path, "", 0, ""});
                     return false;
                 }
                 std::vector<std::string> defs, us, uw;
@@ -1154,7 +1361,7 @@ bool InputLoader::pull_archive_members_for_undefs(
                         pending.erase(d);
                     }
                     for (const auto& u : us) {
-                        if (!defined_set.count(u) && !dso_syms.count(u)) pending.insert(u);
+                        if (!defined_set.count(u) && !is_dso_sym(u)) pending.insert(u);
                     }
                 }
                 out_new_objs.push_back(std::move(obj));

@@ -379,6 +379,12 @@ HostVfsBuilder::RawFileBuf HostVfsBuilder::read_and_guard_file(
     if (daemon_cache) {
         auto cf = daemon_cache->find_file(np);
         if (cf) {
+            if (is_immutable_sys_path(np, cached_builtin_inc_dir) &&
+                (!detect_guard || cf->guard_checked)) {
+                rf.cached = std::move(cf);
+                rf.ok = true;
+                return rf;
+            }
             struct stat st{};
             int sr = (dir_fd >= 0 && rel_name) ? ::fstatat(dir_fd, rel_name, &st, 0) : ::stat(np.c_str(), &st);
             if (sr == 0 && S_ISREG(st.st_mode) &&
@@ -395,7 +401,11 @@ HostVfsBuilder::RawFileBuf HostVfsBuilder::read_and_guard_file(
         } else {
             DaemonMissingEntry me{};
             if (daemon_cache->find_missing(np, me)) {
-                DirStatInfo dsi = get_dir_stat(dirname_of(np));
+                std::string pdir = dirname_of(np);
+                if (is_immutable_sys_path(pdir, cached_builtin_inc_dir)) {
+                    return rf;
+                }
+                DirStatInfo dsi = get_dir_stat(pdir);
                 if (me.dir_absent && !dsi.exists) return rf;
                 if (!me.dir_absent && dsi.exists &&
                     dsi.mtime_sec == me.dir_mtime_sec && dsi.mtime_nsec == me.dir_mtime_nsec) {
@@ -570,10 +580,17 @@ std::vector<int32_t> HostVfsBuilder::load_files_parallel(
     size_t m = to_load_idx.size();
     if (m == 0) return out_ids;
     std::vector<RawFileBuf> bufs(m);
-    global_vfs_pool().parallel_for(m, [&](size_t k) {
-        size_t idx = to_load_idx[k];
-        bufs[k] = read_and_guard_file(nps[idx], raw_items[idx].second, !is_root_tu);
-    }, 4);
+    if (m <= 4 || (daemon_cache && m <= 32)) {
+        for (size_t k = 0; k < m; k++) {
+            size_t idx = to_load_idx[k];
+            bufs[k] = read_and_guard_file(nps[idx], raw_items[idx].second, !is_root_tu);
+        }
+    } else {
+        global_vfs_pool().parallel_for(m, [&](size_t k) {
+            size_t idx = to_load_idx[k];
+            bufs[k] = read_and_guard_file(nps[idx], raw_items[idx].second, !is_root_tu);
+        }, 4);
+    }
     for (size_t k = 0; k < m; k++) commit_raw_file(bufs[k], bfs);
     for (size_t i = 0; i < n; i++) {
         if (out_ids[i] < 0) {
@@ -721,7 +738,11 @@ void HostVfsBuilder::process_bfs_level(const std::vector<int32_t>& level, std::q
         }
     };
 
-    global_vfs_pool().parallel_for(nj, run_job, 4);
+    if (nj <= 8 || (daemon_cache && nj <= 32)) {
+        for (size_t j = 0; j < nj; j++) run_job(j);
+    } else {
+        global_vfs_pool().parallel_for(nj, run_job, 4);
+    }
 
     // Deterministic single-threaded commit
     std::vector<int32_t> job_fid(nj, -1);
@@ -801,9 +822,18 @@ void HostVfsBuilder::preload_project_headers(const std::vector<std::string>& dir
     std::vector<std::vector<std::string>> per_dir(nd);
     std::vector<bool> ok_dir(nd, false);
 
-    global_vfs_pool().parallel_for(nd, [&](size_t idx) {
+    auto scan_one_dir = [&](size_t idx) {
         const std::string& d = dirs[idx];
         if (daemon_cache) {
+            if (is_immutable_sys_path(d, cached_builtin_inc_dir)) {
+                std::lock_guard<std::mutex> lk(daemon_cache->dir_mtx);
+                auto it = daemon_cache->preload_dirs.find(d);
+                if (it != daemon_cache->preload_dirs.end()) {
+                    ok_dir[idx] = !it->second.too_large;
+                    if (ok_dir[idx]) per_dir[idx] = it->second.files;
+                    return;
+                }
+            }
             struct stat st{};
             if (::stat(d.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
             {
@@ -839,7 +869,12 @@ void HostVfsBuilder::preload_project_headers(const std::vector<std::string>& dir
                 per_dir[idx] = std::move(found);
             }
         }
-    }, 2);
+    };
+    if (nd <= 2) {
+        for (size_t idx = 0; idx < nd; idx++) scan_one_dir(idx);
+    } else {
+        global_vfs_pool().parallel_for(nd, scan_one_dir, 2);
+    }
 
     std::vector<std::pair<std::string, int32_t>> batch;
     for (size_t idx = 0; idx < nd; idx++) {
@@ -1135,15 +1170,25 @@ void HostVfsBuilder::assemble_upload_slab() {
     }
     upload_total_bytes = pos;
 
-    // Parallel memcpy of all file bytes into contiguous upload slab
+    // Copy all file bytes into contiguous upload slab (inline for small VFS to avoid pool wake latency)
     size_t nf = files.size();
-    global_vfs_pool().parallel_for(nf, [&](size_t i) {
-        const auto& pl = payloads[i];
-        const char* src = pl.ptr ? pl.ptr : pl.virt_bytes.data();
-        if (src && pl.len > 0) {
-            memcpy(upload_ptr + files[i].data_off, src, pl.len);
+    if (nf <= 256 && raw_data_size <= (4u << 20)) {
+        for (size_t i = 0; i < nf; i++) {
+            const auto& pl = payloads[i];
+            const char* src = pl.ptr ? pl.ptr : pl.virt_bytes.data();
+            if (src && pl.len > 0) {
+                memcpy(upload_ptr + files[i].data_off, src, pl.len);
+            }
         }
-    }, 16);
+    } else {
+        global_vfs_pool().parallel_for(nf, [&](size_t i) {
+            const auto& pl = payloads[i];
+            const char* src = pl.ptr ? pl.ptr : pl.virt_bytes.data();
+            if (src && pl.len > 0) {
+                memcpy(upload_ptr + files[i].data_off, src, pl.len);
+            }
+        }, 16);
+    }
     memset(upload_ptr + raw_data_size, 0, off_paths - raw_data_size);
     memcpy(upload_ptr + off_paths,   paths_buf.data(),     paths_buf.size());
     memset(upload_ptr + off_paths + paths_buf.size(), 0, 16);
@@ -1179,13 +1224,15 @@ std::vector<int32_t> HostVfsBuilder::build_host(
 
     inc_dirs.clear();
     for (const auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
-    inc_dirs.push_back(norm_path(builtin_inc_dir));
+    cached_builtin_inc_dir = norm_path(builtin_inc_dir);
+    inc_dirs.push_back(cached_builtin_inc_dir);
     if (!nostdinc) {
         inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
         inc_dirs.push_back("/usr/include");
     }
     inc_dir_fds.resize(inc_dirs.size(), -1);
     for (size_t k = 0; k < inc_dirs.size(); k++) {
+        if (daemon_cache && is_immutable_sys_path(inc_dirs[k], cached_builtin_inc_dir)) continue;
         inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     }
 

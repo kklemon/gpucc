@@ -738,7 +738,7 @@ __global__ void k_vfs_predecode_dirs(
     }
 }
 
-// Parse CLI -D predefs into shared VfsMacroDef pool (single thread, <0.05ms)
+// Parse CLI -D predefs into shared VfsMacroDef pool in parallel (256 threads, exact line order preserved!)
 __global__ void k_vfs_parse_predefs(
     const char* __restrict__ d_predefs, uint32_t predefs_len,
     VfsMacroDef* __restrict__ d_defs, uint32_t* d_num_defs, uint32_t max_defs,
@@ -747,24 +747,60 @@ __global__ void k_vfs_parse_predefs(
     uint32_t* __restrict__ d_global_macro_bloom,
     uint32_t* __restrict__ d_predef_ids, uint32_t* d_num_predefs, uint32_t max_predefs)
 {
-    uint32_t cnt = 0;
-    uint32_t p = 0;
-    while (p < predefs_len) {
-        uint32_t ls = p;
-        while (p < predefs_len && d_predefs[p] != '\n') p++;
-        uint32_t le = p;
-        if (p < predefs_len) p++;
-        if (le - ls > 8 && dev_streq_cstr(d_predefs + ls, 8, "#define ")) {
-            uint32_t id = vfs_parse_define_shared(
-                d_predefs + ls + 8, le - ls - 8,
+    __shared__ uint32_t s_ls[512];
+    __shared__ uint32_t s_le[512];
+    __shared__ uint32_t s_ids[512];
+    __shared__ uint32_t s_n;
+    __shared__ uint32_t s_pos;
+    __shared__ uint32_t s_out_cnt;
+
+    if (threadIdx.x == 0) { s_pos = 0u; s_out_cnt = 0u; }
+    __syncthreads();
+
+    while (true) {
+        if (threadIdx.x == 0) {
+            uint32_t p = s_pos;
+            uint32_t n = 0u;
+            while (p < predefs_len && n < 512u) {
+                uint32_t ls = p;
+                while (p < predefs_len && d_predefs[p] != '\n') p++;
+                uint32_t le = p;
+                if (p < predefs_len) p++;
+                if (le - ls > 8u && dev_streq_cstr(d_predefs + ls, 8u, "#define ")) {
+                    s_ls[n] = ls + 8u;
+                    s_le[n] = le;
+                    n++;
+                }
+            }
+            s_pos = p;
+            s_n = n;
+        }
+        __syncthreads();
+        uint32_t n = s_n;
+        if (n == 0u) break;
+
+        for (uint32_t k = threadIdx.x; k < n; k += blockDim.x) {
+            uint32_t ls = s_ls[k], le = s_le[k];
+            s_ids[k] = vfs_parse_define_shared(
+                d_predefs + ls, le - ls,
                 d_defs, d_num_defs, max_defs,
                 d_params, d_num_params, max_params,
                 d_text, d_text_used, max_text,
                 d_global_macro_bloom);
-            if (id != UINT32_MAX && cnt < max_predefs) d_predef_ids[cnt++] = id;
         }
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            uint32_t cnt = s_out_cnt;
+            for (uint32_t k = 0; k < n; k++) {
+                uint32_t id = s_ids[k];
+                if (id != UINT32_MAX && cnt < max_predefs) d_predef_ids[cnt++] = id;
+            }
+            s_out_cnt = cnt;
+        }
+        __syncthreads();
     }
-    *d_num_predefs = cnt;
+    if (threadIdx.x == 0) *d_num_predefs = s_out_cnt;
 }
 
 // Classify VMD_SIMPLE_LIT, VMD_HAS_HASH, VMD_FUNC_NO_RESCAN, VMD_FUNC_CONST, VMD_PASTE_SUFFIX + heavy macro Bloom + VfsNrSeg templates!
@@ -1200,6 +1236,14 @@ __global__ void k_vfs_classify_macros(
         if (be - bs == 60 && dev_streq_cstr(b + bs, 60, "((__GNUC__ << 16) + __GNUC_MINOR__ >= ((maj) << 16) + (min))")) {
             m.if_kind = IFK_GNUC_PREREQ;
         }
+    } else if (m.if_kind == IFK_NONE && m.num_params == 2 && !m.is_variadic &&
+               m.name_len == 14 && dev_streq_cstr(d_text + m.name_off, 14, "__GLIBC_PREREQ")) {
+        uint32_t bs = 0, be = bl;
+        while (bs < be && is_space_ch((unsigned char)b[bs])) bs++;
+        while (be > bs && is_space_ch((unsigned char)b[be - 1])) be--;
+        if (be - bs == 62 && dev_streq_cstr(b + bs, 62, "((__GLIBC__ << 16) + __GLIBC_MINOR__ >= ((maj) << 16) + (min))")) {
+            m.if_kind = IFK_GLIBC_PREREQ;
+        }
     }
 
     // Detect VMD_CALL_WRAPPER: function-like macro whose entire body is strictly `CALLEE(...)`
@@ -1454,7 +1498,7 @@ __global__ void k_vfs_classify_gaps(
     d_dirs[did].gap_flags = gf;
 }
 
-// Per-file kernel: link O(1) #if/#elif/#else/#endif jump targets + detect pure include guards!
+// Per-file warp-cooperative kernel: 32-lane parallel kind prefetch + O(1) #if/#elif/#else/#endif linking + pure guard detection!
 __global__ void k_vfs_link_if_and_guards(
     GpuVfs vfs,
     VfsDirEntry* __restrict__ d_dirs,
@@ -1463,60 +1507,75 @@ __global__ void k_vfs_link_if_and_guards(
     const uint32_t* __restrict__ d_global_undef_bloom,
     uint8_t* __restrict__ d_file_pure_guard)
 {
-    uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t tid  = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t fid  = tid >> 5;
+    uint32_t lane = tid & 31u;
     if (fid >= vfs.num_files) return;
 
     uint32_t ds = d_fdir_s[fid];
     uint32_t de = d_fdir_e[fid];
-    const VfsFileEntry& f = vfs.d_files[fid];
-    const char* data = vfs.d_data;
 
-    // 1. Link #if/#ifdef/#ifndef -> matching #elif/#else/#endif
+    // 1. Link #if/#ifdef/#ifndef -> matching #elif/#else/#endif (32 lanes prefetch .kind in parallel!)
     uint32_t stk_open[PP_MAX_IF_DEPTH];
     uint32_t stk_prev[PP_MAX_IF_DEPTH];
     uint8_t  stk_saw_else[PP_MAX_IF_DEPTH];
     int sp = 0;
 
-    for (uint32_t i = ds; i < de; i++) {
-        uint8_t k = d_dirs[i].kind;
-        if (!pp_is_cond_dir(k)) continue; // Skip #define/#undef/#include/#pragma/#line/#error/#warning (~80% of dirs!)
-        d_dirs[i].alt_dir_idx   = de;
-        d_dirs[i].endif_dir_idx = de;
-        if (k == DIR_IF || k == DIR_IF_0 || k == DIR_IF_1 || k == DIR_IFDEF || k == DIR_IFNDEF) {
-            if (sp < (int)PP_MAX_IF_DEPTH) {
-                stk_open[sp] = i;
-                stk_prev[sp] = i;
-                stk_saw_else[sp] = 0;
-                sp++;
-            }
-        } else if (k == DIR_ELIF || k == DIR_ELIF_0 || k == DIR_ELIF_1 || k == DIR_ELIFDEF || k == DIR_ELIFNDEF || k == DIR_ELSE) {
-            if (sp > 0) {
-                if (stk_saw_else[sp - 1]) {
-                    d_dirs[i]._pad[1] |= (k == DIR_ELSE) ? DIR_ERR_ELSE_AFTER_ELSE : DIR_ERR_ELIF_AFTER_ELSE;
-                    d_dirs[stk_open[sp - 1]]._pad[1] |= DIR_ERR_HAS_BAD_ELSE;
-                } else if (k == DIR_ELSE) {
-                    stk_saw_else[sp - 1] = 1;
-                }
-                uint32_t prev = stk_prev[sp - 1];
-                d_dirs[prev].alt_dir_idx = i;
-                stk_prev[sp - 1] = i;
-            }
-        } else if (k == DIR_ENDIF) {
-            if (sp > 0) {
-                sp--;
-                uint32_t prev = stk_prev[sp];
-                d_dirs[prev].alt_dir_idx = i;
-                uint32_t cur = stk_open[sp];
-                int guard = 0;
-                while (cur < i && guard++ < 256) {
-                    d_dirs[cur].endif_dir_idx = i;
-                    uint32_t nx = d_dirs[cur].alt_dir_idx;
-                    if (nx <= cur || nx >= i) break;
-                    cur = nx;
+    for (uint32_t base = ds; base < de; base += 32u) {
+        uint32_t idx = base + lane;
+        uint8_t k_lane = (idx < de) ? __ldg(&d_dirs[idx].kind) : 0u;
+        bool is_c = (idx < de) && pp_is_cond_dir(k_lane);
+        uint32_t cmask = __ballot_sync(0xFFFFFFFFu, is_c);
+        while (cmask) {
+            uint32_t off = (uint32_t)(__ffs(cmask) - 1);
+            cmask &= cmask - 1u;
+            uint8_t k = (uint8_t)__shfl_sync(0xFFFFFFFFu, (uint32_t)k_lane, (int)off);
+            if (lane == 0u) {
+                uint32_t i = base + off;
+                d_dirs[i].alt_dir_idx   = de;
+                d_dirs[i].endif_dir_idx = de;
+                if (k == DIR_IF || k == DIR_IF_0 || k == DIR_IF_1 || k == DIR_IFDEF || k == DIR_IFNDEF) {
+                    if (sp < (int)PP_MAX_IF_DEPTH) {
+                        stk_open[sp] = i;
+                        stk_prev[sp] = i;
+                        stk_saw_else[sp] = 0;
+                        sp++;
+                    }
+                } else if (k == DIR_ELIF || k == DIR_ELIF_0 || k == DIR_ELIF_1 || k == DIR_ELIFDEF || k == DIR_ELIFNDEF || k == DIR_ELSE) {
+                    if (sp > 0) {
+                        if (stk_saw_else[sp - 1]) {
+                            d_dirs[i]._pad[1] |= (k == DIR_ELSE) ? DIR_ERR_ELSE_AFTER_ELSE : DIR_ERR_ELIF_AFTER_ELSE;
+                            d_dirs[stk_open[sp - 1]]._pad[1] |= DIR_ERR_HAS_BAD_ELSE;
+                        } else if (k == DIR_ELSE) {
+                            stk_saw_else[sp - 1] = 1;
+                        }
+                        uint32_t prev = stk_prev[sp - 1];
+                        d_dirs[prev].alt_dir_idx = i;
+                        stk_prev[sp - 1] = i;
+                    }
+                } else if (k == DIR_ENDIF) {
+                    if (sp > 0) {
+                        sp--;
+                        uint32_t prev = stk_prev[sp];
+                        d_dirs[prev].alt_dir_idx = i;
+                        uint32_t cur = stk_open[sp];
+                        int guard = 0;
+                        while (cur < i && guard++ < 256) {
+                            d_dirs[cur].endif_dir_idx = i;
+                            uint32_t nx = d_dirs[cur].alt_dir_idx;
+                            if (nx <= cur || nx >= i) break;
+                            cur = nx;
+                        }
+                    }
                 }
             }
         }
     }
+
+    if (lane != 0u) return;
+
+    const VfsFileEntry& f = vfs.d_files[fid];
+    const char* data = vfs.d_data;
 
     // 2. Detect pure whole-file include guards (promotable to 1-bit SMEM bitset in Pass 1 + d_dir_cache!)
     uint8_t pure = 0;
@@ -1799,8 +1858,10 @@ struct IfBcCompiler {
                 if (pd != 0) { ok = false; return; }
                 uint32_t arg_e = p - 1u;
 
-                // 1) __GNUC_PREREQ(maj, min)
-                if (nl == 13u && dev_streq_cstr(data + ns, 13u, "__GNUC_PREREQ")) {
+                // 1) __GNUC_PREREQ(maj, min) and __GLIBC_PREREQ(maj, min)
+                if ((nl == 13u && dev_streq_cstr(data + ns, 13u, "__GNUC_PREREQ")) ||
+                    (nl == 14u && dev_streq_cstr(data + ns, 14u, "__GLIBC_PREREQ"))) {
+                    uint8_t is_glibc = (nl == 14u) ? 1u : 0u;
                     uint32_t comma = arg_e;
                     for (uint32_t q = arg_s; q < arg_e; q++) if (data[q] == ',') { comma = q; break; }
                     if (comma < arg_e) {
@@ -1808,7 +1869,7 @@ struct IfBcCompiler {
                         if (pp_parse_simple_int_lit(data + arg_s, comma - arg_s, majv) &&
                             pp_parse_simple_int_lit(data + comma + 1u, arg_e - (comma + 1u), minv)) {
                             uint64_t ver = (uint64_t)((majv.val << 16) + minv.val);
-                            emit(IBC_CALL_GNUC_PRQ, 0u, ver);
+                            emit(IBC_CALL_GNUC_PRQ, is_glibc, ver);
                             return;
                         }
                     }
@@ -2038,7 +2099,7 @@ void launch_vfs_predecode_dirs(uint32_t total_dirs, GpuVfs vfs, VfsDirEntry* d_d
 }
 
 void launch_vfs_parse_predefs(const char* d_predefs, uint32_t predefs_len, VfsMacroDef* d_defs, uint32_t* d_def_cnt, uint32_t max_defs, VfsMacroParam* d_params, uint32_t* d_param_cnt, uint32_t max_params, char* d_text, uint32_t* d_text_cnt, uint32_t max_text, uint32_t* d_gbloom, uint32_t* d_pids, uint32_t* d_num_pids, uint32_t max_pids) {
-    k_vfs_parse_predefs<<<1, 1>>>(
+    k_vfs_parse_predefs<<<1, 256>>>(
         d_predefs, predefs_len, d_defs, d_def_cnt, max_defs,
         d_params, d_param_cnt, max_params, d_text, d_text_cnt, max_text,
         d_gbloom, d_pids, d_num_pids, max_pids);
@@ -2059,7 +2120,7 @@ void launch_vfs_classify_gaps(uint32_t total_dirs, GpuVfs vfs, VfsDirEntry* d_di
 }
 
 void launch_vfs_link_if_and_guards(uint32_t num_files, GpuVfs vfs, VfsDirEntry* d_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_ubloom, uint8_t* d_pure_g) {
-    k_vfs_link_if_and_guards<<<(num_files + 255) / 256, 256>>>(vfs, d_dirs, d_fdir_s, d_fdir_e, d_ubloom, d_pure_g);
+    k_vfs_link_if_and_guards<<<(num_files + 7u) / 8u, 256>>>(vfs, d_dirs, d_fdir_s, d_fdir_e, d_ubloom, d_pure_g);
 }
 
 void launch_vfs_mark_mutable_macros(uint32_t total_dirs, const VfsDirEntry* d_dirs, const int32_t* d_owner_fid, const VfsMacroDef* d_defs, const uint32_t* d_tmpl_fids, const PpTuState* d_tmpl_state, uint32_t* d_mut_bloom, uint32_t* d_reinc_tmpl) {

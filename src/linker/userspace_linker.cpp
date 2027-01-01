@@ -4,10 +4,14 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <sstream>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -28,6 +32,11 @@ inline uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1ULL) & ~(a - 1ULL);
 }
 
+inline void write_le16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
 inline void write_le32(uint8_t* p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
@@ -38,6 +47,657 @@ inline void write_le32(uint8_t* p, uint32_t v) {
 inline void write_le64(uint8_t* p, uint64_t v) {
     write_le32(p, (uint32_t)(v & 0xFFFFFFFFULL));
     write_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+inline uint64_t host_fnv1a_hash(const char* s, uint32_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint32_t i = 0; i < len; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline uint32_t host_strnlen_safe(const char* s, uint64_t max_len) {
+    uint32_t n = 0;
+    while ((uint64_t)n < max_len && s[n] != '\0') n++;
+    return n;
+}
+
+// ============================================================
+// Exact 1:1 Small-Link Host Fast Path (<= 32 objs, <= 8 MB total)
+// Eliminates ~15 cudaMalloc/cudaMemcpy/cudaFree syncs on tiny userspace links!
+// ============================================================
+bool host_elf_index_objects(
+    const std::vector<const uint8_t*>& host_ptrs,
+    const std::vector<size_t>&         obj_sizes,
+    GpuIndexOutput&                    out,
+    std::string&                       err_msg)
+{
+    out.release_device();
+    uint32_t num_objs = (uint32_t)host_ptrs.size();
+    out.num_objs = num_objs;
+    out.h_objs.resize(num_objs);
+    if (num_objs == 0) {
+        out.total_secs = out.total_syms = out.total_relocs = 0;
+        out.h_in_secs.clear(); out.h_in_syms.clear(); out.h_relocs.clear();
+        return true;
+    }
+
+    uint32_t sec_acc = 0, sym_acc = 0, rel_acc = 0;
+    for (uint32_t oi = 0; oi < num_objs; oi++) {
+        GpuObjMeta m;
+        memset(&m, 0, sizeof(m));
+        m.buf_off         = 0;
+        m.buf_size        = obj_sizes[oi];
+        m.symtab_shndx    = INVALID_U32;
+        m.strtab_shndx    = INVALID_U32;
+        m.shstr_shndx     = INVALID_U32;
+        m.shndx_ext_shndx = INVALID_U32;
+
+        const uint8_t* buf = host_ptrs[oi];
+        if (!buf || m.buf_size < sizeof(elf64::Ehdr)) {
+            err_msg = "invalid or unsupported ELF64 relocatable object at index " + std::to_string(oi);
+            return false;
+        }
+        const auto* eh = reinterpret_cast<const elf64::Ehdr*>(buf);
+        if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' ||
+            eh->e_ident[2] != 'L'  || eh->e_ident[3] != 'F' ||
+            eh->e_type != ET_REL   || eh->e_machine != elf64::EM_X86_64) {
+            err_msg = "invalid or unsupported ELF64 relocatable object at index " + std::to_string(oi);
+            return false;
+        }
+        if (eh->e_shoff == 0 || eh->e_shoff + sizeof(elf64::Shdr) > m.buf_size) {
+            err_msg = "invalid or unsupported ELF64 relocatable object at index " + std::to_string(oi);
+            return false;
+        }
+        const auto* sh = reinterpret_cast<const elf64::Shdr*>(buf + eh->e_shoff);
+        uint32_t nsh = eh->e_shnum;
+        if (nsh == 0) nsh = (uint32_t)sh[0].sh_size;
+        if (eh->e_shoff + (uint64_t)nsh * sizeof(elf64::Shdr) > m.buf_size) {
+            err_msg = "invalid or unsupported ELF64 relocatable object at index " + std::to_string(oi);
+            return false;
+        }
+        uint32_t shstrndx = eh->e_shstrndx;
+        if (shstrndx == SHN_XINDEX) shstrndx = sh[0].sh_link;
+
+        m.num_secs    = nsh;
+        m.shstr_shndx = (shstrndx < nsh) ? shstrndx : INVALID_U32;
+        if (m.shstr_shndx != INVALID_U32 &&
+            sh[m.shstr_shndx].sh_offset + sh[m.shstr_shndx].sh_size <= m.buf_size) {
+            m.shstr_off  = sh[m.shstr_shndx].sh_offset;
+            m.shstr_size = sh[m.shstr_shndx].sh_size;
+        }
+        uint32_t reloc_sum = 0;
+        for (uint32_t i = 0; i < nsh; i++) {
+            uint32_t st = sh[i].sh_type;
+            if (st == elf64::SHT_SYMTAB) {
+                m.symtab_shndx = i;
+                if (sh[i].sh_offset + sh[i].sh_size <= m.buf_size) {
+                    m.symtab_off = sh[i].sh_offset;
+                    m.num_syms   = (uint32_t)(sh[i].sh_size / sizeof(elf64::Sym));
+                }
+                if (sh[i].sh_link < nsh) {
+                    m.strtab_shndx = sh[i].sh_link;
+                    const auto& str_sh = sh[m.strtab_shndx];
+                    if (str_sh.sh_offset + str_sh.sh_size <= m.buf_size) {
+                        m.strtab_off  = str_sh.sh_offset;
+                        m.strtab_size = str_sh.sh_size;
+                    }
+                }
+            } else if (st == SHT_SYMTAB_SHNDX) {
+                m.shndx_ext_shndx = i;
+                if (sh[i].sh_offset + sh[i].sh_size <= m.buf_size) {
+                    m.shndx_ext_off = sh[i].sh_offset;
+                }
+            } else if (st == elf64::SHT_RELA) {
+                if (sh[i].sh_offset + sh[i].sh_size <= m.buf_size) {
+                    reloc_sum += (uint32_t)(sh[i].sh_size / sizeof(elf64::Rela));
+                }
+            }
+        }
+        m.num_relocs = reloc_sum;
+        m.sec_base   = sec_acc;
+        m.sym_base   = sym_acc;
+        m.reloc_base = rel_acc;
+        sec_acc += m.num_secs;
+        sym_acc += m.num_syms;
+        rel_acc += m.num_relocs;
+        out.h_objs[oi] = m;
+    }
+
+    out.total_secs   = sec_acc;
+    out.total_syms   = sym_acc;
+    out.total_relocs = rel_acc;
+    out.h_in_secs.resize(sec_acc);
+    out.h_in_syms.resize(sym_acc);
+    out.h_relocs.resize(rel_acc);
+
+    for (uint32_t oi = 0; oi < num_objs; oi++) {
+        const GpuObjMeta& obj = out.h_objs[oi];
+        const uint8_t* buf = host_ptrs[oi];
+        const auto* eh = reinterpret_cast<const elf64::Ehdr*>(buf);
+        const auto* sh = reinterpret_cast<const elf64::Shdr*>(buf + eh->e_shoff);
+
+        // Sections
+        for (uint32_t si = 0; si < obj.num_secs; si++) {
+            const auto& s = sh[si];
+            GpuInSec& dst = out.h_in_secs[obj.sec_base + si];
+            memset(&dst, 0, sizeof(dst));
+            dst.obj_idx        = oi;
+            dst.shndx          = si;
+            dst.sh_type        = s.sh_type;
+            dst.name_off       = s.sh_name;
+            dst.merged_sec_idx = INVALID_U32;
+            dst.sh_flags       = s.sh_flags;
+            dst.sh_offset      = s.sh_offset;
+            dst.sh_size        = s.sh_size;
+            dst.sh_addralign   = (s.sh_addralign > 0) ? s.sh_addralign : 1ULL;
+            dst.out_file_off   = INVALID_U64;
+            if (obj.shstr_size > 0 && (uint64_t)s.sh_name < obj.shstr_size) {
+                const char* nm = reinterpret_cast<const char*>(buf + obj.shstr_off + s.sh_name);
+                dst.name_len = host_strnlen_safe(nm, obj.shstr_size - s.sh_name);
+            }
+        }
+
+        // Symbols
+        if (obj.num_syms > 0) {
+            const auto* syms = reinterpret_cast<const elf64::Sym*>(buf + obj.symtab_off);
+            const uint32_t* xtab = (obj.shndx_ext_shndx != INVALID_U32)
+                                       ? reinterpret_cast<const uint32_t*>(buf + obj.shndx_ext_off)
+                                       : nullptr;
+            for (uint32_t syi = 0; syi < obj.num_syms; syi++) {
+                const auto& s = syms[syi];
+                GpuInSym& dst = out.h_in_syms[obj.sym_base + syi];
+                memset(&dst, 0, sizeof(dst));
+                dst.obj_idx        = oi;
+                dst.sym_idx        = syi;
+                dst.name_off       = s.st_name;
+                dst.st_value       = s.st_value;
+                dst.st_size        = s.st_size;
+                dst.st_bind        = s.st_info >> 4;
+                dst.st_type        = s.st_info & 0xf;
+                dst.st_other       = s.st_other;
+                dst.global_sym_idx = -1;
+                uint32_t shndx_full = s.st_shndx;
+                if (shndx_full == SHN_XINDEX && xtab) shndx_full = xtab[syi];
+                dst.st_shndx_full = shndx_full;
+                if (obj.strtab_size > 0 && s.st_name > 0 && (uint64_t)s.st_name < obj.strtab_size) {
+                    const char* nm = reinterpret_cast<const char*>(buf + obj.strtab_off + s.st_name);
+                    uint32_t nlen = host_strnlen_safe(nm, obj.strtab_size - s.st_name);
+                    dst.name_len  = nlen;
+                    dst.name_hash = (nlen > 0) ? host_fnv1a_hash(nm, nlen) : 0ULL;
+                }
+            }
+        }
+
+        // Relocations
+        uint32_t cursor = obj.reloc_base;
+        for (uint32_t si = 0; si < obj.num_secs; si++) {
+            if (sh[si].sh_type != elf64::SHT_RELA) continue;
+            if (sh[si].sh_offset + sh[si].sh_size > obj.buf_size) continue;
+            uint32_t nr = (uint32_t)(sh[si].sh_size / sizeof(elf64::Rela));
+            if (nr == 0) continue;
+            uint32_t target_sec = (sh[si].sh_info < obj.num_secs) ? (obj.sec_base + sh[si].sh_info) : INVALID_U32;
+            const auto* rels = reinterpret_cast<const elf64::Rela*>(buf + sh[si].sh_offset);
+            for (uint32_t r = 0; r < nr; r++) {
+                const auto& re = rels[r];
+                uint32_t sym_local = (uint32_t)(re.r_info >> 32);
+                uint32_t r_type    = (uint32_t)(re.r_info & 0xFFFFFFFFULL);
+                GpuRelocWork& w = out.h_relocs[cursor + r];
+                w.obj_idx           = oi;
+                w.target_in_sec_idx = target_sec;
+                w.in_sym_idx        = (sym_local < obj.num_syms) ? (obj.sym_base + sym_local) : INVALID_U32;
+                w.r_type            = r_type;
+                w.r_offset          = re.r_offset;
+                w.r_addend          = re.r_addend;
+            }
+            cursor += nr;
+        }
+    }
+    return true;
+}
+
+bool host_sym_resolve_all(
+    const std::vector<const uint8_t*>& host_ptrs,
+    GpuIndexOutput&                    idx,
+    const uint8_t*                     sec_live,
+    GpuSymResolveOutput&               out)
+{
+    out.release_device();
+    out.num_global_syms = 0;
+    out.h_global_syms.clear();
+    uint32_t total_syms   = idx.total_syms;
+    uint32_t total_relocs = idx.total_relocs;
+    if (total_syms == 0) return true;
+
+    auto sym_rank = [&](const GpuInSym& s, const GpuObjMeta& obj) -> uint32_t {
+        if (s.st_shndx_full == elf64::SHN_UNDEF) return (s.st_bind == elf64::STB_WEAK) ? 1u : 2u;
+        if (s.st_shndx_full == SHN_COMMON) return 3u;
+        if (s.st_shndx_full == SHN_ABS) return (s.st_bind == elf64::STB_WEAK) ? 4u : 5u;
+        if (s.st_shndx_full < obj.num_secs && sec_live[obj.sec_base + s.st_shndx_full] == 0) {
+            return (s.st_bind == elf64::STB_WEAK) ? 1u : 2u;
+        }
+        return (s.st_bind == elf64::STB_WEAK) ? 4u : 5u;
+    };
+
+    std::unordered_map<std::string_view, uint32_t> sv_to_gid;
+    sv_to_gid.reserve(total_syms);
+    std::vector<uint64_t> best_key;
+    std::vector<uint64_t> common_size;
+    std::vector<uint64_t> common_align;
+    best_key.reserve(total_syms / 2 + 16);
+    common_size.reserve(total_syms / 2 + 16);
+    common_align.reserve(total_syms / 2 + 16);
+
+    for (uint32_t i = 0; i < total_syms; i++) {
+        auto& s = idx.h_in_syms[i];
+        if (s.st_bind == elf64::STB_LOCAL || s.name_len == 0 || s.name_hash == 0ULL ||
+            s.st_type == elf64::STT_SECTION || s.st_type == STT_FILE) {
+            s.global_sym_idx = -1;
+            continue;
+        }
+        const auto& obj = idx.h_objs[s.obj_idx];
+        std::string_view sv(reinterpret_cast<const char*>(host_ptrs[s.obj_idx] + obj.strtab_off + s.name_off), s.name_len);
+        auto [it, ins] = sv_to_gid.emplace(sv, (uint32_t)best_key.size());
+        uint32_t gid = it->second;
+        if (ins) {
+            best_key.push_back(0ULL);
+            common_size.push_back(0ULL);
+            common_align.push_back(0ULL);
+        }
+        s.global_sym_idx = (int32_t)gid;
+        uint32_t rank = sym_rank(s, obj);
+        uint64_t key = ((uint64_t)rank << 32) | (uint64_t)(0xFFFFFFFFu - i);
+        if (key > best_key[gid]) best_key[gid] = key;
+        if (rank == 3u) {
+            if (s.st_size > common_size[gid]) common_size[gid] = s.st_size;
+            uint64_t al = (s.st_value > 0) ? s.st_value : 1ULL;
+            if (al > common_align[gid]) common_align[gid] = al;
+        }
+    }
+
+    uint32_t num_gsyms = (uint32_t)best_key.size();
+    out.num_global_syms = num_gsyms;
+    out.h_global_syms.resize(num_gsyms);
+    for (uint32_t g = 0; g < num_gsyms; g++) {
+        GpuGlobalSym z;
+        memset(&z, 0, sizeof(z));
+        z.name_obj_idx        = INVALID_U32;
+        z.def_obj_idx         = INVALID_U32;
+        z.def_in_sec_idx      = INVALID_U32;
+        z.def_sym_idx         = INVALID_U32;
+        z.dso_idx             = INVALID_U32;
+        z.dup_obj_idx         = INVALID_U32;
+        z.first_ref_reloc_idx = INVALID_U32;
+        out.h_global_syms[g]  = z;
+    }
+
+    for (uint32_t i = 0; i < total_syms; i++) {
+        const auto& s = idx.h_in_syms[i];
+        if (s.global_sym_idx < 0) continue;
+        uint32_t gid = (uint32_t)s.global_sym_idx;
+        const auto& obj = idx.h_objs[s.obj_idx];
+        uint32_t rank = sym_rank(s, obj);
+        uint64_t key = ((uint64_t)rank << 32) | (uint64_t)(0xFFFFFFFFu - i);
+        auto& g = out.h_global_syms[gid];
+        if (key == best_key[gid]) {
+            g.name_hash    = s.name_hash;
+            g.name_obj_idx = s.obj_idx;
+            g.name_off     = s.name_off;
+            g.name_len     = s.name_len;
+            g.st_type      = s.st_type;
+            g.st_bind      = s.st_bind;
+            if (rank == 5u || rank == 4u) {
+                g.state       = (rank == 5u) ? SYM_STRONG_DEF : SYM_WEAK_DEF;
+                g.def_obj_idx = s.obj_idx;
+                g.def_sym_idx = i;
+                g.st_value    = s.st_value;
+                g.st_size     = s.st_size;
+                if (s.st_shndx_full == SHN_ABS) {
+                    g.def_in_sec_idx = INVALID_U32;
+                    g.is_abs         = 1;
+                } else {
+                    g.def_in_sec_idx = obj.sec_base + s.st_shndx_full;
+                    g.is_abs         = 0;
+                }
+                if (s.st_type == elf64::STT_TLS) g.flags |= GSYM_IS_TLS;
+                if (s.st_type == STT_GNU_IFUNC)  g.flags |= GSYM_IS_IFUNC;
+            } else if (rank == 3u) {
+                g.state          = SYM_COMMON;
+                g.def_obj_idx    = s.obj_idx;
+                g.def_in_sec_idx = INVALID_U32;
+                g.def_sym_idx    = i;
+                g.st_value       = common_align[gid];
+                g.st_size        = common_size[gid];
+                g.st_type        = elf64::STT_OBJECT;
+            } else {
+                g.state          = (rank == 1u) ? SYM_WEAK_UNDEF : SYM_UNDEF;
+                g.def_obj_idx    = INVALID_U32;
+                g.def_in_sec_idx = INVALID_U32;
+                g.def_sym_idx    = INVALID_U32;
+                g.st_value       = 0;
+                g.st_size        = 0;
+            }
+        } else if (rank == 5u) {
+            if (s.obj_idx < g.dup_obj_idx) g.dup_obj_idx = s.obj_idx;
+        }
+    }
+
+    for (uint32_t r = 0; r < total_relocs; r++) {
+        const auto& w = idx.h_relocs[r];
+        if (w.r_type == R_X86_64_NONE) continue;
+        if (w.target_in_sec_idx == INVALID_U32 || sec_live[w.target_in_sec_idx] == 0) continue;
+        if (w.in_sym_idx == INVALID_U32) continue;
+
+        auto& sym = idx.h_in_syms[w.in_sym_idx];
+        uint32_t rt = w.r_type;
+        bool is_got_reloc   = (rt == R_X86_64_GOTPCREL || rt == R_X86_64_GOTPCRELX ||
+                               rt == R_X86_64_REX_GOTPCRELX || rt == R_X86_64_GOT32 ||
+                               rt == R_X86_64_GOT64 || rt == R_X86_64_GOTPCREL64);
+        bool is_gottpoff    = (rt == R_X86_64_GOTTPOFF);
+        bool is_plt_reloc   = (rt == R_X86_64_PLT32 || rt == R_X86_64_PLTOFF64);
+        bool is_direct_addr = (rt == R_X86_64_64 || rt == R_X86_64_PC32 || rt == R_X86_64_32 ||
+                               rt == R_X86_64_32S || rt == R_X86_64_PC64 ||
+                               rt == R_X86_64_16 || rt == R_X86_64_PC16 ||
+                               rt == R_X86_64_8  || rt == R_X86_64_PC8);
+
+        if (sym.global_sym_idx < 0) {
+            if (is_got_reloc) sym.local_flags |= 1u;
+            if (is_gottpoff)  sym.local_flags |= 2u;
+            continue;
+        }
+        auto& g = out.h_global_syms[sym.global_sym_idx];
+        g.flags |= GSYM_REFERENCED;
+        if (is_got_reloc)   g.flags |= GSYM_NEEDS_GOT;
+        if (is_gottpoff)    g.flags |= GSYM_NEEDS_GOTTPOFF;
+        if (is_plt_reloc)   g.flags |= GSYM_NEEDS_PLT;
+        if (is_direct_addr) g.flags |= GSYM_ADDR_TAKEN;
+        if (r < g.first_ref_reloc_idx) g.first_ref_reloc_idx = r;
+    }
+    return true;
+}
+
+bool host_scatter_and_patch(
+    const std::vector<const uint8_t*>& host_ptrs,
+    const GpuIndexOutput&              idx,
+    const std::vector<GpuGlobalSym>&   gsyms,
+    const GpuPatchParams&              params,
+    uint64_t                           rx_file_start,
+    uint64_t                           rx_file_end,
+    std::vector<uint8_t>&              out_image,
+    GpuPatchStats&                     patch_stats)
+{
+    patch_stats = GpuPatchStats{};
+    out_image.resize((size_t)params.out_image_size);
+    if (params.out_image_size == 0) return true;
+    if (rx_file_end > rx_file_start && rx_file_end <= params.out_image_size) {
+        if (rx_file_start > 0) memset(out_image.data(), 0, (size_t)rx_file_start);
+        memset(out_image.data() + rx_file_start, 0x90, (size_t)(rx_file_end - rx_file_start));
+        if (rx_file_end < params.out_image_size) {
+            memset(out_image.data() + rx_file_end, 0, (size_t)(params.out_image_size - rx_file_end));
+        }
+    } else {
+        memset(out_image.data(), 0, (size_t)params.out_image_size);
+    }
+
+    for (uint32_t si = 0; si < idx.total_secs; si++) {
+        const auto& sec = idx.h_in_secs[si];
+        if (sec.merged_sec_idx == INVALID_U32 || sec.sh_type == elf64::SHT_NOBITS ||
+            sec.sh_size == 0 || sec.out_file_off == INVALID_U64) continue;
+        const auto& obj = idx.h_objs[sec.obj_idx];
+        if (sec.sh_offset + sec.sh_size > obj.buf_size ||
+            sec.out_file_off + sec.sh_size > params.out_image_size) continue;
+        memcpy(out_image.data() + sec.out_file_off, host_ptrs[sec.obj_idx] + sec.sh_offset, (size_t)sec.sh_size);
+    }
+
+    auto record_err = [&](uint32_t r, uint32_t kind, uint64_t val, uint64_t site) {
+        if (patch_stats.errors.size() < 256u) {
+            patch_stats.errors.push_back({r, kind, val, site});
+        }
+    };
+
+    uint8_t* d_out = out_image.data();
+    const uint64_t GOT = params.got_base_vaddr;
+
+    for (uint32_t r = 0; r < idx.total_relocs; r++) {
+        const auto& w = idx.h_relocs[r];
+        if (w.r_type == R_X86_64_NONE) continue;
+        if (w.target_in_sec_idx == INVALID_U32 || w.in_sym_idx == INVALID_U32) continue;
+        const auto& tsec = idx.h_in_secs[w.target_in_sec_idx];
+        if (tsec.merged_sec_idx == INVALID_U32 || tsec.sh_type == elf64::SHT_NOBITS ||
+            tsec.out_file_off == INVALID_U64) continue;
+
+        uint64_t P       = tsec.out_vaddr + w.r_offset;
+        uint64_t out_off = tsec.out_file_off + w.r_offset;
+        int64_t  A       = w.r_addend;
+
+        const auto& sym = idx.h_in_syms[w.in_sym_idx];
+        uint64_t S = 0, L = 0, G = 0, GT = 0, sym_size = 0;
+        bool is_static_def = false;
+        bool is_tls        = false;
+
+        if (sym.global_sym_idx < 0) {
+            sym_size = sym.st_size;
+            G        = sym.local_got_vaddr;
+            GT       = sym.local_gottpoff_vaddr;
+            if (sym.st_shndx_full == SHN_ABS) {
+                S = L = sym.st_value;
+                is_static_def = true;
+            } else if (sym.st_shndx_full != elf64::SHN_UNDEF) {
+                const auto& obj = idx.h_objs[sym.obj_idx];
+                if (sym.st_shndx_full < obj.num_secs) {
+                    const auto& dsec = idx.h_in_secs[obj.sec_base + sym.st_shndx_full];
+                    S = L = dsec.out_vaddr + sym.st_value;
+                    is_tls = (sym.st_type == elf64::STT_TLS) || ((dsec.sh_flags & elf64::SHF_TLS) != 0);
+                    is_static_def = !is_tls && (sym.st_type != STT_GNU_IFUNC);
+                }
+            }
+        } else {
+            const auto& g = gsyms[sym.global_sym_idx];
+            sym_size = g.st_size;
+            G        = g.got_vaddr;
+            GT       = g.gottpoff_vaddr;
+            is_tls   = (g.flags & GSYM_IS_TLS) != 0;
+            bool is_ifunc = (g.flags & GSYM_IS_IFUNC) != 0;
+            if (g.state == SYM_UNDEF) {
+                record_err(r, RELOC_ERR_UNDEF_SYM, 0, P);
+                continue;
+            } else if (g.state == SYM_DYNAMIC) {
+                if (g.copy_vaddr != 0)     S = g.copy_vaddr;
+                else if (g.plt_vaddr != 0) S = g.plt_vaddr;
+                L = (g.plt_vaddr != 0) ? g.plt_vaddr : S;
+            } else if (g.state == SYM_WEAK_UNDEF) {
+                S = L = 0;
+            } else {
+                S = (is_ifunc && g.plt_vaddr != 0) ? g.plt_vaddr : g.resolved_vaddr;
+                L = (g.plt_vaddr != 0) ? g.plt_vaddr : S;
+                is_static_def = !is_tls && !is_ifunc;
+            }
+        }
+
+        auto check_oob = [&](uint64_t width) -> bool {
+            if (w.r_offset + width > tsec.sh_size || out_off + width > params.out_image_size) {
+                record_err(r, RELOC_ERR_OOB_OFFSET, out_off, P);
+                return true;
+            }
+            return false;
+        };
+
+        uint8_t* dst = d_out + out_off;
+        switch (w.r_type) {
+            case R_X86_64_64:
+                if (check_oob(8)) continue;
+                write_le64(dst, (uint64_t)((int64_t)S + A));
+                break;
+            case R_X86_64_PC32: {
+                if (check_oob(4)) continue;
+                int64_t val = (int64_t)S + A - (int64_t)P;
+                if (val < INT32_MIN || val > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_PC32, (uint64_t)val, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)val);
+                break;
+            }
+            case R_X86_64_PLT32: {
+                if (check_oob(4)) continue;
+                int64_t val = (int64_t)L + A - (int64_t)P;
+                if (val < INT32_MIN || val > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_PC32, (uint64_t)val, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)val);
+                break;
+            }
+            case R_X86_64_GOT32: {
+                if (check_oob(4)) continue;
+                if (G == 0) { record_err(r, RELOC_ERR_MISSING_GOT, 0, P); continue; }
+                int64_t val = (int64_t)G + A - (int64_t)GOT;
+                if (val < INT32_MIN || val > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_32S, (uint64_t)val, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)val);
+                break;
+            }
+            case R_X86_64_GOTPCREL: {
+                if (check_oob(4)) continue;
+                if (G == 0) { record_err(r, RELOC_ERR_MISSING_GOT, 0, P); continue; }
+                int64_t val = (int64_t)G + A - (int64_t)P;
+                if (val < INT32_MIN || val > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_PC32, (uint64_t)val, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)val);
+                break;
+            }
+            case R_X86_64_GOTPCRELX:
+            case R_X86_64_REX_GOTPCRELX: {
+                if (check_oob(4)) continue;
+                bool relaxed = false;
+                if (params.relax_got && is_static_def && w.r_offset >= 2 && out_off >= 2) {
+                    uint8_t op = d_out[out_off - 2], modrm = d_out[out_off - 1];
+                    if (op == 0x8bu && (modrm & 0xc7u) == 0x05u) {
+                        int64_t direct = (int64_t)S + A - (int64_t)P;
+                        if (direct >= INT32_MIN && direct <= INT32_MAX) {
+                            d_out[out_off - 2] = 0x8du;
+                            write_le32(dst, (uint32_t)(int32_t)direct);
+                            patch_stats.num_got_relaxations++;
+                            relaxed = true;
+                        }
+                    }
+                }
+                if (!relaxed) {
+                    if (G == 0) { record_err(r, RELOC_ERR_MISSING_GOT, 0, P); continue; }
+                    int64_t val = (int64_t)G + A - (int64_t)P;
+                    if (val < INT32_MIN || val > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_PC32, (uint64_t)val, P); continue; }
+                    write_le32(dst, (uint32_t)(int32_t)val);
+                }
+                break;
+            }
+            case R_X86_64_32: {
+                if (check_oob(4)) continue;
+                uint64_t val = (uint64_t)((int64_t)S + A);
+                if (val > 0xFFFFFFFFULL) { record_err(r, RELOC_ERR_OVERFLOW_32, val, P); continue; }
+                write_le32(dst, (uint32_t)val);
+                break;
+            }
+            case R_X86_64_32S: {
+                if (check_oob(4)) continue;
+                int64_t val = (int64_t)S + A;
+                if (val < INT32_MIN || val > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_32S, (uint64_t)val, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)val);
+                break;
+            }
+            case R_X86_64_16: {
+                if (check_oob(2)) continue;
+                uint64_t val = (uint64_t)((int64_t)S + A);
+                if (val > 0xFFFFULL) { record_err(r, RELOC_ERR_OVERFLOW_16, val, P); continue; }
+                write_le16(dst, (uint16_t)val);
+                break;
+            }
+            case R_X86_64_PC16: {
+                if (check_oob(2)) continue;
+                int64_t val = (int64_t)S + A - (int64_t)P;
+                if (val < -32768LL || val > 32767LL) { record_err(r, RELOC_ERR_OVERFLOW_16, (uint64_t)val, P); continue; }
+                write_le16(dst, (uint16_t)(int16_t)val);
+                break;
+            }
+            case R_X86_64_8: {
+                if (check_oob(1)) continue;
+                uint64_t val = (uint64_t)((int64_t)S + A);
+                if (val > 0xFFULL) { record_err(r, RELOC_ERR_OVERFLOW_8, val, P); continue; }
+                dst[0] = (uint8_t)val;
+                break;
+            }
+            case R_X86_64_PC8: {
+                if (check_oob(1)) continue;
+                int64_t val = (int64_t)S + A - (int64_t)P;
+                if (val < -128LL || val > 127LL) { record_err(r, RELOC_ERR_OVERFLOW_8, (uint64_t)val, P); continue; }
+                dst[0] = (uint8_t)(int8_t)val;
+                break;
+            }
+            case R_X86_64_TPOFF64: {
+                if (check_oob(8)) continue;
+                int64_t tpoff = (int64_t)(S - params.tls_vaddr) - (int64_t)params.tls_block_size + A;
+                write_le64(dst, (uint64_t)tpoff);
+                break;
+            }
+            case R_X86_64_GOTTPOFF: {
+                if (check_oob(4)) continue;
+                if (GT == 0) { record_err(r, RELOC_ERR_MISSING_TLS, 0, P); continue; }
+                int64_t val = (int64_t)GT + A - (int64_t)P;
+                if (val < INT32_MIN || val > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_PC32, (uint64_t)val, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)val);
+                break;
+            }
+            case R_X86_64_TPOFF32: {
+                if (check_oob(4)) continue;
+                int64_t tpoff = (int64_t)(S - params.tls_vaddr) - (int64_t)params.tls_block_size + A;
+                if (tpoff < INT32_MIN || tpoff > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_32S, (uint64_t)tpoff, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)tpoff);
+                break;
+            }
+            case R_X86_64_PC64:
+                if (check_oob(8)) continue;
+                write_le64(dst, (uint64_t)((int64_t)S + A - (int64_t)P));
+                break;
+            case R_X86_64_GOTOFF64:
+                if (check_oob(8)) continue;
+                write_le64(dst, (uint64_t)((int64_t)S + A - (int64_t)GOT));
+                break;
+            case R_X86_64_GOTPC32: {
+                if (check_oob(4)) continue;
+                int64_t val = (int64_t)GOT + A - (int64_t)P;
+                if (val < INT32_MIN || val > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_PC32, (uint64_t)val, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)val);
+                break;
+            }
+            case R_X86_64_GOT64:
+                if (check_oob(8)) continue;
+                if (G == 0) { record_err(r, RELOC_ERR_MISSING_GOT, 0, P); continue; }
+                write_le64(dst, (uint64_t)((int64_t)G + A - (int64_t)GOT));
+                break;
+            case R_X86_64_GOTPCREL64:
+                if (check_oob(8)) continue;
+                if (G == 0) { record_err(r, RELOC_ERR_MISSING_GOT, 0, P); continue; }
+                write_le64(dst, (uint64_t)((int64_t)G + A - (int64_t)P));
+                break;
+            case R_X86_64_GOTPC64:
+                if (check_oob(8)) continue;
+                write_le64(dst, (uint64_t)((int64_t)GOT + A - (int64_t)P));
+                break;
+            case R_X86_64_PLTOFF64:
+                if (check_oob(8)) continue;
+                write_le64(dst, (uint64_t)((int64_t)L + A - (int64_t)GOT));
+                break;
+            case R_X86_64_SIZE32: {
+                if (check_oob(4)) continue;
+                uint64_t val = (uint64_t)((int64_t)sym_size + A);
+                if (val > 0xFFFFFFFFULL) { record_err(r, RELOC_ERR_OVERFLOW_32, val, P); continue; }
+                write_le32(dst, (uint32_t)val);
+                break;
+            }
+            case R_X86_64_SIZE64:
+                if (check_oob(8)) continue;
+                write_le64(dst, (uint64_t)((int64_t)sym_size + A));
+                break;
+            default:
+                record_err(r, RELOC_ERR_UNSUPPORTED, w.r_type, P);
+                continue;
+        }
+        patch_stats.num_relocs_patched++;
+    }
+    return true;
 }
 
 inline uint32_t elf_sysv_hash(const char* s) {
@@ -421,17 +1081,113 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
         if (d_obj_blob) { cudaFree(d_obj_blob); d_obj_blob = nullptr; }
     };
 
-    // Helper: run GPU ELF Index + COMDAT filter + GPU Symbol Resolution
+    // Fast-path decision for small/medium userspace links (<= 128 objs, <= 16 MB total):
+    // zero cudaMalloc/cudaFree/kernel-launch overhead (~0.15-1.5ms vs ~5-9ms)!
+    bool force_gpu_ld = (getenv("GPUCC_FORCE_GPU_USER_LD") != nullptr);
+    bool use_fast_host = false;
+    std::vector<const uint8_t*> fast_host_ptrs;
+    std::vector<size_t>         fast_host_sizes;
+
+    struct PersistentHostLinkBufs {
+        std::mutex mtx;
+        uint8_t*   pinned_vram_buf = nullptr;
+        size_t     pinned_vram_cap = 0;
+        std::vector<uint8_t> out_image;
+        ~PersistentHostLinkBufs() {
+            if (pinned_vram_buf) { cudaFreeHost(pinned_vram_buf); pinned_vram_buf = nullptr; }
+        }
+        uint8_t* ensure_pinned(size_t bytes) {
+            if (bytes == 0) return pinned_vram_buf;
+            if (bytes > pinned_vram_cap) {
+                if (pinned_vram_buf) cudaFreeHost(pinned_vram_buf);
+                size_t alloc_b = bytes;
+                if (pinned_vram_cap > 0 && alloc_b < pinned_vram_cap * 2) alloc_b = pinned_vram_cap * 2;
+                if (alloc_b < (1ULL << 20)) alloc_b = (1ULL << 20);
+                if (cudaMallocHost(&pinned_vram_buf, alloc_b) != cudaSuccess) {
+                    pinned_vram_buf = nullptr;
+                    pinned_vram_cap = 0;
+                    return nullptr;
+                }
+                pinned_vram_cap = alloc_b;
+            }
+            return pinned_vram_buf;
+        }
+    };
+    static PersistentHostLinkBufs s_host_bufs;
+    std::unique_lock<std::mutex> host_buf_lock(s_host_bufs.mtx);
+    std::vector<uint8_t> fallback_vram_slab;
+
+    auto should_use_fast_host = [&]() -> bool {
+        if (force_gpu_ld || loaded_objs.size() > 128) return false;
+        size_t tot_b = 0;
+        for (const auto& o : loaded_objs) tot_b += o.size;
+        return tot_b <= (16ULL << 20);
+    };
+
+    auto prepare_fast_host_ptrs = [&]() -> bool {
+        auto tu = Clock::now();
+        size_t n = loaded_objs.size();
+        fast_host_ptrs.assign(n, nullptr);
+        fast_host_sizes.resize(n, 0);
+        size_t vram_total = 0;
+        for (size_t i = 0; i < n; i++) {
+            fast_host_sizes[i] = loaded_objs[i].size;
+            if (!loaded_objs[i].h_bytes && loaded_objs[i].d_bytes && loaded_objs[i].size > 0) {
+                vram_total += align_up(loaded_objs[i].size, 16ULL);
+            }
+        }
+        uint8_t* mirror_base = nullptr;
+        if (vram_total > 0) {
+            mirror_base = s_host_bufs.ensure_pinned(vram_total);
+            if (!mirror_base) {
+                fallback_vram_slab.resize(vram_total);
+                mirror_base = fallback_vram_slab.data();
+            }
+        }
+        size_t cur_off = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (loaded_objs[i].h_bytes) {
+                fast_host_ptrs[i] = loaded_objs[i].h_bytes;
+            } else if (loaded_objs[i].d_bytes && loaded_objs[i].size > 0) {
+                uint8_t* dst = mirror_base + cur_off;
+                cur_off += align_up(loaded_objs[i].size, 16ULL);
+                cudaError_t ce = cudaMemcpy(dst, loaded_objs[i].d_bytes,
+                                            loaded_objs[i].size, cudaMemcpyDeviceToHost);
+                if (ce != cudaSuccess) {
+                    res.diagnostics.push_back({GpuLinkDiag::ERROR,
+                        std::string("cudaMemcpy D2H small link obj failed: ") + cudaGetErrorString(ce),
+                        loaded_objs[i].name, "", 0, ""});
+                    return false;
+                }
+                fast_host_ptrs[i] = dst;
+            }
+        }
+        res.stats.ms_gpu_upload += elapsed_ms(tu);
+        return true;
+    };
+
+    // Helper: run Index + COMDAT filter + Symbol Resolution (Host Fast Path or 82-SM GPU Path)
     auto run_index_and_resolve = [&]() -> bool {
         std::string err;
         auto ti = Clock::now();
-        if (!gpu_elf_index_objects(d_obj_blob, blob_size, obj_offs, obj_sizes, idx_out, err)) {
-            res.diagnostics.push_back({GpuLinkDiag::ERROR, err, "", "", 0, ""});
-            return false;
-        }
-        if (!str_reader.init(loaded_objs, d_obj_blob, idx_out.h_objs, err)) {
-            res.diagnostics.push_back({GpuLinkDiag::ERROR, err, "", "", 0, ""});
-            return false;
+        if (use_fast_host) {
+            if (!host_elf_index_objects(fast_host_ptrs, fast_host_sizes, idx_out, err)) {
+                res.diagnostics.push_back({GpuLinkDiag::ERROR, err, "", "", 0, ""});
+                return false;
+            }
+            str_reader.obj_host_ptrs = fast_host_ptrs;
+            str_reader.obj_sizes     = fast_host_sizes;
+            str_reader.vram_shstr_cache.clear();
+            str_reader.vram_str_cache.clear();
+        } else {
+            if (!gpu_elf_index_objects(d_obj_blob, blob_size, obj_offs, obj_sizes, idx_out, err)) {
+                res.diagnostics.push_back({GpuLinkDiag::ERROR, err, "", "", 0, ""});
+                return false;
+            }
+            if (!str_reader.init(loaded_objs, d_obj_blob, idx_out.h_objs, err)) {
+                res.diagnostics.push_back({GpuLinkDiag::ERROR, err, "", "", 0, ""});
+                return false;
+            }
         }
         res.stats.ms_gpu_index += elapsed_ms(ti);
 
@@ -443,12 +1199,12 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
 
         for (uint32_t oi = 0; oi < idx_out.num_objs; oi++) {
             const auto& om = idx_out.h_objs[oi];
+            const uint8_t* obuf = use_fast_host ? fast_host_ptrs[oi] : loaded_objs[oi].h_bytes;
             for (uint32_t si = 0; si < om.num_secs; si++) {
                 uint32_t flat = om.sec_base + si;
                 const auto& sc = idx_out.h_in_secs[flat];
                 sec_names[flat] = str_reader.sec_name(idx_out.h_objs, sc);
-                if (sc.sh_type == SHT_GROUP && sc.sh_size >= 4 && loaded_objs[oi].h_bytes) {
-                    const uint8_t* obuf = loaded_objs[oi].h_bytes;
+                if (sc.sh_type == SHT_GROUP && sc.sh_size >= 4 && obuf) {
                     const auto* eh = reinterpret_cast<const elf64::Ehdr*>(obuf);
                     const auto* sh = reinterpret_cast<const elf64::Shdr*>(obuf + eh->e_shoff);
                     uint32_t grp_sym_local = sh[si].sh_info;
@@ -485,15 +1241,24 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
         }
 
         auto ts = Clock::now();
-        if (!gpu_sym_resolve_all(d_obj_blob, idx_out, sec_live.data(), sym_out, err)) {
-            res.diagnostics.push_back({GpuLinkDiag::ERROR, err, "", "", 0, ""});
-            return false;
+        if (use_fast_host) {
+            host_sym_resolve_all(fast_host_ptrs, idx_out, sec_live.data(), sym_out);
+        } else {
+            if (!gpu_sym_resolve_all(d_obj_blob, idx_out, sec_live.data(), sym_out, err)) {
+                res.diagnostics.push_back({GpuLinkDiag::ERROR, err, "", "", 0, ""});
+                return false;
+            }
         }
         res.stats.ms_gpu_sym_resolve += elapsed_ms(ts);
         return true;
     };
 
-    if (!upload_objects_to_vram()) { release_all_gpu(); return false; }
+    use_fast_host = should_use_fast_host();
+    if (use_fast_host) {
+        if (!prepare_fast_host_ptrs()) { release_all_gpu(); return false; }
+    } else {
+        if (!upload_objects_to_vram()) { release_all_gpu(); return false; }
+    }
     if (!run_index_and_resolve())  { release_all_gpu(); return false; }
 
     // If any input object came purely from GPU VRAM, check if its newly-discovered undefined
@@ -526,7 +1291,12 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
             loaded_objs.insert(loaded_objs.begin() + (ptrdiff_t)insert_pos,
                                std::make_move_iterator(extra_objs.begin()),
                                std::make_move_iterator(extra_objs.end()));
-            if (!upload_objects_to_vram()) { release_all_gpu(); return false; }
+            use_fast_host = should_use_fast_host();
+            if (use_fast_host) {
+                if (!prepare_fast_host_ptrs()) { release_all_gpu(); return false; }
+            } else {
+                if (!upload_objects_to_vram()) { release_all_gpu(); return false; }
+            }
             if (!run_index_and_resolve())  { release_all_gpu(); return false; }
         }
     }
@@ -680,8 +1450,9 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
 
         if (is_dynamic) {
             for (uint32_t di = 0; di < dsos.size(); di++) {
-                auto it = dsos[di].exports.find(nm);
-                if (it == dsos[di].exports.end()) continue;
+                const auto& ddata = *dsos[di].data;
+                auto it = ddata.exports.find(nm);
+                if (it == ddata.exports.end()) continue;
                 const auto& exp = it->second;
                 g.state   = SYM_DYNAMIC;
                 g.dso_idx = di;
@@ -763,8 +1534,8 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
     if (is_dynamic) {
         std::unordered_set<std::string> seen_so;
         for (const auto& dso : dsos) {
-            if (dso.is_needed && seen_so.insert(dso.soname).second) {
-                needed_sonames.push_back(dso.soname);
+            if (dso.is_needed && dso.data && seen_so.insert(dso.data->soname).second) {
+                needed_sonames.push_back(dso.data->soname);
             }
         }
         if (needed_sonames.empty()) {
@@ -843,8 +1614,8 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
             g.dynsym_idx = dsi;
 
             if (is_copy) {
-                const auto& dso = dsos[g.dso_idx];
-                const auto& exp = dso.exports.at(nm);
+                const auto& ddata = *dsos[g.dso_idx].data;
+                const auto& exp = ddata.exports.at(nm);
                 CopySlotKey key{g.dso_idx, exp.st_shndx, exp.st_value};
                 auto it = copy_slot_off_map.find(key);
                 uint64_t boff = 0;
@@ -866,12 +1637,12 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
 
                     // Export DSO aliases at exact same address (e.g., environ <-> __environ)
                     uint64_t akey = ((uint64_t)exp.st_shndx << 48) ^ exp.st_value;
-                    auto ait = dso.obj_addr_aliases.find(akey);
-                    if (ait != dso.obj_addr_aliases.end()) {
+                    auto ait = ddata.obj_addr_aliases.find(akey);
+                    if (ait != ddata.obj_addr_aliases.end()) {
                         for (const auto& alias_nm : ait->second) {
                             if (alias_nm == nm) continue;
-                            auto aexp_it = dso.exports.find(alias_nm);
-                            if (aexp_it == dso.exports.end()) continue;
+                            auto aexp_it = ddata.exports.find(alias_nm);
+                            if (aexp_it == ddata.exports.end()) continue;
                             uint32_t adsi = add_dynsym(alias_nm, INVALID_U32,
                                                        aexp_it->second.st_bind, elf64::STT_OBJECT,
                                                        aexp_it->second.st_size, true, false);
@@ -1409,15 +2180,25 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
     patch_params.out_image_size = load_file_end;
     patch_params.relax_got      = req.relax_got ? 1u : 0u;
 
-    std::vector<uint8_t> out_image;
+    std::vector<uint8_t>& out_image = s_host_bufs.out_image;
+    out_image.clear();
     GpuPatchStats patch_stats;
     std::string patch_err;
-    bool patch_ok = gpu_scatter_and_patch(
-        d_obj_blob, idx_out, sym_out,
-        idx_out.h_in_secs, idx_out.h_in_syms, sym_out.h_global_syms,
-        patch_params,
-        seg1_file_off, seg1_file_off + seg1_filesz,
-        out_image, patch_stats, patch_err);
+    bool patch_ok = false;
+    if (use_fast_host) {
+        patch_ok = host_scatter_and_patch(
+            fast_host_ptrs, idx_out, sym_out.h_global_syms,
+            patch_params,
+            seg1_file_off, seg1_file_off + seg1_filesz,
+            out_image, patch_stats);
+    } else {
+        patch_ok = gpu_scatter_and_patch(
+            d_obj_blob, idx_out, sym_out,
+            idx_out.h_in_secs, idx_out.h_in_syms, sym_out.h_global_syms,
+            patch_params,
+            seg1_file_off, seg1_file_off + seg1_filesz,
+            out_image, patch_stats, patch_err);
+    }
 
     release_all_gpu();
     res.stats.ms_gpu_scatter_reloc = elapsed_ms(tp);
@@ -1807,6 +2588,15 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
     res.stats.ms_write_file = elapsed_ms(tw);
     res.stats.ms_total      = elapsed_ms(t_total);
     res.ok                  = true;
+    if (getenv("GPUCC_TRACE")) {
+        const auto& s = res.stats;
+        fprintf(stderr, "[TRACE-ULD] mode=%s objs=%u secs=%u relocs=%u | load=%.2f up=%.2f idx=%.2f sym=%.2f lay=%.2f patch=%.2f wr=%.2f | tot=%.2fms\n",
+                use_fast_host ? "host_fast" : "gpu_82sm",
+                s.num_input_objs, s.num_input_sections, s.num_relocs_patched,
+                s.ms_load_inputs, s.ms_gpu_upload, s.ms_gpu_index, s.ms_gpu_sym_resolve,
+                s.ms_layout, s.ms_gpu_scatter_reloc, s.ms_write_file, s.ms_total);
+        fflush(stderr);
+    }
     return true;
 }
 

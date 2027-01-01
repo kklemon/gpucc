@@ -34,14 +34,21 @@ struct PpIfFastCache {
     int32_t mid_gnuc;
     int32_t mid_gnuc_minor;
     int32_t mid_gnuc_prereq;
+    int32_t mid_glibc;
+    int32_t mid_glibc_minor;
+    int32_t mid_glibc_prereq;
     int32_t mid_glibc_use;
     int32_t mid_kcfg[4]; // [0]=IS_ENABLED, [1]=IS_BUILTIN, [2]=IS_MODULE, [3]=IS_REACHABLE
     int64_t gnuc_ver;
+    int64_t glibc_ver;
 
     __device__ __forceinline__ void init() {
-        mid_gnuc = -1; mid_gnuc_minor = -1; mid_gnuc_prereq = -1; mid_glibc_use = -1;
+        mid_gnuc = -1; mid_gnuc_minor = -1; mid_gnuc_prereq = -1;
+        mid_glibc = -1; mid_glibc_minor = -1; mid_glibc_prereq = -1;
+        mid_glibc_use = -1;
         mid_kcfg[0] = -1; mid_kcfg[1] = -1; mid_kcfg[2] = -1; mid_kcfg[3] = -1;
         gnuc_ver = 0;
+        glibc_ver = 0;
     }
 };
 
@@ -115,15 +122,23 @@ inline __device__ __noinline__ bool pp_bc_check_gnuc_prereq(
     const PpTuState& st, const PpVfsShared& sh, PpIfFastCache& fc)
 {
     if (fc.mid_gnuc_prereq >= 0 && st.macros[fc.mid_gnuc_prereq].undef_epoch == UINT32_MAX &&
-        fc.mid_gnuc >= 0 && st.macros[fc.mid_gnuc].undef_epoch == UINT32_MAX &&
-        fc.mid_gnuc_minor >= 0 && st.macros[fc.mid_gnuc_minor].undef_epoch == UINT32_MAX) {
+        (fc.mid_gnuc == -2 ||
+         (fc.mid_gnuc >= 0 && st.macros[fc.mid_gnuc].undef_epoch == UINT32_MAX &&
+          fc.mid_gnuc_minor >= 0 && st.macros[fc.mid_gnuc_minor].undef_epoch == UINT32_MAX))) {
         return true;
     }
-    constexpr uint64_t H_PRQ  = 14695981039346656037ULL; // computed via fnv1a below
-    (void)H_PRQ;
     uint64_t h_prq = fnv1a_hash("__GNUC_PREREQ", 13u);
     int32_t mp = pp_if_lookup_active(&st, &sh, "__GNUC_PREREQ", 13u, h_prq);
-    if (mp < 0 || sh.defs[st.macros[mp].def_id].if_kind != IFK_GNUC_PREREQ) return false;
+    if (mp < 0) return false;
+    const VfsMacroDef& dm_prq = sh.defs[st.macros[mp].def_id];
+    if ((dm_prq.flags & VMD_FUNC_CONST) && (dm_prq.extra_flags & VMDX_FUNC_CONST_INT)) {
+        fc.mid_gnuc_prereq = mp;
+        fc.mid_gnuc        = -2;
+        fc.mid_gnuc_minor  = -2;
+        fc.gnuc_ver        = dm_prq.simple_int_val;
+        return true;
+    }
+    if (dm_prq.if_kind != IFK_GNUC_PREREQ) return false;
     int32_t mg = pp_if_lookup_active(&st, &sh, "__GNUC__", 8u, fnv1a_hash("__GNUC__", 8u));
     int32_t mm = pp_if_lookup_active(&st, &sh, "__GNUC_MINOR__", 14u, fnv1a_hash("__GNUC_MINOR__", 14u));
     int64_t gv = 0, mv = 0;
@@ -141,6 +156,47 @@ inline __device__ __noinline__ bool pp_bc_check_gnuc_prereq(
     fc.mid_gnuc = mg;
     fc.mid_gnuc_minor = mm;
     fc.gnuc_ver = (gv << 16) + mv;
+    return true;
+}
+
+inline __device__ __noinline__ bool pp_bc_check_glibc_prereq(
+    const PpTuState& st, const PpVfsShared& sh, PpIfFastCache& fc)
+{
+    if (fc.mid_glibc_prereq >= 0 && st.macros[fc.mid_glibc_prereq].undef_epoch == UINT32_MAX &&
+        (fc.mid_glibc == -2 ||
+         (fc.mid_glibc >= 0 && st.macros[fc.mid_glibc].undef_epoch == UINT32_MAX &&
+          fc.mid_glibc_minor >= 0 && st.macros[fc.mid_glibc_minor].undef_epoch == UINT32_MAX))) {
+        return true;
+    }
+    uint64_t h_prq = fnv1a_hash("__GLIBC_PREREQ", 14u);
+    int32_t mp = pp_if_lookup_active(&st, &sh, "__GLIBC_PREREQ", 14u, h_prq);
+    if (mp < 0) return false;
+    const VfsMacroDef& dm_prq = sh.defs[st.macros[mp].def_id];
+    if ((dm_prq.flags & VMD_FUNC_CONST) && (dm_prq.extra_flags & VMDX_FUNC_CONST_INT)) {
+        fc.mid_glibc_prereq = mp;
+        fc.mid_glibc        = -2;
+        fc.mid_glibc_minor  = -2;
+        fc.glibc_ver        = dm_prq.simple_int_val;
+        return true;
+    }
+    if (dm_prq.if_kind != IFK_GLIBC_PREREQ) return false;
+    int32_t mg = pp_if_lookup_active(&st, &sh, "__GLIBC__", 9u, fnv1a_hash("__GLIBC__", 9u));
+    int32_t mm = pp_if_lookup_active(&st, &sh, "__GLIBC_MINOR__", 15u, fnv1a_hash("__GLIBC_MINOR__", 15u));
+    int64_t gv = 0, mv = 0;
+    if (mg >= 0) {
+        const VfsMacroDef& dm = sh.defs[st.macros[mg].def_id];
+        if (dm.num_params >= 0 || !(dm.flags & VMD_SIMPLE_INT)) return false;
+        gv = dm.simple_int_val;
+    }
+    if (mm >= 0) {
+        const VfsMacroDef& dm = sh.defs[st.macros[mm].def_id];
+        if (dm.num_params >= 0 || !(dm.flags & VMD_SIMPLE_INT)) return false;
+        mv = dm.simple_int_val;
+    }
+    fc.mid_glibc_prereq = mp;
+    fc.mid_glibc = mg;
+    fc.mid_glibc_minor = mm;
+    fc.glibc_ver = (gv << 16) + mv;
     return true;
 }
 
@@ -444,12 +500,23 @@ inline __device__ __noinline__ bool pp_eval_if_bc(
             }
             case IBC_CALL_GNUC_PRQ: {
                 if (sp >= 16) return false;
-                if (!(fc.mid_gnuc_prereq >= 0 && st.macros[fc.mid_gnuc_prereq].undef_epoch == UINT32_MAX &&
-                      fc.mid_gnuc >= 0 && st.macros[fc.mid_gnuc].undef_epoch == UINT32_MAX &&
-                      fc.mid_gnuc_minor >= 0 && st.macros[fc.mid_gnuc_minor].undef_epoch == UINT32_MAX)) {
-                    if (!pp_bc_check_gnuc_prereq(st, sh, fc)) return false;
+                if (inst.flags == 0u) {
+                    if (!(fc.mid_gnuc_prereq >= 0 && st.macros[fc.mid_gnuc_prereq].undef_epoch == UINT32_MAX &&
+                          (fc.mid_gnuc == -2 ||
+                           (fc.mid_gnuc >= 0 && st.macros[fc.mid_gnuc].undef_epoch == UINT32_MAX &&
+                            fc.mid_gnuc_minor >= 0 && st.macros[fc.mid_gnuc_minor].undef_epoch == UINT32_MAX)))) {
+                        if (!pp_bc_check_gnuc_prereq(st, sh, fc)) return false;
+                    }
+                    vals[sp] = (fc.mid_gnuc == -2) ? fc.gnuc_ver : ((fc.gnuc_ver >= (int64_t)inst.val) ? 1 : 0);
+                } else {
+                    if (!(fc.mid_glibc_prereq >= 0 && st.macros[fc.mid_glibc_prereq].undef_epoch == UINT32_MAX &&
+                          (fc.mid_glibc == -2 ||
+                           (fc.mid_glibc >= 0 && st.macros[fc.mid_glibc].undef_epoch == UINT32_MAX &&
+                            fc.mid_glibc_minor >= 0 && st.macros[fc.mid_glibc_minor].undef_epoch == UINT32_MAX)))) {
+                        if (!pp_bc_check_glibc_prereq(st, sh, fc)) return false;
+                    }
+                    vals[sp] = (fc.mid_glibc == -2) ? fc.glibc_ver : ((fc.glibc_ver >= (int64_t)inst.val) ? 1 : 0);
                 }
-                vals[sp] = (fc.gnuc_ver >= (int64_t)inst.val) ? 1 : 0;
                 is_u &= ~(1u << sp);
                 sp++;
                 break;
@@ -492,10 +559,17 @@ inline __device__ __noinline__ bool pp_eval_if_bc(
                                   dev_streq_cstr(vfs_data + inst.aux, 4u, "true")) ? 1 : 0;
                     vals[sp] = uv; is_u &= ~(1u << sp); sp++;
                 } else {
-                    const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
-                    if ((m.flags & VMD_FUNC_CONST) && (m.extra_flags & VMDX_FUNC_CONST_INT)) {
-                        vals[sp] = m.simple_int_val;
-                        if (m.extra_flags & VMDX_INT_UNSIGNED) is_u |= (1u << sp); else is_u &= ~(1u << sp);
+                    const VfsMacroDef* pm = &sh.defs[st.macros[mid].def_id];
+                    for (int hop = 0; hop < 2 && (pm->flags & VMD_CALL_WRAPPER) && !(pm->flags & VMD_FUNC_CONST); hop++) {
+                        const char* cn = sh.text + pm->body_off + pm->paste_sfx_off;
+                        uint32_t cl = pm->paste_sfx_len;
+                        int32_t cmid = pp_bc_lookup_global(st, sh, cn, cl, fnv1a_hash(cn, cl));
+                        if (cmid < 0) { pm = nullptr; break; }
+                        pm = &sh.defs[st.macros[cmid].def_id];
+                    }
+                    if (pm && (pm->flags & VMD_FUNC_CONST) && (pm->extra_flags & VMDX_FUNC_CONST_INT)) {
+                        vals[sp] = pm->simple_int_val;
+                        if (pm->extra_flags & VMDX_INT_UNSIGNED) is_u |= (1u << sp); else is_u &= ~(1u << sp);
                         sp++;
                     } else {
                         return false;

@@ -26,12 +26,19 @@ struct MappedFile {
     bool open_readonly(const std::string& p, std::string& err);
 };
 
+struct CachedObjSyms {
+    std::vector<std::string> defined;
+    std::vector<std::string> undef_strong;
+    std::vector<std::string> undef_weak;
+};
+
 struct LoadedObj {
     std::string    name;
     const uint8_t* d_bytes = nullptr; // Non-null if already in GPU VRAM
     const uint8_t* h_bytes = nullptr; // Non-null if in host memory (mmap or owned)
     size_t         size    = 0;
     bool           is_crt  = false;
+    std::shared_ptr<const CachedObjSyms> cached_syms;
 };
 
 struct ArchiveMember {
@@ -40,16 +47,20 @@ struct ArchiveMember {
     uint64_t    data_off = 0;
     uint64_t    data_size = 0;
     bool        is_thin = false;
-    bool        extracted = false;
 };
 
-struct LoadedArchive {
+struct ParsedArchiveData {
     std::string                        path;
     std::string                        dir;
     bool                               is_thin = false;
     std::shared_ptr<MappedFile>        file;
     std::vector<ArchiveMember>         members;
     std::unordered_map<std::string, uint32_t> sym_to_member; // O(1) symbol -> member idx
+};
+
+struct LoadedArchive {
+    std::shared_ptr<const ParsedArchiveData>  data;
+    std::vector<uint8_t>                      extracted;
     std::vector<std::shared_ptr<MappedFile>>  thin_files;    // lifetime holder for thin members
 };
 
@@ -63,14 +74,18 @@ struct DsoExportSym {
     bool        is_default_ver = true;
 };
 
-struct LoadedDso {
+struct ParsedDsoData {
     std::string                                   path;
     std::string                                   soname;
-    bool                                          as_needed = false;
-    bool                                          is_needed = false; // marked true if any sym bound
     std::unordered_map<std::string, DsoExportSym> exports;
     // Key: ((uint64_t)st_shndx << 48) ^ st_value -> alias names (for R_X86_64_COPY)
     std::unordered_map<uint64_t, std::vector<std::string>> obj_addr_aliases;
+};
+
+struct LoadedDso {
+    std::shared_ptr<const ParsedDsoData> data;
+    bool                                 as_needed = false;
+    bool                                 is_needed = false; // marked true if any sym bound
 };
 
 struct SystemToolchainPaths {
@@ -146,25 +161,23 @@ private:
         bool                      is_crt,
         std::vector<LoadedObj>&   direct_objs,
         std::vector<GpuLinkDiag>& diags);
-    bool parse_archive(
+    bool parse_archive_data(
         std::shared_ptr<MappedFile> mf,
         bool                        is_thin,
-        LoadedArchive&              ar,
+        ParsedArchiveData&          ar,
         std::string&                err);
-    bool parse_dso(
+    bool parse_dso_data(
         const MappedFile& mf,
-        bool              as_needed,
-        LoadedDso&        dso,
+        ParsedDsoData&    dso,
         std::string&      err);
-    bool parse_ld_script(
-        const std::string&        script_path,
-        const uint8_t*            data,
-        size_t                    size,
-        bool                      whole_archive,
-        bool                      as_needed,
-        int32_t                   parent_group_id,
-        std::vector<LoadedObj>&   direct_objs,
-        std::vector<GpuLinkDiag>& diags);
+    bool parse_ld_script_tokens(
+        const std::string&              script_path,
+        const std::vector<std::string>& toks,
+        bool                            whole_archive,
+        bool                            as_needed,
+        int32_t                         parent_group_id,
+        std::vector<LoadedObj>&         direct_objs,
+        std::vector<GpuLinkDiag>&       diags);
     bool extract_archive_member(
         LoadedArchive&            ar,
         uint32_t                  mem_idx,

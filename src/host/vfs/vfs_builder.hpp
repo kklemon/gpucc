@@ -18,6 +18,7 @@ struct HostVfsBuilder {
     std::vector<int>         inc_dir_fds;
     std::string predefs;
     std::string cached_cwd;
+    std::string cached_builtin_inc_dir;
 
     std::string paths_buf;
     std::vector<VfsFileEntry> files;

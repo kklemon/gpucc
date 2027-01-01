@@ -37,8 +37,7 @@ void DaemonState::release_big_gpu_pools_if_low_vram(size_t num_tus) {
     bool same_giant = (num_tus >= 256 && num_tus == last_big_tus);
     bool switching_giant = (num_tus >= 256 && last_big_tus >= 256 && num_tus != last_big_tus && free_b < (12ULL << 30));
     bool critical_low = (!same_giant && num_tus >= 256 && free_b < (4ULL << 30)) ||
-                        (!same_giant && free_b < (512ULL << 20)) ||
-                        (free_b < (64ULL << 20));
+                        (!same_giant && free_b < (512ULL << 20));
     if (switching_giant || critical_low) {
         if (ts.d_src) cudaFree(ts.d_src);
         if (ts.d_kind) {

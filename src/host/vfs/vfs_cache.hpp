@@ -9,6 +9,10 @@
 #include <unordered_map>
 #include <vector>
 
+// Returns true ONLY for immutable OS/toolchain system header paths (/usr/include, /usr/lib/gcc, builtin_inc_dir).
+// NEVER returns true for user source/header directories, /tmp, /dev/shm, or project trees.
+bool is_immutable_sys_path(const std::string& p, const std::string& builtin_inc_dir);
+
 // 64-Way Sharded mtime+size+ino Validated File, Missing-Probe & Dir Cache (--daemon)
 struct DaemonCachedFile {
     dev_t    st_dev = 0;

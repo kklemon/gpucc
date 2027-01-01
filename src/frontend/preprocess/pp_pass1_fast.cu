@@ -319,11 +319,43 @@ __device__ __forceinline__ void pp_rec_push_dep_h(
     else rec_ok = false;
 }
 
+__device__ __forceinline__ bool pp_rec_acts_had_undef(const PpP1Act* acts, uint32_t nacts, uint64_t h) {
+    for (uint32_t k = 0; k < nacts; k++) {
+        if ((acts[k].w2 >> 28) == P1ACT_UNDEF && acts[k].w0 == h) return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ bool pp_was_undefd_in_range(
+    const PpTuState& lst, const PpVfsShared& sh,
+    uint64_t h, uint32_t lo_epoch, uint32_t hi_epoch)
+{
+    if (!bloom_test(lst.bloom, PP_BLOOM_MASK, h)) return false;
+    uint16_t cur = lst.hash_head[(uint32_t)(h & (lst.hash_cap - 1u))];
+    uint16_t tag = (uint16_t)(h >> 32);
+    while (cur != PP_HASH_EMPTY) {
+        uint4 raw = *(const uint4*)(lst.macros + cur);
+        if ((uint16_t)(raw.w >> 16) == tag &&
+            raw.z > lo_epoch && raw.z <= hi_epoch && raw.z != UINT32_MAX) {
+            if (sh.defs[raw.x].name_hash == h) return true;
+        }
+        cur = (uint16_t)(raw.w & 0xFFFFu);
+    }
+    return false;
+}
+
 __device__ __noinline__ void pp_rec_if_bc_deps_ni(
     const PpTuState& lst, const PpVfsShared& sh, const char* vfs_data,
     const PpIfFastCache& if_fc, uint32_t bc_off, uint32_t rec_entry_epoch,
+    bool rec_had_undef, const PpP1Act* rec_acts, uint32_t rec_nacts,
     HdrCacheDep* rec_deps, uint32_t& rec_ndeps, uint32_t max_deps, bool& rec_ok)
 {
+    auto push_undef_dep = [&](uint64_t dh) {
+        if (!pp_was_undefd_in_range(lst, sh, dh, rec_entry_epoch, lst.epoch) &&
+            (!rec_had_undef || !pp_rec_acts_had_undef(rec_acts, rec_nacts, dh))) {
+            pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, dh, UINT32_MAX);
+        }
+    };
     const IfBcInst* bc = sh.if_bc + bc_off;
     for (uint32_t q = 0; rec_ok; q++) {
         IfBcInst bi = bc[q];
@@ -332,28 +364,94 @@ __device__ __noinline__ void pp_rec_if_bc_deps_ni(
             int32_t mid = pp_bc_lookup_global(lst, sh, vfs_data + bi.aux, bi.len, bi.val);
             if (mid >= 0) {
                 const VfsMacroDef& dm = sh.defs[lst.macros[mid].def_id];
-                if (bi.op == IBC_PUSH_IDENT && dm.num_params < 0 && !(dm.flags & VMD_SIMPLE_INT)) rec_ok = false;
-                else if (lst.macros[mid].def_epoch <= rec_entry_epoch)
+                if (bi.op == IBC_PUSH_IDENT && dm.num_params < 0 && !(dm.flags & VMD_SIMPLE_INT)) {
+                    if (dm.extra_flags & VMDX_SINGLE_IDENT) {
+                        if (lst.macros[mid].def_epoch <= rec_entry_epoch)
+                            pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[mid].def_id);
+                        int32_t cmid = mid;
+                        const VfsMacroDef* pm = &dm;
+                        for (int hop = 0; hop < 2 && rec_ok && pm && pm->num_params < 0 && (pm->extra_flags & VMDX_SINGLE_IDENT); hop++) {
+                            const char* ab = sh.text + pm->body_off;
+                            uint32_t al = pm->body_len;
+                            while (al > 0 && is_space_ch((unsigned char)*ab)) { ab++; al--; }
+                            while (al > 0 && is_space_ch((unsigned char)ab[al - 1])) al--;
+                            if (al == 0 || !is_ident_start_ch((unsigned char)ab[0])) { rec_ok = false; break; }
+                            uint32_t k = 1u;
+                            while (k < al && is_ident_cont_ch((unsigned char)ab[k])) k++;
+                            if (k != al) { rec_ok = false; break; }
+                            uint64_t ah = fnv1a_hash(ab, al);
+                            int32_t nmid = pp_bc_lookup_global(lst, sh, ab, al, ah);
+                            if (nmid < 0) { push_undef_dep(ah); pm = nullptr; break; }
+                            if (lst.macros[nmid].def_epoch <= rec_entry_epoch)
+                                pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, ah, lst.macros[nmid].def_id);
+                            if (nmid == cmid) break;
+                            cmid = nmid;
+                            pm = &sh.defs[lst.macros[cmid].def_id];
+                        }
+                        if (pm && pm->num_params < 0 && !(pm->flags & VMD_SIMPLE_INT)) rec_ok = false;
+                    } else {
+                        rec_ok = false;
+                    }
+                } else if (bi.op == IBC_CALL_UNDEF_CHK && (dm.flags & VMD_CALL_WRAPPER) && !(dm.flags & VMD_FUNC_CONST)) {
+                    if (lst.macros[mid].def_epoch <= rec_entry_epoch)
+                        pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[mid].def_id);
+                    const VfsMacroDef* pm = &dm;
+                    for (int hop = 0; hop < 2 && rec_ok && pm && (pm->flags & VMD_CALL_WRAPPER) && !(pm->flags & VMD_FUNC_CONST); hop++) {
+                        const char* cn = sh.text + pm->body_off + pm->paste_sfx_off;
+                        uint32_t cl = pm->paste_sfx_len;
+                        uint64_t ch = fnv1a_hash(cn, cl);
+                        int32_t cmid = pp_bc_lookup_global(lst, sh, cn, cl, ch);
+                        if (cmid < 0) { rec_ok = false; pm = nullptr; break; }
+                        if (lst.macros[cmid].def_epoch <= rec_entry_epoch)
+                            pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, ch, lst.macros[cmid].def_id);
+                        pm = &sh.defs[lst.macros[cmid].def_id];
+                    }
+                    if (!pm || !(pm->flags & VMD_FUNC_CONST) || !(pm->extra_flags & VMDX_FUNC_CONST_INT)) rec_ok = false;
+                } else if (lst.macros[mid].def_epoch <= rec_entry_epoch) {
                     pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[mid].def_id);
-            } else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, UINT32_MAX);
+                }
+            } else push_undef_dep(bi.val);
         } else if (bi.op == IBC_CALL_GNUC_PRQ) {
-            if (if_fc.mid_gnuc >= 0 && lst.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
-                pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc].def_id].name_hash, lst.macros[if_fc.mid_gnuc].def_id);
-            if (if_fc.mid_gnuc_minor >= 0 && lst.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
-                pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc_minor].def_id].name_hash, lst.macros[if_fc.mid_gnuc_minor].def_id);
+            if (bi.flags == 0u) {
+                if (if_fc.mid_gnuc_prereq >= 0 && lst.macros[if_fc.mid_gnuc_prereq].def_epoch <= rec_entry_epoch)
+                    pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc_prereq].def_id].name_hash, lst.macros[if_fc.mid_gnuc_prereq].def_id);
+                if (if_fc.mid_gnuc != -2) {
+                    if (if_fc.mid_gnuc >= 0 && lst.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
+                        pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc].def_id].name_hash, lst.macros[if_fc.mid_gnuc].def_id);
+                    else if (if_fc.mid_gnuc < 0)
+                        push_undef_dep(fnv1a_hash("__GNUC__", 8u));
+                    if (if_fc.mid_gnuc_minor >= 0 && lst.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
+                        pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_gnuc_minor].def_id].name_hash, lst.macros[if_fc.mid_gnuc_minor].def_id);
+                    else if (if_fc.mid_gnuc_minor < 0)
+                        push_undef_dep(fnv1a_hash("__GNUC_MINOR__", 14u));
+                }
+            } else {
+                if (if_fc.mid_glibc_prereq >= 0 && lst.macros[if_fc.mid_glibc_prereq].def_epoch <= rec_entry_epoch)
+                    pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_glibc_prereq].def_id].name_hash, lst.macros[if_fc.mid_glibc_prereq].def_id);
+                if (if_fc.mid_glibc != -2) {
+                    if (if_fc.mid_glibc >= 0 && lst.macros[if_fc.mid_glibc].def_epoch <= rec_entry_epoch)
+                        pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_glibc].def_id].name_hash, lst.macros[if_fc.mid_glibc].def_id);
+                    else if (if_fc.mid_glibc < 0)
+                        push_undef_dep(fnv1a_hash("__GLIBC__", 9u));
+                    if (if_fc.mid_glibc_minor >= 0 && lst.macros[if_fc.mid_glibc_minor].def_epoch <= rec_entry_epoch)
+                        pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[if_fc.mid_glibc_minor].def_id].name_hash, lst.macros[if_fc.mid_glibc_minor].def_id);
+                    else if (if_fc.mid_glibc_minor < 0)
+                        push_undef_dep(fnv1a_hash("__GLIBC_MINOR__", 15u));
+                }
+            }
         } else if (bi.op == IBC_CALL_KCFG) {
             uint64_t h_mod = bc[++q].val;
             int32_t m1 = pp_bc_lookup_global(lst, sh, vfs_data + bi.aux, bi.len, bi.val);
             if (m1 >= 0) { if (lst.macros[m1].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[m1].def_id); }
-            else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, UINT32_MAX);
+            else push_undef_dep(bi.val);
             int32_t m2 = pp_bc_lookup_joined(lst, sh, vfs_data + bi.aux, bi.len, h_mod, false);
             if (m2 >= 0) { if (lst.macros[m2].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, h_mod, lst.macros[m2].def_id); }
-            else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, h_mod, UINT32_MAX);
+            else push_undef_dep(h_mod);
             if (bi.flags == IFK_IS_REACHABLE) rec_ok = false;
         } else if (bi.op == IBC_CALL_PFX_PASTE) {
             int32_t m1 = pp_bc_lookup_joined(lst, sh, vfs_data + bi.aux, bi.len, bi.val, true);
             if (m1 >= 0) { if (lst.macros[m1].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[m1].def_id); }
-            else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, UINT32_MAX);
+            else push_undef_dep(bi.val);
         }
     }
 }
@@ -403,19 +501,26 @@ __device__ __noinline__ bool pp_check_if_fb_cache_ni(
 __device__ __noinline__ bool pp_rec_child_p1_deps_ni(
     const PpTuState& lst, const PpVfsShared& sh, const PpP1HdrCache& p1h,
     int32_t target, uint64_t guard_hash, uint32_t rec_entry_epoch,
+    bool rec_had_undef, const PpP1Act* rec_acts, uint32_t rec_nacts,
     HdrCacheDep* rec_deps, uint32_t& rec_ndeps, uint32_t max_deps,
-    bool& rec_ok, bool& rec_had_undef)
+    bool& rec_ok, bool& rec_had_undef_out)
 {
     PpP1HdrMeta tm = p1h.meta[target];
     uint32_t tdc = tm.dep_cnt & 0x7FFFFFFFu;
     if (!pp_verify_dep_list_serial(lst, sh, p1h.deps, tm.dep_off, tdc)) return false;
-    if (tm.dep_cnt & 0x80000000u) rec_had_undef = true;
-    pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, guard_hash, UINT32_MAX);
+    if (tm.dep_cnt & 0x80000000u) { rec_had_undef_out = true; }
+    auto push_undef_dep = [&](uint64_t dh) {
+        if (!pp_was_undefd_in_range(lst, sh, dh, rec_entry_epoch, lst.epoch) &&
+            (!rec_had_undef || !pp_rec_acts_had_undef(rec_acts, rec_nacts, dh))) {
+            pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, dh, UINT32_MAX);
+        }
+    };
+    push_undef_dep(guard_hash);
     uint32_t hmask = lst.hash_cap - 1u;
     for (uint32_t dk_i = 0; dk_i < tdc && rec_ok; dk_i++) {
         HdrCacheDep dp = p1h.deps[tm.dep_off + dk_i];
         if (dp.def_id == UINT32_MAX) {
-            pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, dp.hash, UINT32_MAX);
+            push_undef_dep(dp.hash);
         } else {
             uint16_t cur = lst.hash_head[(uint32_t)(dp.hash & hmask)];
             uint16_t tag = (uint16_t)(dp.hash >> 32);
@@ -431,6 +536,48 @@ __device__ __noinline__ bool pp_rec_child_p1_deps_ni(
         }
     }
     return true;
+}
+
+__device__ __noinline__ bool pp_merge_finished_child_p1_deps_ni(
+    const PpTuState& lst, const PpVfsShared& sh, const PpP1HdrCache& p1h,
+    int32_t target, uint64_t guard_hash, uint32_t rec_entry_epoch, uint32_t child_entry_epoch,
+    bool rec_had_undef, const PpP1Act* rec_acts, uint32_t rec_nacts,
+    HdrCacheDep* rec_deps, uint32_t& rec_ndeps, uint32_t max_deps,
+    bool& rec_ok, bool& rec_had_undef_out)
+{
+    PpP1HdrMeta tm = p1h.meta[target];
+    uint32_t tdc = tm.dep_cnt & 0x7FFFFFFFu;
+    if (tm.dep_cnt & 0x80000000u) { rec_had_undef_out = true; }
+    auto push_undef_dep = [&](uint64_t dh) {
+        if (!pp_was_undefd_in_range(lst, sh, dh, rec_entry_epoch, child_entry_epoch) &&
+            (!rec_had_undef || !pp_rec_acts_had_undef(rec_acts, rec_nacts, dh))) {
+            pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, dh, UINT32_MAX);
+        }
+    };
+    push_undef_dep(guard_hash);
+    uint32_t hmask = lst.hash_cap - 1u;
+    for (uint32_t dk_i = 0; dk_i < tdc && rec_ok; dk_i++) {
+        HdrCacheDep dp = p1h.deps[tm.dep_off + dk_i];
+        if (dp.def_id == UINT32_MAX) {
+            push_undef_dep(dp.hash);
+        } else {
+            uint16_t cur = lst.hash_head[(uint32_t)(dp.hash & hmask)];
+            uint16_t tag = (uint16_t)(dp.hash >> 32);
+            bool found = false;
+            while (cur != PP_HASH_EMPTY) {
+                uint4 raw = *(const uint4*)(lst.macros + cur);
+                if ((uint16_t)(raw.w >> 16) == tag && raw.x == dp.def_id && raw.y <= child_entry_epoch) {
+                    found = true;
+                    if (raw.y <= rec_entry_epoch)
+                        pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, dp.hash, dp.def_id);
+                    break;
+                }
+                cur = (uint16_t)(raw.w & 0xFFFFu);
+            }
+            if (!found) { rec_ok = false; return false; }
+        }
+    }
+    return rec_ok;
 }
 
 __device__ __noinline__ void pp_commit_p1hdr_ni(
@@ -548,34 +695,71 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
         uint32_t cont_leader = UINT32_MAX;
         uint32_t cont_bytes  = 0;
 
-        int32_t      rec_fid         = -1;
-        int          rec_sp          = -1;
-        int          rec_entry_if_sp = 0;
-        uint32_t     rec_entry_epoch = 0;
-        uint32_t     rec_smark       = 0;
-        PpP1Act*     rec_acts        = nullptr;
-        HdrCacheDep* rec_deps        = nullptr;
-        uint32_t     rec_nacts       = 0;
-        uint32_t     rec_ndeps       = 0;
-        bool         rec_ok          = false;
-        bool         rec_child_inc   = false;
-        bool         rec_had_undef   = false;
-        bool         rec_retry_child = false;
-        static constexpr uint32_t P1_MAX_REC_ACTS = 4096u;
-        static constexpr uint32_t P1_MAX_REC_DEPS = 192u;
+        static constexpr int      P1_MAX_REC_DEPTH    = 6;
+        static constexpr uint32_t P1_MAX_REC_ACTS_0   = 4096u;
+        static constexpr uint32_t P1_MAX_REC_ACTS_SUB = 1024u;
+        static constexpr uint32_t P1_MAX_REC_DEPS     = 384u;
+        struct P1RecFrame {
+            int32_t      fid;
+            int32_t      cur_chunk_fid;
+            int          sp;
+            int          pause_sp;
+            int          entry_if_sp;
+            uint32_t     entry_epoch;
+            uint32_t     smark;
+            PpP1Act*     acts;
+            HdrCacheDep* deps;
+            uint32_t     max_acts;
+            uint32_t     nacts;
+            uint32_t     ndeps;
+            bool         ok;
+            bool         child_inc;
+            bool         had_undef;
+            bool         retry_child;
+            int32_t      pend_child_fid;
+            uint32_t     pend_child_epoch;
+            uint64_t     pend_child_guard_hash;
+        };
+        P1RecFrame rec_stk[P1_MAX_REC_DEPTH] = {};
+        int rec_top = -1;
 
+        auto rec_is_active_here = [&]() -> bool {
+            if (rec_top < 0 || !rec_stk[rec_top].ok) return false;
+            P1RecFrame& rf = rec_stk[rec_top];
+            int cur_slot = inc_sp - 1;
+            if (cur_slot < rf.sp || cur_slot >= rf.pause_sp) return false;
+            rf.pause_sp = 255;
+            return true;
+        };
         auto rec_push_act = [&](uint64_t w0, uint32_t w1, uint32_t w2) {
-            if (!rec_ok) return;
-            if (rec_nacts < P1_MAX_REC_ACTS) rec_acts[rec_nacts++] = {w0, w1, w2};
-            else rec_ok = false;
+            if (rec_top < 0 || !rec_stk[rec_top].ok) return;
+            P1RecFrame& rf = rec_stk[rec_top];
+            if (rf.nacts < rf.max_acts) rf.acts[rf.nacts++] = {w0, w1, w2};
+            else rf.ok = false;
+        };
+        auto rec_ensure_chunk_fid = [&](int32_t cfid) {
+            if (rec_top < 0 || !rec_stk[rec_top].ok) return;
+            P1RecFrame& rf = rec_stk[rec_top];
+            if (rf.cur_chunk_fid != cfid) {
+                rec_push_act((uint64_t)(uint32_t)cfid, 0u, ((uint32_t)P1ACT_SET_FID << 28));
+                rf.cur_chunk_fid = cfid;
+            }
         };
         auto rec_push_dep = [&](uint64_t dh, uint32_t ddid) {
-            if (!rec_ok) return;
-            for (uint32_t k = 0; k < rec_ndeps; k++) {
-                if (rec_deps[k].hash == dh) { if (rec_deps[k].def_id != ddid) rec_ok = false; return; }
+            if (rec_top < 0 || !rec_stk[rec_top].ok) return;
+            P1RecFrame& rf = rec_stk[rec_top];
+            for (uint32_t k = 0; k < rf.ndeps; k++) {
+                if (rf.deps[k].hash == dh) { if (rf.deps[k].def_id != ddid) rf.ok = false; return; }
             }
-            if (rec_ndeps < P1_MAX_REC_DEPS) rec_deps[rec_ndeps++] = {dh, ddid, 0u};
-            else rec_ok = false;
+            if (rf.ndeps < P1_MAX_REC_DEPS) rf.deps[rf.ndeps++] = {dh, ddid, 0u};
+            else rf.ok = false;
+        };
+        auto rec_release_all = [&](uint32_t st_val) {
+            while (rec_top >= 0) {
+                if (p1h.state) st_release_u32(p1h.state + rec_stk[rec_top].fid, st_val);
+                scr.restore(rec_stk[rec_top].smark);
+                rec_top--;
+            }
         };
         auto emit_chunk = [&](int32_t fid, uint32_t global_off, uint32_t len, uint32_t lstart, uint32_t cflags, uint32_t cache_did = UINT32_MAX) {
             if (!(cflags & (CHK_TU_END | CHK_TMPL_BLOB)) && len == 0) return;
@@ -590,7 +774,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
             const char* fdata = vfs.d_data + fr.data_off;
             if (cont_pbal > 0 && fr.file_id == cont_fid && cont_leader < nchunks) {
-                if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+                if (rec_is_active_here()) rec_stk[rec_top].ok = false;
                 uint32_t close_rel = UINT32_MAX;
                 int nbal = pp_scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, close_rel);
                 if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 49152u) {
@@ -618,7 +802,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
             }
             if (before_cond_dir && cont_pbal == 0 && nchunks > prev_nc && ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
-                if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+                if (rec_is_active_here()) rec_stk[rec_top].ok = false;
                 PpChunk& lc = my_chunks[nchunks - 1];
                 if (lc.src_len > 0 && lc.src_len <= 49152u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
                     int b = (int)(gflags >> 4);
@@ -642,14 +826,15 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     }
                 }
             }
-            if (rec_ok && inc_sp - 1 == rec_sp && nchunks > prev_nc) {
+            if (rec_is_active_here() && nchunks > prev_nc) {
                 const PpChunk& ec = my_chunks[nchunks - 1];
                 if (ec.line_start < 0x1000000u && !(ec.flags & (CHK_HAS_CONT | CHK_CONT_PREV | CHK_TU_END | CHK_TMPL_BLOB))) {
+                    rec_ensure_chunk_fid(fr.file_id);
                     uint64_t w0 = ((uint64_t)ec.src_len << 32) | (uint64_t)ec.src_off;
                     uint32_t w2 = (ec.line_start & 0xFFFFFFu) | ((ec.flags & 0xFu) << 24) | ((uint32_t)P1ACT_CHUNK << 28);
                     rec_push_act(w0, ec.dir_id, w2);
                 } else {
-                    rec_ok = false;
+                    rec_stk[rec_top].ok = false;
                 }
             }
         };
@@ -673,16 +858,21 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             }
                             return;
                         }
-                    } else if (st_h == 0u && rec_fid < 0 && (de - ds) >= 2u && atomicCAS(p1h.state + fid, 0u, 1u) == 0u) {
-                        rec_smark = scr.mark();
+                    } else if (st_h == 0u && rec_top + 1 < P1_MAX_REC_DEPTH && (de - ds) >= 2u && atomicCAS(p1h.state + fid, 0u, 1u) == 0u) {
+                        uint32_t smark = scr.mark();
+                        uint32_t want_acts = (rec_top < 0) ? P1_MAX_REC_ACTS_0 : P1_MAX_REC_ACTS_SUB;
                         uint32_t acap = 0, dcap = 0;
-                        rec_acts = (PpP1Act*)scr.alloc(P1_MAX_REC_ACTS * sizeof(PpP1Act), acap);
-                        rec_deps = (HdrCacheDep*)scr.alloc(P1_MAX_REC_DEPS * sizeof(HdrCacheDep), dcap);
-                        if (acap >= P1_MAX_REC_ACTS * sizeof(PpP1Act) && dcap >= P1_MAX_REC_DEPS * sizeof(HdrCacheDep)) {
-                            rec_fid = fid; rec_sp = inc_sp; rec_entry_if_sp = if_sp; rec_entry_epoch = lst.epoch;
-                            rec_nacts = 0; rec_ndeps = 0; rec_ok = true; rec_child_inc = false; rec_had_undef = false; rec_retry_child = false;
+                        PpP1Act*     a_ptr = (PpP1Act*)scr.alloc(want_acts * sizeof(PpP1Act), acap);
+                        HdrCacheDep* d_ptr = (HdrCacheDep*)scr.alloc(P1_MAX_REC_DEPS * sizeof(HdrCacheDep), dcap);
+                        if (acap >= want_acts * sizeof(PpP1Act) && dcap >= P1_MAX_REC_DEPS * sizeof(HdrCacheDep)) {
+                            P1RecFrame& rf = rec_stk[++rec_top];
+                            rf.fid = fid; rf.cur_chunk_fid = fid; rf.sp = inc_sp; rf.pause_sp = 255; rf.entry_if_sp = if_sp; rf.entry_epoch = lst.epoch;
+                            rf.smark = smark; rf.acts = a_ptr; rf.deps = d_ptr; rf.max_acts = want_acts;
+                            rf.nacts = 0; rf.ndeps = 0; rf.ok = true; rf.child_inc = false;
+                            rf.had_undef = false; rf.retry_child = false;
+                            rf.pend_child_fid = -1; rf.pend_child_epoch = 0u; rf.pend_child_guard_hash = 0ULL;
                         } else {
-                            scr.restore(rec_smark);
+                            scr.restore(smark);
                             st_release_u32(p1h.state + fid, 3u);
                         }
                     }
@@ -910,9 +1100,14 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                     }
 
-                    // Scalar fallback for 1 action at `aidx` (P1ACT_INC, P1ACT_UNDEF, P1ACT_PRAGMA_PACK, or colliding DEF)
+                    // Scalar fallback for 1 action at `aidx` (P1ACT_INC, P1ACT_UNDEF, P1ACT_PRAGMA_PACK, P1ACT_SET_FID, or colliding DEF)
                     uint8_t ak0 = (uint8_t)(__shfl_sync(0xFFFFFFFFu, (uint32_t)ak, 0));
-                    if (ak0 == P1ACT_INC) {
+                    if (ak0 == P1ACT_SET_FID) {
+                        rfid = (int32_t)(uint32_t)__shfl_sync(0xFFFFFFFFu, (uint32_t)act.w0, 0);
+                        aidx++;
+                        __syncwarp();
+                    } else if (ak0 == P1ACT_INC) {
+                        rfid = inc_stk[cur_sp - 1].file_id;
                         int32_t target = (int32_t)(uint32_t)__shfl_sync(0xFFFFFFFFu, (uint32_t)act.w0, 0);
                         uint32_t w2_0  = __shfl_sync(0xFFFFFFFFu, act.w2, 0);
                         bool pre_verified = ((w2_0 & (1u << 27)) != 0u);
@@ -1005,6 +1200,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     __syncwarp();
                     if (lane == 0) {
                         inc_sp--;
+                        if (rec_top >= 0 && inc_sp <= rec_stk[rec_top].pause_sp) rec_stk[rec_top].pause_sp = 255;
                         lst.epoch = cur_ep; lst.num_macros = cur_nm; nchunks = cur_nc;
                         s_ctrl[0] = (uint32_t)inc_sp;
                         s_ctrl[1] = nchunks;
@@ -1033,16 +1229,43 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             emit_gap_with_cont(fr, fr.pos, fr.len, fr.line, 0, tail_did, false);
                         }
                         if (fr.file_id == cont_fid) { cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0; }
-                        if (rec_fid >= 0 && inc_sp - 1 == rec_sp) {
-                            if (rec_ok && if_sp == rec_entry_if_sp && cont_pbal == 0) {
-                                pp_commit_p1hdr_ni(p1h, rec_fid, rec_acts, rec_nacts, rec_deps, rec_ndeps, rec_had_undef);
+                        if (rec_top >= 0 && inc_sp - 1 == rec_stk[rec_top].sp) {
+                            P1RecFrame& rf = rec_stk[rec_top];
+                            int32_t finished_fid = rf.fid;
+                            bool committed = false;
+                            if (rf.ok && if_sp == rf.entry_if_sp && cont_pbal == 0) {
+                                pp_commit_p1hdr_ni(p1h, rf.fid, rf.acts, rf.nacts, rf.deps, rf.ndeps, rf.had_undef);
+                                committed = (ld_acquire_u32(p1h.state + finished_fid) == 2u);
                             } else {
-                                st_release_u32(p1h.state + rec_fid, rec_retry_child ? 0u : 3u);
+                                p1h.meta[rf.fid].act_cnt = (rf.nacts << 16) | (rf.ndeps & 0xFFFFu);
+                                p1h.meta[rf.fid].dep_cnt = (rf.child_inc ? 1u : 0u) | (rf.retry_child ? 2u : 0u) | ((uint32_t)(!rf.ok) << 2);
+                                st_release_u32(p1h.state + rf.fid, rf.retry_child ? 0u : 3u);
                             }
-                            scr.restore(rec_smark);
-                            rec_fid = -1; rec_sp = -1; rec_ok = false; rec_retry_child = false;
+                            scr.restore(rf.smark);
+                            rec_top--;
+                            // Bottom-up propagation into parent recording frame in the SAME pass!
+                            if (rec_top >= 0 && rec_stk[rec_top].pend_child_fid == finished_fid) {
+                                P1RecFrame& pf = rec_stk[rec_top];
+                                uint64_t cgh = pf.pend_child_guard_hash;
+                                uint32_t cep = pf.pend_child_epoch;
+                                pf.pend_child_fid = -1;
+                                bool pre_ok = false;
+                                if (committed && pf.ok) {
+                                    pre_ok = pp_merge_finished_child_p1_deps_ni(
+                                        lst, sh, p1h, finished_fid, cgh, pf.entry_epoch, cep,
+                                        pf.had_undef, pf.acts, pf.nacts,
+                                        pf.deps, pf.ndeps, P1_MAX_REC_DEPS, pf.ok, pf.had_undef);
+                                }
+                                if (!pre_ok) pf.child_inc = true;
+                                if (pf.ok) {
+                                    rec_push_act((uint64_t)(uint32_t)finished_fid, 0u,
+                                                 ((uint32_t)P1ACT_INC << 28) | (pre_ok ? (1u << 27) : 0u));
+                                    pf.cur_chunk_fid = pf.fid;
+                                }
+                            }
                         }
                         inc_sp--;
+                        if (rec_top >= 0 && inc_sp <= rec_stk[rec_top].pause_sp) rec_stk[rec_top].pause_sp = 255;
                         continue;
                     }
 
@@ -1071,7 +1294,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             abort_fb = true; fb_reason = 4u; fb_dir = cur_did; fb_st = dir._pad[1];
                             break;
                         }
-                        if (rec_fid < 0 && cont_pbal == 0 && dir.macro_def_id != UINT32_MAX &&
+                        if (rec_top < 0 && cont_pbal == 0 && dir.macro_def_id != UINT32_MAX &&
                             cur_did + 3u < fr.dir_end) {
                             const VfsDirEntry& d1 = d_dirs[cur_did + 1u];
                             const VfsDirEntry& d2 = d_dirs[cur_did + 2u];
@@ -1086,7 +1309,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
                         if (dir.macro_def_id != UINT32_MAX) {
                             pp_install_macro_def(lst, sh, dir.macro_def_id, dir.arg_hash);
-                            if (rec_ok && inc_sp - 1 == rec_sp) {
+                            if (rec_is_active_here()) {
                                 rec_push_act(dir.arg_hash, dir.macro_def_id, ((uint32_t)P1ACT_DEF << 28));
                             }
                         }
@@ -1097,11 +1320,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
                         if (dir.arg_len > 0) {
                             pp_undef_macro(lst, sh, vfs.d_data + dir.arg_off, dir.arg_len, dir.arg_hash);
-                            if (rec_ok && inc_sp - 1 == rec_sp) {
-                                rec_had_undef = true;
+                            if (rec_is_active_here()) {
+                                rec_stk[rec_top].had_undef = true;
                                 if (dir.arg_len < 0x1000000u) {
                                     rec_push_act(dir.arg_hash, dir.arg_off, (dir.arg_len & 0xFFFFFFu) | ((uint32_t)P1ACT_UNDEF << 28));
-                                } else rec_ok = false;
+                                } else rec_stk[rec_top].ok = false;
                             }
                         }
                         if (d_p1_prof) t_def += clock64() - td0;
@@ -1112,7 +1335,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         if (d_p1_prof) n_inc_vis++;
                         int32_t target = dir.resolved_fid;
                         if (target == -2) {
-                            if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+                            if (rec_is_active_here()) rec_stk[rec_top].ok = false;
                             int32_t parent_fid = (inc_sp >= 2) ? inc_stk[inc_sp - 2].file_id : -1;
                             if (!pp_try_resolve_computed_inc_fast(vfs, sh, lst, fr.file_id, parent_fid, dir, fr.data_off, fr.len, dk == DIR_INCLUDE_NEXT, target)) {
                                 // Rare complex computed `#include MACRO` -> cleanly abort TU to k_pp_skeleton slow path!
@@ -1125,7 +1348,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             break;
                         }
                         if (target >= 0) {
-                            bool rec_here = (rec_ok && inc_sp - 1 == rec_sp);
+                            bool rec_here = rec_is_active_here();
                             uint32_t word = (uint32_t)target >> 5;
                             uint32_t bit  = 1u << ((uint32_t)target & 31);
                             const VfsFileEntry& tf = vfs.d_files[target];
@@ -1139,22 +1362,29 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             if (already_once || guarded) {
                                 if (guarded && d_file_pure_guard[target]) lst.pragma_once[word] |= bit;
                                 if (rec_here) {
-                                    // 100% sound guard dep propagation: omit skipped pure-guard P1ACT_INC completely!
-                                    if (d_file_pure_guard[target] && tf.guard_hash != 0) {
+                                    P1RecFrame& rf = rec_stk[rec_top];
+                                    // 100% sound guard dep propagation: omit skipped guarded P1ACT_INC completely (only when !rf.child_inc)!
+                                    if (!rf.child_inc && d_file_pure_guard[target] && tf.guard_hash != 0) {
                                         if (already_once) {
                                             gmid = pp_bc_lookup_global(lst, sh, vfs.d_paths + tf.guard_off, tf.guard_len, tf.guard_hash);
                                         }
                                         if (gmid >= 0) {
-                                            if (lst.macros[gmid].def_epoch <= rec_entry_epoch) {
+                                            if (lst.macros[gmid].def_epoch <= rf.entry_epoch) {
                                                 rec_push_dep(tf.guard_hash, lst.macros[gmid].def_id);
                                             }
                                         } else {
                                             rec_push_act((uint64_t)(uint32_t)target, 0u, ((uint32_t)P1ACT_INC << 28));
-                                            rec_child_inc = true;
+                                            rf.cur_chunk_fid = rf.fid;
+                                            rf.child_inc = true;
+                                        }
+                                    } else if (!rf.child_inc && !already_once && guarded && gmid >= 0) {
+                                        if (lst.macros[gmid].def_epoch <= rf.entry_epoch) {
+                                            rec_push_dep(tf.guard_hash, lst.macros[gmid].def_id);
                                         }
                                     } else {
                                         rec_push_act((uint64_t)(uint32_t)target, 0u, ((uint32_t)P1ACT_INC << 28));
-                                        rec_child_inc = true;
+                                        rf.cur_chunk_fid = rf.fid;
+                                        rf.child_inc = true;
                                     }
                                 }
                                 if (d_p1_prof) t_inc += clock64() - ti0;
@@ -1162,41 +1392,75 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             }
                             if (d_file_pure_guard[target]) lst.pragma_once[word] |= bit;
                             bool pre_p1_hit = false;
+                            bool defer_inc_act = false;
+                            bool inline_child = false;
                             if (rec_here) {
-                                if (p1h.state && cont_pbal == 0 && !rec_had_undef && target != root_fid &&
+                                P1RecFrame& rf = rec_stk[rec_top];
+                                if (p1h.state && cont_pbal == 0 && target != root_fid &&
                                     d_file_pure_guard[target] && tf.guard_hash != 0) {
                                     uint32_t tst = ld_acquire_u32(p1h.state + target);
                                     if (tst == 2u) {
-                                        if (pp_rec_child_p1_deps_ni(lst, sh, p1h, target, tf.guard_hash, rec_entry_epoch,
-                                                                    rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok, rec_had_undef)) {
+                                        if (!rf.child_inc &&
+                                            pp_rec_child_p1_deps_ni(lst, sh, p1h, target, tf.guard_hash, rf.entry_epoch,
+                                                                    rf.had_undef, rf.acts, rf.nacts,
+                                                                    rf.deps, rf.ndeps, P1_MAX_REC_DEPS, rf.ok, rf.had_undef)) {
                                             pre_p1_hit = true;
                                         } else {
-                                            rec_child_inc = true;
+                                            rf.child_inc = true;
                                         }
                                     } else if (tst == 0u || tst == 1u) {
                                         uint32_t cds = d_fdir_start[target], cde = d_fdir_end[target];
-                                        if (tst == 0u && (cde - cds) >= 2u) {
-                                            st_release_u32(p1h.state + rec_fid, 0u);
-                                            scr.restore(rec_smark);
-                                            rec_fid = -1; rec_sp = -1; rec_ok = false; rec_retry_child = false;
-                                            rec_here = false;
+                                        if (!rf.child_inc && tst == 0u && (cde - cds) >= 2u && rec_top + 1 < P1_MAX_REC_DEPTH) {
+                                            // Nested recording! Keep parent alive and merge child deps when child commits!
+                                            rf.pend_child_fid        = target;
+                                            rf.pend_child_epoch      = lst.epoch;
+                                            rf.pend_child_guard_hash = tf.guard_hash;
+                                            defer_inc_act = true;
                                         } else {
-                                            rec_child_inc = true;
-                                            rec_retry_child = true;
+                                            rf.child_inc = true;
+                                            rf.retry_child = true;
                                         }
                                     } else {
-                                        rec_child_inc = true;
+                                        rf.child_inc = true;
+                                    }
+                                } else if (!rf.child_inc && !d_file_pure_guard[target] && cont_pbal == 0 && target != root_fid &&
+                                           inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
+                                    int same_c = 0;
+                                    for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == target) same_c++;
+                                    if (same_c < 2) {
+                                        // Inline non-pure-guard child (<bits/libc-header-start.h>, <stddef.h>, etc.) directly into rf!
+                                        inline_child = true;
+                                    } else {
+                                        rf.ok = false;
                                     }
                                 } else {
-                                    rec_child_inc = true;
+                                    rf.child_inc = true;
                                 }
-                                if (rec_here && rec_ok) {
+                                if (rec_here && !defer_inc_act && !inline_child && rec_stk[rec_top].ok) {
                                     // Bit 27 = pre_verified child p1hdr (replay skips guard & warp dep check!)
                                     rec_push_act((uint64_t)(uint32_t)target, 0u,
                                                  ((uint32_t)P1ACT_INC << 28) | (pre_p1_hit ? (1u << 27) : 0u));
+                                    rf.cur_chunk_fid = rf.fid;
                                 }
                             }
+                            int prev_top = rec_top;
+                            int pre_sp = inc_sp;
+                            if (rec_here && !defer_inc_act && !inline_child) {
+                                rec_stk[rec_top].pause_sp = pre_sp;
+                            }
                             push_file_scalar(target, pre_p1_hit);
+                            if (defer_inc_act && rec_top == prev_top) {
+                                // Child did NOT start recording (e.g., another worker claimed it or scratch full)
+                                P1RecFrame& pf = rec_stk[rec_top];
+                                pf.pend_child_fid = -1;
+                                pf.child_inc = true;
+                                pf.retry_child = true;
+                                if (inc_sp > pre_sp) pf.pause_sp = pre_sp;
+                                if (pf.ok) {
+                                    rec_push_act((uint64_t)(uint32_t)target, 0u, ((uint32_t)P1ACT_INC << 28));
+                                    pf.cur_chunk_fid = pf.fid;
+                                }
+                            }
                         }
                         if (d_p1_prof) t_inc += clock64() - ti0;
                         continue;
@@ -1204,16 +1468,20 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     if (dk == DIR_PRAGMA_ONCE) {
                         uint32_t word = (uint32_t)fr.file_id >> 5;
                         lst.pragma_once[word] |= (1u << ((uint32_t)fr.file_id & 31));
+                        if (rec_is_active_here() && inc_sp - 1 > rec_stk[rec_top].sp) {
+                            rec_stk[rec_top].ok = false;
+                        }
                         continue;
                     }
                     if (dk == DIR_PRAGMA_PACK) {
                         uint32_t plen = dir.global_end - dir.global_start;
                         emit_chunk(fr.file_id, dir.global_start, plen, line_start_no, CHK_RAW_COPY_SAFE, UINT32_MAX);
-                        if (rec_ok && inc_sp - 1 == rec_sp) {
+                        if (rec_is_active_here()) {
                             if (line_start_no < 0x1000000u) {
+                                rec_ensure_chunk_fid(fr.file_id);
                                 rec_push_act(((uint64_t)plen << 32) | (uint64_t)dir.global_start, 0u,
                                              (line_start_no & 0xFFFFFFu) | ((uint32_t)P1ACT_PRAGMA_PACK << 28));
-                            } else rec_ok = false;
+                            } else rec_stk[rec_top].ok = false;
                         }
                         continue;
                     }
@@ -1276,30 +1544,39 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 bool is_def = (mid >= 0) ||
                                               (bd.arg_len == 17u && dev_streq_cstr(vfs.d_data + bd.arg_off, 17u, "__has_c_attribute"));
                                 cond = (bk == DIR_IFDEF || bk == DIR_ELIFDEF) ? is_def : !is_def;
-                                if (rec_ok && inc_sp - 1 == rec_sp) {
-                                    bool is_own_guard = (bk == DIR_IFNDEF && b_idx == d_fdir_start[rec_fid]);
+                                if (rec_is_active_here()) {
+                                    P1RecFrame& rf = rec_stk[rec_top];
+                                    bool is_own_guard = (inc_sp - 1 == rf.sp && bk == DIR_IFNDEF && b_idx == d_fdir_start[rf.fid]);
                                     if (!is_own_guard) {
-                                        if (rec_child_inc || rec_had_undef) rec_ok = false;
-                                        else if (mid >= 0) { if (lst.macros[mid].def_epoch <= rec_entry_epoch) rec_push_dep(bd.arg_hash, lst.macros[mid].def_id); }
-                                        else rec_push_dep(bd.arg_hash, UINT32_MAX);
+                                        if (rf.child_inc) rf.ok = false;
+                                        else if (mid >= 0) { if (lst.macros[mid].def_epoch <= rf.entry_epoch) rec_push_dep(bd.arg_hash, lst.macros[mid].def_id); }
+                                        else if (!pp_was_undefd_in_range(lst, sh, bd.arg_hash, rf.entry_epoch, lst.epoch) &&
+                                                 (!rf.had_undef || !pp_rec_acts_had_undef(rf.acts, rf.nacts, bd.arg_hash))) rec_push_dep(bd.arg_hash, UINT32_MAX);
                                     }
                                 }
                             } else if (bk == DIR_IF || bk == DIR_ELIF) {
-                                bool rec_this_if = (rec_ok && inc_sp - 1 == rec_sp);
+                                bool rec_this_if = rec_is_active_here();
                                 int64_t bc_val = 0;
                                 if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
                                     pp_eval_if_bc(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals)) {
                                     cond = (bc_val != 0);
                                     if (d_p1_prof) n_if_dir++;
                                     if (rec_this_if) {
-                                        if (rec_child_inc || rec_had_undef) rec_ok = false;
-                                        else pp_rec_if_bc_deps_ni(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, rec_entry_epoch,
-                                                                  rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok);
+                                        P1RecFrame& rf = rec_stk[rec_top];
+                                        if (rf.child_inc) rf.ok = false;
+                                        else pp_rec_if_bc_deps_ni(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, rf.entry_epoch,
+                                                                  rf.had_undef, rf.acts, rf.nacts,
+                                                                  rf.deps, rf.ndeps, P1_MAX_REC_DEPS, rf.ok);
                                     }
                                 } else {
+                                    P1RecFrame* prf = rec_this_if ? &rec_stk[rec_top] : nullptr;
+                                    HdrCacheDep* dummy_d = nullptr; uint32_t dummy_nd = 0u; bool dummy_ok = false;
                                     bool hit_fb_cache = pp_check_if_fb_cache_ni(
-                                        lst, sh, iffb, b_idx, rec_this_if, rec_child_inc, rec_had_undef,
-                                        rec_entry_epoch, rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok, cond);
+                                        lst, sh, iffb, b_idx, rec_this_if,
+                                        prf ? prf->child_inc : false, prf ? prf->had_undef : false,
+                                        prf ? prf->entry_epoch : 0u,
+                                        prf ? prf->deps : dummy_d, prf ? prf->ndeps : dummy_nd,
+                                        P1_MAX_REC_DEPS, prf ? prf->ok : dummy_ok, cond);
                                     if (hit_fb_cache) {
                                         if (d_p1_prof) n_if_dir++;
                                     } else {
@@ -1339,7 +1616,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     }
                 }
                 if (abort_fb) {
-                    if (rec_fid >= 0 && p1h.state) st_release_u32(p1h.state + rec_fid, (fb_reason == 4u) ? 3u : 0u);
+                    rec_release_all((fb_reason == 4u) ? 3u : 0u);
                     uint32_t fpos = atomicAdd(d_num_fb, 1u);
                     d_fb_tus[fpos] = tu;
                     if (d_fb_diag && fpos == 0u) {
@@ -1367,7 +1644,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
         }
 
         if (lane == 0) {
-            if (rec_fid >= 0 && p1h.state) st_release_u32(p1h.state + rec_fid, 3u);
+            rec_release_all(3u);
             emit_chunk(root_fid, 0, 1, 1, CHK_TU_END);
             d_tu_chunk_counts[tu]   = nchunks;
             d_states[tu].num_macros = lst.num_macros;

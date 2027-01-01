@@ -425,6 +425,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint32_t cflags  = (act.w2 >> 24) & 0xFu;
                     emit_chunk(rfid, src_off, src_len, lstart, cflags, act.w1);
                 } else if (ak == P1ACT_INC) {
+                    rfid = fr.file_id;
                     uint64_t ti0 = d_p1_prof ? clock64() : 0ULL;
                     if (d_p1_prof) n_inc_vis++;
                     int32_t target = (int32_t)(uint32_t)act.w0;
@@ -454,6 +455,8 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint32_t src_off = (uint32_t)(act.w0 & 0xFFFFFFFFULL);
                     uint32_t src_len = (uint32_t)(act.w0 >> 32);
                     emit_chunk(rfid, src_off, src_len, act.w2 & 0xFFFFFFu, CHK_RAW_COPY_SAFE, UINT32_MAX);
+                } else if (ak == P1ACT_SET_FID) {
+                    rfid = (int32_t)(uint32_t)act.w0;
                 }
             }
             if (!pushed_child) inc_sp--;
@@ -920,11 +923,33 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                             rec_push_dep(bi.val, UINT32_MAX);
                                         }
                                     } else if (bi.op == IBC_CALL_GNUC_PRQ) {
-                                        // __GNUC__ / __GNUC_MINOR__ / __GNUC_PREREQ are constant in glibc/Linux headers, still verify!
-                                        if (if_fc.mid_gnuc >= 0 && st.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
-                                            rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc].def_id].name_hash, st.macros[if_fc.mid_gnuc].def_id);
-                                        if (if_fc.mid_gnuc_minor >= 0 && st.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
-                                            rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc_minor].def_id].name_hash, st.macros[if_fc.mid_gnuc_minor].def_id);
+                                        if (bi.flags == 0u) {
+                                            if (if_fc.mid_gnuc_prereq >= 0 && st.macros[if_fc.mid_gnuc_prereq].def_epoch <= rec_entry_epoch)
+                                                rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc_prereq].def_id].name_hash, st.macros[if_fc.mid_gnuc_prereq].def_id);
+                                            if (if_fc.mid_gnuc != -2) {
+                                                if (if_fc.mid_gnuc >= 0 && st.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
+                                                    rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc].def_id].name_hash, st.macros[if_fc.mid_gnuc].def_id);
+                                                else if (if_fc.mid_gnuc < 0)
+                                                    rec_push_dep(fnv1a_hash("__GNUC__", 8u), UINT32_MAX);
+                                                if (if_fc.mid_gnuc_minor >= 0 && st.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
+                                                    rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc_minor].def_id].name_hash, st.macros[if_fc.mid_gnuc_minor].def_id);
+                                                else if (if_fc.mid_gnuc_minor < 0)
+                                                    rec_push_dep(fnv1a_hash("__GNUC_MINOR__", 14u), UINT32_MAX);
+                                            }
+                                        } else {
+                                            if (if_fc.mid_glibc_prereq >= 0 && st.macros[if_fc.mid_glibc_prereq].def_epoch <= rec_entry_epoch)
+                                                rec_push_dep(sh.defs[st.macros[if_fc.mid_glibc_prereq].def_id].name_hash, st.macros[if_fc.mid_glibc_prereq].def_id);
+                                            if (if_fc.mid_glibc != -2) {
+                                                if (if_fc.mid_glibc >= 0 && st.macros[if_fc.mid_glibc].def_epoch <= rec_entry_epoch)
+                                                    rec_push_dep(sh.defs[st.macros[if_fc.mid_glibc].def_id].name_hash, st.macros[if_fc.mid_glibc].def_id);
+                                                else if (if_fc.mid_glibc < 0)
+                                                    rec_push_dep(fnv1a_hash("__GLIBC__", 9u), UINT32_MAX);
+                                                if (if_fc.mid_glibc_minor >= 0 && st.macros[if_fc.mid_glibc_minor].def_epoch <= rec_entry_epoch)
+                                                    rec_push_dep(sh.defs[st.macros[if_fc.mid_glibc_minor].def_id].name_hash, st.macros[if_fc.mid_glibc_minor].def_id);
+                                                else if (if_fc.mid_glibc_minor < 0)
+                                                    rec_push_dep(fnv1a_hash("__GLIBC_MINOR__", 15u), UINT32_MAX);
+                                            }
+                                        }
                                     } else if (bi.op == IBC_CALL_KCFG) {
                                         uint64_t h_mod = bc[++q].val;
                                         int32_t m1 = pp_bc_lookup_global(st, sh, vfs.d_data + bi.aux, bi.len, bi.val);

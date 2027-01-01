@@ -3,6 +3,22 @@
 #include <atomic>
 #include <cstring>
 
+static inline bool has_path_prefix(const std::string& p, const char* pfx, size_t plen) {
+    if (p.size() < plen || memcmp(p.data(), pfx, plen) != 0) return false;
+    return p.size() == plen || p[plen] == '/';
+}
+
+bool is_immutable_sys_path(const std::string& p, const std::string& builtin_inc_dir) {
+    if (p.empty() || p[0] != '/') return false;
+    if (has_path_prefix(p, "/usr/include", 12)) return true;
+    if (has_path_prefix(p, "/usr/lib/gcc", 12)) return true;
+    if (!builtin_inc_dir.empty() &&
+        has_path_prefix(p, builtin_inc_dir.data(), builtin_inc_dir.size())) {
+        return true;
+    }
+    return false;
+}
+
 DaemonVfsCache::~DaemonVfsCache() {
     if (pinned_upload_ptr) {
         cudaFreeHost(pinned_upload_ptr);
@@ -99,11 +115,10 @@ void DaemonVfsSnapshot::invalidate() {
 
 bool DaemonVfsSnapshot::validate_disk_unchanged() const {
     if (!valid || !cached_vfs.d_data) return false;
-    std::atomic<bool> ok{true};
     const size_t nf = tracked_files.size();
     const size_t nd = tracked_dirs.size();
-    global_vfs_pool().parallel_for(nf + nd, [&](size_t idx) {
-        if (!ok.load(std::memory_order_relaxed)) return;
+    const size_t total = nf + nd;
+    auto check_one = [&](size_t idx) -> bool {
         if (idx < nf) {
             const auto& tf = tracked_files[idx];
             struct stat st{};
@@ -111,20 +126,29 @@ bool DaemonVfsSnapshot::validate_disk_unchanged() const {
                 st.st_dev != tf.st_dev || st.st_ino != tf.st_ino ||
                 st.st_size != tf.st_size ||
                 st.st_mtim.tv_sec != tf.mtime_sec || st.st_mtim.tv_nsec != tf.mtime_nsec) {
-                ok.store(false, std::memory_order_relaxed);
+                return false;
             }
-        } else {
-            const auto& td = tracked_dirs[idx - nf];
-            struct stat st{};
-            bool ex = (::stat(td.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
-            if (ex != td.exists) {
-                ok.store(false, std::memory_order_relaxed);
-                return;
-            }
-            if (ex && (st.st_mtim.tv_sec != td.mtime_sec || st.st_mtim.tv_nsec != td.mtime_nsec)) {
-                ok.store(false, std::memory_order_relaxed);
-            }
+            return true;
         }
+        const auto& td = tracked_dirs[idx - nf];
+        struct stat st{};
+        bool ex = (::stat(td.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+        if (ex != td.exists) return false;
+        if (ex && (st.st_mtim.tv_sec != td.mtime_sec || st.st_mtim.tv_nsec != td.mtime_nsec)) {
+            return false;
+        }
+        return true;
+    };
+    if (total <= 32) {
+        for (size_t idx = 0; idx < total; idx++) {
+            if (!check_one(idx)) return false;
+        }
+        return true;
+    }
+    std::atomic<bool> ok{true};
+    global_vfs_pool().parallel_for(total, [&](size_t idx) {
+        if (!ok.load(std::memory_order_relaxed)) return;
+        if (!check_one(idx)) ok.store(false, std::memory_order_relaxed);
     }, 16);
     return ok.load(std::memory_order_relaxed);
 }

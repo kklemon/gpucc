@@ -96,6 +96,7 @@ enum VmdIfKind : uint8_t {
     IFK_IS_REACHABLE = 4, // Linux kconfig.h IS_REACHABLE(opt)
     IFK_GNUC_PREREQ  = 5, // glibc __GNUC_PREREQ(maj, min)
     IFK_PREFIX_PASTE = 6, // 1-param `PREFIX ## P0` (e.g. glibc __GLIBC_USE(F) -> __GLIBC_USE_ ## F)
+    IFK_GLIBC_PREREQ = 7, // glibc __GLIBC_PREREQ(maj, min)
 };
 
 enum VmdExtraFlags : uint8_t {
@@ -295,6 +296,7 @@ enum PpP1ActKind : uint8_t {
     P1ACT_INC         = 2,
     P1ACT_CHUNK       = 3,
     P1ACT_PRAGMA_PACK = 4,
+    P1ACT_SET_FID     = 5,
 };
 
 struct alignas(16) PpP1Act {

@@ -16,6 +16,7 @@ struct GpuPpCache {
     uint32_t tmpl_pp_len = 0;
 
     DevBuf dirs, fdir_s, fdir_e, fbase_nl, file_pure_guard, chunk_st, chunk_nl;
+    DevBuf p0_vdfa, p0_vdfa_pre, p0_vnl, p0_vdcnt, p0_vdoff, p0_dir_keys, p0_owner_fid, p0_tmpl_fids, p0_reinc_tmpl;
     DevBuf gap_sub_cnt, gap_sub_off, vfs_subchunks;
     DevBuf gtile_cnt, gtile_off, gtile_desc, gtile_scan, gtile_pbal, ggap_meta;
     DevBuf gtile_ccnt, gtile_coff, gtile_cuts, gflat_cuts;
@@ -71,6 +72,8 @@ struct GpuPpCache {
         cached_vfs_data = nullptr;
         dirs.release(); fdir_s.release(); fdir_e.release(); fbase_nl.release(); file_pure_guard.release();
         chunk_st.release(); chunk_nl.release();
+        p0_vdfa.release(); p0_vdfa_pre.release(); p0_vnl.release(); p0_vdcnt.release(); p0_vdoff.release();
+        p0_dir_keys.release(); p0_owner_fid.release(); p0_tmpl_fids.release(); p0_reinc_tmpl.release();
         gap_sub_cnt.release(); gap_sub_off.release(); vfs_subchunks.release();
         gtile_cnt.release(); gtile_off.release(); gtile_desc.release(); gtile_scan.release();
         gtile_pbal.release(); ggap_meta.release(); gtile_ccnt.release(); gtile_coff.release();

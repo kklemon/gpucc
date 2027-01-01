@@ -110,10 +110,14 @@ bool HostVfsBuilder::collect_tracking_and_pch_sig(
     out_pch_sig_hi = 0;
 
     std::unordered_set<std::string> dir_set;
-    dir_set.reserve(inc_dirs.size() + 256);
-    for (const auto& d : inc_dirs) dir_set.insert(d);
+    dir_set.reserve(inc_dirs.size() + 64);
+    for (const auto& d : inc_dirs) {
+        if (!is_immutable_sys_path(d, cached_builtin_inc_dir)) dir_set.insert(d);
+    }
     for (size_t s = 0; s < DIR_SHARDS; s++) {
-        for (const auto& kv : dir_stat_shards[s].map) dir_set.insert(kv.first);
+        for (const auto& kv : dir_stat_shards[s].map) {
+            if (!is_immutable_sys_path(kv.first, cached_builtin_inc_dir)) dir_set.insert(kv.first);
+        }
     }
 
     const size_t nf = files.size();
@@ -122,14 +126,17 @@ bool HostVfsBuilder::collect_tracking_and_pch_sig(
         const auto& pl = payloads[i];
         if (!pl.virt_bytes.empty()) continue;
         if (!pl.cached) return false;
+        std::string fpath(paths_buf.data() + files[i].path_off, files[i].path_len);
+        if (is_immutable_sys_path(fpath, cached_builtin_inc_dir)) continue;
         VfsTrackedFile tf;
-        tf.path.assign(paths_buf.data() + files[i].path_off, files[i].path_len);
+        tf.path       = std::move(fpath);
         tf.st_dev     = pl.cached->st_dev;
         tf.st_ino     = pl.cached->st_ino;
         tf.st_size    = pl.cached->st_size;
         tf.mtime_sec  = pl.cached->mtime_sec;
         tf.mtime_nsec = pl.cached->mtime_nsec;
-        dir_set.insert(dirname_of(tf.path));
+        std::string pdir = dirname_of(tf.path);
+        if (!is_immutable_sys_path(pdir, cached_builtin_inc_dir)) dir_set.insert(std::move(pdir));
         out_files.push_back(std::move(tf));
     }
 
@@ -141,6 +148,11 @@ bool HostVfsBuilder::collect_tracking_and_pch_sig(
     std::sort(out_dirs.begin(), out_dirs.end(), [](const VfsTrackedDir& a, const VfsTrackedDir& b) {
         return a.path < b.path;
     });
+
+    const uint32_t K = (uint32_t)plan.anchor_fids.size();
+    if (K == 0u) {
+        return true;
+    }
 
     uint64_t h1 = 14695981039346656037ULL;
     uint64_t h2 = 0x9e3779b97f4a7c15ULL;
@@ -158,14 +170,17 @@ bool HostVfsBuilder::collect_tracking_and_pch_sig(
     mix_str(predefs);
     mix_u64((uint64_t)inc_dirs.size());
     for (const auto& d : inc_dirs) {
-        DirStatInfo dsi = get_dir_stat(d);
         mix_str(d);
-        mix_u64(dsi.exists ? 1ULL : 0ULL);
-        mix_u64((uint64_t)dsi.mtime_sec);
-        mix_u64((uint64_t)dsi.mtime_nsec);
+        if (is_immutable_sys_path(d, cached_builtin_inc_dir)) {
+            mix_u64(1ULL);
+        } else {
+            DirStatInfo dsi = get_dir_stat(d);
+            mix_u64(dsi.exists ? 1ULL : 0ULL);
+            mix_u64((uint64_t)dsi.mtime_sec);
+            mix_u64((uint64_t)dsi.mtime_nsec);
+        }
     }
 
-    const uint32_t K = (uint32_t)plan.anchor_fids.size();
     mix_u64(K);
     std::vector<uint8_t> vis(nf, 0);
     std::vector<int32_t> stk;
