@@ -358,8 +358,12 @@ __device__ __forceinline__ bool ty_is_ptr(const TypeRec& t) {
 __device__ __forceinline__ bool ty_is_scalar(const TypeRec& t) {
     return ty_is_arith(t) || t.kind == TY_PTR;
 }
+// A number of several words. Its value is the address of its memory, as with structs, but it converts and calculates.
+__device__ __forceinline__ bool ty_is_wide(const TypeRec& t) {
+    return t.kind == TY_I128 || t.kind == TY_U128;
+}
 __device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
-    return t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_I128 || t.kind == TY_U128;
+    return t.kind == TY_STRUCT || t.kind == TY_UNION || ty_is_wide(t);
 }
 
 // C99 Integer Promotion
@@ -376,6 +380,8 @@ __device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
     if (k1 == TY_F32 || k2 == TY_F32) return TID_F32;
+    if (k1 == TY_U128 || k2 == TY_U128) return TID_U128;
+    if (k1 == TY_I128 || k2 == TY_I128) return TID_I128;
     t1 = ty_int_promote(env, t1);
     t2 = ty_int_promote(env, t2);
     k1 = env.types[t1].kind; k2 = env.types[t2].kind;

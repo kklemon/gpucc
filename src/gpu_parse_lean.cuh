@@ -315,6 +315,7 @@ struct LeanCompiler {
         }
         const TypeRec& dt = env->types[to.tid];
         if (dt.kind == TY_VOID) return;
+        if (dt.size > 8u) { fail(5u); return; }
         if (dt.kind == TY_BOOL) { a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX); return; }
         if (dt.size == 1u) { if (dt.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
         else if (dt.size == 2u) { if (dt.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }

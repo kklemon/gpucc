@@ -1666,7 +1666,11 @@ struct FuncCompilerT {
                 break;
             case TY_F32: a.movss_mx(base_reg, disp, XMM0); break;
             case TY_F64: case TY_F80: a.movsd_mx(base_reg, disp, XMM0); break;
-            case TY_STRUCT: case TY_UNION: case TY_I128: case TY_U128:
+            case TY_I128: case TY_U128:
+                a.mov_rm64(R11, RAX, 0); a.mov_mr64(base_reg, disp, R11);
+                a.mov_rm64(R11, RAX, 8); a.mov_mr64(base_reg, disp + 8, R11);
+                break;
+            case TY_STRUCT: case TY_UNION:
                 if (t.size > 0) {
                     a.push(RDI); a.push(RSI); a.push(RCX);
                     a.mov_rr64(RSI, RAX);
@@ -1788,29 +1792,8 @@ struct FuncCompilerT {
         const TypeRec& f = env->types[from_tid];
         const TypeRec& t = env->types[to_tid];
         if (t.kind == TY_VOID) return;
-        bool f128 = (f.kind == TY_I128 || f.kind == TY_U128);
-        bool t128 = (t.kind == TY_I128 || t.kind == TY_U128);
-        if (f128 && t128) return;
-        if (t128 && !f128) {
-            emit_cast(from_tid, (t.kind == TY_U128) ? TID_U64 : TID_I64);
-            int32_t s = alloc_stack(16, 16);
-            a.mov_mr64(RBP, s, RAX);
-            if (t.kind == TY_U128) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
-            else { a.cqo(); a.mov_mr64(RBP, s + 8, RDX); }
-            a.lea(RAX, RBP, s, 16);
-            return;
-        }
-        if (f128 && !t128) {
-            if (t.kind == TY_BOOL) {
-                a.mov_rm64(RCX, RAX, 8);
-                a.mov_rm64(RAX, RAX, 0);
-                a.or_rr64(RAX, RCX);
-                a.test_rr64(RAX, RAX);
-                a.setcc(CC_NE, RAX);
-                return;
-            }
-            a.mov_rm64(RAX, RAX, 0);
-            emit_cast(TID_U64, to_tid);
+        if (ty_is_wide(f) || ty_is_wide(t)) {
+            if (!(ty_is_wide(f) && ty_is_wide(t))) emit_cast_128(from_tid, to_tid);
             return;
         }
         if (ty_is_agg(t) || t.kind == TY_ARRAY) return;
@@ -1915,6 +1898,306 @@ struct FuncCompilerT {
         else if ((f.kind == TY_F64 || f.kind == TY_F80) && t.kind == TY_F32) a.cvtsd2ss(XMM0, XMM0);
     }
 
+    // ---- __int128: values are addresses, results are new temporaries ----
+    // Call of a libgcc function. The arguments are in their registers.
+    template <uint32_t N>
+    __device__ __forceinline__ void emit_libgcc_call(const char (&name)[N], uint32_t ret_t) {
+        emit_aligned_call(find_or_add_extern_func(name, N - 1u, ret_t));
+    }
+    __device__ __noinline__ void emit_aligned_call(int32_t sid) {
+        a.mov_rr64(R11, RSP);
+        a.sub_ri64(RSP, 16);
+        a.and_ri64(RSP, -16);
+        a.mov_mr64(RSP, 0, R11);
+        a.call_sym((uint32_t)sid);
+        a.mov_rm64(RSP, RSP, 0);
+    }
+    // RDX:RAX -> temporary, its address in RAX
+    __device__ __noinline__ void emit_new_128() {
+        int32_t slot = alloc_stack(16, 16);
+        a.mov_mr64(RBP, slot, RAX);
+        a.mov_mr64(RBP, slot + 8, RDX);
+        a.lea(RAX, RBP, slot, 16);
+    }
+    // RAX = is the number at [RAX] not 0?, as a value to test
+    __device__ __forceinline__ void emit_wide_truth() {
+        a.mov_rm64(RCX, RAX, 8);
+        a.mov_rm64(RAX, RAX, 0);
+        a.or_rr64(RAX, RCX);
+    }
+    // From or to __int128. Conversions of floating-point numbers call libgcc.
+    __device__ __noinline__ void emit_cast_128(uint32_t from_tid, uint32_t to_tid) {
+        const TypeRec& f = env->types[from_tid];
+        const TypeRec& t = env->types[to_tid];
+        if (ty_is_wide(t)) {
+            bool is_u = (t.kind == TY_U128);
+            if (f.kind == TY_F32) {
+                if (is_u) emit_libgcc_call("__fixunssfti", to_tid); else emit_libgcc_call("__fixsfti", to_tid);
+            } else if (ty_is_float(f)) {
+                if (is_u) emit_libgcc_call("__fixunsdfti", to_tid); else emit_libgcc_call("__fixdfti", to_tid);
+            } else if (f.is_unsigned || f.kind == TY_BOOL || f.kind == TY_PTR) {
+                a.xor_rr32(RDX, RDX);
+            } else {
+                a.cqo();
+            }
+            emit_new_128();
+            return;
+        }
+        if (t.kind == TY_BOOL) {
+            emit_wide_truth();
+            a.test_rr64(RAX, RAX);
+            a.setcc(CC_NE, RAX);
+        } else if (ty_is_float(t)) {
+            a.mov_rm64(RDI, RAX, 0);
+            a.mov_rm64(RSI, RAX, 8);
+            bool is_u = (f.kind == TY_U128);
+            if (t.kind == TY_F32) {
+                if (is_u) emit_libgcc_call("__floatuntisf", to_tid); else emit_libgcc_call("__floattisf", to_tid);
+            } else {
+                if (is_u) emit_libgcc_call("__floatuntidf", to_tid); else emit_libgcc_call("__floattidf", to_tid);
+            }
+        } else {
+            a.mov_rm64(RAX, RAX, 0);
+            emit_cast(TID_U64, to_tid);
+        }
+    }
+    // LHS in RCX/XMM1, RHS in RAX/XMM0, and at least one of them is an __int128
+    __device__ __noinline__ uint32_t emit_binary_op_128(uint8_t op, uint32_t ltid, uint32_t rtid) {
+        const TypeRec& lt = env->types[ltid];
+        const TypeRec& rt = env->types[rtid];
+        bool l128 = ty_is_wide(lt), r128 = ty_is_wide(rt);
+        bool shift = (op == TK_SHL || op == TK_SHR);
+
+        if (shift || lt.kind == TY_PTR || rt.kind == TY_PTR) {
+            // Shift counts and offsets of pointers have 64 bits
+            if (r128) { a.mov_rm64(RAX, RAX, 0); rtid = TID_I64; }
+            if (l128 && !shift) { a.mov_rm64(RCX, RCX, 0); ltid = TID_I64; }
+            if (!l128 || !shift) return emit_binary_op(op, ltid, rtid);
+            bool is_shl = (op == TK_SHL), is_u = (lt.kind == TY_U128);
+            a.mov_rm64(R10, RCX, 0);
+            a.mov_rm64(R11, RCX, 8);
+            a.mov_rr64(RCX, RAX);
+            a.cmp_ri64(RCX, 64);
+            uint32_t j_big = a.jcc_rel32(CC_AE);
+            a.mov_rr64(RAX, R10);
+            a.mov_rr64(RDX, R11);
+            if (is_shl) {
+                a.shl_cl64(RAX); a.shl_cl64(RDX);
+                a.shr_i64(R10, 1); a.xor_ri64(RCX, 63); a.shr_cl64(R10);  // R10 >> (64 - count), also for 0
+                a.or_rr64(RDX, R10);
+            } else {
+                a.shr_cl64(RAX);
+                if (is_u) a.shr_cl64(RDX); else a.sar_cl64(RDX);
+                a.shl_i64(R11, 1); a.xor_ri64(RCX, 63); a.shl_cl64(R11);
+                a.or_rr64(RAX, R11);
+            }
+            uint32_t j_end = a.jmp_rel32();
+            a.patch_branch(j_big, a.pos);  // the CPU takes the count modulo 64
+            if (is_shl) {
+                a.mov_rr64(RDX, R10); a.shl_cl64(RDX);
+                a.xor_rr32(RAX, RAX);
+            } else {
+                a.mov_rr64(RAX, R11);
+                a.mov_rr64(RDX, R11);
+                if (is_u) { a.shr_cl64(RAX); a.xor_rr32(RDX, RDX); }
+                else { a.sar_cl64(RAX); a.sar_i64(RDX, 63); }
+            }
+            a.patch_branch(j_end, a.pos);
+            emit_new_128();
+            return ltid;
+        }
+
+        uint32_t ctid = ty_usual_arith(*env, ltid, rtid);
+        if (ty_is_float(env->types[ctid])) {
+            if (l128) {
+                int32_t rhs = alloc_stack(8, 8);
+                a.movsd_mx(RBP, rhs, XMM0);
+                a.mov_rr64(RAX, RCX);
+                emit_cast(ltid, ctid);
+                a.movsd_rr(XMM1, XMM0);
+                a.movsd_xm(XMM0, RBP, rhs);
+                ltid = ctid;
+            } else {
+                int32_t lhs = alloc_stack(8, 8);
+                a.movsd_mx(RBP, lhs, XMM1);
+                emit_cast(rtid, ctid);
+                a.movsd_xm(XMM1, RBP, lhs);
+                rtid = ctid;
+            }
+            return emit_binary_op(op, ltid, rtid);
+        }
+        if (!r128) { a.push(RCX); emit_cast(rtid, ctid); a.pop(RCX); }
+        if (!l128) { a.push(RAX); a.mov_rr64(RAX, RCX); emit_cast(ltid, ctid); a.mov_rr64(RCX, RAX); a.pop(RAX); }
+
+        // LHS = RDX:RAX, RHS = R11:R10
+        a.mov_rm64(R10, RAX, 0);
+        a.mov_rm64(R11, RAX, 8);
+        a.mov_rm64(RAX, RCX, 0);
+        a.mov_rm64(RDX, RCX, 8);
+        bool is_u = (ctid == TID_U128);
+        switch (op) {
+            case TK_PLUS:
+                a.add_rr64(RAX, R10);
+                a.cmp_rr64(RAX, R10); a.setcc(CC_B, RCX);  // carry
+                a.add_rr64(RDX, R11); a.add_rr64(RDX, RCX);
+                break;
+            case TK_MINUS:
+                a.cmp_rr64(RAX, R10); a.setcc(CC_B, RCX);  // borrow
+                a.sub_rr64(RAX, R10);
+                a.sub_rr64(RDX, R11); a.sub_rr64(RDX, RCX);
+                break;
+            case TK_STAR:
+                a.imul_rr64(R11, RAX);
+                a.imul_rr64(RDX, R10);
+                a.add_rr64(R11, RDX);
+                a.mul64(R10);
+                a.add_rr64(RDX, R11);
+                break;
+            case TK_SLASH: case TK_PERCENT:
+                a.mov_rr64(RDI, RAX);
+                a.mov_rr64(RSI, RDX);
+                a.mov_rr64(RDX, R10);
+                a.mov_rr64(RCX, R11);
+                if (op == TK_SLASH) { if (is_u) emit_libgcc_call("__udivti3", ctid); else emit_libgcc_call("__divti3", ctid); }
+                else { if (is_u) emit_libgcc_call("__umodti3", ctid); else emit_libgcc_call("__modti3", ctid); }
+                break;
+            case TK_AMP:   a.and_rr64(RAX, R10); a.and_rr64(RDX, R11); break;
+            case TK_CARET: a.xor_rr64(RAX, R10); a.xor_rr64(RDX, R11); break;
+            case TK_PIPE:  a.or_rr64(RAX, R10);  a.or_rr64(RDX, R11);  break;
+            case TK_EQ: case TK_NE:
+                a.xor_rr64(RAX, R10); a.xor_rr64(RDX, R11); a.or_rr64(RAX, RDX);
+                a.test_rr64(RAX, RAX); a.setcc(op == TK_EQ ? CC_E : CC_NE, RAX);
+                return TID_I32;
+            default: {  // the high halves decide, unless they are equal
+                bool lt_op = (op == TK_LT || op == TK_LE);
+                a.cmp_rr64(RAX, R10);
+                a.setcc(op == TK_LT ? CC_B : op == TK_LE ? CC_BE : op == TK_GT ? CC_A : CC_AE, RCX);
+                a.cmp_rr64(RDX, R11); a.setcc(CC_E, RAX);
+                a.and_rr64(RCX, RAX);
+                a.cmp_rr64(RDX, R11); a.setcc(lt_op ? (is_u ? CC_B : CC_L) : (is_u ? CC_A : CC_G), RAX);
+                a.or_rr64(RAX, RCX);
+                return TID_I32;
+            }
+        }
+        emit_new_128();
+        return ctid;
+    }
+    // __builtin_*_overflow of operands or a result with different types: calculates in 128 bits, which is exact for
+    // operands of up to 64 bits. The operands are in slot[], the address of the result in RAX. RAX = overflow?
+    __device__ __noinline__ void emit_overflow_op_128(uint8_t op, const uint32_t at[2], const int32_t slot[2], uint32_t res_tid) {
+        const TypeRec& rt = env->types[res_tid];
+        bool big[2] = { ty_is_wide(env->types[at[0]]), ty_is_wide(env->types[at[1]]) };
+        uint32_t wt = (at[0] == TID_U128 || at[1] == TID_U128) ? TID_U128 : TID_I128;
+        int32_t ptr = alloc_stack(8, 8), res = alloc_stack(16, 16), ovf = alloc_stack(8, 8);
+        a.mov_mr64(RBP, ptr, RAX);
+        for (int i = 0; i < 2; i++) {
+            if (big[i]) continue;
+            a.mov_rm64(RAX, RBP, slot[i]);
+            emit_cast(at[i], wt);
+            emit_store(wt, RBP, slot[i]);
+        }
+        auto calc = [&](uint8_t o, int32_t l, int32_t r) -> uint32_t {
+            a.lea(RCX, RBP, l, 16);
+            a.lea(RAX, RBP, r, 16);
+            return emit_binary_op(o, wt, wt);
+        };
+        // RAX = the sign bit of the result differs from what the operands imply?
+        auto sign_check = [&](int32_t x, int32_t y, bool y_not) {
+            a.mov_rm64(RAX, RBP, res + 8);
+            a.mov_rr64(RCX, RAX);
+            a.mov_rm64(RDX, RBP, x + 8); a.xor_rr64(RAX, RDX);
+            a.mov_rm64(RDX, RBP, y + 8); if (y_not) a.not64(RDX);
+            a.xor_rr64(RCX, RDX);
+            a.and_rr64(RAX, RCX);
+            a.shr_i64(RAX, 63);
+        };
+        calc(op, slot[0], slot[1]);
+        emit_store(wt, RBP, res);
+
+        // Overflow of the 128 bits themselves
+        bool is_u = (wt == TID_U128);
+        if (!big[0] && !big[1]) {
+            // Only u64 * u64 can exceed the signed range. RAX = negative although the operands' signs say otherwise.
+            if (op == TK_STAR && ty_is_wide(rt)) {
+                a.mov_rm64(RAX, RBP, slot[0] + 8);
+                a.mov_rm64(RCX, RBP, slot[1] + 8);
+                a.xor_rr64(RAX, RCX);
+                a.shr_i64(RAX, 63);          // the product is negative, or 0
+                a.mov_rm64(RCX, RBP, res + 8);
+                a.shr_i64(RCX, 63);
+                if (rt.is_unsigned) { a.and_rr64(RAX, RCX); }
+                else a.xor_rr64(RAX, RCX);
+                a.mov_mr64(RBP, ovf, RAX);
+                a.mov_rm64(RAX, RBP, res); a.mov_rm64(RCX, RBP, res + 8);
+                a.or_rr64(RAX, RCX);
+                a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX);
+                a.mov_rm64(RCX, RBP, ovf);
+                a.and_rr64(RAX, RCX);
+            } else if (rt.kind == TY_U128) {
+                a.mov_rm64(RAX, RBP, res + 8);
+                a.shr_i64(RAX, 63);
+            } else {
+                a.xor_rr32(RAX, RAX);
+            }
+            a.mov_mr64(RBP, ovf, RAX);
+        } else {
+            if (op == TK_STAR) {
+                // a != 0 && result / a != b. The division traps for INT128_MIN / -1, which also overflows.
+                a.lea(RAX, RBP, slot[0], 16);
+                emit_wide_truth();
+                a.test_rr64(RAX, RAX);
+                uint32_t j_zero = a.jcc_rel32(CC_E);
+                calc(TK_SLASH, res, slot[0]);
+                a.mov_rr64(RCX, RAX);
+                a.lea(RAX, RBP, slot[1], 16);
+                emit_binary_op(TK_NE, wt, wt);
+                a.patch_branch(j_zero, a.pos);
+            } else if (is_u) {
+                if (op == TK_PLUS) calc(TK_LT, res, slot[0]); else calc(TK_LT, slot[0], slot[1]);
+            } else {
+                sign_check(slot[0], slot[1], op == TK_MINUS);
+            }
+            a.mov_mr64(RBP, ovf, RAX);
+            if (ty_is_wide(rt) && (rt.kind == TY_U128) != is_u) {
+                a.mov_rm64(RAX, RBP, res + 8);
+                a.shr_i64(RAX, 63);
+                a.mov_rm64(RCX, RBP, ovf);
+                a.or_rr64(RAX, RCX);
+                a.mov_mr64(RBP, ovf, RAX);
+            }
+        }
+
+        // Store the result, and check that the smaller type holds it
+        a.lea(RAX, RBP, res, 16);
+        emit_cast(wt, res_tid);
+        a.mov_rm64(RCX, RBP, ptr);
+        emit_store(res_tid, RCX, 0);
+        if (!ty_is_wide(rt)) {
+            emit_cast(res_tid, wt);
+            a.lea(RCX, RBP, res, 16);
+            emit_binary_op(TK_NE, wt, wt);
+            a.mov_rm64(RCX, RBP, ovf);
+            a.or_rr64(RAX, RCX);
+        } else {
+            a.mov_rm64(RAX, RBP, ovf);
+        }
+    }
+    // ++ and -- of the number whose address is on the stack
+    __device__ __noinline__ void emit_wide_incdec(uint32_t tid, bool is_inc, bool is_post) {
+        int32_t old_slot = 0;
+        a.mov_rm64(RAX, RSP, 0);
+        if (is_post) {
+            old_slot = alloc_stack(env->types[tid].size, 16);
+            emit_store(tid, RBP, old_slot);
+        }
+        a.mov_rr64(RCX, RAX);
+        a.mov_ri64(RAX, 1);
+        emit_cast(emit_binary_op(is_inc ? TK_PLUS : TK_MINUS, tid, TID_I32), tid);
+        a.pop(RCX);
+        emit_store(tid, RCX, 0);
+        if (is_post) a.lea(RAX, RBP, old_slot, env->types[tid].size);
+    }
+
     // Emit test against 0 and jump if zero (or non-zero)
     __device__ __noinline__ uint32_t emit_branch_cond_slow(uint32_t tid, bool jump_if_zero) {
         if (ty_is_float(env->types[tid])) {
@@ -1936,17 +2219,13 @@ struct FuncCompilerT {
                 return a.jcc_rel32(CC_NE);
             }
         }
-        if (env->types[tid].kind == TY_I128 || env->types[tid].kind == TY_U128) {
-            a.mov_rm64(RCX, RAX, 8);
-            a.mov_rm64(RAX, RAX, 0);
-            a.or_rr64(RAX, RCX);
-        }
+        if (ty_is_wide(env->types[tid])) emit_wide_truth();
         a.test_rr64(RAX, RAX);
         return a.jcc_rel32(jump_if_zero ? CC_E : CC_NE);
     }
     __device__ __forceinline__ uint32_t emit_branch_cond(uint32_t tid, bool jump_if_zero) {
         const TypeRec& t = env->types[tid];
-        if (!ty_is_float(t) && t.kind != TY_I128 && t.kind != TY_U128) {
+        if (!ty_is_float(t) && !ty_is_wide(t)) {
             a.test_rr64(RAX, RAX);
             return a.jcc_rel32(jump_if_zero ? CC_E : CC_NE);
         }
@@ -2215,7 +2494,7 @@ struct FuncCompilerT {
                             cur.pos = arg_s[i]; cur.end = arg_e[i];
                             ExprVal av = gen_assign(depth + 1);
                             uint32_t dt = ty_decay(*env, av.type_id);
-                            if (!ty_is_agg(pt)) emit_cast(dt, pr.type_id);
+                            if (!ty_is_agg(pt) || ty_is_wide(pt)) emit_cast(dt, pr.type_id);
                             emit_store(pr.type_id, RBP, pslot[i]);
                         }
                     }
@@ -2411,7 +2690,7 @@ struct FuncCompilerT {
                         } else if (lv.kind == 0) {
                             const TypeRec& lt = env->types[lv.type_id];
                             if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
-                                lt.kind != TY_I128 && lt.kind != TY_U128 && lt.kind != TY_VOID && lt.kind != TY_FUNC) {
+                                lt.kind != TY_VOID && lt.kind != TY_FUNC) {
                                 emit_load(lv.type_id, RBP, lv.rbp_off);
                                 av = {lv.type_id, true, 0, 0};
                                 cur.pos++; arg_fast = true;
@@ -2427,7 +2706,7 @@ struct FuncCompilerT {
             // Convert argument to parameter type (or default argument promotions for variadics!)
             if (nargs < (int)nparams) {
                 uint32_t ptid = env->params[ft.members_start + nargs].type_id;
-                if (!ty_is_agg(env->types[ptid]) || env->types[ptid].kind == TY_I128 || env->types[ptid].kind == TY_U128) {
+                if (!ty_is_agg(env->types[ptid]) || ty_is_wide(env->types[ptid])) {
                     emit_cast(atid, ptid);
                     atid = ptid;
                 }
@@ -2489,6 +2768,7 @@ struct FuncCompilerT {
             if (ty_is_agg(at)) {
                 if (args[i].is_agg_mem) {
                     on_stack[i] = true;
+                    if (at.align >= 16) stack_qwords = (stack_qwords + 1) & ~1;
                     stack_qwords += (int)((at.size + 7) / 8);
                 } else {
                     int need_gp = (args[i].cls_lo == SYSV_INT ? 1 : 0) + (args[i].n_eb == 2 && args[i].cls_hi == SYSV_INT ? 1 : 0);
@@ -2498,6 +2778,7 @@ struct FuncCompilerT {
                         fp_idx += need_fp;
                     } else {
                         on_stack[i] = true;
+                        if (at.align >= 16) stack_qwords = (stack_qwords + 1) & ~1;
                         stack_qwords += (int)((at.size + 7) / 8);
                     }
                 }
@@ -2524,6 +2805,7 @@ struct FuncCompilerT {
             if (!on_stack[i]) continue;
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
+                if (at.align >= 16) stk_off = (stk_off + 15) & ~15;
                 int nq = (int)((at.size + 7) / 8);
                 if (nq > 8) {
                     a.lea(RSI, RBP, args[i].rbp_off, at.size);
@@ -2757,7 +3039,7 @@ struct FuncCompilerT {
                 a.push(RAX);
                 ExprVal iv = gen_expr(depth + 1);
                 cur.match(TK_RBRACK);
-                if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
+                if (ty_is_float(env->types[iv.type_id]) || ty_is_wide(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
                 uint32_t esz = env->types[elem_tid].size;
                 if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
                 a.pop(RCX);
@@ -3213,6 +3495,7 @@ struct FuncCompilerT {
                 if (j_ovf_fp != UINT32_MAX) a.patch_branch(j_ovf_fp, a.pos);
                 uint32_t step = (vt.size + 7u) & ~7u;
                 a.mov_rm64(RAX, R10, 8);  // overflow_arg_area
+                if (vt.align >= 16) { a.add_ri64(RAX, 15); a.and_ri64(RAX, -16); }
                 a.lea(RCX, RAX, (int32_t)step);
                 a.mov_mr64(R10, 8, RCX);
                 if (j_done != UINT32_MAX) a.patch_branch(j_done, a.pos);
@@ -3446,20 +3729,27 @@ struct FuncCompilerT {
         }
         if (k == TK_BUILTIN_ADD_OVF || k == TK_BUILTIN_SUB_OVF || k == TK_BUILTIN_MUL_OVF) {
             cur.pos++; cur.match(TK_LPAREN);
-            ExprVal va = gen_assign(depth + 1);
-            a.push(RAX);
-            cur.match(TK_COMMA);
-            ExprVal vb = gen_assign(depth + 1);
-            a.push(RAX);
-            cur.match(TK_COMMA);
+            uint32_t at[2];
+            int32_t slot[2];
+            for (int i = 0; i < 2; i++) {
+                at[i] = ty_decay(*env, gen_assign(depth + 1).type_id);
+                slot[i] = alloc_stack(16, 16);
+                emit_store(ty_is_wide(env->types[at[i]]) ? at[i] : TID_U64, RBP, slot[i]);
+                cur.match(TK_COMMA);
+            }
             ExprVal vp = gen_assign(depth + 1);
             cur.match(TK_RPAREN);
             uint32_t dt = ty_decay(*env, vp.type_id);
             uint32_t res_tid = (env->types[dt].kind == TY_PTR) ? env->types[dt].base : TID_U64;
+            if (at[0] != res_tid || at[1] != res_tid || env->types[res_tid].size < 4 || ty_is_wide(env->types[res_tid])) {
+                uint8_t op = (k == TK_BUILTIN_ADD_OVF) ? TK_PLUS : (k == TK_BUILTIN_SUB_OVF) ? TK_MINUS : TK_STAR;
+                emit_overflow_op_128(op, at, slot, res_tid);
+                return {TID_BOOL, false, 0, 0};
+            }
             const TypeRec& rt = env->types[res_tid];
             a.mov_rr64(R10, RAX); // res_ptr
-            a.pop(R11);           // b
-            a.pop(RAX);           // a
+            a.mov_rm64(R11, RBP, slot[1]);
+            a.mov_rm64(RAX, RBP, slot[0]);
             bool is64 = (rt.size == 8);
             bool is_u = (rt.is_unsigned != 0);
             if (k == TK_BUILTIN_ADD_OVF) {
@@ -3560,7 +3850,7 @@ struct FuncCompilerT {
                             a.push(RAX);
                             ExprVal iv = gen_expr(depth + 1);
                             cur.match(TK_RBRACK);
-                            if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
+                            if (ty_is_float(env->types[iv.type_id]) || ty_is_wide(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
                             uint32_t esz = env->types[elem_tid].size;
                             if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
                             a.pop(RCX);
@@ -3609,7 +3899,7 @@ struct FuncCompilerT {
                 a.push(RAX);
                 ExprVal iv = gen_expr(depth + 1);
                 cur.match(TK_RBRACK);
-                if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
+                if (ty_is_float(env->types[iv.type_id]) || ty_is_wide(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
                 // Handle reversed `idx[ptr]` too!
                 if (env->types[v.type_id].kind != TY_PTR && env->types[v.type_id].kind != TY_ARRAY &&
                     (env->types[iv.type_id].kind == TY_PTR || env->types[iv.type_id].kind == TY_ARRAY)) {
@@ -3675,7 +3965,9 @@ struct FuncCompilerT {
                 }
                 cur.pos++; // consume ++/--
                 a.push(RAX); // save lvalue address
-                if (ty_is_float(env->types[lv.type_id])) {
+                if (ty_is_wide(env->types[lv.type_id])) {
+                    emit_wide_incdec(lv.type_id, is_inc, true);
+                } else if (ty_is_float(env->types[lv.type_id])) {
                     emit_load(lv.type_id, RAX, 0);
                     a.movsd_rr(XMM2, XMM0); // old value
                     emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32); // 1.0 in XMM0
@@ -3824,6 +4116,14 @@ struct FuncCompilerT {
                 if (env->types[dt].kind == TY_F32) { a.mov_ri32(RAX, 0x80000000u); a.movd_xr(XMM1, RAX); }
                 else { a.mov_ri64(RAX, 0x8000000000000000ULL); a.movq_xr(XMM1, RAX); }
                 a.pxor_xx(XMM0, XMM1);
+            } else if (ty_is_wide(env->types[dt])) {  // ~x + 1
+                a.mov_rm64(RDX, RAX, 8);
+                a.mov_rm64(RAX, RAX, 0);
+                a.not64(RAX); a.not64(RDX);
+                a.add_ri64(RAX, 1);
+                a.test_rr64(RAX, RAX); a.setcc(CC_E, RCX);
+                a.add_rr64(RDX, RCX);
+                emit_new_128();
             } else {
                 uint32_t pt = ty_int_promote(*env, dt);
                 emit_cast(dt, pt);
@@ -3838,6 +4138,13 @@ struct FuncCompilerT {
             ExprVal v = gen_unary(depth + 1);
             v.type_id = bitfield_promoted_type(v);
             uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
+            if (ty_is_wide(env->types[dt])) {
+                a.mov_rm64(RDX, RAX, 8);
+                a.mov_rm64(RAX, RAX, 0);
+                a.not64(RAX); a.not64(RDX);
+                emit_new_128();
+                return {dt, false, 0, 0};
+            }
             emit_cast(v.type_id, dt);
             if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
             else a.not64(RAX);
@@ -3855,6 +4162,7 @@ struct FuncCompilerT {
                 a.setcc(CC_NP, RCX);
                 a.and_rr64(RAX, RCX);
             } else {
+                if (ty_is_wide(env->types[dt])) emit_wide_truth();
                 a.test_rr64(RAX, RAX);
                 a.setcc(CC_E, RAX);
             }
@@ -3890,6 +4198,10 @@ struct FuncCompilerT {
             cur.pos++;
             ExprVal lv = gen_addr(depth + 1);
             a.push(RAX);
+            if (ty_is_wide(env->types[lv.type_id])) {
+                emit_wide_incdec(lv.type_id, is_inc, false);
+                return {lv.type_id, false, 0, 0};
+            }
             if (ty_is_float(env->types[lv.type_id])) {
                 emit_load(lv.type_id, RAX, 0);
                 a.movsd_rr(XMM2, XMM0);
@@ -3924,64 +4236,7 @@ struct FuncCompilerT {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
 
-        // 128-bit integer binary operations (e.g. Linux lib/math/div64.c `(u128)a * b` & `prod >> 64`!)
-        bool l128 = (lt.kind == TY_I128 || lt.kind == TY_U128);
-        bool r128 = (rt.kind == TY_I128 || rt.kind == TY_U128);
-        if (l128 || r128) {
-            uint32_t res128 = (lt.kind == TY_U128 || rt.kind == TY_U128) ? TID_U128 : TID_I128;
-            if (op == TK_STAR) {
-                // Full 64x64 -> 128-bit multiply (RDX:RAX = lo(LHS) * lo(RHS))
-                if (l128) a.mov_rm64(RCX, RCX, 0);
-                if (r128) a.mov_rm64(RAX, RAX, 0);
-                a.mul64(RCX);
-                int32_t s = alloc_stack(16, 16);
-                a.mov_mr64(RBP, s, RAX);
-                a.mov_mr64(RBP, s + 8, RDX);
-                a.lea(RAX, RBP, s, 16);
-                return res128;
-            }
-            if (op == TK_SHR && l128) {
-                // 128-bit right shift by RAX (handles both < 64 and >= 64 cleanly!)
-                if (r128) a.mov_rm64(RAX, RAX, 0);
-                a.mov_rr64(R10, RCX); // R10 = &lhs
-                a.mov_rr64(RCX, RAX); // RCX = shift amount
-                a.cmp_ri64(RCX, 64);
-                uint32_t j_ge64 = a.jcc_rel32(CC_AE);
-                // shift < 64: lo = (lo >> c) | (hi << (64-c)), hi = hi >> c
-                a.mov_rm64(RAX, R10, 0);
-                a.shr_cl64(RAX);
-                a.mov_rm64(RDX, R10, 8);
-                a.shr_cl64(RDX);
-                a.test_rr64(RCX, RCX);
-                uint32_t j_done1 = a.jcc_rel32(CC_E);
-                a.mov_ri64(R11, 64);
-                a.sub_rr64(R11, RCX);
-                a.mov_rr64(RCX, R11);
-                a.mov_rm64(R11, R10, 8);
-                a.shl_cl64(R11);
-                a.or_rr64(RAX, R11);
-                uint32_t j_done2 = a.jmp_rel32();
-                a.patch_branch(j_ge64, a.pos);
-                a.sub_ri64(RCX, 64);
-                a.mov_rm64(RAX, R10, 8);
-                a.shr_cl64(RAX);
-                a.xor_rr32(RDX, RDX);
-                a.patch_branch(j_done1, a.pos);
-                a.patch_branch(j_done2, a.pos);
-                int32_t s = alloc_stack(16, 16);
-                a.mov_mr64(RBP, s, RAX);
-                a.mov_mr64(RBP, s + 8, RDX);
-                a.lea(RAX, RBP, s, 16);
-                return res128;
-            }
-            // Fallback for other 128-bit ops: load low 64 bits and run 64-bit op
-            if (l128) { a.mov_rm64(RCX, RCX, 0); ltid = (lt.kind == TY_U128) ? TID_U64 : TID_I64; }
-            if (r128) { a.mov_rm64(RAX, RAX, 0); rtid = (rt.kind == TY_U128) ? TID_U64 : TID_I64; }
-            uint32_t r64 = emit_binary_op(op, ltid, rtid);
-            if (op >= TK_LT && op <= TK_NE) return r64;
-            emit_cast(r64, res128);
-            return res128;
-        }
+        if (ty_is_wide(lt) || ty_is_wide(rt)) return emit_binary_op_128(op, ltid, rtid);
 
         // Pointer arithmetic!
         if (op == TK_PLUS && (lt.kind == TY_PTR || rt.kind == TY_PTR)) {
@@ -4283,7 +4538,7 @@ struct FuncCompilerT {
         uint32_t tid = sc->locals[li].type_id;
         const TypeRec& lt = env->types[tid];
         if (lt.kind == TY_ARRAY || ty_is_agg(lt) || lt.kind == TY_VA_LIST || ty_is_float(lt) ||
-            lt.kind == TY_I128 || lt.kind == TY_U128 || lt.kind == TY_VOID || lt.kind == TY_FUNC) return false;
+            lt.kind == TY_VOID || lt.kind == TY_FUNC) return false;
         out_slot = sc->locals[li].rbp_off;
         out_tid  = tid;
         out_next = next_p;
@@ -5126,7 +5381,7 @@ struct FuncCompilerT {
             }
 
             // Fast-Path 2: Direct Local-Scalar-RHS leaf with next_prec <= prec (ZERO PUSH/POP!)
-            if (!ty_is_float(env->types[ltid]) && env->types[ltid].kind != TY_I128 && env->types[ltid].kind != TY_U128) {
+            if (!ty_is_float(env->types[ltid]) && !ty_is_wide(env->types[ltid])) {
                 uint32_t loc_next = 0, loc_tid = 0; int32_t loc_slot = 0;
                 if (try_peek_local_scalar_leaf(loc_next, loc_slot, loc_tid)) {
                     uint8_t nk = (loc_next < cur.end) ? __ldg(cur.kinds + loc_next) : TK_EOF;
@@ -5225,7 +5480,8 @@ struct FuncCompilerT {
         uint32_t res_tid = ttid;
         if (env->types[ttid].kind == TY_VOID || env->types[ftid].kind == TY_VOID) {
             res_tid = TID_VOID;
-        } else if (ty_is_arith(env->types[ttid]) && ty_is_arith(env->types[ftid]) && ttid != ftid) {
+        } else if (ttid != ftid && (ty_is_arith(env->types[ttid]) || ty_is_wide(env->types[ttid])) &&
+                   (ty_is_arith(env->types[ftid]) || ty_is_wide(env->types[ftid]))) {
             res_tid = ty_usual_arith(*env, ttid, ftid);
             if (ftid != res_tid) emit_cast(ftid, res_tid);
             if (ttid != res_tid) {
@@ -5342,7 +5598,7 @@ struct FuncCompilerT {
                             case TK_XOR_ASSIGN: binop = TK_CARET; break;
                             case TK_OR_ASSIGN:  binop = TK_PIPE; break;
                         }
-                        if (!lfloat && lt.kind != TY_I128 && lt.kind != TY_U128) {
+                        if (!lfloat && !ty_is_wide(lt)) {
                             uint32_t imm_next = 0, rtid_f = 0, res_tid_f = 0; int64_t rval_f = 0;
                             if (try_peek_imm_leaf(imm_next, rval_f, rtid_f)) {
                                 uint8_t nk = (imm_next < cur.end) ? __ldg(cur.kinds + imm_next) : TK_EOF;
@@ -5438,7 +5694,7 @@ struct FuncCompilerT {
         if (op == TK_ASSIGN) {
             ExprVal rhs = gen_assign(depth + 1);
             uint32_t rtid = ty_decay(*env, rhs.type_id);
-            if (!ty_is_agg(env->types[lv.type_id]) || env->types[lv.type_id].kind == TY_I128 || env->types[lv.type_id].kind == TY_U128) emit_cast(rtid, lv.type_id);
+            if (!ty_is_agg(env->types[lv.type_id]) || ty_is_wide(env->types[lv.type_id])) emit_cast(rtid, lv.type_id);
             a.pop(RCX); // lvalue addr
             if (lv.bit_width > 0) emit_bitfield_store(lv.type_id, RCX, lv.bit_off, lv.bit_width, lv.addr_space);
             else emit_store(lv.type_id, RCX, 0, lv.addr_space);
@@ -5774,7 +6030,7 @@ struct FuncCompilerT {
             gen_elided_init(tid, base_rbp_off, etid, depth + 1);
             return;
         }
-        if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) emit_cast(etid, tid);
+        if (!ty_is_agg(t) || ty_is_wide(t)) emit_cast(etid, tid);
         emit_store(tid, RBP, base_rbp_off);
     }
 
@@ -6189,6 +6445,7 @@ struct FuncCompilerT {
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags, dalign = align_ov;
             skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+            decl_tid = apply_int_mode(*env, decl_tid, dattr);
 
             if (name_tok != UINT32_MAX) {
                 uint64_t nh = cur.ts->d_val[name_tok];
@@ -8332,6 +8589,7 @@ struct FuncCompilerT {
                     ExprVal rv = gen_expr(depth + 1);
                     uint32_t rvt = ty_decay(*env, rv.type_id);
                     if (ty_is_agg(env->types[ret_tid]) && env->types[ret_tid].size > 0) {
+                        if (ty_is_wide(env->types[ret_tid])) { emit_cast(rvt, ret_tid); rvt = ret_tid; }
                         if (!ty_is_agg(env->types[rvt])) {
                             // Already scalar value in RAX (e.g. cast/bit-pattern return of <=8B struct) — do NOT deref!
                         } else if (sret_rbp_off != 0) {
@@ -8507,6 +8765,7 @@ struct FuncCompilerT {
                         else if (pc.hi == SYSV_SSE) a.movsd_mx(RBP, slot + 8, (uint8_t)fp_idx++);
                     }
                 } else {
+                    if (pt.align >= 16) caller_stk_off = (caller_stk_off + 15) & ~15;
                     int nq = (int)((pt.size + 7) / 8);
                     if (nq > 8) slot = caller_stk_off;  // use it where the caller put it
                     else for (int q = 0; q < nq; q++) {
