@@ -2882,14 +2882,16 @@ struct FuncCompilerT {
 
         // Parse and evaluate arguments right-to-left? No, evaluate left-to-right into temp stack slots
         // so nested calls inside arguments NEVER collide!
-        static constexpr int MAX_CALL_ARGS = 32;
+        static constexpr int MAX_CALL_ARGS = 128;
         struct ArgSlot {
             uint32_t tid;
             int32_t  rbp_off;
             uint8_t  cls_lo, cls_hi, n_eb; // for structs <= 16B
             bool     is_agg_mem;
+            bool     on_stack;
+            uint8_t  pad[3];
         };
-        ArgSlot args[MAX_CALL_ARGS];
+        SplitArray<ArgSlot, 6> args(sc);
         int nargs = 0;
         int32_t f_before_args = frame_used;
         bool any_arg_expr_alloc = false;
@@ -2981,6 +2983,8 @@ struct FuncCompilerT {
                         a.mov_mr64(RBP, as.rbp_off, RAX);
                     }
                 }
+            } else {
+                err_code = FERR_ARGS;
             }
             if (!cur.match(TK_COMMA)) break;
             if (cur.pos == arg_before) break;
@@ -3000,14 +3004,13 @@ struct FuncCompilerT {
         int gp_idx = ret_mem ? 1 : 0;
         int fp_idx = 0;
         int stack_qwords = 0;
-        bool on_stack[MAX_CALL_ARGS];
 
         for (int i = 0; i < nargs; i++) {
-            on_stack[i] = false;
+            args[i].on_stack = false;
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
                 if (args[i].is_agg_mem) {
-                    on_stack[i] = true;
+                    args[i].on_stack = true;
                     if (at.align >= 16) stack_qwords = (stack_qwords + 1) & ~1;
                     stack_qwords += (int)((at.size + 7) / 8);
                 } else {
@@ -3017,17 +3020,17 @@ struct FuncCompilerT {
                         gp_idx += need_gp;
                         fp_idx += need_fp;
                     } else {
-                        on_stack[i] = true;
+                        args[i].on_stack = true;
                         if (at.align >= 16) stack_qwords = (stack_qwords + 1) & ~1;
                         stack_qwords += (int)((at.size + 7) / 8);
                     }
                 }
             } else if (ty_is_float(at)) {
                 if (fp_idx < 8) fp_idx++;
-                else { on_stack[i] = true; stack_qwords++; }
+                else { args[i].on_stack = true; stack_qwords++; }
             } else {
                 if (gp_idx < 6) gp_idx++;
-                else { on_stack[i] = true; stack_qwords++; }
+                else { args[i].on_stack = true; stack_qwords++; }
             }
         }
 
@@ -3042,7 +3045,7 @@ struct FuncCompilerT {
         // Populate stack arguments at [rsp + off]
         int32_t stk_off = 0;
         for (int i = 0; i < nargs; i++) {
-            if (!on_stack[i]) continue;
+            if (!args[i].on_stack) continue;
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
                 if (at.align >= 16) stk_off = (stk_off + 15) & ~15;
@@ -3072,7 +3075,7 @@ struct FuncCompilerT {
             a.lea(GP_REGS[gp_idx++], RBP, ret_slot, env->types[rtid].size ? env->types[rtid].size : 8);
         }
         for (int i = 0; i < nargs; i++) {
-            if (on_stack[i]) continue;
+            if (args[i].on_stack) continue;
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
                 if (args[i].cls_lo == SYSV_INT) a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off);

@@ -4230,10 +4230,9 @@ static __device__ __noinline__ uint32_t parse_declarator(
             uint32_t pmark = ds ? ds->param_sp : 0;
             uint32_t pcap_tot = ds ? (ds->param_cap ? ds->param_cap : (ds->is_hdr_only ? 0u : 256u)) : 0u;
             uint32_t pcap  = (ds && pmark < pcap_tot) ? (pcap_tot - pmark) : 0u;
-            uint32_t max_lp = (pcap < 32u) ? pcap : 32u;
+            uint32_t max_lp = (pcap < MAX_FUNC_PARAMS) ? pcap : MAX_FUNC_PARAMS;
             FuncParamRec* pbase_ptr = ds ? (ds->pbuf ? ds->pbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->param_stack)) : nullptr;
             FuncParamRec* lp = pbase_ptr ? (pbase_ptr + pmark) : nullptr;
-            if (ds) ds->param_sp = pmark + max_lp;
             int np = 0;
             bool variadic = false;
             uint32_t outer_scope = ltabs ? ltabs->enter_params() : 0u;
@@ -4339,6 +4338,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
                     }
                     if (!fast_param) {
                         uint16_t pf = 0, pa = 0;
+                        if (ds) ds->param_sp = pmark + (uint32_t)np;  // a parameter list in the type of this one goes after it
                         uint32_t pbase = parse_type_specifiers(cur, env, pf, pa, depth + 1, ltabs);
                         pntok = UINT32_MAX;
                         ptid = parse_declarator(cur, env, pbase, pntok, true, depth + 1, ltabs);
@@ -9390,7 +9390,7 @@ __device__ inline bool run_deferred_struct_layout_dev(
     return false;
 }
 
-// Phase 3B Slow Fallback: handles complex signatures (>8 params, fn-ptr params, array params, typeof!) with 24-param stack buffer
+// Phase 3B Slow Fallback: handles complex signatures (>8 params, fn-ptr params, array params, typeof!) with a large stack buffer
 static __device__ __noinline__ void run_deferred_func_decl_slow(
     const TokenStreamSoA& ts,
     const DeferredFuncDecl& df,
@@ -9398,12 +9398,12 @@ static __device__ __noinline__ void run_deferred_func_decl_slow(
     FuncJob* my_jobs,
     DeferredFuncDecl* all_deferred = nullptr)
 {
-    FuncParamRec local_p[24];
+    FuncParamRec local_p[MAX_FUNC_PARAMS];
     DeclScratchHdr dsh{};
     dsh.field_sp     = 0;
     dsh.param_sp     = 0;
     dsh.pbuf         = local_p;
-    dsh.param_cap    = 24u;
+    dsh.param_cap    = MAX_FUNC_PARAMS;
     dsh.deferred_arr = all_deferred;
     dsh.is_hdr_only  = 1u;
     TokCursor cur{&ts, df.start_pos, df.end_pos, &dsh};
