@@ -933,57 +933,8 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             break;
         }
         if (tc.kind() == TK_GENERIC) {
-            // C11 `_Generic(ctrl, T1: e1, ..., default: ed)` -> resolve type of matching branch (e.g. `__unqual_scalar_typeof(*ptep)`!)
-            tc.pos++;
-            if (tc.match(TK_LPAREN)) {
-                uint32_t ctrl_s = tc.pos;
-                int pd = 0, bd = 0;
-                while (tc.pos < end_p) {
-                    uint8_t k = tc.kind();
-                    if (k == TK_LPAREN) pd++;
-                    else if (k == TK_RPAREN) { if (pd == 0) break; pd--; }
-                    else if (k == TK_LBRACE) bd++;
-                    else if (k == TK_RBRACE) { if (bd > 0) bd--; }
-                    else if (k == TK_COMMA && pd == 0 && bd == 0) break;
-                    tc.pos++;
-                }
-                uint32_t ctrl_e = tc.pos;
-                TokCursor csub{tc.ts, ctrl_s, ctrl_e, tc.dscr};
-                uint32_t ctrl_tid = resolve_expr_type_id(csub, env, ltabs, depth + 1);
-                if (ctrl_tid != UINT32_MAX) ctrl_tid = ty_decay(env, ctrl_tid);
-                tc.match(TK_COMMA);
-                uint32_t matched_s = UINT32_MAX, matched_e = UINT32_MAX;
-                uint32_t def_s = UINT32_MAX, def_e = UINT32_MAX;
-                while (tc.pos < end_p && tc.kind() != TK_RPAREN) {
-                    bool is_def = tc.match(TK_DEFAULT);
-                    uint32_t cand_tid = TID_VOID;
-                    if (!is_def) cand_tid = parse_type_name(tc, env, depth + 1, ltabs);
-                    tc.match(TK_COLON);
-                    uint32_t es = tc.pos;
-                    pd = 0; bd = 0;
-                    while (tc.pos < end_p) {
-                        uint8_t k = tc.kind();
-                        if (k == TK_LPAREN) pd++;
-                        else if (k == TK_RPAREN) { if (pd == 0) break; pd--; }
-                        else if (k == TK_LBRACE) bd++;
-                        else if (k == TK_RBRACE) { if (bd > 0) bd--; }
-                        else if (k == TK_COMMA && pd == 0 && bd == 0) break;
-                        tc.pos++;
-                    }
-                    uint32_t ee = tc.pos;
-                    if (is_def) { def_s = es; def_e = ee; }
-                    else if (matched_s == UINT32_MAX && ctrl_tid != UINT32_MAX && ty_are_compatible(env, ctrl_tid, cand_tid)) {
-                        matched_s = es; matched_e = ee;
-                    }
-                    if (!tc.match(TK_COMMA)) break;
-                }
-                uint32_t ps = (matched_s != UINT32_MAX) ? matched_s : def_s;
-                uint32_t pe = (matched_s != UINT32_MAX) ? matched_e : def_e;
-                if (ps != UINT32_MAX && ps < pe) {
-                    TokCursor bsub{tc.ts, ps, pe, tc.dscr};
-                    res_tid = resolve_expr_type_id(bsub, env, ltabs, depth + 1);
-                }
-            }
+            TokCursor sel = generic_selection(tc, env, ltabs, depth);
+            if (sel.pos < sel.end) res_tid = resolve_expr_type_id(sel, env, ltabs, depth + 1);
             break;
         }
         if (tc.kind() == TK_LPAREN) {
@@ -1461,6 +1412,14 @@ struct ConstEval {
             cur.pos++;
             last_ct = ce_int_lit_ct(uv, fl);
             return (int64_t)uv;
+        }
+        if (k == TK_GENERIC) {
+            TokCursor sel = generic_selection(cur, env, ltabs, depth);
+            ConstEval ev{sel, env, depth + 1, ltabs};
+            int64_t v = ev.eval_cond();
+            last_ct = ev.last_ct;
+            if (ev.failed || sel.pos != sel.end) failed = true;
+            return v;
         }
         if (k == TK_CHAR) {
             int64_t v = (int64_t)cur.tok_val();
@@ -4472,6 +4431,17 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         outer_parens++;
     }
 
+    if (cur.kind() == TK_GENERIC) {
+        TokCursor after = cur;
+        TokCursor sel = generic_selection(after, env, ltabs, depth);
+        res = eval_global_scalar_init(sel, env, depth + 1, ltabs);
+        if (res.has_reloc) {
+            cur.pos = after.pos;
+            while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
+            return res;
+        }
+        res = GlobalInitVal{};
+    }
     if (cur.kind() == TK_STR) {
         uint32_t slen = 0;
         uint32_t roff = emit_string_to_rodata(cur, env, slen);
