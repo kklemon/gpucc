@@ -1,14 +1,15 @@
 # Testing, Fuzzing & Conformance Verification
 
-`gpucc` uses an 8-layer testing architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, GPU-native ELF64 linking, and Multi-Optimization (`-O0`..`-O3`/`-Os`/`-Ofast`) Verification**:
-1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard & `-O*`/`-f*` optimization flag matrix, optimizer-grade IR verifier including callee-saved clobber/register/branch invariants, C11 atomics & TLS opcodes, ELF64 verifier, Mini-GAS encoder, archive writer),
+`gpucc` uses a 9-layer testing and performance-evaluation architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, GPU-native ELF64 linking, Multi-Optimization (`-O0`..`-O3`/`-Os`/`-Ofast`) Verification, and Real-World Code-Quality Profiling**:
+1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard & `-O*`/`-f*` optimization flag matrix, optimizer-grade IR verifier covering ~196 scalar/SSE2/AVX2/FMA3/JTABLE opcodes and callee-saved clobber/register/branch invariants, C11 atomics & TLS opcodes, 378/378-byte GNU `as` AVX2/FMA3 parity checks, ELF64 verifier, Mini-GAS encoder, archive writer),
 2. Stage-isolated IR/token/preprocessor/objdump FileCheck-lite snapshots (`14` snapshots),
 3. Multi-standard ISO C99/C11/C17/C23 conformance, multi-opt matrix (`--opt-matrix`), & 5-mode equivalence (`1,823` total tests across `existing`, `snapshots`, `44` preprocessor tests, `219` `c-testsuite` tests, `64` dedicated C11/C17/C23 feature tests in `tests/c11_c23/`, and `1,479` curated UB-free GCC `gcc.c-torture/execute` tests),
 4. Bidirectional System V AMD64 cross-compiler & mixed-optimization (`-O0` <-> `-O3`) ABI fuzzing (`36` curated static triplets = `72` base links / `288` multi-opt & mixed-opt links covering C99 + C11 `_Alignas(16)`/`_Alignas(32)`, nested anonymous structs/unions + bitfields, C23 fixed-underlying-type enums, and cross-TU `_Atomic` scalars/8B-structs/`bool`/`nullptr_t`, plus random `--std {c99,c11,c17,c2x}` generation),
 5. Multi-standard, multi-optimization (`--opt-levels O0,O1,O2,O3,Os`) UB-free Csmith + Clang UBSan/ASan differential fuzzing + `-O0`-guarded `cvise` reducer (`--std {c99,c11,c17,c23,gnu99,gnu11,gnu17,gnu23}`),
 6. Source-mapped `file:line:col` negative diagnostics (`159` negative C99/C11/C23 tests + `8` zero-false-positive valid guards + `159` multi-TU batch isolation pairs), `16`-strategy C99/C11/C23 adversarial malformed-input mutation fuzzing, CUDA `compute-sanitizer` kernel audits, and `5` real-world upstream benchmark test suites,
 7. **GPU-Native ELF64 Linker Conformance & `<500ms` Full-Kernel Compile+Link Verification** (`42` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness),
-8. **Compiler Optimization Torture, Multi-Opt Differential Equivalence, White-Box IR/ASM Transformation Scorer & 4D Code-Quality Benchmark Suite** (`100` UB-free adversarial optimizer torture & transformation tests in `tests/opt/` run across `-O0,-O1,-O2,-O3,-Os`, mixed-TU `-O0` <-> `-O3` linking, multi-TU GPU batch waves, and white-box `--dump-ir`/`objdump` pass scoring via `scripts/run_opt_tests.py`, plus `16` self-verifying compute microbenchmarks in `tests/opt_benchmarks/` & `5` real-world apps benchmarked across correctness, compile speed, `.text` size/IR density, and runtime speedup via `scripts/bench_opt_quality.py`).
+8. **Compiler Optimization Torture, Multi-Opt Differential Equivalence, Strict White-Box IR/ASM Transformation Scorer & 4D Microbenchmark Suite** (`100` UB-free adversarial optimizer torture & transformation tests in `tests/opt/` run across `-O0,-O1,-O2,-O3,-Os,-Ofast`, mixed-TU `-O0` <-> `-O3` linking, `196` multi-TU GPU batch wave compiles, and strict white-box `--dump-ir`/`objdump` pass enforcement via `scripts/run_opt_tests.py --strict-target-transforms`, plus `16` self-verifying compute microbenchmarks in `tests/opt_benchmarks/` benchmarked via `scripts/bench_opt_quality.py`),
+9. **16-Workload Real-World Pure-C Software Evaluation Suite & Statistical PC-Sampling Disassembly X-Ray Profiler** (`16` deterministic real-world workloads across `11` unmodified upstream packages and `5` domains in `tests/realworld_eval/` evaluated via `scripts/eval_realworld_suite.py`, paired with `LD_PRELOAD` function-level statistical PC sampling and side-by-side `gpucc` vs `gcc` disassembly gap attribution via `scripts/eval_codegen_gaps.py` and `scripts/prof_pc_sampler.c`).
 
 ---
 
@@ -43,7 +44,7 @@ cmake --build build --target check-thorough
 | `-E`, `--dump-pp` | Run GPU preprocessor only and print preprocessed C source (`stdout` or `-o <file>`) |
 | `--dump-tokens` | Dump GPU lexer token stream and structural brace-match invariants |
 | `--dump-ir` | Dump post-regalloc 16-byte `IrOp` micro-ops per compiled function |
-| `--verify-ir` | Validate `IrFuncMeta` arena bounds, all 131 opcodes, GP/XMM register indices, `JCC`/`SETCC` condition codes, strict `< ir_len` jump/label targets, 16-byte RSP alignment, and System V AMD64 callee-saved clobber invariants (`RBX`/`R12`–`R15` vs `used_callee_mask`) |
+| `--verify-ir` | Validate `IrFuncMeta` arena bounds, all ~196 opcodes (x86-64, atomics, TLS, SSE2, 256-bit AVX2/FMA3/VEX-SIB, and `IR_JTABLE_JMP`/`IR_JTABLE_TARGET`), GP/XMM/YMM register indices, `JCC`/`SETCC`/`CMOVCC` condition codes, strict `< ir_len` jump/label/table targets, 16-byte RSP alignment, `-mno-sse` VEX/SSE suppression, and System V AMD64 callee-saved clobber invariants (`RBX`/`R12`–`R15` vs `used_callee_mask`) |
 | `--verify-elf` | Validate emitted ELF64 headers, section bounds, symbol table (including `STT_TLS` / `SHF_TLS`), and relocations (`R_X86_64_TPOFF32`, `R_X86_64_GOTTPOFF`) |
 | `--verify` / `GPUCC_VERIFY=1` | Enable brace-match, `--verify-ir`, and `--verify-elf` structural checks |
 | `-fsyntax-only` | Run preprocessor, lexer, decl, and semantic/type checks without emitting ELF or linking |
@@ -184,26 +185,46 @@ Layer 8 guards against miscompilations across `-O0`, `-O1`, `-O2`, `-O3`, `-Os`,
 | `transforms/` | 13 | White-box IR & x86-64 disassembly pass targets (`OPT-BASELINE-O1-*` enforced in CI + `OPT-TARGET-O2/O3-*` quantitative pass scorecard for constant folding, DCE, strength reduction, magic-mul const div, CSE/GVN, DSE, LICM, inlining, tail-call elimination, SROA) |
 
 ```bash
-# Run all 100 optimizer tests across -O0,-O1,-O2,-O3,-Os + mixed -O0<->-O3 linking + GPU batch wave + white-box IR/ASM checks
-python3 scripts/run_opt_tests.py --compiler gpucc-client --opt-levels O0,O1,O2,O3,Os \
-    --mixed-opt --batch-check --check-transforms --jobs 8 --verify
+# Run all 100 optimizer tests across all 6 opt levels + mixed -O0<->-O3 linking + GPU batch wave + strict white-box O2/O3 transform enforcement
+python3 scripts/run_opt_tests.py --opt-levels=-O0,-O1,-O2,-O3,-Os,-Ofast \
+    --mixed-opt --batch-check --strict-target-transforms
 
 # Sweep existing conformance, Cross-ABI, and Csmith suites across multiple optimization levels
 python3 scripts/run_tests.py --compiler gpucc-client --suite c-testsuite --opt-matrix O0,O1,O2,O3,Os --jobs 8 --verify
 python3 scripts/fuzz_abi.py --static-suite --opt-levels O0,O2,O3 --mixed-opt --compiler gpucc-client --jobs 8 --verify
-python3 scripts/fuzz_csmith.py --profile c99-full --seeds 100 --opt-levels O0,O1,O2,O3 --compiler gpucc-client --jobs 16 --verify
+python3 scripts/fuzz_csmith.py --seeds 100 --opt-levels=-O0,-O2,-O3 --compiler gpucc-client --jobs 16 --verify
 ```
 
-### 2. 4-Dimensional Generated-Code Quality & Compile-Speed Benchmark (`tests/opt_benchmarks/`, `scripts/bench_opt_quality.py`)
+### 2. 4-Dimensional Generated-Code Quality & Compile-Speed Microbenchmarks (`tests/opt_benchmarks/`, `scripts/bench_opt_quality.py`)
 
-`tests/opt_benchmarks/` provides **16 deterministic, self-verifying compute microbenchmarks** (`01_gemm_tile_i32` .. `16_sroa_vec3_physics`) paired with the 5 real-world applications (`zlib`, `lua`, `zstd`, `mbedtls`, `sqlite`), measuring checksum parity, GPU compile speed (`ms`), `.text` bytes / live IR ops, and x86-64 execution runtime (`ms`) vs `gcc` and `clang`:
+`tests/opt_benchmarks/` provides **16 deterministic, self-verifying compute microbenchmarks** (`01_gemm_tile_i32` .. `16_sroa_vec3_physics`) measuring checksum parity, GPU compile speed (`ms`), `.text` bytes / live IR ops, and x86-64 execution runtime (`ms`) vs `gcc` and `clang`:
 
 ```bash
-# Fast smoke verification (<3s across all 16 microbenchmarks)
-python3 scripts/bench_opt_quality.py --quick --suite micro --modes gpucc-client:-O0,gpucc-client:-O2,gcc:-O2 --verify
+# Fast smoke verification (<2s across all 16 microbenchmarks)
+python3 scripts/bench_opt_quality.py --quick --suite micro --modes gpucc-client:-O0,gpucc-client:-O3,gcc:-O2 --verify
 
-# Full 3-repeat microbenchmark + IR density scorecard & baseline delta comparison
-python3 scripts/bench_opt_quality.py --suite micro \
-    --modes gpucc-client:-O0,gpucc-client:-O1,gpucc-client:-O2,gpucc-client:-O3,gcc:-O0,gcc:-O2,clang:-O2 \
-    --repeats 3 --verify --collect-ir-stats --json-out /tmp/opt_quality_baseline.json
+# Full 8-mode, 3-repeat microbenchmark quality & compile-speed evaluation
+python3 scripts/bench_opt_quality.py \
+    --modes gpucc-client:-O0,gpucc-client:-O1,gpucc-client:-O2,gpucc-client:-O3,gpucc-client:-Os,gcc:-O2,gcc:-O3,clang:-O3 \
+    --repeats 3
 ```
+
+---
+
+## Layer 9: Real-World Pure-C Evaluation Suite & Statistical PC-Sampling Gap Profiler
+
+Layer 9 benchmarks end-to-end optimization quality and compilation throughput on **16 real-world workloads across 11 unmodified upstream C repositories and 5 domains** (`zlib 1.3.1`, `zstd 1.5.6`, `LZ4 1.10.0`, `bzip2 1.0.8`, `mbedTLS 2.28.9` [AES-GCM, ChaCha20-Poly1305, RSA-2048, SHA-512], `FFmpeg 7.1` [`libswscale`, `libavutil`], `QOI` + 2D filters, `Lua 5.4.7`, `SQLite 3.47` [OLTP & OLAP], `yyjson 0.10.0`, and `xxHash 0.8.2`), and attributes runtime gaps down to individual hot functions and x86-64 instruction mixes:
+
+```bash
+# Fetch & verify SHA-256 / pins for all 11 upstream benchmark packages
+bash scripts/fetch_realworld_eval.sh
+
+# Run all 16 real-world workloads across gpucc (-O0..-O3/-Os), gcc (-O2/-O3), and clang (-O3)
+python3 scripts/eval_realworld_suite.py --quick --repeats 3 \
+    --modes gpucc-client:-O0,gpucc-client:-O1,gpucc-client:-O2,gpucc-client:-O3,gpucc-client:-Os,gcc:-O2,gcc:-O3,clang:-O3
+
+# Profile hot functions via LD_PRELOAD ITIMER_PROF statistical PC sampling & compare disassembly vs gcc
+python3 scripts/eval_codegen_gaps.py --workloads xxhash_xxh64_xxh3,zlib_deflate_inflate,sqlite_oltp_btree
+```
+
+See [docs/optimizations.md](optimizations.md) and [docs/benchmarks.md](benchmarks.md) for detailed optimization pass documentation and measured results.

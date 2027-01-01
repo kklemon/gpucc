@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA GPU.</strong>
+  <strong>An end-to-end C99 / C11 / C17 / C23 &amp; GNU-C compiler and ELF64 linker that runs its entire pipeline on an NVIDIA GPU.</strong>
 </p>
 
 <p align="center">
@@ -12,54 +12,53 @@
 
 <p align="center">
   <a href="docs/architecture.md">Architecture</a> &middot;
+  <a href="docs/optimizations.md">GPU Optimizations (-O2/-O3)</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
-  <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
+  <a href="docs/linux-kernel.md">Linux Kernel (&lt;500 ms)</a> &middot;
+  <a href="docs/testing.md">Testing &amp; Fuzzing</a> &middot;
   <a href="docs/daemon.md">Daemon Mode</a>
 </p>
 
 ---
 
-**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
+**`gpucc`** is an end-to-end C compiler and ELF64 linker written in CUDA where **preprocessing, 9-state DFA lexing, structural brace indexing, C99–C23 type/declaration analysis, source-mapped `file:line:col` diagnostics, IR parsing, 8-stage `-O2`/`-O3` IR optimization, linear-scan register allocation, 256-bit `AVX2`/`FMA3` auto-vectorization, $O(1)$ PIC switch jump tables, x86-64 lowering, ELF64 `.o` emission, and ELF64 executable / Linux `vmlinux` linking** all execute directly on the GPU.
 
-The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting ELF64 objects to disk.
+---
 
-### What It Compiles
+### Highlights & Measured Performance
 
-Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCPU AMD EPYC 7H12** (`-j32`):
+Measured on an **NVIDIA GeForce RTX 3090** (`sm_86`, 24 GiB, warm daemon via `gpucc-client`) vs. `gcc 13.3.0` and `clang 18.1.3` on **AMD EPYC 7H12**:
 
-| Codebase | Files | LOC | `gpucc` (RTX 3090) | `gcc -j32` (EPYC) | Speedup | Verification |
-|---|---:|---:|---:|---:|---:|---|
-| **SQLite 3.47** (amalgamation) | 2 | 294K | **~0.06 s** | ~3.8 s (`-O0`) | **~61×** | Bit-identical SQL output |
-| **FFmpeg 7.1** (pure C99) | 1,891 | 905K | **~0.21 s** | ~7.5 s (`-O0`) | **~35×** | Bit-exact `libavutil` / `swscale` |
-| **Linux 6.12.6 UP** (`x86_64`) | 695 | 614K | **~0.24 s** | ~11.6 s (`-O2`) | **~47×** | Boots live in QEMU |
-| **Linux 6.12.6 SMP** (`x86_64`) | 1,648 | 1.46M | **~0.56 s** | ~27.6 s (`-O2`) | **~49×** | Boots live in QEMU (`-smp 2`) |
+| Target & Mode | Files / Funcs | **`gpucc` Compile+Link** | `gcc` Baseline | Compile Speedup | Output & Code-Quality Highlight |
+|---|---:|---:|---:|---:|---|
+| **`SQLite 3.47` (`-O3`)** | 2 TUs / 2,489 funcs | **137.1 ms** | 31,420.6 ms (`-O3`) | **229.1×** | `54.1%` of `gcc -O2` OLTP speed, 60+ `O(1)` jump tables |
+| **`zstd 1.5.6` (`-O3`)** | 33 TUs / 1,852 funcs | **77.6 ms** | 7,860.4 ms (`-O3`) | **101.3×** | `.text = 579.5 KB` (**smaller than `gcc -O2`/`-O3` & `clang -O3`**) |
+| **16 Real-World Packages (`-O3`)** | 11 upstream repos | **2.41 s** | 106.65 s (`-O3`) | **44.2×** | `16/16` bit-exact digests; **`xxHash` `104.4%` of `gcc -O2` (`5.94 GB/s`)** |
+| **16 Compute Microbenchmarks (`-O3`)** | 16 binaries | **16.15 ms GM** (264 ms tot) | 103.32 ms GM (`-O3`) | **6.4×** | **`82.2%` GM parity vs `gcc -O2`**; beats `gcc -O3` on `gemm_fp64` & `poly_horner` |
+| **Linux 6.12.6 UP (`--gpu-ld`)** | 680 C + 22 `.o` | **278.4 ms** *(22.8 ms link)* | ~27.1 s (`make -j32`) | **~97×** | Single-command compile + in-VRAM GPU link + live QEMU UP boot |
+| **Linux 6.12.6 SMP (`--gpu-ld`)** | 1,473 C + 23 `.o` | **488.1 ms** *(35.8 ms link)* | ~54.5 s (`make -j32`) | **~112×** | **`< 500 ms`** compile + in-VRAM GPU link + live QEMU `-smp 2` boot |
 
-Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](docs/benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
-
-> [!WARNING]
-> **`gpucc` is an experimental, very early-stage implementation.** It was built as a proof of concept to explore compiling real-world C codebases on a GPU. Expect rough edges, incomplete language coverage, and breaking changes. Do not use it for production builds (unless you're in a hurry and need to compile a bootable Linux kernel within a second for whatever reason; who am I to judge).
+See [docs/benchmarks.md](docs/benchmarks.md) and [docs/optimizations.md](docs/optimizations.md) for complete tables, per-stage GPU profiles, and optimization pass breakdowns.
 
 ---
 
 ## Quickstart
 
-**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), CMake 3.20+, and a host C/C++ compiler (`gcc`/`g++`) for host modules and linking.
+**Requirements**: Linux (`x86_64`), NVIDIA GPU (`sm_75`+ tested; auto-detected via `nvidia-smi`), CUDA Toolkit (`nvcc`), CMake 3.20+, and a host C/C++ compiler (`gcc`/`g++`) for building `gpucc`'s host orchestration modules.
 
 ```bash
-# Configure and build gpucc + gpucc-client (auto-detects your GPU architecture via nvidia-smi)
+# Configure and build gpucc, gpucc-client, gpucc-ld, gpucc-kernel-ld, and unit tests
 cmake -B build && cmake --build build -j$(nproc)
 
-# Run host unit tests and the C99, kernel-features, and inline-asm torture suites
+# Run all 15 CTest targets (~40s: C99/C11/C23 conformance, Cross-ABI, diagnostics, GPU linker, -O0..-Ofast matrix)
 ctest --test-dir build --output-on-failure
 
-# Compile and link a C program directly
-./build/gpucc hello.c -o hello && ./hello
+# Compile and link an optimized C program (-std=gnu17 default, 256-bit AVX2 at -O3)
+./build/gpucc -O3 hello.c -o hello && ./hello
 
-# Compile a multi-file project into .o files with per-stage GPU profiling
-./build/gpucc --profile --outdir /tmp/objs -Iinclude src/*.c
+# Sub-20ms incremental compile+link via the resident GPU daemon & zero-CUDA thin client
+./build/gpucc-client -O3 --profile hello.c -o hello
 ```
-
-For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](docs/daemon.md).
 
 ---
 
@@ -67,71 +66,44 @@ For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](
 
 ```mermaid
 flowchart LR
-    VFS["Host VFS<br/>(1x H2D copy)"] --> PP["GPU Preprocessor<br/>+ Multi-PCH"]
+    VFS["Host VFS<br/>+ Guard Cache"] --> PP["GPU Preprocessor<br/>+ Multi-PCH"]
     PP --> LEX["9-State DFA<br/>Monoid Lexer"]
-    LEX --> IDX["Radix-Sort<br/>Brace Indexer"]
-    IDX --> DECL["GPU Decl Pass<br/>+ Dead-Code BFS"]
-    DECL --> CG["GPU Parse → IR<br/>→ RegAlloc → x86-64"]
-    CG --> ELF["Parallel GPU<br/>ELF64 Emitter"]
+    LEX --> IDX["Vectorized<br/>Brace Indexer"]
+    IDX --> DECL["GPU Decl + BFS<br/>+ Cross-TU ICF"]
+    DECL --> OPT["Parse → 8-Stage -O3 Opt<br/>→ O(1)-SMEM RegAlloc → AVX2"]
+    OPT --> LINK["GPU ELF64 Emitter<br/>+ In-VRAM GPU Linker"]
 ```
 
-- **9-State DFA Monoid Lexing**: C lexical states are packed into a 64-bit finite transformation monoid and resolved across raw source bytes via parallel prefix scan, followed by shared-memory coalesced tokenization.
-- **Parallel Structural Indexing**: Brace nesting depth is computed via prefix sum and matched with a radix sort, giving every thread $O(1)$ `{` ↔ `}` jumps to skip function bodies during declaration analysis.
-- **Automatic Multi-PCH in VRAM**: Common header closures (like Linux kernel headers) are preprocessed and declaration-parsed once and cloned across translation units on GPU.
-- **Function- & Intra-Function Parallelism**: Live functions are work-stolen across SMs, and giant functions (such as SQLite's `sqlite3VdbeExec`) split `switch` arms across parallel GPU workers.
-
-For the full pipeline breakdown and modular repository layout, see [docs/architecture.md](docs/architecture.md).
+- **9-State DFA Monoid Lexing & Vectorized Structural Indexing**: Resolves C99–C23 lexical states via parallel prefix scan (5.8B tokens/s) and matches `{` ↔ `}` delimiters via radix sort (37B tokens/s) for $O(1)$ body skipping and 32-warp intra-function `PAR_SWITCH` splitting.
+- **Incremental Pass-0, 6-Level `p1hdr` & Automatic Multi-PCH**: Caches 6 levels of nested glibc headers (`0.64 ms` warm PP) and clones parsed Multi-PCH environments across hundreds of TUs in VRAM.
+- **8-Stage GPU `-O2`/`-O3`/`-Os`/`-Ofast` Optimizer & 256-Bit `AVX2` Codegen**: Bottom-up device-gated multi-round inlining + cross-TU GPU LTO + 64B SROA, loop LICM / memory-accumulator scalarization / IV widening / tail-call opt, 2x/4x loop unrolling, epoch-SMEM GVN/CSE, `CMOVcc` if-conversion, 82-SM $O(1)$-SMEM linear-scan register allocation with dead-gap interval splitting & constant rematerialization, `2x`-unrolled 256-bit `AVX2`/`FMA3` auto-vectorization, and $O(1)$ PIC switch jump tables (`IR_JTABLE_JMP`).
+- **In-VRAM GPU ELF64 Linking**: Links userspace binaries in `~0.4 ms` warm (`UserspaceLinkerCache`) and links full 1,473-C Linux 6.12.6 SMP `vmlinux` + `kallsyms` + `sorttable` + `bzImage` directly in VRAM in `35.8 ms` (`488.1 ms` total compile+link).
 
 ---
 
-## Booting Linux 6.12.6 in QEMU
+## Roadmap & Project Status
 
-All **1,648 C files** of an expanded `x86_64` SMP Linux 6.12.6 kernel (SMP, PCI, ACPI, VirtIO, TCP/IP, ext4, overlayfs, cgroups, io_uring, 40 crypto drivers) compile on GPU and boot cleanly in QEMU (`-smp 2`):
-
-```text
-Linux (none) 6.12.6 #2 SMP x86_64 GNU/Linux
-nproc: 2 | online: 0-1
-PCI devices: 8 | VirtIO devices: 2
-PING 127.0.0.1: 2 packets transmitted, 2 received, 0% packet loss
-crypto drivers: 40
-cgroups: cpu cpuacct blkio devices freezer pids
-GPUCC_VM_BOOT_OK
-```
-
-Full kernel ABI details, inline-assembly handling, and object accounting are in [docs/linux-kernel.md](docs/linux-kernel.md).
-
----
-
-## Current Limitations
-
-- **Experimental research compiler**: Built to test how far full-GPU compilation can go, not a drop-in production replacement for GCC or Clang.
-- **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
-- **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
-- **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`src/host/asm/`), and merged in memory with zero `/usr/bin/as` forks.
-- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested; auto-detected by `CMakeLists.txt`).
-
----
-
-## Roadmap
-
-- [ ] **Full C99 compliance**. Close remaining edge cases in preprocessor, types, and ABI lowering
-- [ ] **Broader C standards**. Fuller C11, C17, and C23 support
-- [ ] **Optimization levels**. `-O1` / `-O2` GPU IR passes, broader inlining, and improved register allocation
-- [ ] **GPU-native linking**. Move symbol resolution and ELF linking onto the GPU alongside compilation
-- [ ] **Debug symbols**. DWARF (`-g`) emission for `gdb` / profiling
-- [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
-- [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
-- [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
-- [ ] **C++ support**. Exploratory frontend/IR work for a practical C++ subset
+- [x] **Full C99 compliance** — Verified across `c-testsuite`, curated GCC `c-torture/execute`, Cross-ABI, and Csmith differential fuzzing
+- [x] **C11, C17 & C23 support** — `-std=gnu17` default; `_Atomic`, `_Thread_local` TLS, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `typeof`/`typeof_unqual`, `constexpr`, `nullptr`, `bool`, `0b` literals, digit separators, `#embed`, `#elifdef`, fixed-underlying-type enums, `[[]]` attributes
+- [x] **Source-mapped `file:line:col` diagnostics** — Lock-free `GpuDiagArena` rejecting invalid syntax/types/constraints with exact include/macro source mapping (`159` negative tests + adversarial mutation fuzzer)
+- [x] **GPU-parallel `-O2` / `-O3` / `-Os` / `-Ofast` optimizations** — 8-stage in-VRAM optimizer, 13-GP linear-scan allocator with live-interval splitting, 256-bit `AVX2`/`FMA3` auto-vectorization, and $O(1)$ PIC jump tables
+- [x] **GPU-native ELF64 linking (`< 500 ms` Linux SMP kernel)** — `gpucc-ld` userspace linker + `gpucc-kernel-ld` single-command in-VRAM `vmlinux` + `kallsyms` + `sorttable` + `bzImage` pipeline (`278.4 ms` UP, `488.1 ms` SMP)
+- [x] **9-layer automated test, fuzzing & real-world benchmark suite** — CTest, ASan/UBSan host tests, `--verify-ir`/`--verify-elf`, Cross-ABI, Csmith, `compute-sanitizer`, 100 multi-opt torture tests, 16 microbenchmarks, and 16 real-world pure-C workloads
+- [ ] **Debug symbols** — DWARF (`-g`) emission for `gdb` / `perf` source-line profiling
+- [ ] **Deeper interprocedural & loop transformations** — Cross-wave whole-program LTO, polyhedral/outer-loop tiling, and SLP superword vectorization to close the remaining real-world gap on complex codecs (`zstd`, `yyjson`, `libswscale`)
+- [ ] **Wider GPU & target architecture support** — AMD GPU port (HIP / ROCm) and `aarch64` codegen backend
+- [ ] **C++ frontend & IR extensions** — Practical C++20 subset on GPU
 
 ---
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
-- [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
-- [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
-- [docs/daemon.md](docs/daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
+- [docs/architecture.md](docs/architecture.md) — End-to-end GPU frontend, Architecture D backend, GPU linkers, and repository layout
+- [docs/optimizations.md](docs/optimizations.md) — Deep dive into the 8-stage `-O2`/`-O3`/`-Os`/`-Ofast` GPU optimizer, $O(1)$-SMEM register allocator, 256-bit AVX2 vectorizer, and PIC jump tables
+- [docs/benchmarks.md](docs/benchmarks.md) — Round 1–3 progression, warm-daemon stage profiles, 16-microbenchmark suite, and 16-workload real-world evaluation
+- [docs/linux-kernel.md](docs/linux-kernel.md) — Single-command `< 500 ms` Linux 6.12.6 UP & SMP compile + in-VRAM GPU link + live QEMU boot
+- [docs/testing.md](docs/testing.md) — 9-layer conformance, Cross-ABI, Csmith, negative diagnostics, GPU linker, multi-opt torture, and PC-sampling gap profiler
+- [docs/daemon.md](docs/daemon.md) — Resident GPU daemon, `gpucc-client`, VFS/header/linker caches, and environment variables
 
 ## License
 
