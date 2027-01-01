@@ -822,6 +822,9 @@ static __device__ __noinline__ uint32_t parse_deferred_func_type(const TokenStre
 
 static __device__ __noinline__ uint32_t resolve_expr_type_id(TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth);
 
+// TK_SIZEOF is also C2y `_Countof`
+__device__ __forceinline__ bool is_countof(const TokCursor& cur) { return cur.tok_len() == 8u; }
+
 // Type of an enumerator: of its enum if that has a fixed one, or `int` if it fits
 __device__ __forceinline__ uint32_t enumerator_type(uint32_t tid, int64_t v) {
     if (tid != TID_I32 || (v >= -2147483648LL && v <= 2147483647LL)) return tid;
@@ -1733,6 +1736,18 @@ struct ConstEval {
         }
         if (k == TK_SIZEOF || k == TK_ALIGNOF) {
             bool is_al = (k == TK_ALIGNOF);
+            if (!is_al && is_countof(cur)) {
+                cur.pos++;
+                last_ct = 3;
+                TokCursor tc = cur;
+                if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN); else cur.pos++;
+                tc.end = cur.pos;
+                if (tc.kind() == TK_LPAREN) { tc.pos++; tc.end--; }
+                uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
+                if (tid < env.max_types && env.types[tid].kind == TY_ARRAY) return env.types[tid].array_len;
+                unknown = true;
+                return 0;
+            }
             cur.pos++;
             last_ct = 3; // size_t = unsigned long
             if (cur.kind() == TK_LPAREN) {

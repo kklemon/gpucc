@@ -102,6 +102,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__builtin_shuffle"):     return (len == 17) ? TK_BUILTIN_SHUFFLE : TK_IDENT;
         case lex_kw_hash("__builtin_shufflevector"): return (len == 23) ? TK_BUILTIN_SHUFFLEVECTOR : TK_IDENT;
         case lex_kw_hash("__builtin_convertvector"): return (len == 23) ? TK_BUILTIN_CONVERTVECTOR : TK_IDENT;
+        case lex_kw_hash("_Countof"):              return (len == 8)  ? TK_SIZEOF : TK_IDENT;  // sizeof with another name
         case lex_kw_hash("_Alignof"):              return (len == 8)  ? TK_ALIGNOF : TK_IDENT;
         case lex_kw_hash("_Alignas"):              return (len == 8)  ? TK_ALIGNAS : TK_IDENT;
         case lex_kw_hash("_Noreturn"):             return (len == 9)  ? TK_NORETURN : TK_IDENT;

@@ -4700,9 +4700,26 @@ struct FuncCompilerT {
         }
 
         if (k == TK_SIZEOF || k == TK_ALIGNOF) {
-            bool is_al = (k == TK_ALIGNOF);
+            bool is_al = (k == TK_ALIGNOF), count = (!is_al && is_countof(cur));
             cur.pos++;
             uint32_t tid = TID_I32;
+            if (!is_al) {  // of a VLA: behind its address and the saved stack pointer
+                uint32_t p = cur.pos, np = 0;
+                while (p < cur.end && cur.kinds[p] == TK_LPAREN) { p++; np++; }
+                int32_t li = (p < cur.end && cur.kinds[p] == TK_IDENT) ? find_local(cur.vals[p], nullptr, cur.lens[p]) : -1;
+                if (li >= 0 && sc->locals[li].kind == 4) {
+                    uint32_t q = p + 1u;
+                    for (uint32_t i = 0; i < np && q < cur.end && cur.kinds[q] == TK_RPAREN; i++) q++;
+                    uint8_t nk = (q < cur.end) ? cur.kinds[q] : (uint8_t)TK_EOF;
+                    if (q == p + 1u + np && nk != TK_LBRACK && nk != TK_ARROW) {
+                        cur.pos = q;
+                        a.mov_rm64(RAX, RBP, sc->locals[li].rbp_off + 16);
+                        uint32_t esz = env->types[env->types[sc->locals[li].type_id].base].size;
+                        if (count && esz > 1u) { a.mov_ri64(RCX, esz); a.xor_rr32(RDX, RDX); a.div64(RCX); }
+                        return {TID_U64, false, 0, 0};
+                    }
+                }
+            }
             if (cur.kind() == TK_LPAREN) {
                 TokCursor probe{cur.ts, cur.pos + 1, cur.end};
                 LocalTypedefTable lt_s = get_ltabs();
@@ -4712,7 +4729,7 @@ struct FuncCompilerT {
                     tid = parse_type_name(cur, *env, 0, &lt_s);
                     if (cur.kind() == TK_RPAREN) {
                         cur.pos++;
-                        a.mov_ri64(RAX, is_al ? env->types[tid].align : env->types[tid].size);
+                        a.mov_ri64(RAX, is_al ? env->types[tid].align : count ? env->types[tid].array_len : env->types[tid].size);
                         return {TID_U64, false, 0, 0};
                     }
                     cur.pos = save;
@@ -4725,7 +4742,7 @@ struct FuncCompilerT {
             a.pos = save_code;
             a.num_relocs = save_rel;
             tid = v.type_id;
-            a.mov_ri64(RAX, is_al ? env->types[tid].align : env->types[tid].size);
+            a.mov_ri64(RAX, is_al ? env->types[tid].align : count ? env->types[tid].array_len : env->types[tid].size);
             return {TID_U64, false, 0, 0};
         }
 
