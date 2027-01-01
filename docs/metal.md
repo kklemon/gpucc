@@ -130,6 +130,16 @@ On the M3 Ultra both preprocessing paths passed all 39 project C99 checks. The c
 
 Nine executable fixtures also matched independent Apple Clang builds per mode. They cover scoped typedefs and callbacks, multidimensional array designators, runtime matrix dimensions, complex arithmetic, libc and variadic calls, generic real and complex math, CoreFoundation strings, CoreGraphics geometry, Mach time, stat, pthreads and dispatch semaphores. The generic math sweep compares 224 result sizes and values at six decimal places across all 60 macros against Apple’s header. The matrix case checks 2,247 shapes, including the saved row stride after a bound changes. Linux runs the three freestanding compiler fixtures as cross-compilation tests.
 
+For an independent execution check, use the pinned [c-testsuite](https://github.com/c-testsuite/c-testsuite/tree/5c7275656d751de0e68b2d340a95b5681858ed07) inputs on Apple Silicon. This separate test compiles and runs third-party C programs. Use a trusted checkout.
+
+```sh
+git clone --no-checkout https://github.com/c-testsuite/c-testsuite.git build/c-testsuite
+git -C build/c-testsuite checkout 5c7275656d751de0e68b2d340a95b5681858ed07 -- tests/single-exec
+python3 tests/metal_arm64_corpus.py build/metal/gpucc build/c-testsuite --report build/corpus.json
+```
+
+The runner verifies the content digest of all 220 sources, tags and expected outputs before execution. It runs Apple Clang first, then a checked Metal compilation with each preprocessor. Apple Clang links each object independently. Each program must exit successfully and reproduce the expected bytes. A reference failure fails the run and is reported separately. Use repeated `--case 00019` options to isolate cases or `--pp native` to select one path. The suite includes GNU extensions. Its 174 C89, 43 C99 and one untagged case use `-std=c99`, and the two C11 cases use `-std=gnu11`. These tests measure compatibility with these particular inputs, without certifying full standards conformance.
+
 Known limits include old-style definitions with a separate parameter declaration list, arbitrary runtime inner-dimension expressions, and variable-length typedefs with several declarators. The dynamic matrix path supports a single identifier for the column bound, saved at entry or declaration, and a pointer stride slot within the first 32 KiB of the frame. Transparent union arguments support pointer members with a common 8-byte representation. The native preprocessor searches top-level SDK framework headers. Nested subframeworks, Objective-C declarations, general Blocks support and Clang-specific builtins remain incomplete. A wider scan still failed for `os/log.h`, Accelerate, CoreVideo, CoreMedia and Metal. The tested SDK did not provide the C11 headers `threads.h` or `uchar.h`.
 
 ### Mach-O serialization
