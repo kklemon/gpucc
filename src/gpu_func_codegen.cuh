@@ -43,6 +43,8 @@ struct LoopFrame {
     uint32_t cont_start;
     bool     is_switch;    // if true, break targets switch, continue searches outer loop!
     uint32_t local_base;   // num_locals at loop/switch body entry (for __attribute__((cleanup)))
+    uint32_t start_tok;    // its first token: `name:` before it names the loop (C2y)
+    uint8_t  named_uses;   // 1: has `break name;`, 2: has `continue name;`
 };
 
 struct LabelRec {
@@ -506,7 +508,7 @@ struct FuncCompilerT {
     __device__ inline bool has_cleanup_in(uint32_t target) const {
         if (!has_any_cleanup) return false;
         for (int32_t i = (int32_t)num_locals - 1; i >= (int32_t)target; i--) {
-            if (sc->locals[i].kind == 4) return true;
+            if (sc->locals[i].kind == 4 || sc->locals[i].kind == 7) return true;
             if (sc->locals[i].kind == 0 && sc->locals[i].known_kind == 4 && sc->locals[i].known_sym_id >= 0) return true;
         }
         return false;
@@ -514,8 +516,9 @@ struct FuncCompilerT {
 
     __device__ __noinline__ void emit_cleanups_down_to(uint32_t target) {
         for (int32_t i = (int32_t)num_locals - 1; i >= (int32_t)target; i--) {
-            const LocalVar& lv = sc->locals[i];
+            const LocalVar lv = sc->locals[i];
             if (lv.kind == 4) a.mov_rm64(RSP, RBP, lv.rbp_off + 8); // free the VLA
+            if (lv.kind == 7) { gen_deferred((uint32_t)lv.rbp_off); continue; }
             if (lv.kind == 0 && lv.known_kind == 4 && lv.known_sym_id >= 0) {
                 uint32_t lsz = env->types[lv.type_id].size ? env->types[lv.type_id].size : 8;
                 a.lea(RAX, RBP, lv.rbp_off, lsz);
@@ -530,6 +533,27 @@ struct FuncCompilerT {
                 a.mov_rm64(RSP, RSP, 0);
             }
         }
+    }
+
+    // C2y `defer stmt`: the statement at token `pos` runs here, at the end of its scope
+    __device__ __noinline__ void gen_deferred(uint32_t pos) {
+        TokCursor saved = cur;
+        bool terminated = stmt_terminated;
+        cur.pos = pos;
+        cur.end = cur.ts->total_tokens;
+        stmt_terminated = false;
+        push_scope();
+        gen_stmt(0);
+        pop_scope();
+        stmt_terminated = terminated;
+        cur = saved;
+    }
+    __device__ __noinline__ bool at_defer() const {
+        if (cur.kind() != TK_IDENT || cur.tok_val() != decl_fnv1a_cstr("defer") || !(env->compile_flags & CF_C23)) return false;
+        uint8_t k1 = cur.kind(1);
+        if (k1 == TK_COLON || k1 == TK_DOT || k1 == TK_ARROW || k1 == TK_LBRACK || k1 == TK_SEMI || (k1 >= TK_ASSIGN && k1 <= TK_COMMA)) return false;
+        return find_local(cur.tok_val(), cur.tok_str(), cur.tok_len()) < 0 &&
+               tu_find_sym(*env, cur.ts->d_src, env->sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len()) < 0;
     }
 
     __device__ inline void push_scope() {
@@ -1605,6 +1629,8 @@ struct FuncCompilerT {
     __device__ __noinline__ void skip_dead_stmt(int depth = 0) {
         if (depth > 128 || cur.pos >= cur.end) return;
         uint8_t k = cur.kind();
+        if (k == TK_ATTRIBUTE || k == TK_EXTENSION) { skip_attr_tokens(cur); k = cur.kind(); }
+        if (k == TK_IDENT && at_defer()) { cur.pos++; skip_dead_stmt(depth + 1); return; }
         if (k == TK_SEMI) { cur.pos++; return; }
         if (k == TK_LBRACE) { cur.skip_balanced(TK_LBRACE, TK_RBRACE); return; }
         if (k == TK_IF) {
@@ -8568,6 +8594,7 @@ struct FuncCompilerT {
 
     // Outlined `switch (expr) stmt` handler (keeps gen_stmt compact in L1I!)
     __device__ __noinline__ void gen_stmt_switch(int depth) {
+        const uint32_t sw_tok = cur.pos;
         cur.pos++;
         if (cur.kind() == TK_LPAREN) {
             uint32_t cond_s = cur.pos + 1;
@@ -8608,7 +8635,7 @@ struct FuncCompilerT {
                 uint32_t pick = (match_pos != UINT32_MAX) ? match_pos : def_pos;
                 if (!nested_case) {
                 uint32_t b_start = num_breaks;
-                if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals}; else err_code = FERR_LIMIT;
+                if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals, sw_tok, 0}; else err_code = FERR_LIMIT;
                 if (pick != UINT32_MAX) {
                     TokCursor saved = cur;
                     cur.pos = pick;
@@ -8640,9 +8667,10 @@ struct FuncCompilerT {
                     pop_scope();
                     cur = saved;
                 }
-                if (loop_depth > 0) loop_depth--;
+                LoopFrame lf = pop_loop();
                 uint32_t exit_pos = a.pos;
                 for (uint32_t bi = b_start; bi < num_breaks; bi++) a.patch_branch(sc->break_patches[bi], exit_pos);
+                add_named_exits(lf, exit_pos, exit_pos);
                 num_breaks = b_start;
                 cur.pos = (body_rbrace < cur.end) ? (body_rbrace + 1) : cur.end;
                 stmt_terminated = false;
@@ -8668,7 +8696,7 @@ struct FuncCompilerT {
         } else {
             err_code = FERR_LIMIT;
         }
-        if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals}; else err_code = FERR_LIMIT;
+        if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals, sw_tok, 0}; else err_code = FERR_LIMIT;
 
         invalidate_mutated_locals(cur.pos, cur.end);
 #ifdef GPUCC_ARCH_D_ONLY
@@ -8728,7 +8756,7 @@ struct FuncCompilerT {
         gen_stmt(depth + 1);
         branch_depth--;
 
-        if (loop_depth > 0) loop_depth--;
+        LoopFrame lf = pop_loop();
         uint32_t j_after_body = a.jmp_rel32();
 
         a.patch_branch(j_disp, a.pos);
@@ -8765,8 +8793,33 @@ struct FuncCompilerT {
         uint32_t exit_pos = a.pos;
         a.patch_branch(j_after_body, exit_pos);
         for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
+        add_named_exits(lf, exit_pos, exit_pos);
         num_breaks = b_start;
         stmt_terminated = false;
+    }
+
+    // C2y named loops. `break name;` is a goto to a label without a name behind the loop.
+    __device__ __forceinline__ LoopFrame pop_loop() {
+        if (loop_depth > 0) loop_depth--;
+        return sc->loops[loop_depth];
+    }
+    __device__ static __forceinline__ uint64_t named_exit_hash(uint32_t start_tok, bool is_break) {
+        return 0xB4EA000000000000ULL | ((uint64_t)start_tok << 1) | (is_break ? 1u : 0u);
+    }
+    __device__ __noinline__ void add_named_exits(const LoopFrame& lf, uint32_t cont_pos, uint32_t exit_pos) {
+        for (uint32_t u = 1; u <= 2u; u++) {
+            if (!(lf.named_uses & u)) continue;
+            if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {named_exit_hash(lf.start_tok, u == 1u), 0u, 0u, (u == 1u) ? exit_pos : cont_pos, cur_inline_id, lf.local_base};
+            else err_code = FERR_LIMIT;
+        }
+    }
+    // Is the identifier at `cur` one of the labels before the loop?
+    __device__ __noinline__ bool names_loop(uint32_t start_tok) const {
+        if (start_tok >= cur.ts->total_tokens) return false;
+        for (uint32_t p = start_tok; p >= 2u && cur.kinds[p - 1u] == TK_COLON && cur.kinds[p - 2u] == TK_IDENT; p -= 2u) {
+            if (cur.vals[p - 2u] == cur.tok_val() && cur.lens[p - 2u] == cur.tok_len()) return true;
+        }
+        return false;
     }
 
     // ---- Statement Codegen ----
@@ -8774,8 +8827,17 @@ struct FuncCompilerT {
         stmt_terminated = false;
         if (too_deep() || cur.pos >= cur.end) return;
         uint8_t k = cur.kind();
+        if (k == TK_ATTRIBUTE || k == TK_EXTENSION) { skip_attr_tokens(cur); k = cur.kind(); }
+        const uint32_t stmt_tok = cur.pos;
 
         if (k == TK_SEMI) { cur.pos++; return; }
+        if (k == TK_IDENT && at_defer()) {
+            uint32_t body = ++cur.pos;
+            skip_dead_stmt();
+            has_any_cleanup = true;
+            add_local(0, 0, 0, TID_VOID, (int32_t)body, 7);
+            return;
+        }
         if (k == TK_STATIC_ASSERT) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); cur.match(TK_SEMI); return;
         }
@@ -9143,11 +9205,11 @@ struct FuncCompilerT {
             uint32_t j_exit = emit_branch_cond(ty_decay(*env, cv.type_id), true);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else err_code = FERR_LIMIT;
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals, stmt_tok, 0}; else err_code = FERR_LIMIT;
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
-            if (loop_depth > 0) loop_depth--;
+            LoopFrame lf = pop_loop();
 
             uint32_t j_back = a.jmp_rel32();
             a.patch_branch(j_back, loop_top);
@@ -9156,6 +9218,7 @@ struct FuncCompilerT {
             for (uint32_t i = c_start; i < num_conts; i++) a.patch_branch(sc->cont_patches[i], loop_top);
             for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
             num_conts = c_start; num_breaks = b_start;
+            add_named_exits(lf, loop_top, exit_pos);
             stmt_terminated = false;
             return;
         }
@@ -9166,11 +9229,11 @@ struct FuncCompilerT {
             cur.pos++;
             uint32_t loop_top = a.pos;
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else err_code = FERR_LIMIT;
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals, stmt_tok, 0}; else err_code = FERR_LIMIT;
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
-            if (loop_depth > 0) loop_depth--;
+            LoopFrame lf = pop_loop();
 
             uint32_t cont_pos = a.pos;
             for (uint32_t i = c_start; i < num_conts; i++) a.patch_branch(sc->cont_patches[i], cont_pos);
@@ -9185,6 +9248,7 @@ struct FuncCompilerT {
             uint32_t exit_pos = a.pos;
             for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
             num_breaks = b_start;
+            add_named_exits(lf, cont_pos, exit_pos);
             stmt_terminated = false;
             return;
         }
@@ -9222,10 +9286,10 @@ struct FuncCompilerT {
             cur.match(TK_RPAREN);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else err_code = FERR_LIMIT;
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals, stmt_tok, 0}; else err_code = FERR_LIMIT;
             branch_depth++;
             gen_stmt(depth + 1);
-            if (loop_depth > 0) loop_depth--;
+            LoopFrame lf = pop_loop();
 
             uint32_t cont_pos = a.pos;
             for (uint32_t i = c_start; i < num_conts; i++) a.patch_branch(sc->cont_patches[i], cont_pos);
@@ -9246,6 +9310,7 @@ struct FuncCompilerT {
             if (j_exit != UINT32_MAX) a.patch_branch(j_exit, exit_pos);
             for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
             num_breaks = b_start;
+            add_named_exits(lf, cont_pos, exit_pos);
             stmt_terminated = false;
             pop_scope(true);
             return;
@@ -9257,6 +9322,22 @@ struct FuncCompilerT {
             return;
         }
 
+        if ((k == TK_BREAK || k == TK_CONTINUE) && cur.kind(1) == TK_IDENT) {  // C2y `break name;`
+            cur.pos++;
+            int32_t li = (int32_t)loop_depth - 1;
+            while (li >= 0 && !names_loop(sc->loops[li].start_tok)) li--;
+            if (li < 0 || (k == TK_CONTINUE && sc->loops[li].is_switch)) {
+                err_code = FERR_LABEL;
+            } else {
+                LoopFrame& lf = sc->loops[li];
+                if (has_cleanup_in(lf.local_base)) emit_cleanups_down_to(lf.local_base);
+                lf.named_uses |= (k == TK_BREAK) ? 1u : 2u;
+                if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {named_exit_hash(lf.start_tok, k == TK_BREAK), 0u, 0u, a.jmp_rel32(), cur_inline_id}; else err_code = FERR_LIMIT;
+            }
+            cur.pos++; cur.match(TK_SEMI);
+            stmt_terminated = true;
+            return;
+        }
         if (k == TK_BREAK) {
             cur.pos++; cur.match(TK_SEMI);
             if (loop_depth > 0 && has_cleanup_in(sc->loops[loop_depth - 1].local_base)) {
@@ -9781,10 +9862,10 @@ struct FuncCompilerT {
             switch_depth = 1;
             sc->switches[0] = {UINT32_MAX, 0, 0, -1, 0, pd.sw_expr_tid, pd.sw_expr_slot};
             loop_depth = 1;
-            sc->loops[0] = {0, 0, true, num_locals};
+            sc->loops[0] = {0, 0, true, num_locals, UINT32_MAX, 0};
         } else if (pd.has_outer_loop) {
             loop_depth = 1;
-            sc->loops[0] = {0, 0, false, num_locals};
+            sc->loops[0] = {0, 0, false, num_locals, UINT32_MAX, 0};
         }
 
         bool ended_dead = false;
