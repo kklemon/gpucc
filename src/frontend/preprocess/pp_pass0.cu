@@ -469,23 +469,19 @@ __device__ __noinline__ uint32_t vfs_parse_define_shared(
     return def_id;
 }
 
-// Parallel Pass 0b: Pre-decode EVERY directive across the entire VFS in parallel!
-__global__ void k_vfs_predecode_dirs(
-    GpuVfs vfs,
+// Pre-decode ONE directive (shared by full Pass 0b and incremental fid=0 Pass 0!)
+__device__ __forceinline__ void vfs_predecode_one_dir(
+    const GpuVfs& vfs,
     VfsDirEntry* __restrict__ d_dirs,
-    const int32_t* __restrict__ d_owner_fid,
-    uint32_t total_dirs,
+    uint32_t did,
+    int32_t fid,
     VfsMacroDef* __restrict__ d_defs, uint32_t* d_num_defs, uint32_t max_defs,
     VfsMacroParam* __restrict__ d_params, uint32_t* d_num_params, uint32_t max_params,
     char* __restrict__ d_text, uint32_t* d_text_used, uint32_t max_text,
     uint32_t* __restrict__ d_global_macro_bloom,
     uint32_t* __restrict__ d_global_undef_bloom)
 {
-    uint32_t did = blockIdx.x * blockDim.x + threadIdx.x;
-    if (did >= total_dirs) return;
-
     VfsDirEntry& d = d_dirs[did];
-    int32_t fid = d_owner_fid[did];
     const char* data = vfs.d_data;
     uint32_t file_end = (fid >= 0) ? (vfs.d_files[fid].data_off + vfs.d_files[fid].data_len) : vfs.data_size;
     uint32_t g_end = (d.global_end > file_end) ? file_end : d.global_end;
@@ -738,6 +734,27 @@ __global__ void k_vfs_predecode_dirs(
     }
 }
 
+// Parallel Pass 0b: Pre-decode EVERY directive across the entire VFS in parallel!
+__global__ void k_vfs_predecode_dirs(
+    GpuVfs vfs,
+    VfsDirEntry* __restrict__ d_dirs,
+    const int32_t* __restrict__ d_owner_fid,
+    uint32_t total_dirs,
+    VfsMacroDef* __restrict__ d_defs, uint32_t* d_num_defs, uint32_t max_defs,
+    VfsMacroParam* __restrict__ d_params, uint32_t* d_num_params, uint32_t max_params,
+    char* __restrict__ d_text, uint32_t* d_text_used, uint32_t max_text,
+    uint32_t* __restrict__ d_global_macro_bloom,
+    uint32_t* __restrict__ d_global_undef_bloom)
+{
+    uint32_t did = blockIdx.x * blockDim.x + threadIdx.x;
+    if (did >= total_dirs) return;
+    vfs_predecode_one_dir(vfs, d_dirs, did, d_owner_fid[did],
+                          d_defs, d_num_defs, max_defs,
+                          d_params, d_num_params, max_params,
+                          d_text, d_text_used, max_text,
+                          d_global_macro_bloom, d_global_undef_bloom);
+}
+
 // Parse CLI -D predefs into shared VfsMacroDef pool in parallel (256 threads, exact line order preserved!)
 __global__ void k_vfs_parse_predefs(
     const char* __restrict__ d_predefs, uint32_t predefs_len,
@@ -803,20 +820,18 @@ __global__ void k_vfs_parse_predefs(
     if (threadIdx.x == 0) *d_num_predefs = s_out_cnt;
 }
 
-// Classify VMD_SIMPLE_LIT, VMD_HAS_HASH, VMD_FUNC_NO_RESCAN, VMD_FUNC_CONST, VMD_PASTE_SUFFIX + heavy macro Bloom + VfsNrSeg templates!
-__global__ void k_vfs_classify_macros(
-    VfsMacroDef* __restrict__ d_defs, uint32_t num_defs,
+// Classify ONE macro def (shared by full Pass 0 and incremental fid=0 Pass 0!)
+__device__ __forceinline__ void vfs_classify_one_macro(
+    VfsMacroDef* __restrict__ d_defs, uint32_t id,
     const VfsMacroParam* __restrict__ d_params,
     const char* __restrict__ d_text,
     const uint32_t* __restrict__ d_global_macro_bloom,
     uint32_t* __restrict__ d_heavy_bloom,
-    VfsNrSeg* __restrict__ d_nr_segs = nullptr,
-    uint32_t* __restrict__ d_num_nr_segs = nullptr,
-    uint32_t max_nr_segs = 0u,
-    uint32_t* __restrict__ d_sheavy_bloom = nullptr)
+    VfsNrSeg* __restrict__ d_nr_segs,
+    uint32_t* __restrict__ d_num_nr_segs,
+    uint32_t max_nr_segs,
+    uint32_t* __restrict__ d_sheavy_bloom)
 {
-    uint32_t id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= num_defs) return;
     VfsMacroDef& m = d_defs[id];
     if (m.body_len == 0) {
         if (m.num_params >= 0) m.flags |= VMD_FUNC_NO_RESCAN | VMD_FUNC_CONST;
@@ -1321,6 +1336,23 @@ __global__ void k_vfs_classify_macros(
     }
 }
 
+__global__ void k_vfs_classify_macros(
+    VfsMacroDef* __restrict__ d_defs, uint32_t num_defs,
+    const VfsMacroParam* __restrict__ d_params,
+    const char* __restrict__ d_text,
+    const uint32_t* __restrict__ d_global_macro_bloom,
+    uint32_t* __restrict__ d_heavy_bloom,
+    VfsNrSeg* __restrict__ d_nr_segs = nullptr,
+    uint32_t* __restrict__ d_num_nr_segs = nullptr,
+    uint32_t max_nr_segs = 0u,
+    uint32_t* __restrict__ d_sheavy_bloom = nullptr)
+{
+    uint32_t id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= num_defs) return;
+    vfs_classify_one_macro(d_defs, id, d_params, d_text, d_global_macro_bloom,
+                           d_heavy_bloom, d_nr_segs, d_num_nr_segs, max_nr_segs, d_sheavy_bloom);
+}
+
 // Propagate heavy-macro Bloom 1 hop (catches wrappers like raw_cpu_inc -> raw_cpu_add -> percpu_add_op!)
 __global__ void k_vfs_propagate_heavy_macros(
     const VfsMacroDef* __restrict__ d_defs, uint32_t num_defs,
@@ -1367,23 +1399,17 @@ __global__ void k_vfs_propagate_heavy_macros(
     }
 }
 
-// Parallel 1-thread-per-directive gap classifier (fast even on 9MB single-file sqlite3.c!)
-__global__ void k_vfs_classify_gaps(
-    GpuVfs vfs,
+// Classify ONE directive gap (shared by full Pass 0 and incremental fid=0 Pass 0!)
+__device__ __forceinline__ void vfs_classify_one_gap(
+    const GpuVfs& vfs,
     VfsDirEntry* __restrict__ d_dirs,
-    const int32_t* __restrict__ d_owner_fid,
-    const uint32_t* __restrict__ d_fdir_s,
-    uint32_t total_dirs,
+    uint32_t did,
+    int32_t fid,
+    uint32_t ds,
     const uint32_t* __restrict__ d_global_macro_bloom,
     const uint32_t* __restrict__ d_heavy_bloom)
 {
-    uint32_t did = blockIdx.x * blockDim.x + threadIdx.x;
-    if (did >= total_dirs) return;
-    int32_t fid = d_owner_fid[did];
-    if (fid < 0) return;
-
     const char* data = vfs.d_data;
-    uint32_t ds = d_fdir_s[fid];
     uint32_t gs = (did == ds) ? vfs.d_files[fid].data_off : d_dirs[did - 1].global_end;
     uint32_t ge = d_dirs[did].global_start;
     uint8_t gf = 0;
@@ -1496,6 +1522,22 @@ __global__ void k_vfs_classify_gaps(
         }
     }
     d_dirs[did].gap_flags = gf;
+}
+
+__global__ void k_vfs_classify_gaps(
+    GpuVfs vfs,
+    VfsDirEntry* __restrict__ d_dirs,
+    const int32_t* __restrict__ d_owner_fid,
+    const uint32_t* __restrict__ d_fdir_s,
+    uint32_t total_dirs,
+    const uint32_t* __restrict__ d_global_macro_bloom,
+    const uint32_t* __restrict__ d_heavy_bloom)
+{
+    uint32_t did = blockIdx.x * blockDim.x + threadIdx.x;
+    if (did >= total_dirs) return;
+    int32_t fid = d_owner_fid[did];
+    if (fid < 0) return;
+    vfs_classify_one_gap(vfs, d_dirs, did, fid, d_fdir_s[fid], d_global_macro_bloom, d_heavy_bloom);
 }
 
 // Per-file warp-cooperative kernel: 32-lane parallel kind prefetch + O(1) #if/#elif/#else/#endif linking + pure guard detection!
@@ -2038,18 +2080,14 @@ struct IfBcCompiler {
     }
 };
 
-__global__ void k_vfs_compile_ifs(
-    GpuVfs vfs,
+__device__ __forceinline__ void vfs_compile_one_if(
+    const GpuVfs& vfs,
     VfsDirEntry* __restrict__ d_dirs,
-    const uint32_t* __restrict__ d_if_list,
-    uint32_t num_ifs,
+    uint32_t did,
     IfBcInst* __restrict__ d_if_bc,
     uint32_t* __restrict__ d_bc_bump,
     uint32_t max_if_bc)
 {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_ifs) return;
-    uint32_t did = d_if_list[idx];
     VfsDirEntry& d = d_dirs[did];
     if (d.kind != DIR_IF && d.kind != DIR_ELIF) return;
     if (d.arg_len == 0 || d.arg_off + d.arg_len > vfs.data_size) return;
@@ -2065,6 +2103,675 @@ __global__ void k_vfs_compile_ifs(
     if (base + comp.cnt > max_if_bc) return;
     for (uint32_t k = 0; k < comp.cnt; k++) d_if_bc[base + k] = tmp[k];
     d.macro_def_id = base;
+}
+
+__global__ void k_vfs_compile_ifs(
+    GpuVfs vfs,
+    VfsDirEntry* __restrict__ d_dirs,
+    const uint32_t* __restrict__ d_if_list,
+    uint32_t num_ifs,
+    IfBcInst* __restrict__ d_if_bc,
+    uint32_t* __restrict__ d_bc_bump,
+    uint32_t max_if_bc)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_ifs) return;
+    vfs_compile_one_if(vfs, d_dirs, d_if_list[idx], d_if_bc, d_bc_bump, max_if_bc);
+}
+
+// ============================================================
+// Incremental Header-Suffix Pass-0 Snapshot, Probe, fid=0 Scan, & Header Rebase
+// ============================================================
+__device__ __forceinline__ void vfs_hash_tail_block(
+    const char* __restrict__ data,
+    uint32_t off1, uint32_t tail_len,
+    uint32_t blk,
+    uint64_t* s_h0, uint64_t* s_h1,
+    uint64_t& out_h0, uint64_t& out_h1)
+{
+    uint32_t stride = (tail_len + 31u) >> 5;
+    uint32_t s = blk * stride;
+    uint32_t e = s + stride;
+    if (s > tail_len) s = tail_len;
+    if (e > tail_len) e = tail_len;
+
+    uint64_t h0 = 14695981039346656037ULL ^ ((uint64_t)blk * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)threadIdx.x * 0xbf58476d1ce4e5b9ULL);
+    uint64_t h1 = 0x517cc1b727220a95ULL ^ ((uint64_t)tail_len * 0x94d049bb133111ebULL) ^ (uint64_t)threadIdx.x;
+    const char* base = data + off1;
+    for (uint32_t p = s + threadIdx.x * 4u; p < e; p += 256u * 4u) {
+        uint32_t w = 0u;
+        if (p + 4u <= e) {
+            w = (uint32_t)(unsigned char)base[p] |
+                ((uint32_t)(unsigned char)base[p + 1u] << 8) |
+                ((uint32_t)(unsigned char)base[p + 2u] << 16) |
+                ((uint32_t)(unsigned char)base[p + 3u] << 24);
+        } else {
+            for (uint32_t k = 0u; p + k < e; k++) {
+                w |= ((uint32_t)(unsigned char)base[p + k]) << (k * 8u);
+            }
+        }
+        h0 ^= (uint64_t)w;
+        h0 *= 1099511628211ULL;
+        h1 = (h1 ^ ((uint64_t)w + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2))) * 0xbf58476d1ce4e5b9ULL;
+    }
+    s_h0[threadIdx.x] = h0;
+    s_h1[threadIdx.x] = h1;
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        uint64_t a0 = 14695981039346656037ULL;
+        uint64_t a1 = 0x2545f4914f6cdd1dULL;
+        for (uint32_t i = 0u; i < 256u; i++) {
+            a0 ^= s_h0[i]; a0 *= 1099511628211ULL;
+            a1 = (a1 ^ (s_h1[i] + 0x9e3779b97f4a7c15ULL + (a1 << 6) + (a1 >> 2))) * 0xbf58476d1ce4e5b9ULL;
+        }
+        out_h0 = a0;
+        out_h1 = a1;
+    }
+}
+
+__global__ void k_vfs_capture_hdr_snap(
+    GpuVfs vfs,
+    const VfsDirEntry* __restrict__ d_dirs,
+    const uint32_t* __restrict__ d_fdir_s,
+    const uint32_t* __restrict__ d_fdir_e,
+    const uint32_t* __restrict__ d_fbase_nl,
+    uint32_t raw_total_dirs,
+    VfsFileEntry* __restrict__ d_hdr_files,
+    char* __restrict__ d_hdr_predefs,
+    char* __restrict__ d_hdr_inc_buf,
+    uint32_t inc_buf_cap,
+    uint64_t* __restrict__ d_hdr_block_hashes,
+    uint32_t* __restrict__ d_out_res) // [0]=base_ok, [1]=hdr_dir_start, [2]=off1, [3]=fbase_nl1, [4]=inc_bytes, [5]=tail_len
+{
+    __shared__ uint64_t s_h0[256];
+    __shared__ uint64_t s_h1[256];
+    uint32_t off1 = (vfs.num_files >= 2u) ? vfs.d_files[1].data_off : vfs.data_size;
+    uint32_t tail_len = (off1 < vfs.data_size) ? (vfs.data_size - off1) : 0u;
+
+    uint64_t bh0 = 0ULL, bh1 = 0ULL;
+    vfs_hash_tail_block(vfs.d_data, off1, tail_len, blockIdx.x, s_h0, s_h1, bh0, bh1);
+    if (threadIdx.x == 0u) {
+        d_hdr_block_hashes[blockIdx.x * 2u + 0u] = bh0;
+        d_hdr_block_hashes[blockIdx.x * 2u + 1u] = bh1;
+    }
+
+    if (blockIdx.x == 0u) {
+        for (uint32_t i = threadIdx.x; i < vfs.num_files; i += blockDim.x) {
+            d_hdr_files[i] = vfs.d_files[i];
+        }
+        for (uint32_t i = threadIdx.x; i < vfs.predefs_len; i += blockDim.x) {
+            d_hdr_predefs[i] = vfs.d_predefs[i];
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            bool ok = (vfs.num_files >= 2u && vfs.d_files[0].data_off == 0u && off1 < vfs.data_size);
+            uint32_t d0s = d_fdir_s[0];
+            uint32_t d0e = d_fdir_e[0];
+            uint32_t d1s = d_fdir_s[1];
+            if (d0s != 0u || d0e != d1s || d1s > raw_total_dirs) ok = false;
+
+            // Verify fid=0 has no macro mutation or computed include at/before its last #include
+            if (ok) {
+                int32_t last_inc = -1;
+                for (uint32_t i = d0s; i < d0e; i++) {
+                    uint8_t k = d_dirs[i].kind;
+                    if (k == DIR_INCLUDE || k == DIR_INCLUDE_NEXT) {
+                        if (d_dirs[i].resolved_fid == -2) { ok = false; break; }
+                        last_inc = (int32_t)i;
+                    }
+                }
+                if (ok && last_inc >= 0) {
+                    for (uint32_t i = d0s; i <= (uint32_t)last_inc; i++) {
+                        uint8_t k = d_dirs[i].kind;
+                        if (k == DIR_DEFINE || k == DIR_UNDEF ||
+                            k == DIR_PRAGMA_PUSH_MACRO || k == DIR_PRAGMA_POP_MACRO) {
+                            ok = false; break;
+                        }
+                    }
+                }
+            }
+            // Verify no header fid=1..N-1 #includes fid=0
+            if (ok) {
+                for (uint32_t i = d1s; i < raw_total_dirs; i++) {
+                    uint8_t k = d_dirs[i].kind;
+                    if ((k == DIR_INCLUDE || k == DIR_INCLUDE_NEXT) && d_dirs[i].resolved_fid == 0) {
+                        ok = false; break;
+                    }
+                }
+            }
+            // Pack inc_dirs strings into d_hdr_inc_buf
+            uint32_t ib = 0u;
+            if (ok) {
+                for (uint32_t k = 0u; k < vfs.num_inc_dirs; k++) {
+                    uint32_t ilen = vfs.d_inc_len[k];
+                    uint32_t ioff = vfs.d_inc_off[k];
+                    if (ib + ilen + 1u > inc_buf_cap) { ok = false; break; }
+                    for (uint32_t j = 0u; j < ilen; j++) d_hdr_inc_buf[ib + j] = vfs.d_paths[ioff + j];
+                    d_hdr_inc_buf[ib + ilen] = '\0';
+                    ib += ilen + 1u;
+                }
+            }
+            d_out_res[0] = ok ? 1u : 0u;
+            d_out_res[1] = d1s;
+            d_out_res[2] = off1;
+            d_out_res[3] = d_fbase_nl[1];
+            d_out_res[4] = ib;
+            d_out_res[5] = tail_len;
+        }
+    }
+}
+
+__global__ void k_vfs_inc_probe_and_scan_fid0(
+    GpuVfs vfs,
+    const VfsFileEntry* __restrict__ d_hdr_files,
+    const char* __restrict__ d_hdr_predefs,
+    const char* __restrict__ d_hdr_inc_buf,
+    uint32_t base_inc_bytes,
+    const uint64_t* __restrict__ d_hdr_block_hashes,
+    uint32_t base_hdr_data_off,
+    uint32_t base_hdr_tail_len,
+    VfsDirEntry* __restrict__ d_dirs,
+    uint32_t fid0_dir_base,
+    uint32_t fid0_dir_cap,
+    uint32_t* __restrict__ d_out_res) // [0]=mismatch, [1]=new_d0, [2]=nl_in_fid0, [3]=cur_off1, [4]=cur_len0
+{
+    __shared__ union {
+        struct { uint64_t h0[256]; uint64_t h1[256]; } hash;
+        struct {
+            uint64_t tr[1024];
+            uint32_t nl[1024];
+            uint32_t dcnt[1025];
+            uint8_t  st[1024];
+        } scan;
+    } sm;
+
+    uint32_t cur_off0 = vfs.d_files[0].data_off;
+    uint32_t cur_len0 = vfs.d_files[0].data_len;
+    uint32_t cur_off1 = vfs.d_files[1].data_off;
+    uint32_t tail_len = (cur_off1 < vfs.data_size) ? (vfs.data_size - cur_off1) : 0u;
+
+    if (blockIdx.x < 32u) {
+        if (cur_off0 != 0u || tail_len != base_hdr_tail_len) {
+            if (blockIdx.x == 0u && threadIdx.x == 0u) atomicOr(&d_out_res[0], 1u);
+            return;
+        }
+        uint64_t bh0 = 0ULL, bh1 = 0ULL;
+        vfs_hash_tail_block(vfs.d_data, cur_off1, tail_len, blockIdx.x, sm.hash.h0, sm.hash.h1, bh0, bh1);
+        if (threadIdx.x == 0u) {
+            if (bh0 != d_hdr_block_hashes[blockIdx.x * 2u + 0u] ||
+                bh1 != d_hdr_block_hashes[blockIdx.x * 2u + 1u]) {
+                atomicOr(&d_out_res[0], 1u);
+            }
+        }
+        if (blockIdx.x == 0u) {
+            bool bad = false;
+            for (uint32_t i = threadIdx.x; i < vfs.predefs_len; i += blockDim.x) {
+                if (vfs.d_predefs[i] != d_hdr_predefs[i]) { bad = true; break; }
+            }
+            for (uint32_t f = 1u + threadIdx.x; f < vfs.num_files && !bad; f += blockDim.x) {
+                const VfsFileEntry cf = vfs.d_files[f];
+                const VfsFileEntry bf = d_hdr_files[f];
+                if (cf.path_hash != bf.path_hash ||
+                    cf.path_len  != bf.path_len  ||
+                    cf.data_len  != bf.data_len  ||
+                    cf.include_dir_id != bf.include_dir_id ||
+                    cf.guard_hash != bf.guard_hash ||
+                    (cf.data_off - cur_off1) != (bf.data_off - base_hdr_data_off)) {
+                    bad = true;
+                }
+            }
+            if (threadIdx.x == 0u && !bad) {
+                uint32_t pos = 0u;
+                for (uint32_t k = 0u; k < vfs.num_inc_dirs; k++) {
+                    uint32_t ilen = vfs.d_inc_len[k];
+                    uint32_t ioff = vfs.d_inc_off[k];
+                    if (pos + ilen + 1u > base_inc_bytes) { bad = true; break; }
+                    for (uint32_t j = 0u; j < ilen; j++) {
+                        if (vfs.d_paths[ioff + j] != d_hdr_inc_buf[pos + j]) { bad = true; break; }
+                    }
+                    if (bad || d_hdr_inc_buf[pos + ilen] != '\0') { bad = true; break; }
+                    pos += ilen + 1u;
+                }
+                if (pos != base_inc_bytes) bad = true;
+            }
+            if (bad) atomicOr(&d_out_res[0], 1u);
+        }
+        return;
+    }
+
+    // Block 32 (256 threads parallel): 64-byte chunked DFA scan + # directive emit for fid=0 (<= 64 KB)
+    if (blockIdx.x == 32u) {
+        if (threadIdx.x == 0u) {
+            d_out_res[3] = cur_off1;
+            d_out_res[4] = cur_len0;
+        }
+        if (cur_off0 != 0u || cur_len0 > 65536u) {
+            if (threadIdx.x == 0u) {
+                d_out_res[1] = fid0_dir_cap + 1u;
+                d_out_res[2] = 0u;
+                atomicOr(&d_out_res[0], 1u);
+            }
+            return;
+        }
+        const char* data = vfs.d_data;
+        uint32_t n = cur_len0;
+        uint32_t nc = (n + 63u) >> 6;
+        if (nc == 0u) {
+            if (threadIdx.x == 0u) { d_out_res[1] = 0u; d_out_res[2] = 0u; }
+            return;
+        }
+        // Step 1: Parallel 64-byte DFA reduction + newline count (with idempotent default skip!)
+        DfaComposeOp op;
+        for (uint32_t c = threadIdx.x; c < nc; c += blockDim.x) {
+            uint32_t s = c << 6;
+            uint32_t e = (s + 64u < n) ? (s + 64u) : n;
+            uint64_t tr = DFA_IDENTITY;
+            uint32_t nl = 0u;
+            bool prev_def = false;
+            for (uint32_t i = s; i < e; i++) {
+                unsigned char ch = (unsigned char)data[i];
+                if (ch > '\\' || (ch != '/' && ch != '*' && ch != '"' && ch != '\'' && ch != '\\' && ch != '\n' && ch != '\0')) {
+                    if (!prev_def) { tr = op(tr, dfa_char_trans(ch)); prev_def = true; }
+                } else {
+                    tr = op(tr, pp_dfa_trans_at(data, i, ch));
+                    prev_def = false;
+                    if (ch == '\n') nl++;
+                }
+            }
+            sm.scan.tr[c] = tr;
+            sm.scan.nl[c] = nl;
+        }
+        __syncthreads();
+        // Step 2: Fast exclusive prefix scan of DFA state & newlines (nc <= 1024, typically ~64)
+        if (threadIdx.x == 0u) {
+            uint8_t st = S_CODE;
+            uint32_t acc_nl = 0u;
+            for (uint32_t c = 0u; c < nc; c++) {
+                sm.scan.st[c] = st;
+                uint32_t cnl = sm.scan.nl[c];
+                sm.scan.nl[c] = acc_nl;
+                st = dfa_apply(sm.scan.tr[c], st);
+                acc_nl += cnl;
+            }
+            d_out_res[2] = acc_nl;
+        }
+        __syncthreads();
+        // Step 3: Parallel count of valid '#' directives per 64-byte chunk
+        for (uint32_t c = threadIdx.x; c < nc; c += blockDim.x) {
+            uint32_t s = c << 6;
+            uint32_t e = (s + 64u < n) ? (s + 64u) : n;
+            uint8_t st = sm.scan.st[c];
+            uint32_t dcnt = 0u;
+            for (uint32_t i = s; i < e; i++) {
+                unsigned char ch = (unsigned char)data[i];
+                if (ch == '#' && st == S_CODE) {
+                    uint32_t ls = i;
+                    bool ok = true;
+                    while (ls > 0u) {
+                        char prev = data[ls - 1u];
+                        if (prev == '\n' || prev == '\0') break;
+                        if (prev != ' ' && prev != '\t') { ok = false; break; }
+                        ls--;
+                    }
+                    if (ok && ((ls >= 2u && data[ls - 1u] == '\n' && data[ls - 2u] == '\\') ||
+                               (ls >= 3u && data[ls - 1u] == '\n' && data[ls - 2u] == '\r' && data[ls - 3u] == '\\'))) {
+                        ok = false;
+                    }
+                    if (ok) dcnt++;
+                }
+                st = dfa_apply(pp_dfa_trans_at(data, i, ch), st);
+            }
+            sm.scan.dcnt[c] = dcnt;
+        }
+        __syncthreads();
+        // Step 4: Exclusive prefix scan of directive counts (store total in SMEM sentinel dcnt[nc]!)
+        if (threadIdx.x == 0u) {
+            uint32_t acc = 0u;
+            for (uint32_t c = 0u; c < nc; c++) {
+                uint32_t v = sm.scan.dcnt[c];
+                sm.scan.dcnt[c] = acc;
+                acc += v;
+            }
+            sm.scan.dcnt[nc] = acc;
+            d_out_res[1] = acc;
+        }
+        __syncthreads();
+        uint32_t total_d0 = sm.scan.dcnt[nc];
+        if (total_d0 == 0u || total_d0 > fid0_dir_cap) return;
+        // Step 5: Parallel emit of VfsDirEntry into d_dirs[fid0_dir_base..]
+        for (uint32_t c = threadIdx.x; c < nc; c += blockDim.x) {
+            uint32_t base_off = sm.scan.dcnt[c];
+            uint32_t next_off = sm.scan.dcnt[c + 1u];
+            if (base_off == next_off) continue;
+            uint32_t s = c << 6;
+            uint32_t e = (s + 64u < n) ? (s + 64u) : n;
+            uint8_t st = sm.scan.st[c];
+            uint32_t nl = sm.scan.nl[c];
+            uint32_t out_i = base_off;
+            for (uint32_t i = s; i < e; i++) {
+                unsigned char ch = (unsigned char)data[i];
+                if (ch == '#' && st == S_CODE) {
+                    uint32_t ls = i;
+                    bool ok = true;
+                    while (ls > 0u) {
+                        char prev = data[ls - 1u];
+                        if (prev == '\n' || prev == '\0') break;
+                        if (prev != ' ' && prev != '\t') { ok = false; break; }
+                        ls--;
+                    }
+                    if (ok && ((ls >= 2u && data[ls - 1u] == '\n' && data[ls - 2u] == '\\') ||
+                               (ls >= 3u && data[ls - 1u] == '\n' && data[ls - 2u] == '\r' && data[ls - 3u] == '\\'))) {
+                        ok = false;
+                    }
+                    if (ok) {
+                        uint32_t end_p = i + 1u;
+                        uint32_t end_nl = nl;
+                        bool in_bcom = false, in_str = false, in_chr = false;
+                        while (end_p < n && data[end_p] != '\0') {
+                            char ec = data[end_p];
+                            if (in_bcom) {
+                                if (ec == '\n') end_nl++;
+                                if (ec == '*' && end_p + 1u < n && data[end_p + 1u] == '/') { in_bcom = false; end_p += 2u; continue; }
+                                end_p++; continue;
+                            }
+                            uint32_t spl = pp_line_splice_len(data, end_p, n);
+                            if (spl) { end_nl++; end_p += spl; continue; }
+                            if (ec == '\n') { end_nl++; end_p++; break; }
+                            if (!in_str && !in_chr) {
+                                if (ec == '/' && end_p + 1u < n && data[end_p + 1u] == '*') { in_bcom = true; end_p += 2u; continue; }
+                                if (ec == '/' && end_p + 1u < n && data[end_p + 1u] == '/') {
+                                    end_p += 2u;
+                                    while (end_p < n && data[end_p] != '\n' && data[end_p] != '\0') {
+                                        uint32_t lspl = pp_line_splice_len(data, end_p, n);
+                                        if (lspl) { end_nl++; end_p += lspl; }
+                                        else end_p++;
+                                    }
+                                    if (end_p < n && data[end_p] == '\n') { end_nl++; end_p++; }
+                                    break;
+                                }
+                                if (ec == '"') in_str = true;
+                                else if (ec == '\'' && !pp_is_digit_sep_quote(data, end_p, 0u)) in_chr = true;
+                            } else if (in_str) {
+                                if (ec == '\\' && end_p + 1u < n) { end_p += 2u; continue; }
+                                if (ec == '"') in_str = false;
+                            } else if (in_chr) {
+                                if (ec == '\\' && end_p + 1u < n) { end_p += 2u; continue; }
+                                if (ec == '\'') in_chr = false;
+                            }
+                            end_p++;
+                        }
+                        VfsDirEntry d{};
+                        d.global_start  = ls;
+                        d.global_hash   = i;
+                        d.global_end    = end_p;
+                        d.global_nl     = nl;
+                        d.end_global_nl = end_nl;
+                        d.resolved_fid  = -1;
+                        d.macro_def_id  = UINT32_MAX;
+                        d_dirs[fid0_dir_base + out_i] = d;
+                        out_i++;
+                    }
+                }
+                st = dfa_apply(pp_dfa_trans_at(data, i, ch), st);
+                if (ch == '\n') nl++;
+            }
+        }
+    }
+}
+
+__global__ void k_vfs_inc_restore_blooms(
+    const uint32_t* __restrict__ d_res,
+    uint32_t fid0_dir_cap,
+    uint32_t* __restrict__ d_gbloom,  const uint32_t* __restrict__ d_hdr_gbloom,
+    uint32_t* __restrict__ d_ubloom,  const uint32_t* __restrict__ d_hdr_ubloom,
+    uint32_t* __restrict__ d_hbloom,  const uint32_t* __restrict__ d_hdr_hbloom,
+    uint32_t* __restrict__ d_shbloom, const uint32_t* __restrict__ d_hdr_shbloom)
+{
+    if (d_res[0] != 0u || d_res[4] > 65536u || d_res[1] > fid0_dir_cap) return;
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = tid; i < PP_GBLOOM_WORDS; i += stride) d_gbloom[i] = d_hdr_gbloom[i];
+    for (uint32_t i = tid; i < PP_UBLOOM_WORDS; i += stride) d_ubloom[i] = d_hdr_ubloom[i];
+    for (uint32_t i = tid; i < PP_HBLOOM_WORDS; i += stride) {
+        d_hbloom[i]  = d_hdr_hbloom[i];
+        d_shbloom[i] = d_hdr_shbloom[i];
+    }
+}
+
+__global__ void k_vfs_inc_process_fid0(
+    GpuVfs vfs,
+    VfsDirEntry* __restrict__ d_dirs,
+    int32_t* __restrict__ d_owner_fid,
+    uint32_t* __restrict__ d_fdir_s,
+    uint32_t* __restrict__ d_fdir_e,
+    uint32_t* __restrict__ d_fbase_nl,
+    uint8_t* __restrict__ d_pure_g,
+    uint32_t* __restrict__ d_p1_hdr_state,
+    uint32_t* __restrict__ d_if_fb_state,
+    uint32_t fid0_dir_base,
+    uint32_t fid0_dir_cap,
+    const uint32_t* __restrict__ d_res,
+    VfsMacroDef* __restrict__ d_defs, uint32_t max_defs,
+    VfsMacroParam* __restrict__ d_params, uint32_t max_params,
+    char* __restrict__ d_text, uint32_t max_text,
+    VfsNrSeg* __restrict__ d_nr_segs, uint32_t max_nr_segs,
+    IfBcInst* __restrict__ d_if_bc, uint32_t max_if_bc,
+    uint32_t* __restrict__ d_gbloom,
+    uint32_t* __restrict__ d_ubloom,
+    uint32_t* __restrict__ d_hbloom,
+    uint32_t* __restrict__ d_shbloom,
+    uint32_t base_num_defs,
+    uint32_t* __restrict__ d_cnts, // [0]=defs, [1]=params, [2]=text, [3]=nr_segs, [4]=if_bc
+    uint32_t* __restrict__ d_abort_flag)
+{
+    if (d_res[0] != 0u || d_res[4] > 65536u || d_res[1] > fid0_dir_cap) return;
+    uint32_t new_d0 = d_res[1];
+    __shared__ uint32_t s_abort;
+    if (threadIdx.x == 0u) s_abort = 0u;
+    __syncthreads();
+
+    // 1. Predecode all fid=0 directives in parallel
+    for (uint32_t i = threadIdx.x; i < new_d0; i += blockDim.x) {
+        uint32_t did = fid0_dir_base + i;
+        d_owner_fid[did] = 0;
+        vfs_predecode_one_dir(vfs, d_dirs, did, 0,
+                              d_defs, d_cnts + 0, max_defs,
+                              d_params, d_cnts + 1, max_params,
+                              d_text, d_cnts + 2, max_text,
+                              d_gbloom, d_ubloom);
+    }
+    __syncthreads();
+
+    // 2. Thread 0 checks overflow and pre-include mutations in fid=0
+    if (threadIdx.x == 0u) {
+        bool abort = (d_cnts[0] >= max_defs || d_cnts[1] >= max_params || d_cnts[2] >= max_text);
+        if (!abort) {
+            int32_t last_inc = -1;
+            for (uint32_t i = 0u; i < new_d0; i++) {
+                const VfsDirEntry& d = d_dirs[fid0_dir_base + i];
+                if (d.kind == DIR_INCLUDE || d.kind == DIR_INCLUDE_NEXT) {
+                    if (d.resolved_fid == -2) { abort = true; break; }
+                    last_inc = (int32_t)i;
+                }
+            }
+            if (!abort && last_inc >= 0) {
+                for (uint32_t i = 0u; i <= (uint32_t)last_inc; i++) {
+                    uint8_t k = d_dirs[fid0_dir_base + i].kind;
+                    if (k == DIR_DEFINE || k == DIR_UNDEF ||
+                        k == DIR_PRAGMA_PUSH_MACRO || k == DIR_PRAGMA_POP_MACRO) {
+                        abort = true; break;
+                    }
+                }
+            }
+        }
+        if (abort) {
+            s_abort = 1u;
+            *d_abort_flag = 1u;
+        }
+    }
+    __syncthreads();
+    if (s_abort != 0u) return;
+
+    // 3. Classify newly added fid=0 macros
+    uint32_t new_num_defs = d_cnts[0];
+    for (uint32_t id = base_num_defs + threadIdx.x; id < new_num_defs; id += blockDim.x) {
+        vfs_classify_one_macro(d_defs, id, d_params, d_text, d_gbloom, d_hbloom,
+                               d_nr_segs, d_cnts + 3, max_nr_segs, d_shbloom);
+    }
+    __syncthreads();
+
+    // 4. Classify fid=0 directive gaps + compile fid=0 #if/#elif + reset if_fb_state for fid=0
+    for (uint32_t i = threadIdx.x; i < new_d0; i += blockDim.x) {
+        uint32_t did = fid0_dir_base + i;
+        vfs_classify_one_gap(vfs, d_dirs, did, 0, fid0_dir_base, d_gbloom, d_hbloom);
+        vfs_compile_one_if(vfs, d_dirs, did, d_if_bc, d_cnts + 4, max_if_bc);
+        if (d_if_fb_state) {
+            d_if_fb_state[did * 2u + 0u] = 0u;
+            d_if_fb_state[did * 2u + 1u] = 0u;
+        }
+    }
+    __syncthreads();
+
+    // 5. Thread 0 links #if/#elif/#else/#endif for fid=0 and updates fid=0 metadata
+    if (threadIdx.x == 0u) {
+        if (d_cnts[3] >= max_nr_segs || d_cnts[4] >= max_if_bc) {
+            *d_abort_flag = 1u;
+            return;
+        }
+        uint32_t ds = fid0_dir_base;
+        uint32_t de = fid0_dir_base + new_d0;
+        uint32_t stk_open[PP_MAX_IF_DEPTH];
+        uint32_t stk_prev[PP_MAX_IF_DEPTH];
+        uint8_t  stk_saw_else[PP_MAX_IF_DEPTH];
+        int sp = 0;
+        for (uint32_t i = ds; i < de; i++) {
+            uint8_t k = d_dirs[i].kind;
+            if (!pp_is_cond_dir(k)) continue;
+            d_dirs[i].alt_dir_idx   = de;
+            d_dirs[i].endif_dir_idx = de;
+            if (k == DIR_IF || k == DIR_IF_0 || k == DIR_IF_1 || k == DIR_IFDEF || k == DIR_IFNDEF) {
+                if (sp < (int)PP_MAX_IF_DEPTH) {
+                    stk_open[sp] = i;
+                    stk_prev[sp] = i;
+                    stk_saw_else[sp] = 0u;
+                    sp++;
+                }
+            } else if (k == DIR_ELIF || k == DIR_ELIF_0 || k == DIR_ELIF_1 || k == DIR_ELIFDEF || k == DIR_ELIFNDEF || k == DIR_ELSE) {
+                if (sp > 0) {
+                    if (stk_saw_else[sp - 1]) {
+                        d_dirs[i]._pad[1] |= (k == DIR_ELSE) ? DIR_ERR_ELSE_AFTER_ELSE : DIR_ERR_ELIF_AFTER_ELSE;
+                        d_dirs[stk_open[sp - 1]]._pad[1] |= DIR_ERR_HAS_BAD_ELSE;
+                    } else if (k == DIR_ELSE) {
+                        stk_saw_else[sp - 1] = 1u;
+                    }
+                    uint32_t prev = stk_prev[sp - 1];
+                    d_dirs[prev].alt_dir_idx = i;
+                    stk_prev[sp - 1] = i;
+                }
+            } else if (k == DIR_ENDIF) {
+                if (sp > 0) {
+                    sp--;
+                    uint32_t prev = stk_prev[sp];
+                    d_dirs[prev].alt_dir_idx = i;
+                    uint32_t cur = stk_open[sp];
+                    int guard = 0;
+                    while (cur < i && guard++ < 256) {
+                        d_dirs[cur].endif_dir_idx = i;
+                        uint32_t nx = d_dirs[cur].alt_dir_idx;
+                        if (nx <= cur || nx >= i) break;
+                        cur = nx;
+                    }
+                }
+            }
+        }
+        d_fdir_s[0] = ds;
+        d_fdir_e[0] = de;
+        d_fbase_nl[0] = 0u;
+        d_pure_g[0] = 0u;
+        if (d_p1_hdr_state) d_p1_hdr_state[0] = 0u;
+    }
+}
+
+__global__ void k_vfs_inc_rebase_headers(
+    VfsDirEntry* __restrict__ d_dirs,
+    uint32_t hdr_dir_start, uint32_t hdr_dir_end,
+    uint32_t* __restrict__ d_fbase_nl, uint32_t num_files,
+    VfsSubChunk* __restrict__ d_vsub, uint32_t base_total_vfs_sub,
+    IfBcInst* __restrict__ d_if_bc, uint32_t base_if_bc_used,
+    PpP1Act* __restrict__ d_p1_acts, const uint32_t* __restrict__ d_p1_bumps, uint32_t p1_acts_cap,
+    const uint32_t* __restrict__ d_res,
+    uint32_t fid0_dir_cap,
+    uint32_t prev_hdr_data_off, uint32_t prev_hdr_fbase_nl1)
+{
+    if (d_res[0] != 0u || d_res[5] != 0u || d_res[4] > 65536u || d_res[1] > fid0_dir_cap) return;
+    int32_t data_delta = (int32_t)d_res[3] - (int32_t)prev_hdr_data_off;
+    int32_t nl_delta   = (int32_t)d_res[2] - (int32_t)prev_hdr_fbase_nl1;
+    if (data_delta == 0 && nl_delta == 0) return;
+
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t stride = gridDim.x * blockDim.x;
+
+    // 1. Rebase header VfsDirEntry offsets & newlines
+    for (uint32_t did = hdr_dir_start + tid; did < hdr_dir_end; did += stride) {
+        VfsDirEntry& d = d_dirs[did];
+        if (data_delta != 0) {
+            d.global_start = (uint32_t)((int32_t)d.global_start + data_delta);
+            d.global_hash  = (uint32_t)((int32_t)d.global_hash  + data_delta);
+            d.global_end   = (uint32_t)((int32_t)d.global_end   + data_delta);
+            if (d.arg_len > 0u) d.arg_off = (uint32_t)((int32_t)d.arg_off + data_delta);
+        }
+        if (nl_delta != 0) {
+            d.global_nl     = (uint32_t)((int32_t)d.global_nl     + nl_delta);
+            d.end_global_nl = (uint32_t)((int32_t)d.end_global_nl + nl_delta);
+        }
+    }
+
+    // 2. Rebase header fbase_nl[1 .. num_files - 1]
+    if (nl_delta != 0) {
+        for (uint32_t fid = 1u + tid; fid < num_files; fid += stride) {
+            d_fbase_nl[fid] = (uint32_t)((int32_t)d_fbase_nl[fid] + nl_delta);
+        }
+    }
+
+    if (data_delta == 0) return;
+
+    // 3. Rebase header VfsSubChunk src_off
+    for (uint32_t i = tid; i < base_total_vfs_sub; i += stride) {
+        d_vsub[i].src_off = (uint32_t)((int32_t)d_vsub[i].src_off + data_delta);
+    }
+
+    // 4. Rebase header IfBcInst vfs.d_data offsets
+    for (uint32_t i = tid; i < base_if_bc_used; i += stride) {
+        uint8_t op = d_if_bc[i].op;
+        if (op == IBC_PUSH_DEFINED || op == IBC_PUSH_IDENT ||
+            op == IBC_CALL_KCFG || op == IBC_CALL_PFX_PASTE || op == IBC_CALL_UNDEF_CHK) {
+            d_if_bc[i].aux = (uint32_t)((int32_t)d_if_bc[i].aux + data_delta);
+        }
+    }
+
+    // 5. Rebase cached p1_hdr_acts vfs.d_data offsets (dir_id & def_id are 100% invariant!)
+    if (d_p1_acts && d_p1_bumps) {
+        uint32_t n_acts = d_p1_bumps[0];
+        if (n_acts > p1_acts_cap) n_acts = p1_acts_cap;
+        for (uint32_t i = tid; i < n_acts; i += stride) {
+            uint32_t w2 = d_p1_acts[i].w2;
+            uint8_t ak = (uint8_t)(w2 >> 28);
+            if (ak == P1ACT_CHUNK) {
+                uint8_t cfl = (uint8_t)((w2 >> 24) & 0xFu);
+                if (!(cfl & (CHK_TMPL_BLOB | CHK_TU_END))) {
+                    uint64_t w0 = d_p1_acts[i].w0;
+                    uint32_t soff = (uint32_t)((int32_t)(uint32_t)(w0 & 0xFFFFFFFFULL) + data_delta);
+                    d_p1_acts[i].w0 = (w0 & 0xFFFFFFFF00000000ULL) | (uint64_t)soff;
+                }
+            } else if (ak == P1ACT_PRAGMA_PACK) {
+                uint64_t w0 = d_p1_acts[i].w0;
+                uint32_t soff = (uint32_t)((int32_t)(uint32_t)(w0 & 0xFFFFFFFFULL) + data_delta);
+                d_p1_acts[i].w0 = (w0 & 0xFFFFFFFF00000000ULL) | (uint64_t)soff;
+            } else if (ak == P1ACT_UNDEF) {
+                d_p1_acts[i].w1 = (uint32_t)((int32_t)d_p1_acts[i].w1 + data_delta);
+            }
+        }
+    }
 }
 
 
@@ -2137,6 +2844,79 @@ void launch_vfs_fold_tmpl_ifdefs(uint32_t total_dirs, GpuVfs vfs, PpVfsShared sh
 
 void launch_vfs_compile_ifs(uint32_t num_ifs, GpuVfs vfs, VfsDirEntry* d_dirs, const uint32_t* d_if_list, IfBcInst* d_if_bc, uint32_t* d_bc_bump, uint32_t max_if_bc) {
     k_vfs_compile_ifs<<<(num_ifs + 127u) / 128u, 128u>>>(vfs, d_dirs, d_if_list, num_ifs, d_if_bc, d_bc_bump, max_if_bc);
+}
+
+void launch_vfs_capture_hdr_snap(
+    GpuVfs vfs, const VfsDirEntry* d_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e,
+    const uint32_t* d_fbase_nl, uint32_t raw_total_dirs,
+    VfsFileEntry* d_hdr_files, char* d_hdr_predefs, char* d_hdr_inc_buf, uint32_t inc_buf_cap,
+    uint64_t* d_hdr_block_hashes, uint32_t* d_out_res)
+{
+    k_vfs_capture_hdr_snap<<<32u, 256u>>>(
+        vfs, d_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, raw_total_dirs,
+        d_hdr_files, d_hdr_predefs, d_hdr_inc_buf, inc_buf_cap, d_hdr_block_hashes, d_out_res);
+}
+
+void launch_vfs_inc_probe_and_scan_fid0(
+    GpuVfs vfs, const VfsFileEntry* d_hdr_files, const char* d_hdr_predefs,
+    const char* d_hdr_inc_buf, uint32_t base_inc_bytes,
+    const uint64_t* d_hdr_block_hashes, uint32_t base_hdr_data_off, uint32_t base_hdr_tail_len,
+    VfsDirEntry* d_dirs, uint32_t fid0_dir_base, uint32_t fid0_dir_cap,
+    uint32_t* d_out_res)
+{
+    k_vfs_inc_probe_and_scan_fid0<<<33u, 256u>>>(
+        vfs, d_hdr_files, d_hdr_predefs, d_hdr_inc_buf, base_inc_bytes,
+        d_hdr_block_hashes, base_hdr_data_off, base_hdr_tail_len,
+        d_dirs, fid0_dir_base, fid0_dir_cap, d_out_res);
+}
+
+void launch_vfs_inc_restore_blooms(
+    const uint32_t* d_res, uint32_t fid0_dir_cap,
+    uint32_t* d_gbloom, const uint32_t* d_hdr_gbloom,
+    uint32_t* d_ubloom, const uint32_t* d_hdr_ubloom,
+    uint32_t* d_hbloom, const uint32_t* d_hdr_hbloom,
+    uint32_t* d_shbloom, const uint32_t* d_hdr_shbloom)
+{
+    k_vfs_inc_restore_blooms<<<32u, 256u>>>(
+        d_res, fid0_dir_cap, d_gbloom, d_hdr_gbloom, d_ubloom, d_hdr_ubloom,
+        d_hbloom, d_hdr_hbloom, d_shbloom, d_hdr_shbloom);
+}
+
+void launch_vfs_inc_process_fid0(
+    GpuVfs vfs, VfsDirEntry* d_dirs, int32_t* d_owner_fid,
+    uint32_t* d_fdir_s, uint32_t* d_fdir_e, uint32_t* d_fbase_nl, uint8_t* d_pure_g,
+    uint32_t* d_p1_hdr_state, uint32_t* d_if_fb_state,
+    uint32_t fid0_dir_base, uint32_t fid0_dir_cap, const uint32_t* d_res,
+    VfsMacroDef* d_defs, uint32_t max_defs,
+    VfsMacroParam* d_params, uint32_t max_params,
+    char* d_text, uint32_t max_text,
+    VfsNrSeg* d_nr_segs, uint32_t max_nr_segs,
+    IfBcInst* d_if_bc, uint32_t max_if_bc,
+    uint32_t* d_gbloom, uint32_t* d_ubloom, uint32_t* d_hbloom, uint32_t* d_shbloom,
+    uint32_t base_num_defs, uint32_t* d_cnts, uint32_t* d_abort_flag)
+{
+    k_vfs_inc_process_fid0<<<1u, 256u>>>(
+        vfs, d_dirs, d_owner_fid, d_fdir_s, d_fdir_e, d_fbase_nl, d_pure_g,
+        d_p1_hdr_state, d_if_fb_state, fid0_dir_base, fid0_dir_cap, d_res,
+        d_defs, max_defs, d_params, max_params, d_text, max_text,
+        d_nr_segs, max_nr_segs, d_if_bc, max_if_bc,
+        d_gbloom, d_ubloom, d_hbloom, d_shbloom, base_num_defs, d_cnts, d_abort_flag);
+}
+
+void launch_vfs_inc_rebase_headers(
+    VfsDirEntry* d_dirs, uint32_t hdr_dir_start, uint32_t hdr_dir_end,
+    uint32_t* d_fbase_nl, uint32_t num_files,
+    VfsSubChunk* d_vsub, uint32_t base_total_vfs_sub,
+    IfBcInst* d_if_bc, uint32_t base_if_bc_used,
+    PpP1Act* d_p1_acts, const uint32_t* d_p1_bumps, uint32_t p1_acts_cap,
+    const uint32_t* d_res, uint32_t fid0_dir_cap,
+    uint32_t prev_hdr_data_off, uint32_t prev_hdr_fbase_nl1)
+{
+    k_vfs_inc_rebase_headers<<<32u, 256u>>>(
+        d_dirs, hdr_dir_start, hdr_dir_end, d_fbase_nl, num_files,
+        d_vsub, base_total_vfs_sub, d_if_bc, base_if_bc_used,
+        d_p1_acts, d_p1_bumps, p1_acts_cap, d_res, fid0_dir_cap,
+        prev_hdr_data_off, prev_hdr_fbase_nl1);
 }
 
 } // namespace pp

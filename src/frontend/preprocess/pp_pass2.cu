@@ -91,11 +91,18 @@ __global__ void k_pp_remap_tu_chunks(
     }
 }
 
+__device__ __forceinline__ bool hc_chunk_eligible(const PpHdrCacheDev& hc, const PpChunk& c, uint32_t& out_hc_off) {
+    if (!hc.state || !(c.flags & CHK_CACHEABLE)) return false;
+    if (hc.skip_fid0 && c.file_id == 0) return false;
+    out_hc_off = (c.file_id > 0) ? (uint32_t)((int32_t)c.src_off - hc.hdr_off_bias) : c.src_off;
+    return true;
+}
+
 __device__ __forceinline__ bool pp_validate_hdr_cache(
     const PpTuState& st, const PpVfsShared& sh, const uint32_t* s_bloom,
-    const PpChunk& c, const HdrCacheMeta& m, const HdrCacheDep* all_deps)
+    const PpChunk& c, uint32_t hc_off, const HdrCacheMeta& m, const HdrCacheDep* all_deps)
 {
-    if (m.src_off != c.src_off || m.src_len != c.src_len || m.line_start != c.line_start) return false;
+    if (m.src_off != hc_off || m.src_len != c.src_len || m.line_start != c.line_start) return false;
     uint32_t d0 = m.dep_off;
     uint32_t dc = m.dep_cnt;
     uint32_t hmask = st.hash_cap - 1u;
@@ -194,8 +201,9 @@ __global__ void k_pp_fast_resolve(
                 if (d_hc_stats) atomicAdd(d_hc_stats + 6, 1u);
                 continue;
             }
-            if (hc.state && (c.flags & CHK_CACHEABLE)) {
-                uint32_t b0 = hc_bucket_of(c.src_off, c.src_len, hc.bucket_mask);
+            uint32_t hc_off = 0u;
+            if (hc_chunk_eligible(hc, c, hc_off)) {
+                uint32_t b0 = hc_bucket_of(hc_off, c.src_len, hc.bucket_mask);
                 bool hit = false;
                 for (uint32_t p = 0; p < 4u && !hit; p++) {
                     uint32_t base = ((b0 + p) & hc.bucket_mask) * 2u;
@@ -204,8 +212,8 @@ __global__ void k_pp_fast_resolve(
                         uint32_t stv = ld_acquire_u32(hc.state + slot);
                         if (stv == 2u) {
                             HdrCacheMeta m = hc.meta[slot];
-                            if (m.src_off == c.src_off && m.src_len == c.src_len && m.line_start == c.line_start &&
-                                pp_validate_hdr_cache(st, sh, s_bloom, c, m, hc.deps)) {
+                            if (m.src_off == hc_off && m.src_len == c.src_len && m.line_start == c.line_start &&
+                                pp_validate_hdr_cache(st, sh, s_bloom, c, hc_off, m, hc.deps)) {
                                 d_chunk_out_len[cid]   = m.out_len;
                                 d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)m.out_off;
                                 if (d_hc_stats) atomicAdd(d_hc_stats + 0, 1u);
@@ -274,8 +282,9 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         // Re-check content-keyed 2-way open-addressed header cache (caches EVERY header & split sub-chunk!)
         bool claim_fill = false;
         uint32_t fill_slot = UINT32_MAX;
-        if (hc.state && (c.flags & CHK_CACHEABLE)) {
-            uint32_t b0 = hc_bucket_of(c.src_off, c.src_len, hc.bucket_mask);
+        uint32_t hc_off = c.src_off;
+        if (hc_chunk_eligible(hc, c, hc_off)) {
+            uint32_t b0 = hc_bucket_of(hc_off, c.src_len, hc.bucket_mask);
             bool hit = false;
             bool saw_busy = false;
             int  same_key_ready = 0;
@@ -287,8 +296,8 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
                     uint32_t stv = ld_acquire_u32(hc.state + slot);
                     if (stv == 2u) {
                         HdrCacheMeta m = hc.meta[slot];
-                        if (m.src_off == c.src_off && m.src_len == c.src_len && m.line_start == c.line_start) {
-                            if (pp_validate_hdr_cache(st, sh, bloom, c, m, hc.deps)) {
+                        if (m.src_off == hc_off && m.src_len == c.src_len && m.line_start == c.line_start) {
+                            if (pp_validate_hdr_cache(st, sh, bloom, c, hc_off, m, hc.deps)) {
                                 d_chunk_out_len[cid]   = m.out_len;
                                 d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)m.out_off;
                                 if (d_hc_stats) atomicAdd(d_hc_stats + 0, 1u);
@@ -422,7 +431,7 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
                     for (uint32_t k = 0; k < dlog->cnt; k++) {
                         hc.deps[d_off + k] = {dlog->hash[k], dlog->def_id[k], 0u};
                     }
-                    hc.meta[fill_slot] = {h_off, out.len, c.src_off, c.src_len, c.line_start, d_off, (uint16_t)dlog->cnt, 0u};
+                    hc.meta[fill_slot] = {h_off, out.len, hc_off, c.src_len, c.line_start, d_off, (uint16_t)dlog->cnt, 0u};
                     __threadfence();
                     st_release_u32(hc.state + fill_slot, 2u);
                     if (d_hc_stats) atomicAdd(d_hc_stats + 1, 1u);
@@ -679,24 +688,27 @@ __global__ void k_pp_recheck_dups(
     uint32_t cid = d_dup_cids[idx];
     PpChunk c = d_chunks[cid];
     const PpTuState& st = d_states[c.tu_id];
-    uint32_t b0 = hc_bucket_of(c.src_off, c.src_len, hc.bucket_mask);
-    for (uint32_t p = 0; p < 4u; p++) {
-        uint32_t base = ((b0 + p) & hc.bucket_mask) * 2u;
-        for (uint32_t w = 0; w < 2u; w++) {
-            uint32_t slot = base + w;
-            uint32_t stv = ld_acquire_u32(hc.state + slot);
-            if (stv == 2u) {
-                HdrCacheMeta m = hc.meta[slot];
-                if (m.src_off == c.src_off && m.src_len == c.src_len && m.line_start == c.line_start) {
-                    if (pp_validate_hdr_cache(st, sh, st.bloom, c, m, hc.deps)) {
-                        d_chunk_out_len[cid]   = m.out_len;
-                        d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)m.out_off;
-                        if (d_hc_stats) atomicAdd(d_hc_stats + 0, 1u);
-                        return;
+    uint32_t hc_off = 0u;
+    if (hc_chunk_eligible(hc, c, hc_off)) {
+        uint32_t b0 = hc_bucket_of(hc_off, c.src_len, hc.bucket_mask);
+        for (uint32_t p = 0; p < 4u; p++) {
+            uint32_t base = ((b0 + p) & hc.bucket_mask) * 2u;
+            for (uint32_t w = 0; w < 2u; w++) {
+                uint32_t slot = base + w;
+                uint32_t stv = ld_acquire_u32(hc.state + slot);
+                if (stv == 2u) {
+                    HdrCacheMeta m = hc.meta[slot];
+                    if (m.src_off == hc_off && m.src_len == c.src_len && m.line_start == c.line_start) {
+                        if (pp_validate_hdr_cache(st, sh, st.bloom, c, hc_off, m, hc.deps)) {
+                            d_chunk_out_len[cid]   = m.out_len;
+                            d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)m.out_off;
+                            if (d_hc_stats) atomicAdd(d_hc_stats + 0, 1u);
+                            return;
+                        }
                     }
+                } else if (stv == 0u) {
+                    p = 4u; break;
                 }
-            } else if (stv == 0u) {
-                p = 4u; break;
             }
         }
     }

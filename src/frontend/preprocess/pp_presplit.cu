@@ -100,10 +100,10 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
     const char* data, const uint32_t* d_hbloom,
     uint32_t gs, uint32_t len, uint32_t line0, uint32_t norm_tgt,
     bool known_heavy, bool init_heavy,
-    bool emit, VfsSubChunk* out, uint32_t out_base)
+    bool emit, VfsSubChunk* out, uint32_t out_base, uint32_t max_emit = UINT32_MAX)
 {
     if (len <= 24u) {
-        if (emit) out[out_base] = {gs, len, line0, CHK_NORMAL | ((known_heavy && init_heavy) ? CHK_HEAVY : 0u)};
+        if (emit && max_emit >= 1u) out[out_base] = {gs, len, line0, CHK_NORMAL | ((known_heavy && init_heavy) ? CHK_HEAVY : 0u)};
         return 1u;
     }
     const char* s = data + gs;
@@ -136,12 +136,12 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
             p++;
         }
         if (!saw_heavy) {
-            if (emit) out[out_base] = {gs, len, line0, CHK_NORMAL};
+            if (emit && max_emit >= 1u) out[out_base] = {gs, len, line0, CHK_NORMAL};
             return 1u;
         }
     }
     if (known_heavy && !saw_heavy && len <= norm_tgt) {
-        if (emit) out[out_base] = {gs, len, line0, CHK_NORMAL};
+        if (emit && max_emit >= 1u) out[out_base] = {gs, len, line0, CHK_NORMAL};
         return 1u;
     }
 
@@ -159,7 +159,7 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
     auto emit_piece = [&](uint32_t piece_end) {
         uint32_t plen = piece_end - cur;
         if (plen == 0) return;
-        if (emit) out[out_base + cnt] = {gs + cur, plen, cur_line, CHK_NORMAL | (cur_has_heavy ? CHK_HEAVY : 0u)};
+        if (emit && cnt < max_emit) out[out_base + cnt] = {gs + cur, plen, cur_line, CHK_NORMAL | (cur_has_heavy ? CHK_HEAVY : 0u)};
         cnt++;
         cur_line += lines_since_cur;
         lines_since_cur = 0;
@@ -743,6 +743,81 @@ __global__ void k_vfs_giant_tile_emit(
     }
 }
 
+__global__ void k_vfs_inc_presplit_fid0(
+    GpuVfs vfs,
+    const VfsDirEntry* __restrict__ d_dirs,
+    const uint32_t* __restrict__ d_hbloom,
+    uint32_t fid0_dir_base,
+    uint32_t fid0_dir_cap,
+    const uint32_t* __restrict__ d_res,
+    uint32_t total_dirs,
+    uint32_t norm_tgt,
+    uint32_t* __restrict__ d_gap_sub_cnt,
+    uint32_t* __restrict__ d_gap_sub_off,
+    VfsSubChunk* __restrict__ d_vsub,
+    uint32_t base_total_vfs_sub,
+    uint32_t vsub_cap,
+    uint32_t* __restrict__ d_abort_flag)
+{
+    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
+    if (d_res[0] != 0u || d_res[4] > 65536u || d_res[1] > fid0_dir_cap || *d_abort_flag != 0u) return;
+    uint32_t new_d0 = d_res[1];
+
+    uint32_t sub_pos = base_total_vfs_sub;
+    const VfsFileEntry f0 = vfs.d_files[0];
+
+    for (uint32_t g = 0u; g <= new_d0; g++) {
+        uint32_t gid = (g < new_d0) ? (fid0_dir_base + g) : total_dirs; // trailing gap of fid=0 is total_dirs + 0
+        uint32_t gs = 0u, ge = 0u, line0 = 1u;
+        uint8_t gflags = 0u;
+        bool known_h = false, is_h = false;
+
+        if (g < new_d0) {
+            if (g == 0u) {
+                gs = f0.data_off;
+                line0 = 1u;
+            } else {
+                gs = d_dirs[fid0_dir_base + g - 1u].global_end;
+                line0 = d_dirs[fid0_dir_base + g - 1u].end_global_nl + 1u;
+            }
+            ge = d_dirs[fid0_dir_base + g].global_start;
+            gflags = d_dirs[fid0_dir_base + g].gap_flags;
+            known_h = true;
+            is_h = (gflags & GAP_HAS_HEAVY) != 0u;
+        } else {
+            if (new_d0 > 0u) {
+                gs = d_dirs[fid0_dir_base + new_d0 - 1u].global_end;
+                line0 = d_dirs[fid0_dir_base + new_d0 - 1u].end_global_nl + 1u;
+            } else {
+                gs = f0.data_off;
+                line0 = 1u;
+            }
+            ge = f0.data_off + f0.data_len;
+            gflags = 0u;
+        }
+
+        if (ge <= gs || (gflags & GAP_WS_ONLY)) {
+            d_gap_sub_cnt[gid] = 0u;
+            d_gap_sub_off[gid] = sub_pos;
+            continue;
+        }
+        if (gflags & GAP_RAW_COPY_SAFE) {
+            if (sub_pos + 1u > vsub_cap) { *d_abort_flag = 1u; return; }
+            d_gap_sub_cnt[gid] = 1u;
+            d_gap_sub_off[gid] = sub_pos;
+            d_vsub[sub_pos++] = {gs, ge - gs, line0, CHK_RAW_COPY_SAFE};
+            continue;
+        }
+        uint32_t glen = ge - gs;
+        uint32_t rem = (sub_pos < vsub_cap) ? (vsub_cap - sub_pos) : 0u;
+        uint32_t cnt = pp_vfs_split_small_scan(
+            vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h, true, d_vsub, sub_pos, rem);
+        if (cnt > rem) { *d_abort_flag = 1u; return; }
+        d_gap_sub_cnt[gid] = cnt;
+        d_gap_sub_off[gid] = sub_pos;
+        sub_pos += cnt;
+    }
+}
 
 } // namespace
 
@@ -792,6 +867,18 @@ void launch_vfs_giant_fill_gap_cnt(uint32_t num_vfs_giants, const uint32_t* d_gg
 
 void launch_vfs_giant_tile_emit(uint32_t total_gtiles, const char* d_data, const uint32_t* d_vnl_pre, const uint32_t* d_gbloom, const GiantTileDesc* d_gt_desc, const GiantGapMeta* d_gg_meta, const uint32_t* d_gt_cnt, const uint32_t* d_gt_off, const uint32_t* d_gt_ccnt, const uint32_t* d_gt_coff, const uint32_t* d_gflat, const uint32_t* d_goff, VfsSubChunk* d_vsub) {
     k_vfs_giant_tile_emit<<<total_gtiles, 128u>>>(d_data, d_vnl_pre, d_gbloom, d_gt_desc, d_gg_meta, d_gt_cnt, d_gt_off, d_gt_ccnt, d_gt_coff, d_gflat, d_goff, total_gtiles, d_vsub);
+}
+
+void launch_vfs_inc_presplit_fid0(
+    GpuVfs vfs, const VfsDirEntry* d_dirs, const uint32_t* d_hbloom,
+    uint32_t fid0_dir_base, uint32_t fid0_dir_cap, const uint32_t* d_res, uint32_t total_dirs, uint32_t norm_tgt,
+    uint32_t* d_gap_sub_cnt, uint32_t* d_gap_sub_off,
+    VfsSubChunk* d_vsub, uint32_t base_total_vfs_sub, uint32_t vsub_cap,
+    uint32_t* d_abort_flag)
+{
+    k_vfs_inc_presplit_fid0<<<1, 1>>>(
+        vfs, d_dirs, d_hbloom, fid0_dir_base, fid0_dir_cap, d_res, total_dirs, norm_tgt,
+        d_gap_sub_cnt, d_gap_sub_off, d_vsub, base_total_vfs_sub, vsub_cap, d_abort_flag);
 }
 
 } // namespace pp

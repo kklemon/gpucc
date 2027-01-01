@@ -45,6 +45,32 @@ struct GpuPpCache {
     uint32_t hcache_deps_cap = 0;
     uint32_t hcache_buf_cap  = 0;
 
+    // Incremental Header-Suffix Pass-0 + p1_hdr + hcache Snapshot (keeps fid=1..N-1 across different fid=0 TUs!)
+    bool     hdr_snap_valid      = false;
+    uint32_t base_num_files      = 0;
+    uint32_t base_predefs_len    = 0;
+    uint32_t base_num_inc_dirs   = 0;
+    uint32_t base_inc_bytes      = 0;
+    uint32_t base_compile_flags  = 0;
+    uint32_t base_hdr_data_off   = 0;
+    uint32_t base_hdr_tail_len   = 0;
+    uint32_t cur_hdr_data_off    = 0;
+    uint32_t cur_hdr_fbase_nl1   = 0;
+    uint32_t hdr_dir_start       = 0;
+    uint32_t hdr_dir_end         = 0;
+    uint32_t fid0_dir_base       = 0;
+    uint32_t fid0_dir_cap        = 0;
+    uint32_t base_vmd_cnts[4]    = {}; // [0]=defs, [1]=params, [2]=text, [3]=nr_segs
+    uint32_t base_vmd_caps[4]    = {};
+    uint32_t base_if_bc_used     = 0;
+    uint32_t base_if_bc_cap      = 0;
+    uint32_t base_total_vfs_sub  = 0;
+    uint32_t base_vfs_sub_cap    = 0;
+    int32_t  hc_hdr_off_bias     = 0;
+    uint32_t hc_skip_fid0        = 0;
+    DevBuf   hdr_files, hdr_predefs, hdr_inc_buf, hdr_block_hashes;
+    DevBuf   hdr_gbloom, hdr_ubloom, hdr_hbloom, hdr_shbloom, inc_res;
+
     // Virtual filenames from #line N "filename" directives (reset per wave)
     DevBuf vfiles, vfile_text, vfile_bumps;
 
@@ -93,6 +119,10 @@ struct GpuPpCache {
         pch_once.release(); pch_states.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
         hcache_buf.release(); hcache_bumps.release();
+        hdr_snap_valid = false;
+        hdr_files.release(); hdr_predefs.release(); hdr_inc_buf.release(); hdr_block_hashes.release();
+        hdr_gbloom.release(); hdr_ubloom.release(); hdr_hbloom.release(); hdr_shbloom.release();
+        inc_res.release();
         vfiles.release(); vfile_text.release(); vfile_bumps.release();
         all_hash.release(); all_macros.release(); all_bloom.release();
         all_once.release(); states.release();

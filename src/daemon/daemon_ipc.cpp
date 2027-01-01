@@ -30,18 +30,6 @@ void write_str(std::vector<uint8_t>& b, const std::string& s) {
     b.insert(b.end(), s.begin(), s.end());
 }
 
-bool read_u32_fd(int fd, uint32_t& out) {
-    return gpucc_read_u32_fd(fd, &out) != 0;
-}
-
-bool read_str_fd(int fd, std::string& out) {
-    uint32_t len = 0;
-    if (!read_u32_fd(fd, len) || len > (64u << 20)) return false;
-    out.resize(len);
-    if (len > 0 && !gpucc_read_all_fd(fd, &out[0], len)) return false;
-    return true;
-}
-
 int read_str_fd_timeout(int fd, std::string& out, int64_t deadline_ms) {
     uint32_t len = 0;
     int r = gpucc_read_u32_fd_timeout(fd, &len, deadline_ms);
@@ -189,6 +177,60 @@ int run_daemon_server(const std::string& sock_path) {
     int orig_err = ::dup(STDERR_FILENO);
     int mf_out = (int)::syscall(SYS_memfd_create, "gpucc_out", 0);
     int mf_err = (int)::syscall(SYS_memfd_create, "gpucc_err", 0);
+    bool prev_out_dirty = false;
+    bool prev_err_dirty = false;
+    std::string last_cwd;
+    std::vector<std::string> prev_env_keys;
+    for (size_t i = 0; i < GPUCC_DAEMON_ENV_KEY_COUNT; i++) ::unsetenv(GPUCC_DAEMON_ENV_KEYS[i]);
+
+    struct ReqBufReader {
+        int fd;
+        uint8_t buf[16384];
+        size_t pos = 0;
+        size_t len = 0;
+
+        bool fill() {
+            pos = 0;
+            len = 0;
+            for (;;) {
+                ssize_t r = ::read(fd, buf, sizeof(buf));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (r == 0) return false;
+                len = (size_t)r;
+                return true;
+            }
+        }
+        bool read_exact(void* dst, size_t n) {
+            uint8_t* p = (uint8_t*)dst;
+            size_t got = 0;
+            while (got < n) {
+                if (pos == len && !fill()) return false;
+                size_t take = (n - got < len - pos) ? (n - got) : (len - pos);
+                memcpy(p + got, buf + pos, take);
+                pos += take;
+                got += take;
+            }
+            return true;
+        }
+        bool read_u32(uint32_t& out) {
+            uint8_t t[4];
+            if (!read_exact(t, 4)) return false;
+            out = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
+                  ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+            return true;
+        }
+        bool read_str(std::string& out) {
+            uint32_t slen = 0;
+            if (!read_u32(slen) || slen > (64u << 20)) return false;
+            out.resize(slen);
+            return (slen == 0) || read_exact(&out[0], slen);
+        }
+    };
+
+    const bool daemon_debug = (getenv("GPUCC_DAEMON_DEBUG") != nullptr);
 
     while (true) {
         int cfd = ::accept(srv, nullptr, nullptr);
@@ -196,17 +238,16 @@ int run_daemon_server(const std::string& sock_path) {
             if (errno == EINTR) continue;
             break;
         }
+        ReqBufReader rr{};
+        rr.fd = cfd;
         uint32_t magic = 0, cmd = 0;
-        if (!read_u32_fd(cfd, magic) || magic != GPUCC_DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
+        if (!rr.read_u32(magic) || magic != GPUCC_DAEMON_MAGIC || !rr.read_u32(cmd)) {
             ::close(cfd);
             continue;
         }
         if (cmd == GPUCC_DCMD_STOP) {
-            std::vector<uint8_t> resp;
-            write_u32(resp, 0);
-            write_str(resp, "");
-            write_str(resp, "");
-            gpucc_write_all_fd(cfd, resp.data(), resp.size());
+            uint8_t stop_resp[12] = {};
+            gpucc_write_all_fd(cfd, stop_resp, sizeof(stop_resp));
             ::close(cfd);
             break;
         }
@@ -214,28 +255,40 @@ int run_daemon_server(const std::string& sock_path) {
 
         std::string cwd;
         uint32_t nenv = 0, rargc = 0;
-        if (!read_str_fd(cfd, cwd) || !read_u32_fd(cfd, nenv)) { ::close(cfd); continue; }
+        if (!rr.read_str(cwd) || !rr.read_u32(nenv)) { ::close(cfd); continue; }
         std::vector<std::pair<std::string, std::string>> envs(nenv);
         bool ok = true;
-        for (uint32_t i = 0; i < nenv && ok; i++) ok = read_str_fd(cfd, envs[i].first) && read_str_fd(cfd, envs[i].second);
-        if (ok) ok = read_u32_fd(cfd, rargc);
+        for (uint32_t i = 0; i < nenv && ok; i++) ok = rr.read_str(envs[i].first) && rr.read_str(envs[i].second);
+        if (ok) ok = rr.read_u32(rargc);
         std::vector<std::string> args(rargc);
-        for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
+        for (uint32_t i = 0; i < rargc && ok; i++) ok = rr.read_str(args[i]);
         if (!ok) { ::close(cfd); continue; }
 
-        // Apply client env & cwd
-        for (size_t i = 0; i < GPUCC_DAEMON_ENV_KEY_COUNT; i++) ::unsetenv(GPUCC_DAEMON_ENV_KEYS[i]);
-        for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-        if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
+        // Apply client env & cwd (skip redundant unsetenv/chdir on steady-state daemon calls!)
+        for (const auto& k : prev_env_keys) ::unsetenv(k.c_str());
+        prev_env_keys.clear();
+        for (const auto& kv : envs) {
+            ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+            prev_env_keys.push_back(kv.first);
+        }
+        if (!cwd.empty() && cwd != last_cwd) {
+            if (::chdir(cwd.c_str()) == 0) last_cwd = cwd;
+        }
 
         // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds
-        if (::ftruncate(mf_out, 0) != 0) {}
-        ::lseek(mf_out, 0, SEEK_SET);
-        if (::ftruncate(mf_err, 0) != 0) {}
-        ::lseek(mf_err, 0, SEEK_SET);
+        if (prev_out_dirty) {
+            if (::ftruncate(mf_out, 0) != 0) {}
+            ::lseek(mf_out, 0, SEEK_SET);
+            prev_out_dirty = false;
+        }
+        if (prev_err_dirty) {
+            if (::ftruncate(mf_err, 0) != 0) {}
+            ::lseek(mf_err, 0, SEEK_SET);
+            prev_err_dirty = false;
+        }
         fflush(stdout); fflush(stderr);
         ::dup2(mf_out, STDOUT_FILENO);
-        if (!getenv("GPUCC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
+        if (!daemon_debug) ::dup2(mf_err, STDERR_FILENO);
 
         std::vector<char*> cargv(rargc);
         for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
@@ -252,21 +305,26 @@ int run_daemon_server(const std::string& sock_path) {
         ::dup2(orig_out, STDOUT_FILENO);
         ::dup2(orig_err, STDERR_FILENO);
 
-        auto read_memfd = [](int mfd) -> std::string {
+        auto read_memfd = [](int mfd, bool& dirty) -> std::string {
             off_t sz = ::lseek(mfd, 0, SEEK_END);
             std::string s;
             if (sz > 0) {
+                dirty = true;
                 s.resize((size_t)sz);
                 ::lseek(mfd, 0, SEEK_SET);
                 gpucc_read_all_fd(mfd, &s[0], (size_t)sz);
             }
             return s;
         };
-        std::string out_s = read_memfd(mf_out);
-        std::string err_s = read_memfd(mf_err);
+        std::string out_s = read_memfd(mf_out, prev_out_dirty);
+        std::string err_s = read_memfd(mf_err, prev_err_dirty);
 
         cudaError_t cerr = cudaGetLastError();
-        if (cerr == cudaSuccess) cerr = cudaDeviceSynchronize();
+        if (cerr == cudaSuccess) {
+            cudaError_t qerr = cudaStreamQuery(0);
+            if (qerr == cudaErrorNotReady) cerr = cudaDeviceSynchronize();
+            else if (qerr != cudaSuccess) cerr = qerr;
+        }
         bool fatal_cuda = (cerr != cudaSuccess);
         if (fatal_cuda) {
             char fbuf[256];
@@ -276,12 +334,25 @@ int run_daemon_server(const std::string& sock_path) {
             rc = 1;
         }
 
-        std::vector<uint8_t> resp;
-        resp.reserve(16 + out_s.size() + err_s.size());
-        write_u32(resp, (uint32_t)(int32_t)rc);
-        write_str(resp, out_s);
-        write_str(resp, err_s);
-        gpucc_write_all_fd(cfd, resp.data(), resp.size());
+        size_t resp_len = 12u + out_s.size() + err_s.size();
+        uint8_t stack_resp[16384];
+        std::vector<uint8_t> heap_resp;
+        uint8_t* rp = stack_resp;
+        if (resp_len > sizeof(stack_resp)) {
+            heap_resp.resize(resp_len);
+            rp = heap_resp.data();
+        }
+        auto put_u32 = [](uint8_t* p, uint32_t v) {
+            p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+            p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+        };
+        size_t off = 0;
+        put_u32(rp + off, (uint32_t)(int32_t)rc); off += 4;
+        put_u32(rp + off, (uint32_t)out_s.size()); off += 4;
+        if (!out_s.empty()) { memcpy(rp + off, out_s.data(), out_s.size()); off += out_s.size(); }
+        put_u32(rp + off, (uint32_t)err_s.size()); off += 4;
+        if (!err_s.empty()) { memcpy(rp + off, err_s.data(), err_s.size()); off += err_s.size(); }
+        gpucc_write_all_fd(cfd, rp, off);
         ::close(cfd);
 
         if (fatal_cuda) {

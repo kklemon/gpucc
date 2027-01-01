@@ -314,7 +314,8 @@ __global__ void k_par_plan_splits(
 
     auto partition_items = [&](const uint32_t* cs, const uint32_t* ce, uint32_t n_items, uint32_t total_span) -> uint32_t {
         if (n_items < 2u || total_span < par_min_region) return 0u;
-        uint32_t k_tgt = total_span / PAR_TARGET_CHUNK_TOKS;
+        uint32_t target_chunk = (cand_n <= 64u) ? 256u : PAR_TARGET_CHUNK_TOKS;
+        uint32_t k_tgt = total_span / target_chunk;
         if (k_tgt < 2u) k_tgt = 2u;
         if (k_tgt > PAR_MAX_CHUNKS_PER_FUNC) k_tgt = PAR_MAX_CHUNKS_PER_FUNC;
         if (k_tgt > n_items) k_tgt = n_items;
@@ -729,6 +730,95 @@ __global__ void k_par_plan_splits(
     d_job_par_id[jid] = pfid;
 }
 
+// O(log2 K) Balanced Binary-Search + Contiguous-Range Switch Dispatch Emitter for PAR_SWITCH at -O2+!
+// Identical signed/unsigned/32-bit/64-bit semantics to fc_stmt.cuh; emit=false computes exact IrOp count.
+__device__ __noinline__ uint32_t par_emit_switch_bsearch(
+    bool emit, IrOp* dst, uint32_t wp_base,
+    const SwitchCaseRec* cs, uint32_t nr,
+    bool is_u, bool is_32,
+    int32_t default_pos, uint32_t miss_target)
+{
+    uint32_t wp = wp_base;
+    auto emit_op = [&](uint8_t op, uint8_t r1, uint8_t r2, uint64_t imm) -> uint32_t {
+        uint32_t idx = wp++;
+        if (emit) dst[idx] = {op, r1, r2, 0, 0, imm};
+        return idx;
+    };
+    auto emit_cmp_rax = [&](int64_t v) {
+        if (is_32) {
+            emit_op(IR_CMP_RI32, RAX, 0, (uint64_t)(int64_t)(int32_t)(uint32_t)v);
+        } else if (v >= -2147483648LL && v <= 2147483647LL) {
+            emit_op(IR_CMP_RI64, RAX, 0, (uint64_t)(int64_t)(int32_t)v);
+        } else {
+            emit_op(IR_MOV_RI64, RCX, 0, (uint64_t)v);
+            emit_op(IR_CMP_RR64, RAX, RCX, 0);
+        }
+    };
+    auto emit_range_test = [&](const SwitchCaseRec& r) {
+        if (r.is_default == 0u) {
+            emit_cmp_rax(r.val);
+            emit_op(IR_JCC, CC_E, 0, r.target_pos);
+        } else {
+            if (is_32) {
+                emit_op(IR_MOV_RR32, RCX, RAX, 0);
+                if (r.val != 0) emit_op(IR_SUB_RI32, RCX, 0, (uint64_t)(int64_t)(int32_t)(uint32_t)r.val);
+                emit_op(IR_CMP_RI32, RCX, 0, (uint64_t)(int64_t)(int32_t)r.is_default);
+            } else {
+                emit_op(IR_MOV_RR64, RCX, RAX, 0);
+                if (r.val != 0) {
+                    if (r.val >= -2147483648LL && r.val <= 2147483647LL) {
+                        emit_op(IR_SUB_RI64, RCX, 0, (uint64_t)(int64_t)(int32_t)r.val);
+                    } else {
+                        emit_op(IR_MOV_RI64, RDX, 0, (uint64_t)r.val);
+                        emit_op(IR_SUB_RR64, RCX, RDX, 0);
+                    }
+                }
+                emit_op(IR_CMP_RI64, RCX, 0, (uint64_t)(int64_t)(int32_t)r.is_default);
+            }
+            emit_op(IR_JCC, CC_BE, 0, r.target_pos);
+        }
+    };
+
+    uint8_t cc_lt = is_u ? CC_B  : CC_L;
+    uint8_t cc_le = is_u ? CC_BE : CC_LE;
+    uint8_t cc_gt = is_u ? CC_A  : CC_G;
+
+    struct SwNode { uint16_t lo, hi; uint32_t inc_br; };
+    SwNode work[32];
+    int wsp = 0;
+    work[wsp++] = {0u, (uint16_t)(nr - 1u), UINT32_MAX};
+    while (wsp > 0) {
+        SwNode nd = work[--wsp];
+        if (emit && nd.inc_br != UINT32_MAX) dst[nd.inc_br].imm = wp;
+        uint32_t cnt = (uint32_t)nd.hi - (uint32_t)nd.lo + 1u;
+        if (cnt <= 3u || wsp >= 29) {
+            for (uint32_t idx = nd.lo; idx <= nd.hi; idx++) emit_range_test(cs[idx]);
+            if (wsp > 0 || default_pos >= 0) {
+                emit_op(IR_JMP, 0, 0, miss_target);
+            }
+        } else {
+            uint16_t mid = (uint16_t)(nd.lo + (cnt >> 1));
+            const SwitchCaseRec& pv = cs[mid];
+            if (pv.is_default == 0u) {
+                emit_cmp_rax(pv.val);
+                emit_op(IR_JCC, CC_E, 0, pv.target_pos);
+                uint32_t j_gt = emit_op(IR_JCC, cc_gt, 0, UINT32_MAX);
+                work[wsp++] = {(uint16_t)(mid + 1u), nd.hi, j_gt};
+                work[wsp++] = {nd.lo, (uint16_t)(mid - 1u), UINT32_MAX};
+            } else {
+                int64_t hi_v = (int64_t)((uint64_t)pv.val + (uint64_t)pv.is_default);
+                emit_cmp_rax(pv.val);
+                uint32_t j_lt = emit_op(IR_JCC, cc_lt, 0, UINT32_MAX);
+                emit_cmp_rax(hi_v);
+                emit_op(IR_JCC, cc_le, 0, pv.target_pos);
+                work[wsp++] = {nd.lo, (uint16_t)(mid - 1u), j_lt};
+                work[wsp++] = {(uint16_t)(mid + 1u), nd.hi, UINT32_MAX};
+            }
+        }
+    }
+    return wp - wp_base;
+}
+
 // ============================================================
 // 128-Thread-Per-Function Parallel IR Stitcher for Split Functions (< 0.15ms!)
 // ============================================================
@@ -764,9 +854,16 @@ __global__ void k_par_stitch(
     __shared__ int32_t  s_max_frame;
     __shared__ uint32_t s_final_ir_off;
     __shared__ int32_t  s_final_default_pos;
+    __shared__ SwitchCaseRec s_cases[1024];
+    __shared__ uint32_t s_nr;
+    __shared__ uint8_t  s_use_bsearch;
+    __shared__ uint8_t  s_sw_is_u;
+    __shared__ uint8_t  s_sw_is_32;
 
     if (tid == 0) {
         s_ok = 0u;
+        s_use_bsearch = 0u;
+        s_nr = 0u;
         if (!pd.skel_ok) {
             // Skeleton never hit split point (e.g. constant switch or dead branch):
             // If skeleton compiled cleanly, d_meta[jid] already holds the complete valid IR!
@@ -780,6 +877,7 @@ __global__ void k_par_stitch(
             int32_t max_fr = pd.skel_frame_used;
             int32_t def_pos = -1;
             uint32_t disp_ops = 0;
+            uint32_t total_cases = 0;
 
             bool prev_dead = false;
             for (uint32_t c = 0; c < pd.num_chunks; c++) {
@@ -795,6 +893,7 @@ __global__ void k_par_stitch(
                 if (drop) continue;
                 if (pd.mode == PAR_SWITCH) {
                     if (cr.default_pos >= 0) def_pos = (int32_t)(cur_pos + (uint32_t)cr.default_pos);
+                    total_cases += cr.num_cases;
                     for (uint32_t i = 0; i < cr.num_cases; i++) {
                         int64_t v = cr.cases[i].val;
                         disp_ops += (v >= -2147483648LL && v <= 2147483647LL) ? 2u : 3u;
@@ -810,8 +909,71 @@ __global__ void k_par_stitch(
                 if (pd.mode == PAR_SWITCH) {
                     s_j_after_body = after_chunks;
                     s_disp_pos     = after_chunks + 1u;
-                    uint32_t total_disp = 1u + disp_ops + (def_pos >= 0 ? 1u : 0u);
-                    s_suffix_base  = s_disp_pos + total_disp;
+                    const TuEnv& sw_env = d_envs[d_jobs[jid].tu_id];
+                    bool use_bs = (cf_opt_level(sw_env.compile_flags) >= 2u &&
+                                   total_cases >= 4u && total_cases <= 1024u &&
+                                   pd.sw_expr_tid < sw_env.max_types);
+                    if (use_bs) {
+                        const TypeRec& sw_et = sw_env.types[pd.sw_expr_tid];
+                        bool is_u  = (sw_et.is_unsigned != 0);
+                        bool is_32 = (sw_et.size == 4u);
+                        uint32_t kcnt = 0u;
+                        for (uint32_t c = 0; c < pd.num_chunks; c++) {
+                            const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
+                            uint32_t cbase = s_chunk_base[c];
+                            for (uint32_t i = 0; i < cr.num_cases; i++) {
+                                s_cases[kcnt++] = {cr.cases[i].val, cbase + cr.cases[i].target_pos, 0u};
+                            }
+                        }
+                        auto val_lt = [&](int64_t a_v, int64_t b_v) -> bool {
+                            return is_u ? ((uint64_t)a_v < (uint64_t)b_v) : (a_v < b_v);
+                        };
+                        static const uint16_t GAPS[8] = {701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u};
+                        for (int gi = 0; gi < 8; gi++) {
+                            uint32_t g = GAPS[gi];
+                            if (g >= kcnt) continue;
+                            for (uint32_t i = g; i < kcnt; i++) {
+                                SwitchCaseRec tmp = s_cases[i];
+                                uint32_t j = i;
+                                while (j >= g && val_lt(tmp.val, s_cases[j - g].val)) {
+                                    s_cases[j] = s_cases[j - g];
+                                    j -= g;
+                                }
+                                s_cases[j] = tmp;
+                            }
+                        }
+                        uint32_t nr = 0u;
+                        for (uint32_t i = 0; i < kcnt; ) {
+                            int64_t lo_v = s_cases[i].val;
+                            uint32_t tgt = s_cases[i].target_pos;
+                            uint32_t span = 0u;
+                            uint32_t j = i + 1u;
+                            while (j < kcnt && span < 255u && s_cases[j].target_pos == tgt) {
+                                int64_t cur_hi = (int64_t)((uint64_t)lo_v + (uint64_t)span);
+                                bool next_ok = is_u
+                                    ? ((uint64_t)cur_hi < ~0ULL && (uint64_t)s_cases[j].val == (uint64_t)cur_hi + 1ULL)
+                                    : (cur_hi < 0x7FFFFFFFFFFFFFFFLL && s_cases[j].val == cur_hi + 1LL);
+                                if (!next_ok) break;
+                                span++;
+                                j++;
+                            }
+                            s_cases[nr].val        = lo_v;
+                            s_cases[nr].target_pos = tgt;
+                            s_cases[nr].is_default = (uint8_t)span;
+                            nr++;
+                            i = j;
+                        }
+                        uint32_t bs_ops = par_emit_switch_bsearch(
+                            false, nullptr, s_disp_pos + 1u, s_cases, nr, is_u, is_32, def_pos, s_j_after_body);
+                        s_use_bsearch = 1u;
+                        s_nr          = nr;
+                        s_sw_is_u     = is_u ? 1u : 0u;
+                        s_sw_is_32    = is_32 ? 1u : 0u;
+                        s_suffix_base = s_disp_pos + 1u + bs_ops;
+                    } else {
+                        uint32_t total_disp = 1u + disp_ops + (def_pos >= 0 ? 1u : 0u);
+                        s_suffix_base  = s_disp_pos + total_disp;
+                    }
                 } else {
                     s_j_after_body = UINT32_MAX;
                     s_disp_pos     = UINT32_MAX;
@@ -889,29 +1051,36 @@ __global__ void k_par_stitch(
         uint32_t aligned_fr = ((uint32_t)s_max_frame + 15u) & ~15u;
         dst[pd.frame_imm_at].imm = aligned_fr;
 
-        // Emit switch dispatch chain (if PAR_SWITCH)
+        // Emit switch dispatch (O(log K) balanced binary-search + ranges at -O2+, linear otherwise)
         if (pd.mode == PAR_SWITCH) {
             dst[s_j_after_body] = {IR_JMP, 0, 0, 0, 0, s_suffix_base};
             dst[pd.sw_j_disp].imm = s_disp_pos;
             uint32_t wp = s_disp_pos;
             dst[wp++] = {IR_MOV_RM64, RAX, RBP, 0, 0, (uint64_t)(int64_t)pd.sw_expr_slot};
-            for (uint32_t c = 0; c < pd.num_chunks; c++) {
-                const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
-                uint32_t cbase = s_chunk_base[c];
-                for (uint32_t i = 0; i < cr.num_cases; i++) {
-                    int64_t val = cr.cases[i].val;
-                    uint32_t tgt = cbase + cr.cases[i].target_pos;
-                    if (val >= -2147483648LL && val <= 2147483647LL) {
-                        dst[wp++] = {IR_CMP_RI64, RAX, 0, 0, 0, (uint64_t)val};
-                    } else {
-                        dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, (uint64_t)val};
-                        dst[wp++] = {IR_CMP_RR64, RAX, RCX, 0, 0, 0};
+            if (s_use_bsearch) {
+                uint32_t miss_target = (s_final_default_pos >= 0) ? (uint32_t)s_final_default_pos : s_suffix_base;
+                par_emit_switch_bsearch(true, dst, wp, s_cases, s_nr,
+                                        s_sw_is_u != 0u, s_sw_is_32 != 0u,
+                                        s_final_default_pos, miss_target);
+            } else {
+                for (uint32_t c = 0; c < pd.num_chunks; c++) {
+                    const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
+                    uint32_t cbase = s_chunk_base[c];
+                    for (uint32_t i = 0; i < cr.num_cases; i++) {
+                        int64_t val = cr.cases[i].val;
+                        uint32_t tgt = cbase + cr.cases[i].target_pos;
+                        if (val >= -2147483648LL && val <= 2147483647LL) {
+                            dst[wp++] = {IR_CMP_RI64, RAX, 0, 0, 0, (uint64_t)val};
+                        } else {
+                            dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, (uint64_t)val};
+                            dst[wp++] = {IR_CMP_RR64, RAX, RCX, 0, 0, 0};
+                        }
+                        dst[wp++] = {IR_JCC, CC_E, 0, 0, 0, tgt};
                     }
-                    dst[wp++] = {IR_JCC, CC_E, 0, 0, 0, tgt};
                 }
-            }
-            if (s_final_default_pos >= 0) {
-                dst[wp++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)(uint32_t)s_final_default_pos};
+                if (s_final_default_pos >= 0) {
+                    dst[wp++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)(uint32_t)s_final_default_pos};
+                }
             }
         }
 
@@ -1655,7 +1824,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         }
     }
 
-    const uint32_t n_arm = (total_top == 0u) ? ((num_jobs < 24u) ? num_jobs : 24u) : 0u;
+    const uint32_t n_arm = (total_top == 0u && num_jobs >= 64u) ? 24u : 0u;
     if (!is_sm_primary && d_sm_heavy && d_heavy_armed && n_arm > 0u) {
         uint64_t w0 = clock64();
         while (*((volatile uint32_t*)d_heavy_armed) < n_arm && (clock64() - w0) < 65536ULL) {}
@@ -1726,7 +1895,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
                 if (!any_m) break;
                 continue; // grab remaining chunk right away!
             }
-            __nanosleep(2048u);
+            __nanosleep((num_jobs <= 64u) ? 256u : 2048u);
             continue;
         }
 

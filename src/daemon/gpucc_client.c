@@ -43,20 +43,79 @@ static int buf_str(Buf *b, const char *s, size_t n) {
     return 1;
 }
 
-static int relay_str_fd_timeout(int sock_fd, int dst_fd, int64_t deadline_ms) {
+typedef struct {
+    int     fd;
+    int64_t deadline_ms;
+    uint8_t buf[16384];
+    size_t  pos;
+    size_t  len;
+} RespReader;
+
+static int resp_fill(RespReader *rr) {
+    rr->pos = 0;
+    rr->len = 0;
+    for (;;) {
+        if (rr->deadline_ms > 0) {
+            int64_t rem = rr->deadline_ms - gpucc_now_ms();
+            if (rem <= 0) return -1;
+            struct pollfd pfd;
+            pfd.fd = rr->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int wait_ms = (rem > 2147483647LL) ? 2147483647 : (int)rem;
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return 0;
+            }
+            if (pr == 0) return -1;
+        }
+        ssize_t r = read(rr->fd, rr->buf, sizeof(rr->buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (r == 0) return 0;
+        rr->len = (size_t)r;
+        return 1;
+    }
+}
+
+static int resp_read_u32(RespReader *rr, uint32_t *out) {
+    uint8_t t[4];
+    size_t got = 0;
+    while (got < 4) {
+        if (rr->pos == rr->len) {
+            int fr = resp_fill(rr);
+            if (fr != 1) return fr;
+        }
+        size_t avail = rr->len - rr->pos;
+        size_t take = (4 - got < avail) ? (4 - got) : avail;
+        memcpy(t + got, rr->buf + rr->pos, take);
+        rr->pos += take;
+        got += take;
+    }
+    *out = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
+           ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+    return 1;
+}
+
+static int resp_relay_str(RespReader *rr, int dst_fd) {
     uint32_t len = 0;
-    int r = gpucc_read_u32_fd_timeout(sock_fd, &len, deadline_ms);
+    int r = resp_read_u32(rr, &len);
     if (r != 1) return r;
     if (len > (64u << 20)) return 0;
-    if (len == 0) return 1;
-    uint8_t stack_buf[8192];
     uint32_t rem = len;
     while (rem > 0) {
-        uint32_t chunk = rem > sizeof(stack_buf) ? (uint32_t)sizeof(stack_buf) : rem;
-        r = gpucc_read_all_fd_timeout(sock_fd, stack_buf, chunk, deadline_ms);
-        if (r != 1) return r;
-        if (!gpucc_write_all_fd(dst_fd, stack_buf, chunk)) return 0;
-        rem -= chunk;
+        if (rr->pos == rr->len) {
+            r = resp_fill(rr);
+            if (r != 1) return r;
+        }
+        size_t avail = rr->len - rr->pos;
+        size_t take = ((size_t)rem < avail) ? (size_t)rem : avail;
+        if (!gpucc_write_all_fd(dst_fd, rr->buf + rr->pos, take)) return 0;
+        rr->pos += take;
+        rem -= (uint32_t)take;
     }
     return 1;
 }
@@ -108,10 +167,9 @@ int main(int argc, char **argv) {
         sock_path = default_sock;
     }
 
-    int fd = -1;
-    if (stop_cmd) {
-        fd = gpucc_connect_daemon_sock(sock_path);
-    } else {
+    /* Fast path: connect directly without readlink("/proc/self/exe") on warm daemon! */
+    int fd = gpucc_connect_daemon_sock(sock_path);
+    if (fd < 0 && !stop_cmd) {
         char exe_path[4096];
         const char *exe = resolve_daemon_exe(exe_path, sizeof(exe_path)) ? exe_path : NULL;
         fd = gpucc_connect_or_spawn_daemon(sock_path, exe);
@@ -160,9 +218,18 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Fast-path single non-blocking send for small requests; fallback to poll+write on partial/EAGAIN */
+    int wr = 1;
+    size_t sent = 0;
+    {
+        ssize_t s = send(fd, req.data, req.len, MSG_DONTWAIT);
+        if (s > 0) sent = (size_t)s;
+        else if (s < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) wr = 0;
+    }
     int64_t deadline_ms = (timeout_ms > 0) ? (gpucc_now_ms() + (int64_t)timeout_ms) : 0;
-
-    int wr = gpucc_write_all_fd_timeout(fd, req.data, req.len, deadline_ms);
+    if (wr == 1 && sent < req.len) {
+        wr = gpucc_write_all_fd_timeout(fd, req.data + sent, req.len - sent, deadline_ms);
+    }
     if (req.heap) free(req.data);
     if (wr != 1) {
         close(fd);
@@ -173,10 +240,15 @@ int main(int argc, char **argv) {
         _exit(1);
     }
 
+    RespReader rr;
+    rr.fd = fd;
+    rr.deadline_ms = deadline_ms;
+    rr.pos = 0;
+    rr.len = 0;
     uint32_t rc_u = 1;
-    int r1 = gpucc_read_u32_fd_timeout(fd, &rc_u, deadline_ms);
-    int r2 = (r1 == 1) ? relay_str_fd_timeout(fd, STDOUT_FILENO, deadline_ms) : r1;
-    int r3 = (r2 == 1) ? relay_str_fd_timeout(fd, STDERR_FILENO, deadline_ms) : r2;
+    int r1 = resp_read_u32(&rr, &rc_u);
+    int r2 = (r1 == 1) ? resp_relay_str(&rr, STDOUT_FILENO) : r1;
+    int r3 = (r2 == 1) ? resp_relay_str(&rr, STDERR_FILENO) : r2;
     if (r3 != 1) {
         close(fd);
         if (r3 < 0) {

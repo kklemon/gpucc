@@ -222,7 +222,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
 
     invalidate_mutated_locals(cur.pos, cur.end);
     if (par_desc && par_desc->mode == PAR_SWITCH && !par_desc->skel_ok &&
-        (cf_opt_level(env->compile_flags) < 2u || is_kernel_model()) &&
+        !sw128 &&
         max_frame_align <= 16u && !inline_depth && cur.pos == par_desc->split_lbrace &&
         !has_any_cleanup && num_locals < FC_MAX_LOCALS && switch_depth > 0 && loop_depth > 0) {
         push_scope();

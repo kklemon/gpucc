@@ -21,6 +21,51 @@ void launch_vfs_mark_reinc_tmpl_macros(uint32_t total_dirs, const VfsDirEntry* d
 void launch_vfs_fold_tmpl_ifdefs(uint32_t total_dirs, GpuVfs vfs, PpVfsShared sh, const PpTuState* d_tmpl_state, VfsDirEntry* d_dirs, const int32_t* d_owner_fid, const uint32_t* d_tmpl_fids, const uint32_t* d_mut_bloom, uint32_t* d_if_list, uint32_t* d_num_ifs, uint32_t* d_folded_cnt);
 void launch_vfs_compile_ifs(uint32_t num_ifs, GpuVfs vfs, VfsDirEntry* d_dirs, const uint32_t* d_if_list, IfBcInst* d_if_bc, uint32_t* d_bc_bump, uint32_t max_if_bc);
 
+// ---- Incremental Header-Suffix Pass-0 Snapshot & Fast Rebase (pp_pass0.cu + pp_presplit.cu) ----
+void launch_vfs_capture_hdr_snap(
+    GpuVfs vfs, const VfsDirEntry* d_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e,
+    const uint32_t* d_fbase_nl, uint32_t raw_total_dirs,
+    VfsFileEntry* d_hdr_files, char* d_hdr_predefs, char* d_hdr_inc_buf, uint32_t inc_buf_cap,
+    uint64_t* d_hdr_block_hashes, uint32_t* d_out_res);
+void launch_vfs_inc_probe_and_scan_fid0(
+    GpuVfs vfs, const VfsFileEntry* d_hdr_files, const char* d_hdr_predefs,
+    const char* d_hdr_inc_buf, uint32_t base_inc_bytes,
+    const uint64_t* d_hdr_block_hashes, uint32_t base_hdr_data_off, uint32_t base_hdr_tail_len,
+    VfsDirEntry* d_dirs, uint32_t fid0_dir_base, uint32_t fid0_dir_cap,
+    uint32_t* d_out_res);
+void launch_vfs_inc_restore_blooms(
+    const uint32_t* d_res, uint32_t fid0_dir_cap,
+    uint32_t* d_gbloom, const uint32_t* d_hdr_gbloom,
+    uint32_t* d_ubloom, const uint32_t* d_hdr_ubloom,
+    uint32_t* d_hbloom, const uint32_t* d_hdr_hbloom,
+    uint32_t* d_shbloom, const uint32_t* d_hdr_shbloom);
+void launch_vfs_inc_process_fid0(
+    GpuVfs vfs, VfsDirEntry* d_dirs, int32_t* d_owner_fid,
+    uint32_t* d_fdir_s, uint32_t* d_fdir_e, uint32_t* d_fbase_nl, uint8_t* d_pure_g,
+    uint32_t* d_p1_hdr_state, uint32_t* d_if_fb_state,
+    uint32_t fid0_dir_base, uint32_t fid0_dir_cap, const uint32_t* d_res,
+    VfsMacroDef* d_defs, uint32_t max_defs,
+    VfsMacroParam* d_params, uint32_t max_params,
+    char* d_text, uint32_t max_text,
+    VfsNrSeg* d_nr_segs, uint32_t max_nr_segs,
+    IfBcInst* d_if_bc, uint32_t max_if_bc,
+    uint32_t* d_gbloom, uint32_t* d_ubloom, uint32_t* d_hbloom, uint32_t* d_shbloom,
+    uint32_t base_num_defs, uint32_t* d_cnts, uint32_t* d_abort_flag);
+void launch_vfs_inc_rebase_headers(
+    VfsDirEntry* d_dirs, uint32_t hdr_dir_start, uint32_t hdr_dir_end,
+    uint32_t* d_fbase_nl, uint32_t num_files,
+    VfsSubChunk* d_vsub, uint32_t base_total_vfs_sub,
+    IfBcInst* d_if_bc, uint32_t base_if_bc_used,
+    PpP1Act* d_p1_acts, const uint32_t* d_p1_bumps, uint32_t p1_acts_cap,
+    const uint32_t* d_res, uint32_t fid0_dir_cap,
+    uint32_t prev_hdr_data_off, uint32_t prev_hdr_fbase_nl1);
+void launch_vfs_inc_presplit_fid0(
+    GpuVfs vfs, const VfsDirEntry* d_dirs, const uint32_t* d_hbloom,
+    uint32_t fid0_dir_base, uint32_t fid0_dir_cap, const uint32_t* d_res, uint32_t total_dirs, uint32_t norm_tgt,
+    uint32_t* d_gap_sub_cnt, uint32_t* d_gap_sub_off,
+    VfsSubChunk* d_vsub, uint32_t base_total_vfs_sub, uint32_t vsub_cap,
+    uint32_t* d_abort_flag);
+
 // ---- Pass 0 Static Gap Pre-Splitting (pp_presplit.cu) ----
 void launch_vfs_presplit_small_count(uint32_t num_vfs_gaps, GpuVfs vfs, const VfsDirEntry* d_dirs, const int32_t* d_owner_fid, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_fbase_nl, const uint32_t* d_hbloom, uint32_t total_dirs, uint32_t norm_tgt, uint32_t* d_gcnt, uint32_t* d_ggid, uint32_t* d_ngiants);
 void launch_vfs_presplit_small_emit(uint32_t num_vfs_gaps, GpuVfs vfs, const VfsDirEntry* d_dirs, const int32_t* d_owner_fid, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_fbase_nl, const uint32_t* d_hbloom, uint32_t total_dirs, uint32_t norm_tgt, const uint32_t* d_goff, VfsSubChunk* d_vsub);

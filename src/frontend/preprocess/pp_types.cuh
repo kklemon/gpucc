@@ -234,6 +234,8 @@ struct PpHdrCacheDev {
     uint32_t        buf_cap;
     const uint32_t* global_bloom; // VFS-wide macro Bloom filter
     uint32_t        bucket_mask;  // num_buckets - 1 (power of 2)
+    int32_t         hdr_off_bias; // subtract from c.src_off when c.file_id > 0 to get base hcache key
+    uint32_t        skip_fid0;    // 1 when fid == 0 changed incrementally -> bypass hcache for fid == 0
 };
 
 struct PpDepLog {

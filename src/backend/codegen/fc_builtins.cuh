@@ -1940,21 +1940,41 @@ __device__ __noinline__ uint8_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     int32_t sym_id, uint32_t& out_ret_tid) const
 {
     if (sym_id < 0 || (uint32_t)sym_id >= env->num_syms) return 0u;
-    const SymRec& sr = env->syms[sym_id];
+    SymRec& sr = env->syms[sym_id];
     if (sr.kind != SYM_FUNC || !sr.is_defined || sr.linkage != LINK_STATIC) return 0u;
     if (sr.type_id >= env->max_types) return 0u;
     const TypeRec& ft = env->types[sr.type_id];
     if (ft.kind != TY_FUNC || ft.members_count != 3u || ft.is_variadic) return 0u;
-    if (ft.members_start + 3u > env->max_params) return 0u;
+
+    // O(1) per-symbol memoization in SymRec::pad_sym[1]: 0=unchecked, 1=not_wrapper, 2..4=mop+1
+    uint8_t cached = *((volatile uint8_t*)&sr.pad_sym[1]);
+    if (cached != 0u) {
+        if (cached == 1u) return 0u;
+        uint8_t mop = cached - 1u;
+        uint32_t rtid = (ft.base < env->max_types) ? ft.base : TID_VOID;
+        const TypeRec& rt = env->types[rtid];
+        if (rt.kind == TY_VOID) out_ret_tid = TID_VOID;
+        else if (mop == 3u) out_ret_tid = TID_I32;
+        else out_ret_tid = rtid;
+        return mop;
+    }
+
+    auto cache_ret = [&](uint8_t mop) -> uint8_t {
+        *((volatile uint8_t*)&sr.pad_sym[1]) = (uint8_t)(mop + 1u);
+        return mop;
+    };
+
+    if (ft.members_start + 3u > env->max_params) return cache_ret(0u);
+    if (sr.body_end > sr.body_start && (sr.body_end - sr.body_start) > 32u) return cache_ret(0u);
 
     const FuncParamRec& pr2 = env->params[ft.members_start + 2u];
-    if (pr2.name_len == 0u || (pr2.name_off & 0x80000000u) != 0u) return 0u;
+    if (pr2.name_len == 0u || (pr2.name_off & 0x80000000u) != 0u) return cache_ret(0u);
     bool in_pch = (pr2.name_off & 0x40000000u) != 0u;
     const TokenStreamSoA* hts = in_pch ? pch_ts : (wave_ts ? wave_ts : cur.ts);
-    if (!hts || !hts->d_src) return 0u;
+    if (!hts || !hts->d_src) return cache_ret(0u);
     uint32_t pos = (pr2.name_off & 0x3FFFFFFFu) + pr2.name_len;
     uint32_t lim = hts->src_size;
-    if (pos >= lim) return 0u;
+    if (pos >= lim) return cache_ret(0u);
     uint32_t scan_lim = (pos + 256u < lim) ? (pos + 256u) : lim;
     const char* s = hts->d_src;
 
@@ -1985,16 +2005,16 @@ __device__ __noinline__ uint8_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 
     // Match: `) { [return] <callee> ( <p0> , <p1> , <p2> ) ; }`
     skip_ws();
-    if (pos >= scan_lim || s[pos] != ')') return 0u;
+    if (pos >= scan_lim || s[pos] != ')') return cache_ret(0u);
     pos++;
     skip_ws();
-    if (pos >= scan_lim || s[pos] != '{') return 0u;
+    if (pos >= scan_lim || s[pos] != '{') return cache_ret(0u);
     pos++;
 
     uint32_t id_s = 0u, id_len = 0u;
-    if (!read_ident(id_s, id_len)) return 0u;
+    if (!read_ident(id_s, id_len)) return cache_ret(0u);
     if (id_len == 6u && dev_streq_cstr(s + id_s, 6u, "return")) {
-        if (!read_ident(id_s, id_len)) return 0u;
+        if (!read_ident(id_s, id_len)) return cache_ret(0u);
     }
 
     uint8_t mop = 0u;
@@ -2008,43 +2028,43 @@ __device__ __noinline__ uint8_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         else if (dev_streq_cstr(s + id_s, 6u, "memset")) mop = 2u;
         else if (dev_streq_cstr(s + id_s, 6u, "memcmp")) mop = 3u;
     }
-    if (mop == 0u) return 0u;
+    if (mop == 0u) return cache_ret(0u);
     if (!is_bi) {
         uint64_t ch = fnv1a_hash(s + id_s, 6u);
         int32_t csid = tu_find_sym(*env, s, env->sym_hash, ch, s + id_s, 6u);
-        if (csid < 0 || env->syms[csid].kind != SYM_FUNC || env->syms[csid].is_defined) return 0u;
+        if (csid < 0 || env->syms[csid].kind != SYM_FUNC || env->syms[csid].is_defined) return cache_ret(0u);
     }
 
     skip_ws();
-    if (pos >= scan_lim || s[pos] != '(') return 0u;
+    if (pos >= scan_lim || s[pos] != '(') return cache_ret(0u);
     pos++;
     for (uint32_t pi = 0; pi < 3u; pi++) {
         uint32_t as_p = 0u, al_p = 0u;
-        if (!read_ident(as_p, al_p)) return 0u;
+        if (!read_ident(as_p, al_p)) return cache_ret(0u);
         const FuncParamRec& pr = env->params[ft.members_start + pi];
-        if (pr.name_len == 0u || al_p != pr.name_len) return 0u;
-        if (!dev_streq(s + as_p, al_p, tu_str_ptr(*env, s, pr.name_off), pr.name_len)) return 0u;
+        if (pr.name_len == 0u || al_p != pr.name_len) return cache_ret(0u);
+        if (!dev_streq(s + as_p, al_p, tu_str_ptr(*env, s, pr.name_off), pr.name_len)) return cache_ret(0u);
         skip_ws();
         if (pi < 2u) {
-            if (pos >= scan_lim || s[pos] != ',') return 0u;
+            if (pos >= scan_lim || s[pos] != ',') return cache_ret(0u);
             pos++;
         } else {
-            if (pos >= scan_lim || s[pos] != ')') return 0u;
+            if (pos >= scan_lim || s[pos] != ')') return cache_ret(0u);
             pos++;
         }
     }
     skip_ws();
-    if (pos >= scan_lim || s[pos] != ';') return 0u;
+    if (pos >= scan_lim || s[pos] != ';') return cache_ret(0u);
     pos++;
     skip_ws();
-    if (pos >= scan_lim || s[pos] != '}') return 0u;
+    if (pos >= scan_lim || s[pos] != '}') return cache_ret(0u);
 
     uint32_t rtid = (ft.base < env->max_types) ? ft.base : TID_VOID;
     const TypeRec& rt = env->types[rtid];
-    if (rt.kind == TY_VOID) { out_ret_tid = TID_VOID; return mop; }
-    if (mop == 3u && rt.kind == TY_I32) { out_ret_tid = TID_I32; return mop; }
-    if ((mop == 1u || mop == 2u) && rt.kind == TY_PTR) { out_ret_tid = rtid; return mop; }
-    return 0u;
+    if (rt.kind == TY_VOID) { out_ret_tid = TID_VOID; return cache_ret(mop); }
+    if (mop == 3u && rt.kind == TY_I32) { out_ret_tid = TID_I32; return cache_ret(mop); }
+    if ((mop == 1u || mop == 2u) && rt.kind == TY_PTR) { out_ret_tid = rtid; return cache_ret(mop); }
+    return cache_ret(0u);
 }
 
 
