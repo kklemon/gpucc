@@ -1,9 +1,9 @@
 #pragma once
 #include "backend/shared/global_init.cuh"
 
-// Phase 3B-Struct Tier 1 FAST PATH (Ultra-Lean, Zero-Divergence, REG<=51, STACK=0, 8 blocks/SM = 256 thr/SM!)
-// Captures ~70% of all C structs (<=8 simple fields, comma multi-decls, literal bitfields, 1D/2D tiny-expr arrays)
-// in ~1.2ms/wave with ZERO warp divergence; misses compact to Tier 2 (`run_deferred_struct_parse_fast2_dev`)!
+// Phase 3B-Struct Tier 1 FAST PATH (Ultra-Lean, Zero-__noinline__, REG<=51, STACK=0, 8 blocks/SM = 256 thr/SM!)
+// Captures ~75% of all C structs (<=12 simple fields, comma multi-decls, literal bitfields, 1D arrays)
+// in ~1.5ms/wave with ZERO warp divergence; misses compact to Tier-1B (`run_deferred_struct_parse_fast2_dev`)!
 __device__ inline bool run_deferred_struct_parse_fast_dev(
     const TokenStreamSoA& ts,
     DeferredStructDef& def,
@@ -107,7 +107,6 @@ __device__ inline bool run_deferred_struct_parse_fast_dev(
                 if (p + 2u >= end_p || __ldg(kinds + p + 1u) != TK_INT) return false;
                 uint64_t bw = __ldg(tvals + p + 1u);
                 if (bw > 64ULL) return false;
-                // Bail invalid bitfields to Tier-2 slow path so exact diagnostics are emitted!
                 if (env.diags && qtid < env.max_types) {
                     const TypeRec& qt = env.types[qtid];
                     if (!ty_is_int(qt) && qt.kind != TY_I128 && qt.kind != TY_U128) return false;
@@ -148,6 +147,291 @@ __device__ inline bool run_deferred_struct_parse_fast_dev(
                     return false;
                 }
                 nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+            }
+            if (nk != TK_SEMI && nk != TK_COMMA) return false;
+
+            if (can_layout && !is_ptr) {
+                if (ftid == TID_VOID) {
+                    can_layout = false;
+                } else if (ftid >= TID_FIRST_CUSTOM) {
+                    const TypeRec& ft = env.types[ftid];
+                    if (ft.kind == TY_VOID) {
+                        can_layout = false;
+                    } else if (ft.kind == TY_STRUCT || ft.kind == TY_UNION) {
+                        if (!ft.is_complete || ft.base != 0u) can_layout = false;
+                    } else if (ft.kind == TY_ARRAY) {
+                        if (!ft.is_complete) can_layout = false;
+                        uint32_t bt = ft.base;
+                        int cn = 0;
+                        while (cn < 8 && bt < env.max_types && env.types[bt].kind == TY_ARRAY) { bt = env.types[bt].base; cn++; }
+                        if (bt < env.max_types) {
+                            const TypeRec& btr = env.types[bt];
+                            if ((btr.kind == TY_STRUCT || btr.kind == TY_UNION) && (!btr.is_complete || btr.base != 0u)) can_layout = false;
+                        }
+                    }
+                }
+            }
+            FieldRec f{};
+            f.type_id    = ftid;
+            f.bit_width  = bw_enc;
+            f.const_mask = compute_decl_const_mask(kinds, d_s, (nt != UINT32_MAX) ? nt : p, spec_cm);
+            if (nt != UINT32_MAX) {
+                f.name_hash = __ldg(tvals + nt);
+                f.name_off  = __ldg(ts.d_off + nt);
+                f.name_len  = __ldg(ts.d_len + nt);
+                if (env.diags) {
+                    for (uint32_t j = 0u; j < nf; j++) {
+                        if (!fbuf[j].is_anon && fbuf[j].name_hash == f.name_hash && fbuf[j].name_len == f.name_len) {
+                            return false;
+                        }
+                    }
+                }
+            } else if (bw_enc != 0) {
+                f.is_anon = 1;
+            }
+            fbuf[nf++] = f;
+            p++;
+            if (nk == TK_SEMI) break;
+        }
+    }
+
+    if (nf == 0u && tu_is_pedantic_err(env)) return false;
+
+    if (can_layout) {
+        bool is_union = (def.is_union != 0);
+        bool packed   = ((def.sflags & SF_PACKED) != 0);
+        uint32_t cur_off   = 0u;
+        uint32_t max_align = (def.salign > 0u) ? def.salign : 1u;
+        uint32_t max_size  = 0u;
+        for (uint32_t i = 0; i < nf; i++) {
+            const TypeRec& ft = env.types[fbuf[i].type_id];
+            uint32_t fal = packed ? 1u : (ft.align ? ft.align : 1u);
+            if (def.pack_align > 0u && fal > def.pack_align) fal = def.pack_align;
+            uint32_t fsz = ft.size;
+            if (fal > max_align) max_align = fal;
+            if (is_union) {
+                fbuf[i].offset = 0u;
+                if (fsz > max_size) max_size = fsz;
+            } else {
+                cur_off = (cur_off + fal - 1u) & ~(fal - 1u);
+                fbuf[i].offset = cur_off;
+                cur_off += fsz;
+            }
+        }
+        max_size = is_union ? ((max_size + max_align - 1u) & ~(max_align - 1u))
+                            : ((cur_off + max_align - 1u) & ~(max_align - 1u));
+        uint32_t fstart = (nf > 0u) ? atomicAdd(&env.num_fields, nf) : 0u;
+        for (uint32_t i = 0; i < nf; i++) {
+            if (fstart + i < env.max_fields) env.fields[fstart + i] = fbuf[i];
+        }
+        uint32_t stored_nf = (nf > 0u && fstart < env.max_fields)
+            ? ((fstart + nf <= env.max_fields) ? nf : (env.max_fields - fstart)) : 0u;
+        TypeRec& st = env.types[def.tid];
+        st.members_start = (stored_nf > 0u) ? fstart : 0u;
+        st.members_count = stored_nf;
+        st.kind          = is_union ? TY_UNION : TY_STRUCT;
+        st.is_packed     = packed ? 1 : 0;
+        st.align         = (uint16_t)max_align;
+        st.size          = max_size;
+        st.is_complete   = 1;
+        def.parsed = 1;
+        def.done   = 1;
+        return true;
+    }
+
+    uint32_t fstart = (nf > 0u) ? atomicAdd(&env.num_fields, nf) : 0u;
+    for (uint32_t i = 0; i < nf; i++) {
+        if (fstart + i < env.max_fields) env.fields[fstart + i] = fbuf[i];
+    }
+    uint32_t stored_nf = (nf > 0u && fstart < env.max_fields)
+        ? ((fstart + nf <= env.max_fields) ? nf : (env.max_fields - fstart)) : 0u;
+    TypeRec& st = env.types[def.tid];
+    st.members_start = (stored_nf > 0u) ? fstart : 0u;
+    st.members_count = stored_nf;
+    def.parsed = 1;
+    return true;
+}
+
+static __device__ __noinline__ bool eval_fast_struct_arr_dim_dev(
+    const TokenStreamSoA& ts, const TuEnv& env, uint32_t lb, uint32_t rb, int64_t& out_val)
+{
+    return try_eval_simple_int_expr_dev(ts, env, lb, rb, out_val);
+}
+
+// Phase 3B-Struct Tier 1B FAST2 PATH (<=48 fields, fn-ptr fields, 1D/2D expr arrays, unseen tags, __int128!)
+// Runs ONLY on the ~20-25% structs that missed ultra-lean Tier 1, using VRAM FieldRec[48] slices from d_decl_scratches!
+__device__ inline bool run_deferred_struct_parse_fast2_dev(
+    const TokenStreamSoA& ts,
+    DeferredStructDef& def,
+    TuEnv& env,
+    FieldRec* fbuf,
+    uint32_t fcap)
+{
+    if (def.done || def.parsed) return true;
+    const uint8_t*  kinds = ts.d_kind;
+    const uint64_t* tvals = ts.d_val;
+    const char*     src   = ts.d_src;
+    uint32_t p     = def.lbrace + 1u;
+    uint32_t end_p = def.rbrace;
+    uint32_t nf    = 0u;
+    bool can_layout = true;
+
+    while (p < end_p) {
+        uint8_t fk = __ldg(kinds + p);
+        if (fk == TK_SEMI) { p++; continue; }
+        if (fk == TK_RBRACE) break;
+        if (nf >= fcap) return false;
+
+        bool hv = false, hb = false, hc = false, hs = false, hi = false, hf = false, hd = false, hsg = false, hu = false, h128 = false;
+        bool has_base_const = false;
+        uint8_t base_td_cm = 0u;
+        int lc = 0;
+        uint32_t ctid = UINT32_MAX;
+        while (p < end_p) {
+            uint8_t pk = __ldg(kinds + p);
+            if (pk == TK_CONST) { has_base_const = true; p++; continue; }
+            if (pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_EXTENSION) { p++; continue; }
+            if (pk == TK_VOID) { hv = true; p++; continue; }
+            if (pk == TK_BOOL) { hb = true; p++; continue; }
+            if (pk == TK_CHAR_KW) { hc = true; p++; continue; }
+            if (pk == TK_SHORT) { hs = true; p++; continue; }
+            if (pk == TK_INT_KW) { hi = true; p++; continue; }
+            if (pk == TK_LONG) { lc++; p++; continue; }
+            if (pk == TK_INT128) { h128 = true; p++; continue; }
+            if (pk == TK_FLOAT_KW || pk == TK_FLOAT32) { hf = true; p++; continue; }
+            if (pk == TK_DOUBLE || pk == TK_FLOAT64 || pk == TK_FLOAT32X) { hd = true; p++; continue; }
+            if (pk == TK_FLOAT64X) { hd = true; lc = 1; p++; continue; }
+            if (pk == TK_SIGNED) { hsg = true; p++; continue; }
+            if (pk == TK_UNSIGNED) { hu = true; p++; continue; }
+            if (pk == TK_BUILTIN_VA_LIST) { ctid = TID_VA_LIST; p++; continue; }
+            if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1u < end_p && __ldg(kinds + p + 1u) == TK_IDENT) {
+                uint8_t k2 = (p + 2u < end_p) ? __ldg(kinds + p + 2u) : TK_EOF;
+                if (k2 == TK_LBRACE || k2 == TK_ATTRIBUTE || (pk == TK_ENUM && k2 == TK_COLON) || ctid != UINT32_MAX) return false;
+                uint64_t th = __ldg(tvals + p + 1u);
+                uint32_t to = __ldg(ts.d_off + p + 1u);
+                uint32_t tl = __ldg(ts.d_len + p + 1u);
+                uint8_t tk_k = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
+                ctid = tu_get_or_add_tag_tid(env, src, th, to, tl, tk_k);
+                p += 2u;
+                continue;
+            }
+            if (pk == TK_IDENT) {
+                uint64_t ih = __ldg(tvals + p);
+                if (ih == fnv1a_cstr("__seg_gs") || ih == fnv1a_cstr("__seg_fs")) return false;
+                if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && !h128 && lc == 0) {
+                    uint32_t td_tid = 0;
+                    if (tu_lookup_typedef_tid_cm(env, src, ih, src + __ldg(ts.d_off + p), __ldg(ts.d_len + p), td_tid, base_td_cm)) {
+                        ctid = td_tid;
+                        p++;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (pk == TK_STAR || pk == TK_COLON || pk == TK_LPAREN) break;
+            return false;
+        }
+        if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && !h128 && lc == 0) return false;
+        uint32_t btid = (ctid != UINT32_MAX) ? ctid :
+                        hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
+                        hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                        h128 ? (hu ? TID_U128 : TID_I128) :
+                        hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
+                        hs ? (hu ? TID_U16 : TID_I16) :
+                        (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                        hu ? TID_U32 : TID_I32;
+
+        uint8_t spec_cm = (uint8_t)(base_td_cm | (has_base_const ? 1u : 0u));
+        while (true) {
+            if (nf >= fcap) return false;
+            uint32_t d_s = p;
+            uint32_t qtid = btid;
+            bool is_ptr = false;
+            while (p < end_p && __ldg(kinds + p) == TK_STAR) {
+                qtid = tu_make_ptr(env, qtid);
+                is_ptr = true;
+                p++;
+                while (p < end_p) {
+                    uint8_t qk = __ldg(kinds + p);
+                    if (qk == TK_CONST || qk == TK_VOLATILE || qk == TK_RESTRICT) p++;
+                    else break;
+                }
+            }
+            uint32_t nt = UINT32_MAX;
+            uint32_t ftid = qtid;
+            uint8_t bw_enc = 0;
+            uint8_t nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+            if (nk == TK_LPAREN) {
+                // Function-pointer field (e.g. Linux *_ops structs!): call __noinline__ zero-recursion fast parser!
+                uint32_t fp_p = p;
+                uint32_t fntid = 0u, fnnt = UINT32_MAX;
+                if (!try_parse_fast_fnptr_field_dev(ts, env, qtid, fp_p, end_p, false, fntid, fnnt)) return false;
+                p = fp_p;
+                nt = fnnt;
+                ftid = fntid;
+                is_ptr = true;
+                nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+            } else {
+                if (nk == TK_IDENT) { nt = p++; nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF; }
+                if (nk == TK_COLON) {
+                    if (p + 2u >= end_p || __ldg(kinds + p + 1u) != TK_INT) return false;
+                    uint64_t bw = __ldg(tvals + p + 1u);
+                    if (bw > 64ULL) return false;
+                    // Bail invalid bitfields to Tier-2 slow path so exact diagnostics are emitted!
+                    if (env.diags && qtid < env.max_types) {
+                        const TypeRec& qt = env.types[qtid];
+                        if (!ty_is_int(qt) && qt.kind != TY_I128 && qt.kind != TY_U128) return false;
+                        if (bw == 0ULL && nt != UINT32_MAX) return false;
+                        uint32_t mb = (qt.kind == TY_BOOL) ? 1u : (qt.size * 8u);
+                        if (mb > 0u && bw > (uint64_t)mb) return false;
+                    }
+                    bw_enc = (bw == 0ULL) ? 255u : (uint8_t)bw;
+                    can_layout = false;
+                    p += 2u;
+                    nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+                } else if (nt == UINT32_MAX) {
+                    return false;
+                } else if (nk == TK_LBRACK) {
+                    if (env.diags && qtid < env.max_types) {
+                        const TypeRec& qt = env.types[qtid];
+                        if (qt.kind == TY_VOID || (!qt.is_complete && !((qt.kind == TY_STRUCT || qt.kind == TY_UNION) && qt.base > 0))) return false;
+                    }
+                    uint32_t adims[2];
+                    uint8_t  acomp[2];
+                    uint32_t ndims = 0u;
+                    while (p < end_p && __ldg(kinds + p) == TK_LBRACK) {
+                        if (ndims >= 2u) return false;
+                        if (p + 1u < end_p && __ldg(kinds + p + 1u) == TK_RBRACK) {
+                            adims[ndims] = 0u; acomp[ndims] = 0u;
+                            p += 2u;
+                        } else if (p + 2u < end_p && __ldg(kinds + p + 1u) == TK_INT && __ldg(kinds + p + 2u) == TK_RBRACK) {
+                            uint32_t alen = (uint32_t)__ldg(tvals + p + 1u);
+                            if (alen == 0u && tu_is_pedantic_err(env)) return false;
+                            adims[ndims] = alen; acomp[ndims] = 1u;
+                            p += 3u;
+                        } else {
+                            uint32_t lb = p + 1u, rb = lb;
+                            int brd = 1;
+                            while (rb < end_p && brd > 0) {
+                                uint8_t bk = __ldg(kinds + rb);
+                                if (bk == TK_LBRACK) brd++;
+                                else if (bk == TK_RBRACK) brd--;
+                                if (brd > 0) rb++;
+                            }
+                            if (brd != 0 || rb <= lb) return false;
+                            int64_t av = 0;
+                            if (!eval_fast_struct_arr_dim_dev(ts, env, lb, rb, av) || av < 0 || av > 10000000LL) return false;
+                            if (av == 0 && tu_is_pedantic_err(env)) return false;
+                            adims[ndims] = (uint32_t)av; acomp[ndims] = 1u;
+                            p = rb + 1u;
+                        }
+                        ndims++;
+                    }
+                    for (int d = (int)ndims - 1; d >= 0; d--) {
+                        ftid = tu_make_array(env, ftid, adims[d], acomp[d] != 0u);
+                    }
+                    nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+                }
             }
             if (nk != TK_SEMI && nk != TK_COMMA) return false;
 

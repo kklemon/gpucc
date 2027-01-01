@@ -14,9 +14,18 @@ void DaemonState::invalidate_vram_caches() {
     link_cache.release_all();
 }
 
+static size_t resolve_cuda_stack_size() {
+    const char* s = getenv("GPUCC_STACK_SIZE");
+    if (s && s[0]) {
+        unsigned long v = strtoul(s, nullptr, 10);
+        if (v >= 4096ul && v <= 131072ul) return (size_t)v;
+    }
+    return 28672u;
+}
+
 void DaemonState::init_once() {
     cudaFree(0);
-    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 57344));
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, resolve_cuda_stack_size()));
     (void)gpu_dev_info();
     bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
     h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);

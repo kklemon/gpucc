@@ -582,38 +582,84 @@ __device__ inline uint32_t tu_get_or_add_tag_tid(
     return tid;
 }
 
+// L2-coherent read helpers (bypass L1D across cooperative grid.sync() passes!)
+__device__ __forceinline__ uint8_t dev_ld_cg_u8(const uint8_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cg.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return (uint8_t)v;
+}
+
+__device__ __forceinline__ uint16_t dev_ld_cg_u16(const uint16_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cg.u16 %0, [%1];" : "=r"(v) : "l"(p));
+    return (uint16_t)v;
+}
+
+__device__ __forceinline__ uint32_t dev_ld_cg_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+// Fast 64-bit aligned byte zeroing for lazy .data / .rodata allocation
+__device__ __forceinline__ void tu_zero_bytes(uint8_t* buf, uint32_t s, uint32_t e, uint32_t cap) {
+    if (!buf) return;
+    if (e > cap) e = cap;
+    if (s >= e) return;
+    uint32_t p = s;
+    if (e - s >= 16u) {
+        uintptr_t base = (uintptr_t)buf;
+        while (p < e && ((base + p) & 7u) != 0u) buf[p++] = 0u;
+        uint64_t* p64 = (uint64_t*)(buf + p);
+        uint32_t n64 = (e - p) >> 3;
+        for (uint32_t i = 0u; i < n64; i++) p64[i] = 0ULL;
+        p += (n64 << 3);
+    }
+    while (p < e) buf[p++] = 0u;
+}
+
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
-__device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
+// Lazily zeroes [old_size, off + padded) (including alignment padding!) when buf != nullptr.
+__device__ inline uint32_t tu_alloc_aligned(
+    uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded,
+    uint8_t* buf = nullptr)
+{
     if (align == 0) align = 1u;
     uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
     if (padded == 0) padded = align;
+    uint32_t old = 0u, off = 0u, nxt = 0u;
     if (single_threaded) {
-        uint32_t off = (*size_ptr + align - 1u) & ~(align - 1u);
-        if (off + padded > cap) return 0;
-        *size_ptr = off + padded;
-        return off;
+        old = *size_ptr;
+        off = (old + align - 1u) & ~(align - 1u);
+        nxt = off + padded;
+        if (nxt > cap) return 0u;
+        *size_ptr = nxt;
+    } else if (align <= 1u) {
+        old = atomicAdd(size_ptr, padded);
+        off = old;
+        nxt = off + padded;
+        if (nxt > cap) return 0u;
+    } else {
+        old = *size_ptr;
+        while (true) {
+            off = (old + align - 1u) & ~(align - 1u);
+            nxt = off + padded;
+            if (nxt > cap) return 0u;
+            uint32_t prev = atomicCAS(size_ptr, old, nxt);
+            if (prev == old) break;
+            old = prev;
+        }
     }
-    if (align <= 1u) {
-        uint32_t off = atomicAdd(size_ptr, padded);
-        return (off + padded <= cap) ? off : 0;
-    }
-    uint32_t old = *size_ptr;
-    while (true) {
-        uint32_t off = (old + align - 1u) & ~(align - 1u);
-        uint32_t nxt = off + padded;
-        if (nxt > cap) return 0;
-        uint32_t prev = atomicCAS(size_ptr, old, nxt);
-        if (prev == old) return off;
-        old = prev;
-    }
+    if (buf) tu_zero_bytes(buf, old, nxt, cap);
+    return off;
 }
 
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0, env.rodata);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0, env.data);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {

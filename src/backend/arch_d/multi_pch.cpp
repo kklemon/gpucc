@@ -90,9 +90,9 @@ void gpu_build_multi_pch(
     out_pch.d_slab_syms    = d_slab + off_syms;
     out_pch.d_pch_fcnt     = (uint32_t*)(d_slab + off_fcnt);
 
-    CUDA_CHECK(cudaMemsetAsync(d_slab + off_rodata, 0x00, (size_t)K * P_RODATA));
+    // Lazy-zero discipline: rodata/data/syms are initialized on allocation; only hash tables & fcnt need memset!
     CUDA_CHECK(cudaMemsetAsync(d_slab + off_shash, 0xFF, end_ff - off_shash));
-    CUDA_CHECK(cudaMemsetAsync(d_slab + off_data,  0x00, total_slab - off_data));
+    CUDA_CHECK(cudaMemsetAsync(out_pch.d_pch_fcnt, 0x00, sizeof(uint32_t) * K));
 
     std::vector<TuEnv> hp(K);
     for (uint32_t k = 0; k < K; k++) {
@@ -122,17 +122,20 @@ void gpu_build_multi_pch(
     const uint32_t sm_cnt_p = (uint32_t)gpu_dev_info().sm_count;
     uint32_t p_struct_w = small_pch ? ((sm_cnt_p < 64u) ? sm_cnt_p : 64u) : (sm_cnt_p * 4u);
     uint32_t p_scr_cnt  = (K > p_struct_w) ? K : p_struct_w;
+    if (p_scr_cnt < 16u) p_scr_cnt = 16u;
     DeclScratch* d_dscr = P.decl_scratches.ensure<DeclScratch>(p_scr_cnt);
-    uint32_t* d_next = P.bumps.ensure<uint32_t>(24);
+    uint32_t* d_next = P.bumps.ensure<uint32_t>(32);
     uint32_t max_pch_def = (out_pch.pch_ts.total_tokens / 8u) + 8192u;
     if (max_pch_def > 512u * 1024u) max_pch_def = 512u * 1024u;
     DeferredFuncDecl* d_pch_def = P.deferred_decls.ensure<DeferredFuncDecl>(max_pch_def);
     uint32_t max_pch_dstr = (out_pch.pch_ts.total_tokens / 16u) + 4096u;
     if (max_pch_dstr > 131072u) max_pch_dstr = 131072u;
     DeferredStructDef* d_pch_dstr = P.deferred_structs.ensure<DeferredStructDef>(max_pch_dstr);
+    uint32_t* d_pch_pa = P.pend_a.ensure<uint32_t>(max_pch_dstr);
+    uint32_t* d_pch_pb = P.pend_b.ensure<uint32_t>(max_pch_dstr);
     uint32_t max_pch_dinit = 8192u;
     DeferredGlobalInit* d_pch_dinit = P.deferred_inits.ensure<DeferredGlobalInit>(max_pch_dinit);
-    CUDA_CHECK(cudaMemsetAsync(d_next + 8, 0, sizeof(uint32_t) * 12));
+    CUDA_CHECK(cudaMemsetAsync(d_next + 8, 0, sizeof(uint32_t) * 24));
     auto ta1 = std::chrono::high_resolution_clock::now();
     bool tr_p = (getenv("GPUCC_TRACE") != nullptr);
     cudaEvent_t pe0 = nullptr, pe1 = nullptr, pe2 = nullptr, pe3 = nullptr;
@@ -151,10 +154,26 @@ void gpu_build_multi_pch(
     arch_d::launch_decl_deferred_structs(
         p_struct_w, out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, d_next + 16,
         (TuEnv*)out_pch.d_pch_envs, d_dscr);
-    for (uint32_t lp = 0; lp < 24u; lp++) {
-        arch_d::launch_layout_deferred_structs(
-            sm_cnt_p * 2u, d_pch_dstr, d_next + 10, max_pch_dstr,
-            (TuEnv*)out_pch.d_pch_envs, lp + 2u, (lp == 23u) ? 1u : 0u);
+    arch_d::launch_layout_deferred_structs(
+        (max_pch_dstr + 127u) / 128u, d_pch_dstr, d_next + 10, max_pch_dstr,
+        (TuEnv*)out_pch.d_pch_envs, 2u, 0u, d_pch_pa, d_next + 20);
+    uint32_t h_pch_pend = 0u;
+    CUDA_CHECK(cudaMemcpy(&h_pch_pend, d_next + 20, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (h_pch_pend > max_pch_dstr) h_pch_pend = max_pch_dstr;
+    uint32_t* d_ppin = d_pch_pa;
+    uint32_t* d_ppout = d_pch_pb;
+    uint32_t* d_ppcnt = d_next + 21;
+    for (uint32_t lp = 1u; lp < 32u && h_pch_pend > 0u; lp++) {
+        CUDA_CHECK(cudaMemsetAsync(d_ppcnt, 0, sizeof(uint32_t)));
+        arch_d::launch_layout_deferred_structs_list(
+            (h_pch_pend + 127u) / 128u, d_pch_dstr, d_ppin, h_pch_pend, max_pch_dstr,
+            (TuEnv*)out_pch.d_pch_envs, lp + 2u, (lp == 31u) ? 1u : 0u,
+            (lp == 31u) ? nullptr : d_ppout, (lp == 31u) ? nullptr : d_ppcnt);
+        if (lp == 31u) break;
+        CUDA_CHECK(cudaMemcpy(&h_pch_pend, d_ppcnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (h_pch_pend > max_pch_dstr) h_pch_pend = max_pch_dstr;
+        std::swap(d_ppin, d_ppout);
+        d_ppcnt = (d_ppcnt == d_next + 21) ? (d_next + 20) : (d_next + 21);
     }
     if (tr_p) CUDA_CHECK(cudaEventRecord(pe2));
     arch_d::launch_decl_deferred_funcs(

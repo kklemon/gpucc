@@ -1,6 +1,9 @@
 #include "backend/decl/reach_classify.hpp"
 #include "backend/shared/c_type_parser.cuh"
+#include <cooperative_groups.h>
 #include <mutex>
+
+namespace cg = cooperative_groups;
 
 namespace {
 __global__ void k_compact_and_seed_d(
@@ -952,7 +955,7 @@ __device__ bool eval_const_cand_range(
     }
 }
 
-// Stage B (1-thread/block persistent workers on ONLY deduplicated candidates!):
+// Stage B (1-thread/block zero-divergence persistent workers on deduplicated candidates!):
 __global__ void k_classify_const_eval(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
@@ -1306,6 +1309,169 @@ __global__ void k_reach_expand_block(
     }
 }
 
+// Fused Cooperative Reachability BFS Kernel (replaces up to 32 host-polled kernel+D2H iterations with ONE launch!)
+__global__ void k_reach_expand_coop(
+    TokenStreamSoA ts,
+    TokenStreamSoA pch_ts,
+    FuncJob* __restrict__ d_flat_raw,
+    TuEnv* __restrict__ d_envs,
+    const uint32_t* __restrict__ d_sym_to_job,
+    uint32_t max_syms_tu,
+    uint32_t* __restrict__ d_job_alive,
+    uint32_t* __restrict__ d_bfs_queue,
+    uint32_t* __restrict__ d_q_tail,
+    uint32_t* __restrict__ d_def_claimed,
+    uint32_t* __restrict__ d_live_def_idx,
+    uint32_t* __restrict__ d_live_def_cnt,
+    uint32_t max_deferred,
+    uint32_t* __restrict__ d_bfs_ring,
+    uint32_t* __restrict__ d_iters_out)
+{
+    cg::grid_group grid = cg::this_grid();
+    __shared__ uint32_t s_b;
+    uint32_t q_head = 0u;
+    uint32_t iters  = 0u;
+
+    for (uint32_t iter = 0u; iter < 32u; iter++) {
+        uint32_t slot       = iter % 3u;
+        uint32_t clear_slot = (iter + 1u) % 3u;
+        if (blockIdx.x == 0u && threadIdx.x == 0u) d_bfs_ring[clear_slot] = 0u;
+        uint32_t q_tail = dev_ld_cg_u32(d_q_tail);
+        grid.sync(); // All blocks snapshot identical q_tail & see cleared ring slot BEFORE expanding
+        if (q_head >= q_tail) break;
+        uint32_t front_cnt = q_tail - q_head;
+        iters++;
+
+        while (true) {
+            if (threadIdx.x == 0u) s_b = atomicAdd(d_bfs_ring + slot, 1u);
+            __syncthreads();
+            uint32_t b = s_b;
+            if (b >= front_cnt) break;
+
+            uint32_t jid = dev_ld_cg_u32(d_bfs_queue + q_head + b);
+            const FuncJob fj = d_flat_raw[jid];
+            if (fj.body_start + threadIdx.x <= fj.body_end) {
+
+            uint32_t tu_id = fj.tu_id;
+            const TuEnv& env = d_envs[tu_id];
+            bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
+            const uint8_t*  f_kind = in_pch ? pch_ts.d_kind : ts.d_kind;
+            const uint32_t* f_off  = in_pch ? pch_ts.d_off  : ts.d_off;
+            const uint32_t* f_len  = in_pch ? pch_ts.d_len  : ts.d_len;
+            const uint64_t* f_val  = in_pch ? pch_ts.d_val  : ts.d_val;
+            const char*     f_src  = in_pch ? pch_ts.d_src  : ts.d_src;
+            const uint32_t* my_s2j = d_sym_to_job + (size_t)tu_id * max_syms_tu;
+            uint32_t nsyms = (env.num_syms <= max_syms_tu) ? env.num_syms : max_syms_tu;
+            const int32_t* sym_hash = env.sym_hash;
+            const SymRec*  syms     = env.syms;
+            uint32_t bs = fj.body_start;
+            uint32_t be = fj.body_end;
+
+            if (threadIdx.x == 0u && fj.sym_id < nsyms) {
+                const SymRec& self_s = syms[fj.sym_id];
+                if (self_s.type_id == UINT32_MAX && self_s.kind == SYM_FUNC && d_def_claimed) {
+                    uint32_t didx = (uint32_t)self_s.val;
+                    if (didx < max_deferred) {
+                        uint32_t w = didx >> 5, bit = 1u << (didx & 31u);
+                        if ((d_def_claimed[w] & bit) == 0u &&
+                            (atomicOr(d_def_claimed + w, bit) & bit) == 0u) {
+                            uint32_t pos = atomicAdd(d_live_def_cnt, 1u);
+                            if (pos < max_deferred) d_live_def_idx[pos] = didx;
+                        }
+                    }
+                } else if (fj.type_id == 0u && self_s.type_id != UINT32_MAX) {
+                    d_flat_raw[jid].type_id = self_s.type_id;
+                }
+            }
+
+            for (uint32_t p = bs + threadIdx.x; p <= be; p += blockDim.x) {
+                uint8_t tk = __ldg(f_kind + p);
+                uint64_t h = 0ULL;
+                uint32_t len = 0u;
+                const char* tname = nullptr;
+                bool is_builtin_fn = false;
+                if (tk == TK_IDENT) {
+                    if (p > bs) {
+                        uint8_t prev = __ldg(f_kind + p - 1);
+                        if (prev == TK_DOT || prev == TK_ARROW) continue;
+                    }
+                    h   = __ldg(f_val + p);
+                    len = __ldg(f_len + p);
+                } else if (tk == TK_BUILTIN_MEMCPY || tk == TK_BUILTIN_MEMSET ||
+                           tk == TK_BUILTIN_MEMMOVE || tk == TK_BUILTIN_MEMCMP || tk == TK_BUILTIN_STRLEN) {
+                    static constexpr uint64_t H_MEMCPY  = fnv1a_cstr("memcpy");
+                    static constexpr uint64_t H_MEMSET  = fnv1a_cstr("memset");
+                    static constexpr uint64_t H_MEMMOVE = fnv1a_cstr("memmove");
+                    static constexpr uint64_t H_MEMCMP  = fnv1a_cstr("memcmp");
+                    static constexpr uint64_t H_STRLEN  = fnv1a_cstr("strlen");
+                    h     = (tk == TK_BUILTIN_MEMCPY) ? H_MEMCPY : (tk == TK_BUILTIN_MEMSET) ? H_MEMSET :
+                            (tk == TK_BUILTIN_MEMMOVE) ? H_MEMMOVE : (tk == TK_BUILTIN_MEMCMP) ? H_MEMCMP : H_STRLEN;
+                    len   = (tk == TK_BUILTIN_MEMMOVE) ? 7u : 6u;
+                    tname = (tk == TK_BUILTIN_MEMCPY) ? "memcpy" : (tk == TK_BUILTIN_MEMSET) ? "memset" :
+                            (tk == TK_BUILTIN_MEMMOVE) ? "memmove" : (tk == TK_BUILTIN_MEMCMP) ? "memcmp" : "strlen";
+                    is_builtin_fn = true;
+                } else {
+                    continue;
+                }
+                int32_t cur = __ldg(sym_hash + (uint32_t)(h & (TU_SYM_HASH_CAP - 1u)));
+                int steps = 0;
+                while (cur >= 0 && (uint32_t)cur < nsyms && steps++ < 4096) {
+                    const SymRec& s = syms[cur];
+                    if (s.name_hash == h && s.name_len == len) {
+                        uint32_t tjid = __ldg(my_s2j + cur);
+                        bool is_def_proto = (tjid == UINT32_MAX) && (s.kind == SYM_FUNC) && (s.type_id == UINT32_MAX) && (d_def_claimed != nullptr);
+                        if (tjid != UINT32_MAX || is_def_proto) {
+                            bool is_direct_call = is_builtin_fn || (p + 1 <= be && __ldg(f_kind + p + 1) == TK_LPAREN);
+                            if (tjid != UINT32_MAX && is_direct_call && (d_job_alive[tjid] & 5u) == 5u) break;
+                            if (is_def_proto) {
+                                uint32_t didx = (uint32_t)s.val;
+                                if (didx < max_deferred && (d_def_claimed[didx >> 5] & (1u << (didx & 31u))) != 0u) break;
+                            }
+                            const char* sname = tu_str_ptr(env, ts.d_src, s.name_off);
+                            const char* cmp_t = is_builtin_fn ? tname : (f_src + __ldg(f_off + p));
+                            if (dev_streq(sname, len, cmp_t, len)) {
+                                if (tjid != UINT32_MAX) {
+                                    if (is_direct_call) {
+                                        if ((d_job_alive[tjid] & 4u) == 0u) atomicOr(&d_job_alive[tjid], 4u);
+                                    } else {
+                                        if (env.syms[cur].is_referenced == 0) {
+                                            d_envs[tu_id].syms[cur].is_referenced = 1;
+                                        }
+                                    }
+                                    if ((d_job_alive[tjid] & 1u) == 0u && (atomicOr(&d_job_alive[tjid], 1u) & 1u) == 0u) {
+                                        uint32_t pos = atomicAdd(d_q_tail, 1u);
+                                        d_bfs_queue[pos] = tjid;
+                                    }
+                                } else {
+                                    uint32_t didx = (uint32_t)s.val;
+                                    if (didx < max_deferred) {
+                                        uint32_t w = didx >> 5, bit = 1u << (didx & 31u);
+                                        if ((atomicOr(d_def_claimed + w, bit) & bit) == 0u) {
+                                            uint32_t pos = atomicAdd(d_live_def_cnt, 1u);
+                                            if (pos < max_deferred) d_live_def_idx[pos] = didx;
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    cur = s.next_hash;
+                }
+            }
+            } // end if (fj.body_start + threadIdx.x <= fj.body_end)
+            __syncthreads();
+        }
+        q_head = q_tail;
+        __threadfence();
+        grid.sync();
+    }
+
+    if (d_iters_out && blockIdx.x == 0u && threadIdx.x == 0u) {
+        *d_iters_out = iters;
+    }
+}
+
 __global__ void k_reach_prune_and_count(
     const FuncJob* __restrict__ d_flat_raw,
     const uint32_t* __restrict__ d_raw_tu_off,
@@ -1454,6 +1620,35 @@ void launch_reach_expand_block(
         ts, pch_ts, d_flat_raw, d_envs, d_sym_to_job, max_syms_tu,
         d_front_curr, front_cnt, d_job_alive, d_bfs_queue, d_q_tail,
         d_def_claimed, d_live_def_idx, d_live_def_cnt, max_deferred);
+}
+
+void launch_reach_expand_coop(
+    TokenStreamSoA ts, TokenStreamSoA pch_ts,
+    FuncJob* d_flat_raw, TuEnv* d_envs,
+    const uint32_t* d_sym_to_job, uint32_t max_syms_tu,
+    uint32_t* d_job_alive, uint32_t* d_bfs_queue, uint32_t* d_q_tail,
+    uint32_t* d_def_claimed, uint32_t* d_live_def_idx,
+    uint32_t* d_live_def_cnt, uint32_t max_deferred,
+    uint32_t* d_bfs_ring, uint32_t* d_iters_out)
+{
+    static int s_max_blocks_per_sm = 0;
+    static std::once_flag s_bfs_coop_once;
+    std::call_once(s_bfs_coop_once, []() {
+        gpu_prefer_max_l1(k_reach_expand_coop);
+        int mb = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, k_reach_expand_coop, 128, 0);
+        if (mb < 1) mb = 1;
+        s_max_blocks_per_sm = mb;
+    });
+    uint32_t grid_blocks = (uint32_t)gpu_dev_info().sm_count * (uint32_t)s_max_blocks_per_sm;
+    void* args[] = {
+        &ts, &pch_ts, &d_flat_raw, &d_envs, &d_sym_to_job, &max_syms_tu,
+        &d_job_alive, &d_bfs_queue, &d_q_tail,
+        &d_def_claimed, &d_live_def_idx, &d_live_def_cnt, &max_deferred, &d_bfs_ring, &d_iters_out
+    };
+    CUDA_CHECK(cudaLaunchCooperativeKernel(
+        (const void*)k_reach_expand_coop,
+        dim3(grid_blocks), dim3(128), args, 0, 0));
 }
 
 void launch_classify_trivial(

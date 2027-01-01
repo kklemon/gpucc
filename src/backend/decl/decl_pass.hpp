@@ -18,11 +18,18 @@ void launch_clone_pch_envs(
     const uint32_t* d_pch_fcnt, uint32_t pch_max_jobs,
     const int8_t* d_tu_pch_id, TuEnv* d_envs,
     FuncJob* d_raw_jobs, uint32_t max_jobs_per_tu,
-    uint32_t* d_tu_func_counts, uint32_t num_tus);
+    uint32_t* d_tu_func_counts, uint32_t num_tus,
+    uint32_t* d_pch_order_scratch = nullptr);
+
+void launch_select_giant_tus(
+    const uint32_t* d_sorted_toks, const uint32_t* d_sorted_tus,
+    uint32_t num_tus, uint32_t giant_thresh, uint32_t top_n,
+    uint32_t* d_giant_tus, int32_t* d_tu_giant_idx, uint32_t* d_n_giant);
 
 void launch_decl_prescan_giant(
     TokenStreamSoA ts, const TuDesc* d_tus,
-    const uint32_t* d_giant_tus, uint32_t n_giant,
+    const uint32_t* d_giant_tus, uint32_t max_giant,
+    const uint32_t* d_n_giant,
     PreDeclItem* d_pre_items, uint32_t* d_pre_cnts);
 
 void launch_decl_pass(
@@ -42,7 +49,8 @@ void launch_decl_deferred_structs_fast(
     uint32_t blocks,
     TokenStreamSoA ts, DeferredStructDef* d_def_structs,
     const uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
-    TuEnv* d_envs, uint32_t* d_slow_structs, uint32_t* d_slow_cnt);
+    TuEnv* d_envs, uint32_t* d_slow_structs, uint32_t* d_slow_cnt,
+    uint32_t* d_pend_out = nullptr, uint32_t* d_pend_cnt = nullptr);
 
 void launch_decl_deferred_structs_slow(
     uint32_t blocks,
@@ -63,6 +71,19 @@ void launch_layout_deferred_structs(
     const uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
     TuEnv* d_envs, uint32_t pass_tag, uint32_t force_complete,
     uint32_t* d_pend_out = nullptr, uint32_t* d_pend_cnt = nullptr);
+
+void launch_layout_deferred_structs_list(
+    uint32_t blocks,
+    DeferredStructDef* d_def_structs,
+    const uint32_t* d_pend_in, uint32_t n_in, uint32_t max_def_structs,
+    TuEnv* d_envs, uint32_t pass_tag, uint32_t force_complete,
+    uint32_t* d_pend_out, uint32_t* d_pend_cnt);
+
+void launch_layout_deferred_structs_pass0_compact(
+    DeferredStructDef* d_def_structs,
+    const uint32_t* d_pend_in, uint32_t n_in,
+    uint32_t orig_n, const uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
+    TuEnv* d_envs, uint32_t* d_pend_out, uint32_t* d_pend_cnt);
 
 void launch_layout_deferred_structs_list(
     uint32_t blocks,
