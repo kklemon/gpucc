@@ -286,7 +286,21 @@ static void init_tu_envs(ArchDWaveState& S) {
         e.diag_cnt        = S.diag.d_cnt;
         e.diag_cap        = S.diag.cap;
     }
-    CUDA_CHECK(cudaMemcpy(S.d_envs, S.h_envs.data(), sizeof(TuEnv) * S.num_tus, cudaMemcpyHostToDevice));
+    static TuEnv* s_pinned_envs     = nullptr;
+    static size_t s_pinned_envs_cap = 0;
+    if (S.num_tus > s_pinned_envs_cap) {
+        if (s_pinned_envs) { cudaFreeHost(s_pinned_envs); s_pinned_envs = nullptr; s_pinned_envs_cap = 0; }
+        size_t want = (S.num_tus < 2048u) ? 2048u : ((size_t)S.num_tus + 256u);
+        if (cudaMallocHost(&s_pinned_envs, sizeof(TuEnv) * want) == cudaSuccess) {
+            s_pinned_envs_cap = want;
+        }
+    }
+    if (s_pinned_envs && S.num_tus <= s_pinned_envs_cap) {
+        memcpy(s_pinned_envs, S.h_envs.data(), sizeof(TuEnv) * S.num_tus);
+        CUDA_CHECK(cudaMemcpyAsync(S.d_envs, s_pinned_envs, sizeof(TuEnv) * S.num_tus, cudaMemcpyHostToDevice, 0));
+    } else {
+        CUDA_CHECK(cudaMemcpy(S.d_envs, S.h_envs.data(), sizeof(TuEnv) * S.num_tus, cudaMemcpyHostToDevice));
+    }
 }
 
 static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledObjResult& out) {
@@ -756,7 +770,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)S.total_funcs * 64ULL  + 4096ULL;
     }
     uint64_t max_ir_cap = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (224ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
-    {
+    if (exact_ir_need > 160ULL * 1024 * 1024) {
         size_t mfree = 0, mtotal = 0;
         if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess) {
             size_t pool_free = 0;

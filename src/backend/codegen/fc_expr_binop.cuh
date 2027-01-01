@@ -1320,8 +1320,9 @@ fetch_operand:
                 }
             }
         }
-        // Fast-Path C (outlined): `arr_or_ptr[imm | local | local +/- imm]`
-        if (cur.kind() == TK_IDENT && cur.kind(1) == TK_LBRACK && cur.ts->d_match) {
+        // Fast-Path C (outlined): `arr_or_ptr[imm | local | local +/- imm]` (-O2+ register-direct array leaf)
+        if (cf_opt_level(env->compile_flags) >= 2u &&
+            cur.kind() == TK_IDENT && cur.kind(1) == TK_LBRACK && cur.ts->d_match) {
             if (try_gen_binop_arr_leaf(lhs)) {
                 cur_is_imm = false;
                 has_runtime_lhs = true;
