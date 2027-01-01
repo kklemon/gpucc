@@ -903,6 +903,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                 if (f.error == FERR_CASES)   why = "has too many case labels";
                 if (f.error == FERR_NESTING) why = "is nested too deeply";
                 if (f.error == FERR_LABEL)   why = "has a `break` or `continue` with a name that is no loop around it";
+                if (f.error == FERR_VLA)     why = "has an array with an inner dimension that is not constant";
                 if (f.error == FERR_ARGS)    why = "has a call with too many arguments";
                 fprintf(stderr, "%s: error: function '%s' %s\n", wave_names[f.tu_id].c_str(), f.name, why);
             }

@@ -7396,17 +7396,36 @@ struct FuncCompilerT {
                 cur.match(TK_LBRACK);
                 gen_expr(depth + 1); // count in RAX
                 cur.match(TK_RBRACK);
-                uint32_t esz = env->types[base_tid].size ? env->types[base_tid].size : 1;
+                uint32_t elem_tid = base_tid, dims[4], nd = 0;
+                while (cur.kind() == TK_LBRACK && nd < 4u) {
+                    cur.pos++;
+                    ConstEval ev{cur, *env, 0, &lt};
+                    int64_t n = ev.eval_cond();
+                    if (ev.failed || ev.unknown || n < 0) err_code = FERR_VLA;
+                    dims[nd++] = (uint32_t)n;
+                    cur.match(TK_RBRACK);
+                }
+                while (nd > 0) elem_tid = tu_make_array(*env, elem_tid, dims[--nd], true);
+                emit_cast(TID_I64, TID_U64);
+                uint32_t esz = env->types[elem_tid].size ? env->types[elem_tid].size : 1;
                 if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
+                int32_t ptr_slot = alloc_stack(24, 8); // the array, the stack pointer to restore at the end of its scope, and the size
+                a.mov_mr64(RBP, ptr_slot + 16, RAX);
                 a.add_ri64(RAX, 15);
                 a.and_ri64(RAX, -16);
-                int32_t ptr_slot = alloc_stack(16, 8); // the array, and the stack pointer to restore at the end of its scope
                 a.mov_mr64(RBP, ptr_slot + 8, RSP);
                 a.sub_rr64(RSP, RAX);
                 a.mov_mr64(RBP, ptr_slot, RSP);
                 has_any_cleanup = true;
                 add_local(cur.ts->d_val[name_tok], cur.ts->d_off[name_tok], cur.ts->d_len[name_tok],
-                          tu_make_ptr(*env, base_tid), ptr_slot, 4);
+                          tu_make_ptr(*env, elem_tid), ptr_slot, 4);
+                if (cur.match(TK_ASSIGN)) {  // C23: only = {}
+                    cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+                    a.mov_rr64(RDI, RSP);
+                    a.xor_rr32(RAX, RAX);
+                    a.mov_rm64(RCX, RBP, ptr_slot + 16);
+                    a.rep_stosb();
+                }
                 if (!cur.match(TK_COMMA)) break;
                 continue;
             }
