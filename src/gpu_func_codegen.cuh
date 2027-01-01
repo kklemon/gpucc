@@ -8889,9 +8889,34 @@ struct FuncCompilerT {
     }
 
     // Outlined `switch (expr) stmt` handler (keeps gen_stmt compact in L1I!)
+    // C2y `if (T x = f(); x > 1)` and `if (T x = f())`, also in switch: is there a declaration behind the parenthesis?
+    __device__ __noinline__ bool cond_has_decl() {
+        if (cur.kind() != TK_LPAREN) return false;
+        TokCursor c = cur;
+        c.pos++;
+        return (c.kind() == TK_ATTRIBUTE || c.kind() == TK_AUTO_TYPE || c.kind() != TK_IDENT || cur.kind(2) == TK_IDENT || cur.kind(2) == TK_STAR) &&
+               c.kind() != TK_EXTENSION && is_local_or_global_type_start_at(c);
+    }
+    // The declaration, and the value of the condition
+    __device__ __noinline__ ExprVal gen_decl_cond(int depth) {
+        uint32_t first = num_locals, start = cur.pos;
+        gen_local_decl(depth + 1);
+        if (cur.pos > start && cur.kinds[cur.pos - 1u] == TK_SEMI) return gen_expr(depth + 1);
+        if (num_locals <= first) return {TID_I32, false, 0, 0};
+        const LocalVar& lv = sc->locals[num_locals - 1u];
+        emit_load(lv.type_id, RBP, lv.rbp_off);
+        return {lv.type_id, false, 0, 0};
+    }
     __device__ __noinline__ void gen_stmt_switch(int depth) {
         const uint32_t sw_tok = cur.pos;
         cur.pos++;
+        if (cond_has_decl()) {
+            push_scope();
+            cur.match(TK_LPAREN);
+            gen_switch_body(gen_decl_cond(depth), sw_tok, depth);
+            pop_scope();
+            return;
+        }
         if (cur.kind() == TK_LPAREN) {
             uint32_t cond_s = cur.pos + 1;
             uint32_t save_lp = cur.pos;
@@ -8976,7 +9001,10 @@ struct FuncCompilerT {
             cur.pos = save_lp;
         }
         cur.match(TK_LPAREN);
-        ExprVal ev = gen_expr(depth + 1);
+        gen_switch_body(gen_expr(depth + 1), sw_tok, depth);
+    }
+    // After the controlling expression, whose value is in RAX
+    __device__ __noinline__ void gen_switch_body(ExprVal ev, uint32_t sw_tok, int depth) {
         cur.match(TK_RPAREN);
         uint32_t etid = ty_int_promote(*env, ty_decay(*env, ev.type_id));
         emit_cast(ev.type_id, etid);
@@ -9341,9 +9369,12 @@ struct FuncCompilerT {
 #endif
             uint32_t jmp_base = sc->if_jmp_sp;
             int n_end_jmps = 0;
+            uint32_t if_scopes = 0;
             while (cur.pos < cur.end) {
                 cur.pos++; // consume 'if'
-                if (cur.kind() == TK_LPAREN) {
+                bool has_decl = cond_has_decl();
+                if (has_decl) { push_scope(); if_scopes++; }
+                if (!has_decl && cur.kind() == TK_LPAREN) {
                     uint32_t cond_s = cur.pos + 1;
                     uint32_t save_lp = cur.pos;
                     uint32_t m_rp = cur.ts->d_match ? __ldg(cur.ts->d_match + save_lp) : UINT32_MAX;
@@ -9407,7 +9438,7 @@ struct FuncCompilerT {
                 cur.match(TK_LPAREN);
                 uint32_t j_else = 0u;
                 bool fast_if = false;
-                {
+                if (!has_decl) {
                     uint8_t ik0 = cur.kind();
                     // Fast-path: `if (local)` / `if (!local)` / `if (local == 0)` / `if (local != 0)` for scalar int/ptr stack locals!
                     uint32_t loc_p = UINT32_MAX, end_p = UINT32_MAX;
@@ -9438,7 +9469,11 @@ struct FuncCompilerT {
                         }
                     }
                 }
-                if (!fast_if) {
+                if (has_decl) {
+                    ExprVal cv = gen_decl_cond(depth);
+                    cur.match(TK_RPAREN);
+                    j_else = emit_branch_cond(ty_decay(*env, cv.type_id), true);
+                } else if (!fast_if) {
                     ExprVal cv = gen_expr(depth + 1);
                     cur.match(TK_RPAREN);
                     j_else = emit_branch_cond(ty_decay(*env, cv.type_id), true);
@@ -9488,6 +9523,7 @@ struct FuncCompilerT {
             }
             for (int i = 0; i < n_end_jmps; i++) a.patch_branch(sc->if_end_jmps[jmp_base + (uint32_t)i], a.pos);
             sc->if_jmp_sp = jmp_base;
+            while (if_scopes-- > 0) pop_scope();
             return;
         }
 
