@@ -5377,9 +5377,11 @@ struct FuncCompilerT {
                     }
                 }
             }
+            uint32_t unary_ir_s = a.pos;
             lhs = gen_unary(depth + 1);
             if (lhs.bit_width > 0 && (sp > 0 || binop_prec_of(cur.kind()) > 0)) lhs = {bitfield_promoted_type(lhs), false, 0, 0};
-            cur_is_imm = false;
+            cur_is_imm = ty_is_int(env->types[lhs.type_id]) && a.try_get_single_imm(unary_ir_s, cur_imm);  // sizeof
+            if (cur_is_imm) cur_imm_ir = unary_ir_s;
             has_runtime_lhs = true;
             break;
         }

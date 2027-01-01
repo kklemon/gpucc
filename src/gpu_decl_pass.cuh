@@ -1330,9 +1330,33 @@ struct ConstEval {
         return true;
     }
 
+    // "abc"[1] and ("abc")[1]
+    __device__ __noinline__ bool eval_string_element(int64_t& out) {
+        uint32_t s = 0, n = 0;
+        while (cur.kind(s) == TK_LPAREN) s++;
+        while (cur.kind(s + n) == TK_STR) n++;
+        if (n == 0) return false;
+        for (uint32_t i = 0; i < s; i++) if (cur.kind(s + n + i) != TK_RPAREN) return false;
+        if (cur.kind(2 * s + n) != TK_LBRACK) return false;
+        TokCursor lit{cur.ts, cur.pos + s, cur.end, cur.dscr};
+        uint32_t esz = str_lit_elem_size(lit), u = 0;
+        cur.pos += 2 * s + n + 1;
+        int64_t idx = eval_cond();
+        cur.match(TK_RBRACK);
+        out = 0;  // the terminating one
+        for (; idx >= 0 && lit.kind() == TK_STR; lit.pos++) {
+            StrUnitReader rd(lit.tok_str(), lit.tok_len(), lit.tok_flags(), esz);
+            while (idx >= 0 && rd.next(u)) if (idx-- == 0) out = (esz == 1u && !(env.compile_flags & CF_UNSIGNED_CHAR)) ? (int64_t)(int8_t)u : (int64_t)u;
+        }
+        last_ct = 0;
+        return true;
+    }
+
     __device__ int64_t eval_primary() {
         if (depth > 32) { last_ct = 0; return 0; }
         uint8_t k = cur.kind();
+        int64_t elem = 0;
+        if ((k == TK_STR || (k == TK_LPAREN && (cur.kind(1) == TK_STR || cur.kind(1) == TK_LPAREN))) && eval_string_element(elem)) return elem;
         if (k == TK_INT) {
             uint64_t uv = cur.tok_val();
             uint16_t fl = cur.tok_flags();
@@ -4505,9 +4529,13 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
     cur.pos = outer_save;
 
     // Arithmetic with floating literals
-    bool has_fp = false;
+    bool has_fp = false;  // or 128-bit or complex ones
     for (uint32_t p = cur.pos, bd = 0; p < cur.end && p < cur.pos + 512u && !has_fp; p++) {
         uint8_t k = cur.kinds[p];
+        uint32_t cast_tid = 0;
+        if (k == TK_IDENT && p > 0 && cur.kinds[p - 1] == TK_LPAREN && p + 1 < cur.end && cur.kinds[p + 1] == TK_RPAREN &&
+            tu_lookup_typedef_tid(env, cur.src, cur.vals[p], cur.src + cur.offs[p], cur.lens[p], cast_tid) &&
+            ty_is_wide(env.types[cast_tid])) { has_fp = true; break; }
         if (k == TK_LPAREN) bd++;
         else if (k == TK_RPAREN) { if (bd == 0) break; bd--; }
         else if (k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE || (k == TK_COMMA && bd == 0)) break;
