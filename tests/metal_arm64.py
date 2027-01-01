@@ -4888,6 +4888,42 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang","-std=c99","old_main.c","old.o","-o","old"],cwd=work,check=True)
         subprocess.run([work / "old"],cwd=work,check=True,timeout=10)
 
+    # Resolve an umbrella's children after standard framework paths.
+    # Neither the child nor a sibling must leak into the next input.
+    inputs_fw = []
+    for parent, number in [("First", 11), ("Second", 22)]:
+        umbrella = work / "Frameworks" / (parent + ".framework")
+        root = umbrella / "Headers"
+        root.mkdir(parents=True)
+        (root / "Entry.h").write_text("""
+            #if !__has_include(<Inner/Value.h>)
+            #error missing nested framework
+            #endif
+            #include <Inner/Value.h>
+        """)
+        for child, name, data in [("Inner","Value","#include <Peer/Number.h>"),
+                                  ("Peer","Number","#define NUMBER " + str(number))]:
+            root = umbrella / "Frameworks" / (child + ".framework") / "Headers"
+            root.mkdir(parents=True)
+            (root / (name + ".h")).write_text(data + "\n")
+        name = parent + ".c"
+        inputs_fw.append(name)
+        (work / name).write_text(f"""
+            #if __has_include(<Inner/Value.h>)
+            #error leaked subframework
+            #endif
+            #include <{parent}/Entry.h>
+            #if NUMBER != {number}
+            #error resolved sibling under wrong umbrella
+            #endif
+            int answer(void) {{return NUMBER;}}
+        """)
+    run("--cpu", "-F", "Frameworks", "-c", *inputs_fw)
+    objects = [(work / f).with_suffix(".o") for f in inputs_fw]
+    fw_reference = [o.read_bytes() for o in objects]
+    run("--check", "--native-pp", "-FFrameworks", "-j", "1", "-c", *inputs_fw)
+    assert [o.read_bytes() for o in objects] == fw_reference
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',

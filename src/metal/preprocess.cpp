@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -358,6 +359,7 @@ struct HeaderCache::Impl {
     struct Search {
         struct Hit { const Parsed* source; string path; int dir; };
         vector<string> dirs;
+        vector<size_t> frameworks;
         std::unordered_map<string, Hit> resolved;
     };
     std::mutex search_mutex;
@@ -372,6 +374,7 @@ struct HeaderCache::Impl {
     bool check = false;
     uint64_t generation = 0;
     vector<string> dirs;
+    vector<size_t> frameworks;
     vector<Macro> defines;
     string root;
     Source profile, darwin;
@@ -505,6 +508,7 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
     cache.plan_options = options;
     cache.plan_profile = cache.profile;
     cache.dirs.clear();
+    cache.frameworks.clear();
     cache.defines.clear();
     std::time_t now = std::time(nullptr);
     std::tm local{};
@@ -517,7 +521,10 @@ void HeaderCache::begin(const vector<string>& options, const string& root, const
         cache.defines.emplace_back(macro);
     }
     for (auto& arg : options) {
-        if (arg.rfind("-I", 0) == 0) {
+        if (target && arg.rfind("-F",0) == 0) {
+            cache.frameworks.push_back(cache.dirs.size());
+            cache.dirs.push_back(arg.substr(2));
+        } else if (arg.rfind("-I", 0) == 0) {
             auto dir = arg.substr(2);
             if (std::find(cache.dirs.begin(), cache.dirs.end(), dir) == cache.dirs.end())
                 cache.dirs.push_back(dir);
@@ -608,7 +615,7 @@ struct Unit {
     std::unordered_set<string> oncePaths{};
     std::unordered_map<string,vector<uint32_t>> saved_macros{};
     vector<Identifier> pending{};
-    vector<string> dirs;
+    vector<string> dirs, enclosing{};
     HeaderCache::Impl::Search& search = cache.search();
 
     void define(const Macro& m, bool shared = true) {
@@ -822,26 +829,35 @@ struct Unit {
         }
         fs::path name(arg.substr(1, arg.size()-2));
         int first = next ? dir+1 : (arg.front() == '"' || name.is_absolute() ? -1 : 0);
+        auto load = [&](const fs::path& file, int index, bool shared) {
+            auto p = file.string();
+            if (probe) return fs::is_regular_file(cache.resolve(p));
+            auto h = cache.load(cache.resolve(p));
+            if (!h) return false;
+            if (reuse && shared) search.resolved.emplace(key, HeaderCache::Impl::Search::Hit{h.get(),p,index});
+            if (!once.count(h.get())) process(*h,p,index,depth+1);
+            return true;
+        };
+        string framework;
+        if (cache.arm64 && !name.is_absolute()) {
+            auto target = name.string();
+            auto slash = target.find('/');
+            if (slash != string::npos && slash && slash+1 < target.size())
+                framework = target.substr(0,slash)+".framework/Headers/"+target.substr(slash+1);
+        }
         for (int i = first; i < (int)dirs.size(); ++i) {
             auto base = i < 0 ? fs::path(path).parent_path() : fs::path(dirs[i]);
-            fs::path relative = name;
-            if (cache.arm64 && i >= 0 && size_t(i) >= dirs.size()-cache.dialect->framework_dirs.size()) {
-                // A framework search root maps <Foo/Path.h> to
-                // Foo.framework/Headers/Path.h. Probes use the same rule.
-                auto path = name.string();
-                auto slash = path.find('/');
-                if (slash == string::npos || !slash || slash+1 == path.size()) continue;
-                relative = path.substr(0,slash)+".framework/Headers/"+path.substr(slash+1);
-            }
-            auto p = (base / relative).string();
-            if (probe) {
-                if (fs::is_regular_file(cache.resolve(p))) return true;
-            } else if (auto h = cache.load(cache.resolve(p))) {
-                if (reuse) search.resolved.emplace(std::move(key), HeaderCache::Impl::Search::Hit{h.get(), p, i});
-                if (!once.count(h.get())) process(*h, p, i, depth+1);
-                return true;
-            }
+            bool root = cache.arm64 && i >= 0 &&
+                (size_t(i) >= dirs.size()-cache.dialect->framework_dirs.size() ||
+                 std::binary_search(cache.frameworks.begin(),cache.frameworks.end(),size_t(i)));
+            if (root && framework.empty()) continue;
+            if (load(root ? base/framework : base/name,i,true)) return true;
         }
+        // Subframeworks are visible through their enclosing frameworks,
+        // innermost first. Never cache such a hit by header name alone.
+        if (!next && !framework.empty())
+            for (size_t n = enclosing.size(); n; --n)
+                if (load(fs::path(enclosing[n-1])/framework,dir,false)) return true;
         if (probe) return false;
         throw runtime_error("header not found: " + string(arg) + " (supply -I for headers)");
     }
@@ -901,6 +917,19 @@ struct Unit {
 
     void process(const Parsed& src, const string& path, int dir, unsigned depth) {
         if (depth > 128) throw runtime_error("include nesting exceeds 128");
+        size_t parents = enclosing.size();
+        if (cache.arm64) {
+            auto slash = path.rfind(".framework/");
+            if (slash != string::npos) {
+                auto nested = path.substr(0,slash+11)+"Frameworks";
+                if (enclosing.empty() || enclosing.back() != nested) enclosing.push_back(std::move(nested));
+            }
+        }
+        struct Restore {
+            vector<string>& paths;
+            size_t count;
+            ~Restore() { paths.resize(count); }
+        } restore{enclosing,parents};
         Chunk joined{};
         VfsFileEntry file{};
         GpuVfs vfs{};
@@ -1022,7 +1051,8 @@ struct Unit {
                         reusable = false;
                         once.insert(&src);
                         if (!oncePaths.insert(fs::canonical(cache.resolve(path)).string()).second) return;
-                    } else if (arg.substr(0,4) == "pack" || (cache.arm64 && arg.substr(0,14) == "GCC visibility"))
+                    } else if (arg.substr(0,4) == "pack" || (cache.arm64 &&
+                               (arg.substr(0,14) == "GCC visibility" || arg.substr(0,14) == "options align=")))
                         literal("#pragma " + c.text + "\n");
                 } else if (d == Op::Warning) diagnostics += path + ":" + std::to_string(line) + ": " + c.text + "\n";
                 else if (d == Op::Error) throw runtime_error("#error " + c.text);
@@ -1071,7 +1101,8 @@ struct Unit {
             auto& frameworks = cache.dialect->framework_dirs;
             dirs.insert(dirs.end(),frameworks.begin(),frameworks.end());
         }
-        if (search.dirs != dirs) {
+        if (search.dirs != dirs || search.frameworks != cache.frameworks) {
+            search.frameworks = cache.frameworks;
             search.resolved.clear();
             search.dirs = dirs;
         }

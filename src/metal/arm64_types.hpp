@@ -360,13 +360,13 @@ inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
             base = arm_qualify_atomic(base);
             if (base == ARM_INVALID) return base;
         }
-#ifndef GPUCC_METAL_SHADER
-        else if (p.host_aliases && p.peek() == TK_IDENT && p.len[p.pos] >= 8 && p.src[p.off[p.pos]] == '_') {
-            std::string_view name(p.src+p.off[p.pos],p.len[p.pos]);
-            if (name != "_Nullable" && name != "_Nonnull" && name != "_Null_unspecified") break;
+        else if (p.peek() == TK_IDENT && p.len[p.pos] >= 8 && p.src[p.off[p.pos]] == '_') {
+            auto name = p.src+p.off[p.pos];
+            uint32_t length = p.len[p.pos];
+            if (!arm_word(name,length,"_Nullable") && !arm_word(name,length,"_Nonnull") &&
+                !arm_word(name,length,"_Null_unspecified")) break;
             ++p.pos;
         }
-#endif
         else break;
     }
     return base;

@@ -37,7 +37,8 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
         bool arg = pos < close && ts.d_kind[pos] == TK_LPAREN;
         uint32_t past = arg ? ts.d_match[pos]+1 : pos;
         if (past < pos || past > close) throw runtime_error("invalid ARM64 attribute arguments");
-        if (!arg && key == "noreturn") terminal = true;
+        if (!arg && key == "overloadable") unsupported = overloadable = true;
+        else if (!arg && key == "noreturn") terminal = true;
         else if (!arg && key == "weak") descriptor |= 0x80; // N_WEAK_DEF
         else if (!arg && (key == "used" || key == "retain")) descriptor |= 0x20; // N_NO_DEAD_STRIP
         else if (key == "constructor" || key == "destructor") {
@@ -92,6 +93,11 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
 static bool tag_only(const TokenStreamSoA& ts, uint32_t first, uint32_t end) {
     uint32_t i = first+1;
     if (i < end && ts.d_kind[i] == TK_IDENT) ++i;
+    if (ts.d_kind[first] == TK_ENUM && i < end && ts.d_kind[i] == TK_COLON) {
+        ++i;
+        if (i < end && ts.d_kind[i] == TK_UNSIGNED) ++i;
+        if (i >= end || ts.d_kind[i++] != TK_INT_KW) return false;
+    }
     if (i < end && ts.d_kind[i] == TK_LBRACE) i = ts.d_match[i]+1;
     while (i+1 < end && ts.d_kind[i] == TK_ATTRIBUTE && ts.d_kind[i+1] == TK_LPAREN)
         i = ts.d_match[i+1]+1;
@@ -371,6 +377,19 @@ void ArmUnit::type_alias(const TokenStreamSoA& ts, uint32_t start, uint32_t end)
         ++p.pos;
         alias_declarators(ts,p,t->second.type,start,attrs,false);
         return;
+    }
+    // Some large SDKs follow each standalone tag definition with a
+    // separate typedef. Keep the same lazy lookup as an inline typedef.
+    if (p.pos == start && start+4 == end && (p.peek() == TK_STRUCT || p.peek() == TK_UNION) &&
+        p.kind[start+1] == TK_IDENT && p.kind[start+2] == TK_IDENT) {
+        auto it = layouts.find(spelling(ts,start+1));
+        auto key = spelling(ts,start+2);
+        if (it != layouts.end() && ts.d_kind[it->second] == p.peek() && !aliases.count(key)) {
+            auto entry = alias_records.emplace(key,it->second);
+            if (!entry.second && entry.first->second != it->second)
+                throw runtime_error("conflicting ARM64 record typedef");
+            return;
+        }
     }
     // Resolve tags nested in type names, including _Atomic(struct T *).
     // Otherwise the shared parser treats the pointer as opaque void *.
@@ -711,12 +730,11 @@ ArmSignature& ArmUnit::resolve(const TokenStreamSoA& ts, uint32_t token) {
     throw runtime_error("undeclared ARM64 callee " + std::string(name));
 }
 
-// SDK inline helpers have matching inline prototypes and often call
-// one another. Neither a prototype nor a call from another unused body
-// requires an out-of-line copy. Restrict pruning to the simple leading
-// inline-attribute form. Keep every unrecognized declaration as a root.
+// SDK inline helpers may reference one another, or form overload sets.
+// Only prune recognized inline signatures. Attributes that force emission,
+// link aliases or register initializers must keep the entire group alive.
 static std::unordered_set<uint32_t> unused_inlines(const TokenStreamSoA& ts, uint32_t first, uint32_t end) {
-    std::unordered_map<std::string_view,ArmJob> bodies;
+    std::unordered_map<std::string_view,std::vector<ArmJob>> bodies;
     std::vector<ArmJob> skip;
     const auto* kind = ts.d_kind;
     for (uint32_t k = first; k < end;) {
@@ -724,32 +742,42 @@ static std::unordered_set<uint32_t> unused_inlines(const TokenStreamSoA& ts, uin
         if (!ptr) break;
         uint32_t start = uint32_t(ptr-kind);
         k = start+1;
-        if (start > first && kind[start-1] == TK_STATIC) --start;
-        if ((start > first && kind[start-1] != TK_SEMI && kind[start-1] != TK_RBRACE) ||
-            k+1 >= end || kind[k] != TK_ATTRIBUTE || kind[k+1] != TK_LPAREN) continue;
-        uint32_t close = ts.d_match[k+1];
-        if (close != k+5 || close >= end) continue;
-        auto attr = spelling(ts,k+3);
-        if (attr != "always_inline" && attr != "__always_inline__") continue;
-        uint32_t id = close+1;
-        ArmAttributes attrs;
-        while (id < end && kind[id] == TK_ATTRIBUTE) id = attrs.parse(ts,id,end);
-        if (attrs.unsupported || attrs.descriptor || attrs.lifetime.active() || !attrs.alias.empty()) continue;
-        while (id+1 < end && kind[id+1] != TK_LPAREN &&
+        bool local = start > first && kind[start-1] == TK_STATIC;
+        if (local) --start;
+        if (start > first && kind[start-1] != TK_SEMI && kind[start-1] != TK_RBRACE) continue;
+        bool candidate = false, keep = false;
+        auto attributes = [&](uint32_t& at) {
+            while (at < end && kind[at] == TK_ATTRIBUTE) {
+                if (at+3 >= end || kind[at+1] != TK_LPAREN) return false;
+                uint32_t close = ts.d_match[at+1];
+                if (close <= at+3 || close >= end) return false;
+                for (uint32_t i = at+3; i < close; ++i) {
+                    if (kind[i] != TK_IDENT) continue;
+                    auto key = spelling(ts,i);
+                    if (key.size() > 4 && key.substr(0,2) == "__" && key.substr(key.size()-2) == "__")
+                        key = key.substr(2,key.size()-4);
+                    if (key == "always_inline" || (local && key == "overloadable")) candidate = true;
+                    if (key == "constructor" || key == "destructor" || key == "used" || key == "retain" ||
+                        key == "alias" || key == "section" || key == "weak") keep = true;
+                }
+                at = close+1;
+            }
+            return true;
+        };
+        uint32_t id = k;
+        while (id+1 < end && attributes(id) && id+1 < end && kind[id+1] != TK_LPAREN &&
                (arm_type_start(kind[id]) || kind[id] == TK_STAR || kind[id] == TK_IDENT)) ++id;
         if (id+1 >= end || kind[id] != TK_IDENT || kind[id+1] != TK_LPAREN) continue;
-        close = ts.d_match[id+1];
+        auto close = ts.d_match[id+1];
         if (close <= id+1 || close+1 >= end) continue;
         uint32_t body = close+1;
-        while (body < end && kind[body] == TK_ATTRIBUTE) body = attrs.parse(ts,body,end);
-        if (body >= end || attrs.unsupported || attrs.descriptor || attrs.lifetime.active() ||
-            !attrs.alias.empty() || !attrs.section.empty()) continue;
+        if (!attributes(body) || body >= end || !candidate || keep) continue;
         if (kind[body] == TK_LBRACE) {
             if (ts.d_match[body] <= body || ts.d_match[body] >= end) continue;
             k = ts.d_match[body]+1;
-            bodies.emplace(spelling(ts,id),ArmJob{body,k});
         } else if (kind[body] == TK_SEMI) k = body+1;
         else continue;
+        bodies[spelling(ts,id)].push_back({body,k});
         skip.push_back({start,k});
     }
     std::vector<ArmJob> live;
@@ -758,7 +786,7 @@ static std::unordered_set<uint32_t> unused_inlines(const TokenStreamSoA& ts, uin
             if (kind[i] != TK_IDENT) continue;
             auto found = bodies.find(spelling(ts,i));
             if (found == bodies.end()) continue;
-            live.push_back(found->second);
+            live.insert(live.end(),found->second.begin(),found->second.end());
             bodies.erase(found);
         }
     };
@@ -769,13 +797,15 @@ static std::unordered_set<uint32_t> unused_inlines(const TokenStreamSoA& ts, uin
     mark(first,end);
     for (size_t i = 0; i < live.size(); ++i) mark(live[i].first,live[i].end);
     std::unordered_set<uint32_t> unused;
-    for (auto entry : bodies) unused.insert(entry.second.first);
+    for (auto& entry : bodies) for (auto range : entry.second) unused.insert(range.first);
     return unused;
 }
 
 void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t* shapes, bool check) {
     uint32_t prev = td.pp_off;
     std::vector<bool> visibility;
+    uint32_t pack = 0;
+    std::vector<uint32_t> packs;
     auto gap = [&](uint32_t next, bool boundary = false) {
         if (arm_space(ts.d_src, prev, next)) return;
         // Darwin headers carry diagnostics through clang -E -P. The lexer
@@ -786,14 +816,24 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             auto line = rest.substr(0,end);
             auto first = line.find_first_not_of(" \t\r\f\v");
             if (first != line.npos) line = line.substr(first,line.find_last_not_of(" \t\r\f\v")-first+1);
-            if (boundary && line == "#pragma GCC visibility push(hidden)") visibility.push_back(true);
+            if (boundary && line == "#pragma options align=power") {
+                // On Apple Silicon power alignment uses the natural ABI.
+                packs.push_back(pack);
+                pack = 0;
+            } else if (boundary && line == "#pragma options align=reset") {
+                if (packs.empty()) throw runtime_error("unmatched pragma options align=reset");
+                pack = packs.back();
+                packs.pop_back();
+            } else if (boundary && line == "#pragma GCC visibility push(hidden)") visibility.push_back(true);
             else if (boundary && line == "#pragma GCC visibility push(default)") visibility.push_back(false);
             else if (boundary && line == "#pragma GCC visibility pop") {
                 if (visibility.empty()) throw runtime_error("unmatched ARM64 visibility pop");
                 visibility.pop_back();
             } else if (first != line.npos && line.substr(0,25) != "#pragma clang diagnostic " &&
                        line.substr(0,23) != "#pragma GCC diagnostic " &&
-                       line.substr(0,29) != "#pragma clang assume_nonnull ")
+                       line.substr(0,29) != "#pragma clang assume_nonnull " &&
+                       line != "#pragma clang attribute push" && line != "#pragma clang attribute pop" &&
+                       line.find("#pragma clang attribute (__attribute__((availability(") != 0)
                 throw runtime_error("arm64-darwin requires directive-free C (use -E -P) at byte " +
                                 std::to_string(prev-td.pp_off));
             if (end == rest.npos) break;
@@ -872,6 +912,13 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
     };
     bool checked_inlines = false;
     std::unordered_set<uint32_t> unused;
+    auto unused_inline = [&](uint32_t pos) {
+        if (!checked_inlines) {
+            unused = unused_inlines(ts,td.tok_start,end);
+            checked_inlines = true;
+        }
+        return unused.count(pos) != 0;
+    };
     // Type names in constant declarations may refer to a lazily materialized
     // record. Resolve those layouts before evaluating the expression.
     auto requirement = [&](uint32_t at, uint32_t limit, uint32_t& alignment) {
@@ -909,8 +956,6 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
         if (q.pos != q.end) throw runtime_error("invalid ARM64 constant declaration");
         return q.end+1;
     };
-    uint32_t pack = 0;
-    std::vector<uint32_t> packs;
     while (start < end) {
         gap(ts.d_off[start],true);
         prev = ts.d_off[start];
@@ -1036,7 +1081,14 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             }
             bool record = head < j && (ts.d_kind[head] == TK_STRUCT || ts.d_kind[head] == TK_UNION);
             uint32_t open = head+1;
+            uint32_t record_pack = pack;
             while (record && open < j && ts.d_kind[open] == TK_ATTRIBUTE) {
+                if (open+5 < j && ts.d_match[open+1] == open+5 && ts.d_match[open+2] == open+4 &&
+                    (spelling(ts,open+3) == "packed" || spelling(ts,open+3) == "__packed__")) {
+                    record_pack = 1;
+                    open += 6;
+                    continue;
+                }
                 open = tag_attrs.parse(ts,open,j);
                 if (tag_attrs.unsupported || tag_attrs.descriptor || tag_attrs.align)
                     throw runtime_error("unsupported ARM64 tag attribute at byte " + std::to_string(ts.d_off[head]));
@@ -1044,7 +1096,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             bool named = record && open < j && ts.d_kind[open] == TK_IDENT;
             if (named) ++open;
             bool body = record && open < j && ts.d_kind[open] == TK_LBRACE;
-            uint32_t after = body ? ts.d_match[open]+1 : j, record_pack = pack;
+            uint32_t after = body ? ts.d_match[open]+1 : j;
             // GNU trailing tag attributes apply to the layout itself.
             while (after+5 < j && ts.d_kind[after] == TK_ATTRIBUTE &&
                    ts.d_kind[after+1] == TK_LPAREN && ts.d_match[after+1] == after+5 &&
@@ -1053,6 +1105,26 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 if (attr == "packed" || attr == "__packed__") record_pack = 1;
                 else if (attr != "may_alias" && attr != "__may_alias__") break;
                 after += 6;
+            }
+            // Availability and Swift annotations can follow a tag-only
+            // definition. Retain its layout for a later C typedef.
+            if (body && !alias && after < j && ts.d_kind[after] == TK_ATTRIBUTE) {
+                ArmAttributes meta;
+                while (after < j && ts.d_kind[after] == TK_ATTRIBUTE) {
+                    auto past = meta.parse(ts,after,j);
+                    if (meta.unsupported || meta.align || meta.descriptor || !meta.section.empty() ||
+                        !meta.alias.empty() || meta.lifetime.active()) break;
+                    after = past;
+                }
+            }
+            bool simple_alias = false;
+            if (alias && body && after < j && ts.d_kind[after] == TK_IDENT) {
+                auto past = after+1;
+                ArmAttributes meta;
+                while (past < j && ts.d_kind[past] == TK_ATTRIBUTE) past = meta.parse(ts,past,j);
+                simple_alias = past == j && !meta.unsupported && !meta.descriptor && !meta.lifetime.active() &&
+                               meta.section.empty() && meta.alias.empty();
+                if (simple_alias && meta.align) tag_attrs.align = meta.align;
             }
             bool transparent = alias && body && ts.d_kind[head] == TK_UNION && after+7 == j &&
                 ts.d_kind[after] == TK_IDENT && ts.d_kind[after+1] == TK_ATTRIBUTE &&
@@ -1092,7 +1164,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                 rec.numeric = ARM_POINTER_UNION;
             } else if (head < j && ts.d_kind[head] == TK_ENUM && !function && !initializer && (alias || tag_only(ts,head,j))) {
                 enumeration(ts, head, j, alias);
-            } else if (body && (declarators || (alias && after+1 == j && ts.d_kind[j-1] == TK_IDENT) ||
+            } else if (body && (declarators || simple_alias ||
                          (!alias && after == j))) {
                 std::vector<uint32_t> completions;
                 for (uint32_t e = open+1; e < ts.d_match[open]; ++e) {
@@ -1106,7 +1178,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                         if (opaque.count(spelling(ts,e+1))) completions.push_back(e);
                     }
                 }
-                sources.emplace(head, Tag{head, open, ts.d_match[open]+1, record_pack, alias && !declarators ? j-1 : UINT32_MAX});
+                sources.emplace(head, Tag{head, open, ts.d_match[open]+1, record_pack, simple_alias ? after : UINT32_MAX});
                 if (named && !layouts.emplace(spelling(ts,open-1), head).second)
                     throw runtime_error("duplicate ARM64 record tag");
                 // Register every nested tag before completing any layout.
@@ -1124,12 +1196,12 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     if (ts.d_kind[after] == TK_IDENT && ts.d_kind[after+1] == TK_LBRACK &&
                         (!aliases.count(spelling(ts,after)) || p.pos != j))
                         throw runtime_error("invalid ARM64 record array typedef");
-                } else if (alias && !alias_records.emplace(spelling(ts,j-1), head).second)
+                } else if (alias && !alias_records.emplace(spelling(ts,after), head).second)
                     throw runtime_error("duplicate ARM64 record typedef");
                 if (named && opaque.count(spelling(ts,open-1)))
                     build_layout(ts,sources.at(head));
                 if (alias && !declarators && tag_attrs.align && build_layout(ts,sources.at(head)) != ARM_INVALID)
-                    aliases.at(spelling(ts,j-1)).alignment = tag_attrs.align;
+                    aliases.at(spelling(ts,after)).alignment = tag_attrs.align;
             } else if (body && !alias && !function && !tag_only(ts,head,j)) {
                 // A file-scope definition with a declarator completes the
                 // same tag as a standalone definition, including earlier
@@ -1165,7 +1237,10 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                         throw runtime_error("unsupported ARM64 function alias");
                     alias_symbols.push_back({spelling(ts,name),attrs.alias,attrs.descriptor,attrs.hidden});
                 }
-                if (!attrs.alias.empty() || referenced(start,j+1))
+                // Clang overloadable functions use mangled symbols. Never
+                // install them as ordinary C imports on a name collision.
+                if (!attrs.overloadable && (!attrs.alias.empty() ||
+                    (referenced(start,j+1) && !(inlined && !ext && unused_inline(j)))))
                     declare(ts, start, j+1, UINT32_MAX, local || (inlined && !ext), attrs.hidden, attrs.terminal);
             } else if (tagged && !initializer && tag_only(ts, start, j)) {
                 // A pointer in an intervening prototype must retain the
@@ -1199,12 +1274,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
             j = ts.d_match[j];
             if (j <= body || j >= end) throw runtime_error("unmatched ARM64 function body");
             prev = ts.d_off[j] + ts.d_len[j];
-            if (inlined && attributed && !ext && !attrs.lifetime.active() && !(attrs.descriptor & 0x20)) {
-                if (!checked_inlines) {
-                    unused = unused_inlines(ts,td.tok_start,end);
-                    checked_inlines = true;
-                }
-                if (unused.count(body)) {
+            if (inlined && !ext && !attrs.lifetime.active() && !(attrs.descriptor & 0x20)) {
+                if (unused_inline(body)) {
                     start = j+1;
                     continue;
                 }

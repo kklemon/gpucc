@@ -116,7 +116,7 @@ string clang_input(const string& name, const std::vector<string>& cpp, string& d
         "-U__GNUC__", "-U__clang__", "-U__clang_major__", "-U__has_extension",
         "-U__has_builtin", "-U__SSE2__", "-U__SSE__", "-U__MMX__"});
     for (auto& s : cpp)
-        if (!assembly || s.rfind("-I",0) == 0 || s.rfind("-D",0) == 0) args.push_back(s.c_str());
+        if (!assembly || s.rfind("-I",0) == 0 || s.rfind("-D",0) == 0 || s.rfind("-F",0) == 0) args.push_back(s.c_str());
     args.insert(args.end(), {"--", name.c_str(), nullptr});
     return run_clang(args,diagnostics,(assembly ? "assembly failed for " : "preprocessing failed for ") + name);
 }

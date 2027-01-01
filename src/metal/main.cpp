@@ -915,8 +915,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "-framework") {
             link.options.push_back(arg);
             link.options.push_back(value());
-        } else if (arg == "-L" || arg == "-l" || arg == "-F") link.options.push_back(arg+value());
-        else if (arg.rfind("-L",0) == 0 || arg.rfind("-l",0) == 0 || arg.rfind("-F",0) == 0 ||
+        } else if (arg.rfind("-F",0) == 0) cpp.push_back(arg == "-F" ? arg+value() : arg);
+        else if (arg == "-L" || arg == "-l") link.options.push_back(arg+value());
+        else if (arg.rfind("-L",0) == 0 || arg.rfind("-l",0) == 0 ||
                  arg == "-Wl,-dead_strip" || arg == "-pthread") link.options.push_back(arg);
         else if (arg == "-j") jobs = number();
         else if (arg == "--cpu") metal = false;
@@ -990,6 +991,11 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     // existing loose-object default for a batch without an output name.
     if (arm64 && !compile_only && !out.empty() && fs::path(out).extension() != ".o") linking = true;
 #endif
+    for (auto& opt : cpp) {
+        if (opt.rfind("-F",0) != 0) continue;
+        if (!arm64 || opt.size() == 2) throw runtime_error("-F requires a framework path and arm64-darwin");
+        if (linking) link.options.push_back(opt);
+    }
     if (linking) {
         if (!arm64 || compile_only || !codegen || repeat || !archive.empty())
             throw runtime_error("linking requires arm64-darwin without -c, --emit-archive or a stopping stage");

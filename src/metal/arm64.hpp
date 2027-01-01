@@ -18,7 +18,6 @@
 namespace gpucc {
 #endif
 
-#include "arm64_types.hpp"
 
 #ifndef GPUCC_METAL_SHADER
 struct ArmAlias { uint32_t type, declared, alignment = 0; };
@@ -45,6 +44,8 @@ __attribute__((noinline)) inline bool arm_word(ARM_DEVICE const char* s, uint32_
 }
 #undef ARM_CONSTANT
 
+#include "arm64_types.hpp"
+
 inline bool arm_space(ARM_DEVICE const char* src, uint32_t start, uint32_t end) {
     for (; start < end; ++start) {
         if (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n') continue;
@@ -53,6 +54,11 @@ inline bool arm_space(ARM_DEVICE const char* src, uint32_t start, uint32_t end) 
         if (arm_word(src+start,14,"#pragma unroll") &&
             (start+14 == end || src[start+14] == '\n' || src[start+14] == '\r')) {
             start += 13;
+            continue;
+        }
+        if (end-start >= 16 && arm_word(src+start,15,"#pragma unused(")) {
+            while (start < end && src[start] != ')' && src[start] != '\n') ++start;
+            if (start == end || src[start] != ')') return false;
             continue;
         }
         bool gcc = src[start+8] == 'G';
@@ -401,6 +407,21 @@ struct ArmEmitter {
             if (pos >= after || !take(TK_RPAREN)) return false;
             pos = after;
         }
+        // SDK definitions can repeat availability metadata after the
+        // parameter list. Leave ABI-changing attributes unsupported.
+        while (!prototype && take(TK_ATTRIBUTE)) {
+            if (!take(TK_LPAREN) || !take(TK_LPAREN) || peek() != TK_IDENT ||
+                !arm_word(src+off[pos],len[pos],"availability")) return false;
+            ++pos;
+            if (!take(TK_LPAREN)) return false;
+            uint32_t nesting = 1;
+            while (pos < end && nesting) {
+                if (peek() == TK_LPAREN) ++nesting;
+                if (peek() == TK_RPAREN) --nesting;
+                ++pos;
+            }
+            if (nesting || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+        }
         return true;
     }
     bool parameter_attributes() {
@@ -416,7 +437,8 @@ struct ArmEmitter {
                           c[4]=='c' && c[5]=='a' && c[6]=='p' && c[7]=='e';
             bool unused = n == 6 && c[0]=='u' && c[1]=='n' && c[2]=='u' && c[3]=='s' &&
                           c[4]=='e' && c[5]=='d';
-            if ((!escape && !unused) || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+            bool retained = arm_word(c,n,"cf_returns_retained") || arm_word(c,n,"cf_returns_not_retained");
+            if ((!escape && !unused && !retained) || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
         }
         return true;
     }
@@ -744,7 +766,7 @@ struct ArmAttributes {
     std::string_view section, alias;
     uint32_t align = 0;
     uint16_t descriptor = 0;
-    bool unsupported = false, tls = false, hidden = false, terminal = false, read_only = false;
+    bool overloadable = false, unsupported = false, tls = false, hidden = false, terminal = false, read_only = false;
     uint32_t parse(const TokenStreamSoA&, uint32_t, uint32_t);
 };
 struct ArmUnit {

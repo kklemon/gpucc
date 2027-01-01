@@ -534,6 +534,10 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
     p.pos = first+1;
     p.end = end;
     bool named = p.take(TK_IDENT);
+    if (named && p.take(TK_COLON)) {
+        p.take(TK_UNSIGNED);
+        if (!p.take(TK_INT_KW)) return;
+    }
     auto spelling = [&](uint32_t id) { return std::string_view(p.src+p.off[id], p.len[id]); };
     if (p.take(TK_LBRACE)) {
         // Each enumerator is visible to the expressions that follow it.
@@ -546,7 +550,8 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
             auto name = spelling(p.pos++);
             while (p.peek() == TK_ATTRIBUTE && p.pos+4 < end && p.kind[p.pos+1] == TK_LPAREN &&
                    ts.d_match[p.pos+1] > p.pos && ts.d_match[p.pos+1] < end &&
-                   (spelling(p.pos+3) == "availability" || spelling(p.pos+3) == "deprecated"))
+                   (spelling(p.pos+3) == "availability" || spelling(p.pos+3) == "deprecated" ||
+                    spelling(p.pos+3) == "swift_private"))
                 p.pos = ts.d_match[p.pos+1]+1;
             if ((p.take(TK_ASSIGN) && !integer_expr(p,value)) ||
                 (value > 0xffffffffu && value < 0xffffffff80000000ull)) {

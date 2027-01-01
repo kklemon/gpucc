@@ -15,7 +15,8 @@ sdk_headers = """stdatomic stdalign stdnoreturn pthread unistd sys/types sys/sta
 sys/socket fcntl netinet/in arpa/inet dirent dlfcn sys/param sys/sysctl sys/event sys/uio sys/wait
 poll spawn regex glob sys/mount sys/resource sys/utsname sys/xattr mach/mach mach/mach_time
 mach-o/loader dispatch/dispatch CoreFoundation/CoreFoundation CoreGraphics/CoreGraphics
-CoreAudio/CoreAudio AudioToolbox/AudioToolbox Security/Security IOKit/IOKitLib""".split()
+CoreAudio/CoreAudio AudioToolbox/AudioToolbox Security/Security IOKit/IOKitLib
+Accelerate/Accelerate CoreVideo/CoreVideo CoreMedia/CoreMedia""".split()
 
 cases = {
     "dialect": (r"""
@@ -188,6 +189,32 @@ int main(void) {
     return !CGRectContainsPoint(b,p) || b.size.height != 12;
 }
 """, ["-framework","CoreGraphics"]),
+    "accelerate": (r"""
+#include <Accelerate/Accelerate.h>
+int main(void) {
+    float x[4] = { 1, -2, 3, -4 }, y[4] = { 3, 4, 5, 6 }, sum[4];
+    vDSP_vadd(x, 1, y, 1, sum, 1, 4);
+    float dot = 0;
+    vDSP_dotpr(x, 1, y, 1, &dot, 4);
+    return dot != -14 || sum[0]!=4 || sum[1]!=2 || sum[2]!=8 || sum[3]!=2;
+}
+""", ["-framework","Accelerate"]),
+    "corevideo": (r"""
+#include <CoreVideo/CoreVideo.h>
+int main(void) {
+    uint64_t t = CVGetCurrentHostTime();
+    double hz = CVGetHostClockFrequency();
+    return t == 0 || hz <= 0 || CVGetCurrentHostTime() < t;
+}
+""", ["-framework","CoreVideo"]),
+    "coremedia": (r"""
+#include <CoreMedia/CoreMedia.h>
+int main(void) {
+    CMTime a = CMTimeMake(3,4), b = CMTimeMake(1,2);
+    CMTime c = CMTimeAdd(a,b);
+    return CMTimeCompare(c,a) <= 0 || CMTimeGetSeconds(c) != 1.25;
+}
+""", ["-framework","CoreMedia"]),
     "system": (r"""
 #include <mach/mach.h>
 #include <mach/mach_time.h>
