@@ -194,7 +194,12 @@ struct LeanCompiler {
     __device__ __forceinline__ LeanType int_promote(LeanType t) const {
         if (t.ptr > 0u) return t;
         const TypeRec& tr = env->types[t.tid];
-        return (tr.kind == TY_ENUM || tr.size < 4u) ? LeanType{TID_I32, 0} : t;
+        if (tr.kind == TY_ENUM) {
+            if (tr.size >= 8u) return LeanType{tr.is_unsigned ? TID_U64 : TID_I64, 0};
+            if (tr.size == 4u && tr.is_unsigned) return LeanType{TID_U32, 0};
+            return LeanType{TID_I32, 0};
+        }
+        return (tr.size < 4u) ? LeanType{TID_I32, 0} : t;
     }
 
     __device__ __forceinline__ LeanType usual_arith(LeanType a_t, LeanType b_t) const {

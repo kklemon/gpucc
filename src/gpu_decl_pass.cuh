@@ -2111,7 +2111,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
         }
         bool is_packed = (df & SF_PACKED) != 0;
         bool need_64 = (max_pos > 0xFFFFFFFFULL) || (min_val < -2147483648LL);
-        if ((is_packed || need_64) && enum_tid < TID_FIRST_CUSTOM) {
+        if ((is_packed || need_64 || !has_neg) && enum_tid < TID_FIRST_CUSTOM) {
             TypeRec tr{};
             tr.kind = TY_ENUM; tr.is_complete = 1; tr.size = 4; tr.align = 4;
             enum_tid = tu_alloc_type(env, tr);
@@ -2134,7 +2134,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                 }
             } else {
                 if (need_64) { et.size = 8; et.align = 8; }
-                if (!has_neg && max_pos > 0x7FFFFFFFULL) et.is_unsigned = 1;
+                if (!has_neg) et.is_unsigned = 1;
             }
             if (da > et.align) et.align = da;
         }
@@ -7846,10 +7846,17 @@ __device__ inline void exec_fast_enum_warp_dev(
             }
         }
     }
-    if (lane == 0 && enum_tid >= TID_FIRST_CUSTOM) {
+    if (lane == 0) {
         bool need_64 = (max_pos > 0xFFFFFFFFULL) || (min_val < -2147483648LL);
-        if (need_64) { env.types[enum_tid].size = 8; env.types[enum_tid].align = 8; }
-        if (!has_neg && max_pos > 0x7FFFFFFFULL) env.types[enum_tid].is_unsigned = 1;
+        if (enum_tid < TID_FIRST_CUSTOM && (!has_neg || need_64)) {
+            TypeRec tr{};
+            tr.kind = TY_ENUM; tr.is_complete = 1; tr.size = 4; tr.align = 4;
+            enum_tid = tu_alloc_type(env, tr);
+        }
+        if (enum_tid >= TID_FIRST_CUSTOM) {
+            if (need_64) { env.types[enum_tid].size = 8; env.types[enum_tid].align = 8; }
+            if (!has_neg) env.types[enum_tid].is_unsigned = 1;
+        }
     }
 }
 

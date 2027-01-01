@@ -24,6 +24,9 @@ struct BitS {
     short d;
 };
 
+typedef enum { ENUM_A, ENUM_B, ENUM_C, ENUM_D, ENUM_E } EnumX;
+struct EnumBitfieldS { EnumX x : 3; };
+
 struct SmallPair { int x; int y; };
 struct FloatPair { double a; double b; };
 struct BigStruct { long a; long b; long c; long d; };
@@ -168,6 +171,9 @@ int main(void) {
     bs.c = 777;
     bs.d = -123;
     CHECK(bs.a == 5 && bs.b == -7 && bs.c == 777 && bs.d == -123, "bitfields signed+unsigned");
+    struct EnumBitfieldS ebs = {0};
+    ebs.x = ENUM_E;
+    CHECK(ebs.x == 4, "enum bitfield without negative values is unsigned");
 
     struct SmallPair sp = make_pair(11, 22);
     CHECK(sp.x == 11 && sp.y == 22, "sysv small struct return");
