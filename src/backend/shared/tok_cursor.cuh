@@ -380,6 +380,7 @@ __device__ inline void skip_gnu_attrs(
                             else if (mh == fnv1a_cstr("HI") || mh == fnv1a_cstr("__HI__")) attr->mode_bytes = 2;
                             else if (mh == fnv1a_cstr("SI") || mh == fnv1a_cstr("__SI__")) attr->mode_bytes = 4;
                             else if (mh == fnv1a_cstr("DI") || mh == fnv1a_cstr("__DI__") || mh == fnv1a_cstr("word") || mh == fnv1a_cstr("__word__")) attr->mode_bytes = 8;
+                            else if (mh == fnv1a_cstr("TI") || mh == fnv1a_cstr("__TI__")) attr->mode_bytes = 16;
                         } else if ((h == H_ALIGNED || h == H_PALIGNED) &&
                                    i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN) {
                             if (cur.ts->d_kind[i+2] == TK_INT && i + 3 < cur.pos && cur.ts->d_kind[i+3] == TK_RPAREN) {

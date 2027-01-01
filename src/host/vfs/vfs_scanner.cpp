@@ -947,6 +947,7 @@ std::string HostVfsBuilder::build_predefs_string(
         "#define __SIZEOF_FLOAT__ 4\n"
         "#define __SIZEOF_DOUBLE__ 8\n"
         "#define __SIZEOF_LONG_DOUBLE__ 16\n"
+        "#define __SIZEOF_INT128__ 16\n"
         "#define __FLT_RADIX__ 2\n"
         "#define __DECIMAL_DIG__ 21\n"
         "#define __FLT_MANT_DIG__ 24\n"

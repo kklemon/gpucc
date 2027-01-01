@@ -2378,6 +2378,7 @@ done_specs:
         else if (attr->mode_bytes == 2) res_tid = has_unsigned ? TID_U16 : TID_I16;
         else if (attr->mode_bytes == 4) res_tid = has_unsigned ? TID_U32 : TID_I32;
         else if (attr->mode_bytes == 8) res_tid = has_unsigned ? TID_U64 : TID_I64;
+        else if (attr->mode_bytes == 16) res_tid = has_unsigned ? TID_U128 : TID_I128;
     } else if (custom_tid != UINT32_MAX) {
         res_tid = custom_tid;
     } else if (has_void)   res_tid = TID_VOID;
