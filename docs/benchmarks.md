@@ -25,6 +25,15 @@ Building on the initial 3-round optimizer blitz (`92ca710` -> `26db8d3`), the **
 | **16-Real-World `-Os` / `-O3` `.text` Total** | 8,429.8 KB | 6,290.5 / 7,419.8 KB | — | — | **5,704.4 KB (`-Os`)** / 12,578.0 KB | 3,929.7 KB | 6,121.3 KB | 5,029.9 KB |
 | **16-Real-World Compile Total (`-Os` / `-O3`)** | 5,710.4 ms | 2,013.9 / 2,414.1 ms | — | — | **3,451.4 ms (`-Os`) / 6,187.8 ms (`-O3`)** | 78,324.6 ms | 105,703.8 ms | 71,482.4 ms |
 
+### Round-by-Round Real-World Breakthrough Attribution & Hot-Function Disassembly Metrics
+
+| Round & Commits | Key Compiler & Backend Passes Added | Hot-Function Disassembly / IR Improvement | Measured Runtime Impact |
+|---|---|---|---|
+| **Round 1** (`d167a2e..901a19b`) | 6-round non-leaf DAG inliner + `SYMF2_ALWAYS_INLINE`; 128-bit limb `(lo, hi)` scalarization + `ADD` `CF` carry fusion; 32/64-bit `ROR`/`ROL` rotate fusion; direct `<= 64 B` struct copies; 8/16-bit & `f64+gp64` regalloc + unlimited streaming dead-gap splitting; 32 widening/packing/clamping AVX2 opcodes + `MAX_JT_SPAN = 1024` | `mbedTLS` `mpi_mul_hlp`: **`-45.7%` insns/limb**; cross-diamond `%rsp` stack pushes eliminated; 83-arm & 1,024-span switches lowered to $O(1)$ PIC jump tables | Real-World GM (`0.25×`): `78.53 -> 65.76 ms` (`42.9% -> 50.8%`); Micro GM: `19.85 -> 18.41 ms` (`84.9%`) |
+| **Round 2** (`2d59834..4315790`) | Userspace GNU-C 4.2.1 macros (`__GNUC__=4.2.1`), `__has_builtin`/`__has_attribute`, trailing `mode(TI)` 16B `TY_U128`, `&&label` zero-ext (`LUA_USE_JUMPTABLE=1`); disjoint escaped-scope & `PAR_SWITCH` frame slices; zero-crossing `sret` FP SROA; `Step S2d` loop local-window scalarization; 2-round 8,192-op GVN + 8-entry `MemCache` + dual-load `CMOVcc`; 27-reg GP-to-XMM spill pool; `CMOV`-aware 32-`u16` `VPSUBUSW` & stride-4 RGBA AVX2 | `luaV_execute`: **`-81.3%` `lea (%rbp)`**; `sqlite3VdbeExec`: **`-1,048` stack ops**; `sobel_edge_blend`: **`0 -> 64` `%ymm` ops**; `rgb32ToUV_half_c`: **`0 -> 53` `%ymm` ops** | `mbedtls_bignum_rsa2048`: **`3.95×` faster** (`113.4 -> 28.7 ms`); `16_sroa_vec3_physics`: `13.49 -> 6.92 ms`; Real-World GM: `60.71 ms` (`55.7%`); Micro GM: `17.79 ms` (`88.2%`) |
+| **Round 3** (`8f5be9a..8558811`) | Sound computed-goto regalloc + 96-way 192-op must-def diamond splitting; clean-ext `s32`/`u8`/`u16` XMM spills + `.p2align`/`IR_ASM_BARRIER` regalloc unlock; recovered `-O3` inlining tiers + `Step S2e` epilogue `zeroize(&local)` un-escape + IV byte-range tightening; paired `div+mod` `MUL64`/`IMUL64` GVN CSE + switch-in-loop DFA jump threading + multi-BB output-struct field accumulator promotion; 4-lane `XMM` ChaCha20 + 5-tap QOI/Gaussian + `libswscale` AVX2 | `luaV_execute`: `[%rbp]` ops **`3,635 -> 873` (`9.8%`)**; `yyjson::read_string`: **`681 -> 125` stack ops**; `SHA-256`/`SHA-512`: **`0` inner-loop stack ops**; `LZ4` `44/44` hot sites & `ZSTD_count`/`sqlite3Parser` `0` calls; `09_dfa_json_scanner`: **`92 -> 3` heap ops** | `lua54_compute_gc`: **`39.1% -> 71.3%`** of `gcc -O2`; `mbedtls_chacha20_poly1305`: **`18.8% -> 94.1%`**; `image_qoi_filter`: **`150.8%`** (beats `gcc -O3` & `clang -O3`); `09_dfa_json_scanner`: **`17.29 ms`** (beats `gcc -O3` & `clang -O3`) |
+| **Coordinator Polish** (`07a7eca`) | XMM-spill-forwarding (`MOVQ_XR`/`VMOVQ_XR`) in `build_vec_dag`; vectorizer-aware `1x` preservation of vertical-filter tap loops (`yuv2planeX_8_c`); `IBC_CALL_HAS_PRED` Pass-0/Pass-1 bytecode; `IR_ASM_BARRIER` cross-TU ICF + PCH inline-asm pre-filter; zero-copy double-buffered pinned `MiniGasWavePack` overlapped on `s_mini_stream` with Lower + ELF layout; 32-`Solo-SM` kernel scheduling + fused 32-thread `bzImage` copy+CRC32 | `jacobi_step_2d`: **`0 -> 14` `%ymm` ops**; `yuv2planeX_8_c`: **`0 -> 13` `%ymm` ops**; `yuv2rgbx32_X_c`: **`688 -> 212` insns**; Linux SMP `PP`: `35.9 -> 22.7 ms`, `icf_fb`: **`1,708 -> 4` funcs (`0.38 ms`)** | `03_stencil_2d_jacobi`: **`6.10 ms` (`1.59×` vs `gcc -O2`)**; `ffmpeg_swscale`: **`68.9%` of `gcc -O2`**; Real-World GM: **`51.60 ms` (`64.2%`) / `203.99 ms` (`62.3%`)**; Linux UP **`295.2 ms`** & SMP **`498.2 ms` (`< 500 ms` PASS)** |
+
 ---
 
 ## 2. Compilation + GPU Linking Speed & `< 500 ms` Linux 6.12.6 Kernel Gates
@@ -84,6 +93,27 @@ Measured across 16 deterministic compute microbenchmarks (`tests/opt_benchmarks/
 | **`11_bitboard_nqueens`** | 65.98 ms | **30.12 / 36.60 ms** (`-O2`/`-O3`) | 34.88 / 35.06 ms | 34.27 / 34.80 ms | 27.69 / 34.90 ms | **`1.14×` faster best vs `gcc -O3`** | Bitboard `ctz`/`x&-x` + 13-GP RegAlloc |
 | **`08_lz77_hash_compress`** | 49.14 ms | **14.22 / 21.08 ms** (`-Os`/`-O2`) | 11.72 / 12.15 ms | 17.93 / 18.42 ms | 17.59 / 17.62 ms | **`1.26×` faster best vs `gcc -O3`** | Unlimited dead-gap interval splitting |
 
+### Complete 16-Microbenchmark Runtime Matrix (`Best / Median ms`, Full Scale, 3 Repeats)
+
+| # | Microbenchmark | `gpucc -O0` | `gpucc -O2` | **`gpucc -O3`** | `gpucc -Os` | `gcc -O2` | `gcc -O3` | `clang -O3` | `-O3` Parity vs `gcc -O2` |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `01` | `01_gemm_tile_i32` | 77.59 / 78.29 | 24.44 / 24.55 | **5.87 / 8.89** | 28.78 / 30.41 | 8.68 / 8.95 | 7.28 / 7.67 | 5.72 / 8.14 | **1.01×** (`1.48×` best) |
+| `02` | `02_gemm_fp64` | 68.67 / 75.53 | 30.41 / 30.64 | **7.15 / 7.41** | 38.01 / 39.03 | 5.81 / 8.79 | 5.72 / 8.50 | 5.07 / 5.18 | **1.19×** (`1.15×` vs `-O3`) |
+| `03` | `03_stencil_2d_jacobi` | 89.54 / 90.66 | 19.89 / 26.48 | **6.10 / 8.98** | 34.87 / 34.94 | 14.07 / 14.24 | 8.78 / 9.06 | 6.96 / 10.56 | **1.59×** (beats `-O3` & `clang`) |
+| `04` | `04_introsort_u64` | 58.71 / 58.84 | **24.13 / 31.75** | 29.44 / 29.53 | 30.67 / 31.53 | 20.80 / 20.84 | 27.29 / 27.76 | 28.10 / 28.52 | **0.71×** (`0.94×` vs `-O3`) |
+| `05` | `05_chacha20_stream` | 65.58 / 71.04 | 15.46 / 15.72 | **6.90 / 10.99** | 10.55 / 10.59 | 6.51 / 6.64 | 6.98 / 10.85 | 6.39 / 9.59 | **0.60×** (`0.99×` vs `-O3`) |
+| `06` | `06_sha256_core` | 129.88 / 130.44 | **20.66 / 28.11** | 31.20 / 31.35 | 27.38 / 27.72 | 19.71 / 20.76 | 13.40 / 20.64 | 20.84 / 20.93 | **0.66×** (`-Os`: `0.75×`) |
+| `07` | `07_crc32_adler32` | 50.53 / 51.07 | 31.69 / 32.36 | **31.81 / 32.15** | 31.91 / 32.04 | 30.63 / 30.69 | 23.29 / 29.97 | 21.18 / 29.31 | **0.95×** (`-Os`: `0.96×`) |
+| `08` | `08_lz77_hash_compress` | 48.87 / 49.14 | **14.40 / 21.08** | 21.48 / 21.90 | **14.22 / 21.62** | 11.72 / 12.15 | 17.93 / 18.42 | 17.59 / 17.62 | **0.55×** (`-Os` beats `-O3` min) |
+| `09` | `09_dfa_json_scanner` | 41.71 / 41.91 | 35.94 / 36.12 | **17.29 / 24.76** | 33.87 / 34.31 | 18.12 / 19.36 | 18.74 / 18.86 | 23.15 / 23.28 | **0.78×** (best **17.29 ms** #1) |
+| `10` | `10_bst_arena_lookup` | 47.72 / 48.37 | 35.97 / 35.98 | **29.61 / 29.90** | 29.55 / 36.21 | 24.29 / 30.10 | 29.51 / 29.57 | 31.48 / 38.55 | **1.01×** (`1.29×` vs `clang`) |
+| `11` | `11_bitboard_nqueens` | 59.12 / 65.98 | **30.12 / 36.60** | **30.14 / 36.91** | 36.11 / 37.03 | 34.88 / 35.06 | 34.27 / 34.80 | 27.69 / 34.90 | **0.95×** (`1.14×` best vs `-O3`) |
+| `12` | `12_divmod_const_mix` | 325.41 / 332.34 | 19.48 / 26.97 | **19.21 / 26.08** | **19.26 / 19.45** | 22.48 / 22.53 | 22.40 / 22.88 | 18.92 / 25.85 | **0.86×** (`-Os`: **1.16×**) |
+| `13` | `13_poly_horner_newton` | 104.82 / 105.35 | 40.51 / 41.21 | **7.16 / 11.06** | 33.35 / 40.75 | 12.31 / 18.27 | 11.95 / 18.90 | 12.02 / 19.12 | **1.65×** (`1.71×` vs `-O3`) |
+| `14` | `14_sparse_csr_spmv` | 76.23 / 76.62 | 29.57 / 29.94 | **16.39 / 22.73** | 22.90 / 30.57 | 12.65 / 20.22 | 20.12 / 20.15 | 12.09 / 15.15 | **0.89×** (`1.23×` best vs `-O3`) |
+| `15` | `15_inline_call_chain` | 80.63 / 80.87 | 14.84 / 15.45 | **15.00 / 15.03** | 17.53 / 24.80 | 13.54 / 13.61 | 13.28 / 13.57 | 7.50 / 7.94 | **0.91×** (`5.38×` vs `-O0`) |
+| `16` | `16_sroa_vec3_physics` | 251.74 / 258.48 | **9.97 / 10.68** | **10.37 / 10.49** | 32.53 / 33.77 | 5.21 / 7.19 | 6.79 / 7.19 | 5.15 / 7.38 | **0.69×** (`24.64×` vs `-O0`) |
+
 ---
 
 ## 4. 16-Workload Real-World Pure-C Software Suite (`scripts/eval_realworld_suite.py`)
@@ -133,6 +163,16 @@ Evaluates **16 production pure-C workloads across 11 unmodified upstream reposit
 | **`mbedtls_sha512_hmac`** | `mbedTLS 2.28.9` | 1,059.3 ms | **307.1 / 307.5 ms** | 142.9 ms | 143.9 ms | 142.6 ms | **46.5%** (`3.45×` vs `-O0`) | `130.1 MB/s`; `Step S2e` epilogue `zeroize` un-escape (`0` stack) |
 | **`zstd_compress_decompress`** | `zstd 1.5.6` | 808.7 ms | **278.4 / 278.6 ms** (`-O2`) | 71.4 ms | 70.4 ms | 70.3 ms | **25.6%** (`30.5%` @ `0.25×`, `-Os` `434.6 KB`) | `114.9–126.3 MB/s`; `ZSTD_count` `ctzll` inlining |
 | **`json_dom_parse_serialize`** | `yyjson 0.10.0` | 615.7 ms | **255.7 / 257.6 ms** (`-O2`) | 64.5 ms | 68.9 ms | 70.8 ms | **25.0%** (`30.2%` @ `0.25×`, `-Os` `164.7 KB`) | `211.4 MB/s`; `.p2align` unlock (`read_string` `681 -> 125` stack) |
+
+### Compact Code Generation Highlights (`gpucc -Os` vs `gcc -O2` / `gcc -O3` / `clang -O3`)
+
+| Package / Suite | **`gpucc -Os` `.text`** | `gcc -O2` `.text` | `gcc -O3` `.text` | `clang -O3` `.text` | **`gpucc -Os` Compile** | `gcc -O3` Compile | Size & Speed Advantage |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`LZ4 1.10.0` (`lz4_fast_hc`)** | **52.6 KB** | 107.1 KB | 190.7 KB | 137.7 KB | **112.0 ms** | 3,517.2 ms | **`2.04×` smaller than `gcc -O2`, `3.63×` smaller than `gcc -O3` (`31.4×` faster build)** |
+| **`zstd 1.5.6` (`zstd_compress_decompress`)** | **434.6 KB** | 586.0 KB | 759.8 KB | 624.0 KB | **230.1 ms** | 7,862.9 ms | **`25.8%` smaller than `gcc -O2`, `42.8%` smaller than `gcc -O3` (`34.2×` faster build)** |
+| **`yyjson 0.10.0` (`json_dom_parse_serialize`)** | **164.7 KB** | 172.8 KB | 186.4 KB | 210.8 KB | **200.5 ms** | 8,626.2 ms | **Smaller than `gcc -O2`, `gcc -O3`, and `clang -O3` (`43.0×` faster build)** |
+| **`FFmpeg 7.1 libswscale`** | **1,223.1 KB** | 703.8 KB | 1,670.3 KB | 1,188.1 KB | **538.2 ms** | 13,381.8 ms | **`26.8%` smaller than `gcc -O3` (`24.9×` faster build)** |
+| **All 16 Real-World Packages Combined** | **5,704.4 KB** | 3,929.7 KB | 6,121.3 KB | 5,029.9 KB | **3,451.4 ms** | 105,703.8 ms | **`416.9 KB` smaller than `gcc -O3` across all 16 packages (`30.6×` faster build)** |
 
 ---
 

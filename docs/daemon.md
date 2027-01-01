@@ -43,8 +43,8 @@ GPUCC_DAEMON_SOCK=/tmp/my_gpucc.sock ./build/gpucc-client -O2 -c foo.c -o foo.o
 
 The resident daemon maintains sound `mtime` + `size` + `inode` + directory-validated caches across the entire compile-and-link pipeline:
 
-1. **CUDA Context & Shared Async Memory Pool (`cudaDeviceGetDefaultMemPool`)**:
-   - Eliminates cold driver startup and `cudaMalloc` page-fault overhead. Both the GPU preprocessor (`pp_ensure_pooled`) and backend (`ad_ensure_pooled`, `RegAllocWarpScratch`) share a persistent async memory pool (`ReleaseThreshold = UINT64_MAX`) with TU-growth-gated emergency trimming so warm waves up to `1,473` kernel TUs incur **zero OS page-table teardown**.
+1. **CUDA Context, Shared Async Memory Pool & Double-Buffered Pinned Slabs (`cudaDeviceGetDefaultMemPool`)**:
+   - Eliminates cold driver startup, `cudaMalloc` page-fault overhead, and multi-megabyte host `mmap`/`munmap` TLB-shootdown storms. Both the GPU preprocessor (`pp_ensure_pooled`) and backend (`ad_ensure_pooled`, `RegAllocWarpScratch`) share a persistent async memory pool (`ReleaseThreshold = UINT64_MAX`) paired with reusable double-buffered pinned host staging slabs (`s_wide_pinned[2]`, `s_mini_pinned[2]`, `s_mini_ctrl_pinned`, and `BzImageCache`) so warm waves up to `1,473` kernel TUs incur **zero OS page-table teardown**.
 2. **Host/GPU VFS & Immutable System-Header Cache (`src/host/vfs/vfs_cache.cpp`)**:
    - Mutable project headers and `.c` sources are strictly `stat()`-validated, while immutable `/usr/include` and builtin system header closures skip redundant syscall probes (`HostVFS+H2D` drops from `1.47 ms` to **`0.01–0.04 ms`** on single-TU builds).
 3. **Incremental Header-Suffix Pass 0, 6-Level `p1hdr` & Multi-PCH Snapshots (`src/frontend/preprocess/`, `src/backend/arch_d/multi_pch.cpp`)**:
@@ -68,4 +68,7 @@ The resident daemon maintains sound `mtime` + `size` + `inode` + directory-valid
 | `GPUCC_INCLUDE_DIR=<dir>` | Override built-in C99/C11/C23 compiler header directory |
 | `GPUCC_NO_PCH=1` | Disable automatic Multi-PCH |
 | `GPUCC_MAX_PCHS=<N>` | Cap the number of Multi-PCH anchors (`0–32`) |
+| `GPUCC_NO_ICF=1` | Disable cross-TU GPU Identical-Code-Folding |
+| `GPUCC_SOLO_SMS=<N>` / `GPUCC_SOLO_DRAIN=<N>` | Override dedicated 1-warp/SM `Solo-SM` count and LPT straggler drain depth in `ParseIR` |
+| `GPUCC_PAR_MIN_TOKS=<N>` | Minimum function token count for 32-warp `PAR_SWITCH`/`PAR_SEQ`/`PAR_IF` intra-function splitting |
 | `GPUCC_NO_INPROC_ASM=1` | Force external GNU `as` instead of zero-fork in-process Mini-GAS |

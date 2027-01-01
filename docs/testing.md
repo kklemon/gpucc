@@ -1,7 +1,7 @@
 # Testing, Fuzzing & Conformance Verification
 
 `gpucc` uses a 9-layer testing and performance-evaluation architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, GPU-native ELF64 linking, Multi-Optimization (`-O0`..`-O3`/`-Os`/`-Ofast`) Verification, and Real-World Code-Quality Profiling**:
-1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard & `-O*`/`-f*` optimization flag matrix, optimizer-grade IR verifier covering ~196 scalar/SSE2/AVX2/FMA3/JTABLE opcodes and callee-saved clobber/register/branch invariants, C11 atomics & TLS opcodes, 378/378-byte GNU `as` AVX2/FMA3 parity checks, ELF64 verifier, Mini-GAS encoder, archive writer),
+1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard & `-O*`/`-f*` optimization flag matrix, optimizer-grade IR verifier covering ~228 scalar/SSE2/AVX2/FMA3/JTABLE opcodes and callee-saved clobber/register/branch invariants, C11 atomics & TLS opcodes, GNU `as` & in-process assembler AVX2/FMA3 byte-parity checks, ELF64 verifier, Mini-GAS `MiniPinnedVec` encoder, archive writer),
 2. Stage-isolated IR/token/preprocessor/objdump FileCheck-lite snapshots (`14` snapshots),
 3. Multi-standard ISO C99/C11/C17/C23 conformance, multi-opt matrix (`--opt-matrix`), & 5-mode equivalence (`1,823` total tests across `existing`, `snapshots`, `44` preprocessor tests, `219` `c-testsuite` tests, `64` dedicated C11/C17/C23 feature tests in `tests/c11_c23/`, and `1,479` curated UB-free GCC `gcc.c-torture/execute` tests),
 4. Bidirectional System V AMD64 cross-compiler & mixed-optimization (`-O0` <-> `-O3`) ABI fuzzing (`36` curated static triplets = `72` base links / `288` multi-opt & mixed-opt links covering C99 + C11 `_Alignas(16)`/`_Alignas(32)`, nested anonymous structs/unions + bitfields, C23 fixed-underlying-type enums, and cross-TU `_Atomic` scalars/8B-structs/`bool`/`nullptr_t`, plus random `--std {c99,c11,c17,c2x}` generation),
@@ -44,7 +44,7 @@ cmake --build build --target check-thorough
 | `-E`, `--dump-pp` | Run GPU preprocessor only and print preprocessed C source (`stdout` or `-o <file>`) |
 | `--dump-tokens` | Dump GPU lexer token stream and structural brace-match invariants |
 | `--dump-ir` | Dump post-regalloc 16-byte `IrOp` micro-ops per compiled function |
-| `--verify-ir` | Validate `IrFuncMeta` arena bounds, all ~196 opcodes (x86-64, atomics, TLS, SSE2, 256-bit AVX2/FMA3/VEX-SIB, and `IR_JTABLE_JMP`/`IR_JTABLE_TARGET`), GP/XMM/YMM register indices, `JCC`/`SETCC`/`CMOVCC` condition codes, strict `< ir_len` jump/label/table targets, 16-byte RSP alignment, `-mno-sse` VEX/SSE suppression, and System V AMD64 callee-saved clobber invariants (`RBX`/`R12`–`R15` vs `used_callee_mask`) |
+| `--verify-ir` | Validate `IrFuncMeta` arena bounds, all ~228 opcodes (x86-64, atomics, TLS, SSE2, 32-opcode integer/media + FP 256-bit AVX2/FMA3/VEX-SIB, and `IR_JTABLE_JMP`/`IR_JTABLE_TARGET`), GP/XMM/YMM register indices, `JCC`/`SETCC`/`CMOVCC` condition codes, strict `< ir_len` jump/label/table targets, 16-byte RSP alignment, `-mno-sse` VEX/SSE suppression, and System V AMD64 callee-saved clobber invariants (`RBX`/`R12`–`R15` vs `used_callee_mask`) |
 | `--verify-elf` | Validate emitted ELF64 headers, section bounds, symbol table (including `STT_TLS` / `SHF_TLS`), and relocations (`R_X86_64_TPOFF32`, `R_X86_64_GOTTPOFF`) |
 | `--verify` / `GPUCC_VERIFY=1` | Enable brace-match, `--verify-ir`, and `--verify-elf` structural checks |
 | `-fsyntax-only` | Run preprocessor, lexer, decl, and semantic/type checks without emitting ELF or linking |
@@ -219,12 +219,12 @@ Layer 9 benchmarks end-to-end optimization quality and compilation throughput on
 # Fetch & verify SHA-256 / pins for all 11 upstream benchmark packages
 bash scripts/fetch_realworld_eval.sh
 
-# Run all 16 real-world workloads across gpucc (-O0..-O3/-Os), gcc (-O2/-O3), and clang (-O3)
-python3 scripts/eval_realworld_suite.py --quick --repeats 3 \
+# Run all 16 real-world workloads across gpucc (-O0..-O3/-Os), gcc (-O2/-O3), and clang (-O3) (full scale=1.0, or add --quick for scale=0.25)
+python3 scripts/eval_realworld_suite.py --repeats 3 \
     --modes gpucc-client:-O0,gpucc-client:-O1,gpucc-client:-O2,gpucc-client:-O3,gpucc-client:-Os,gcc:-O2,gcc:-O3,clang:-O3
 
 # Profile hot functions via LD_PRELOAD ITIMER_PROF statistical PC sampling & compare disassembly vs gcc
-python3 scripts/eval_codegen_gaps.py --workloads xxhash_xxh64_xxh3,zlib_deflate_inflate,sqlite_oltp_btree
+python3 scripts/eval_codegen_gaps.py --workloads xxhash_xxh64_xxh3,zlib_deflate_inflate,lua54_compute_gc
 ```
 
 See [docs/optimizations.md](optimizations.md) and [docs/benchmarks.md](benchmarks.md) for detailed optimization pass documentation and measured results.
