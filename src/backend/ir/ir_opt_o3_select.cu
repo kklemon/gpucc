@@ -1022,14 +1022,17 @@ __device__ __forceinline__ void arm_use_def_info(
     out_zext32 = (cnt > 0u) && is_zext32_producer(aops[cnt - 1u]);
 }
 
-// Emit branchless `cond ? arm_t : arm_f` into `dst` (both arms single-dst writing `dst`)
+// Emit branchless `cond ? arm_t : arm_f` into `dst` (arms write `t_dst` / `f_dst`, defaulting to `dst`)
 __device__ __noinline__ bool emit_branchless_diamond(
     const IrOp& cmp_op, uint8_t cc_false, uint8_t dst,
     const IrOp* arm_t, uint32_t nt,
     const IrOp* arm_f, uint32_t nf,
     uint16_t live_out_join,
-    IrOp* out_seq, uint32_t& out_cnt, uint32_t out_cap)
+    IrOp* out_seq, uint32_t& out_cnt, uint32_t out_cap,
+    uint8_t t_dst_in = 255u, uint8_t f_dst_in = 255u)
 {
+    uint8_t t_dst = (t_dst_in < 16u) ? t_dst_in : dst;
+    uint8_t f_dst = (f_dst_in < 16u) ? f_dst_in : dst;
     out_cnt = 0u;
     SelOpEff cmp_ef = sel_op_effects(cmp_op);
     uint16_t cmp_uses = cmp_ef.gu;
@@ -1057,31 +1060,31 @@ __device__ __noinline__ bool emit_branchless_diamond(
             out_seq[out_cnt++] = clean_cmp;
             // If arm_f reads dst and arm_t does not, emit arm_f -> r_tmp FIRST so dst is intact!
             if ((f_in & dbit) != 0u && (t_in & dbit) == 0u) {
-                if (!emit_renamed_arm(arm_f, nf, dst, (uint8_t)r_tmp, out_seq, out_cnt, out_cap)) return false;
-                if (!emit_renamed_arm(arm_t, nt, dst, dst, out_seq, out_cnt, out_cap)) return false;
+                if (!emit_renamed_arm(arm_f, nf, f_dst, (uint8_t)r_tmp, out_seq, out_cnt, out_cap)) return false;
+                if (!emit_renamed_arm(arm_t, nt, t_dst, dst, out_seq, out_cnt, out_cap)) return false;
                 if (out_cnt >= out_cap) return false;
                 out_seq[out_cnt++] = {cmov_op, dst, (uint8_t)r_tmp, 0u, cc_false, 0ULL};
                 return true;
             }
             // If arm_t reads dst and arm_f does not, emit arm_t -> r_tmp FIRST!
             if ((t_in & dbit) != 0u && (f_in & dbit) == 0u) {
-                if (!emit_renamed_arm(arm_t, nt, dst, (uint8_t)r_tmp, out_seq, out_cnt, out_cap)) return false;
-                if (!emit_renamed_arm(arm_f, nf, dst, dst, out_seq, out_cnt, out_cap)) return false;
+                if (!emit_renamed_arm(arm_t, nt, t_dst, (uint8_t)r_tmp, out_seq, out_cnt, out_cap)) return false;
+                if (!emit_renamed_arm(arm_f, nf, f_dst, dst, out_seq, out_cnt, out_cap)) return false;
                 if (out_cnt >= out_cap) return false;
                 out_seq[out_cnt++] = {cmov_op, dst, (uint8_t)r_tmp, 0u, cc_true, 0ULL};
                 return true;
             }
             // If NEITHER reads dst, emit arm_t -> dst, arm_f -> r_tmp, CMOV cc_false dst, r_tmp!
             if ((t_in & dbit) == 0u && (f_in & dbit) == 0u) {
-                if (!emit_renamed_arm(arm_t, nt, dst, dst, out_seq, out_cnt, out_cap)) return false;
-                if (!emit_renamed_arm(arm_f, nf, dst, (uint8_t)r_tmp, out_seq, out_cnt, out_cap)) return false;
+                if (!emit_renamed_arm(arm_t, nt, t_dst, dst, out_seq, out_cnt, out_cap)) return false;
+                if (!emit_renamed_arm(arm_f, nf, f_dst, (uint8_t)r_tmp, out_seq, out_cnt, out_cap)) return false;
                 if (out_cnt >= out_cap) return false;
                 out_seq[out_cnt++] = {cmov_op, dst, (uint8_t)r_tmp, 0u, cc_false, 0ULL};
                 return true;
             }
             // Both read dst: emit arm_f -> r_tmp first (dst intact!), then arm_t -> dst, then CMOV!
-            if (!emit_renamed_arm(arm_f, nf, dst, (uint8_t)r_tmp, out_seq, out_cnt, out_cap)) return false;
-            if (!emit_renamed_arm(arm_t, nt, dst, dst, out_seq, out_cnt, out_cap)) return false;
+            if (!emit_renamed_arm(arm_f, nf, f_dst, (uint8_t)r_tmp, out_seq, out_cnt, out_cap)) return false;
+            if (!emit_renamed_arm(arm_t, nt, t_dst, dst, out_seq, out_cnt, out_cap)) return false;
             if (out_cnt >= out_cap) return false;
             out_seq[out_cnt++] = {cmov_op, dst, (uint8_t)r_tmp, 0u, cc_false, 0ULL};
             return true;
@@ -1095,18 +1098,20 @@ __device__ __noinline__ bool emit_branchless_diamond(
         const IrOp* h_arm = t_fl ? arm_t : arm_f;
         uint32_t    h_cnt = t_fl ? nt : nf;
         uint16_t    h_in  = t_fl ? t_in : f_in;
+        uint8_t     h_dst = t_fl ? t_dst : f_dst;
         const IrOp* p_arm = t_fl ? arm_f : arm_t;
         uint32_t    p_cnt = t_fl ? nf : nt;
         uint16_t    p_in  = t_fl ? f_in : t_in;
+        uint8_t     p_dst = t_fl ? f_dst : t_dst;
         uint8_t     cc_h  = t_fl ? cc_true : cc_false;
 
         uint16_t forb_h = (uint16_t)(cmp_uses | live_other | dbit | p_in | h_in);
         int r_h = pick_scratch_gp(forb_h);
         if (r_h >= 0) {
-            if (!emit_renamed_arm(h_arm, h_cnt, dst, (uint8_t)r_h, out_seq, out_cnt, out_cap)) return false;
+            if (!emit_renamed_arm(h_arm, h_cnt, h_dst, (uint8_t)r_h, out_seq, out_cnt, out_cap)) return false;
             if (out_cnt >= out_cap) return false;
             out_seq[out_cnt++] = clean_cmp;
-            if (!emit_renamed_arm(p_arm, p_cnt, dst, dst, out_seq, out_cnt, out_cap)) return false;
+            if (!emit_renamed_arm(p_arm, p_cnt, p_dst, dst, out_seq, out_cnt, out_cap)) return false;
             if (out_cnt >= out_cap) return false;
             out_seq[out_cnt++] = {cmov_op, dst, (uint8_t)r_h, 0u, cc_h, 0ULL};
             return true;
@@ -1121,8 +1126,8 @@ __device__ __noinline__ bool emit_branchless_diamond(
     int r_f = pick_scratch_gp((uint16_t)(forb_f | dbit));
     if (r_f < 0) return false;
 
-    if (!emit_renamed_arm(arm_t, nt, dst, (uint8_t)r_t, out_seq, out_cnt, out_cap)) return false;
-    if (!emit_renamed_arm(arm_f, nf, dst, (uint8_t)r_f, out_seq, out_cnt, out_cap)) return false;
+    if (!emit_renamed_arm(arm_t, nt, t_dst, (uint8_t)r_t, out_seq, out_cnt, out_cap)) return false;
+    if (!emit_renamed_arm(arm_f, nf, f_dst, (uint8_t)r_f, out_seq, out_cnt, out_cap)) return false;
     if (out_cnt >= out_cap) return false;
     out_seq[out_cnt++] = clean_cmp;
     if (out_cnt >= out_cap) return false;
@@ -1399,19 +1404,54 @@ __device__ __noinline__ uint32_t cmov_rewrite_pass_lane0(
                                 }
 
                                 // ---- Try Pattern 1: Pure Trap-Free Value Diamond ----
+                                // Also supports non-commutative scratch-reg arms like `SUB_RR32 rcx, rax; MOV_RR32 rax, rcx`
+                                // (e.g. zlib `m >= wsize ? m - wsize : 0`) when the scratch reg is dead at join!
                                 if (t_raw_n <= max_diamond_arm && f_raw_n <= max_diamond_arm) {
                                     uint8_t dst = 255u;
+                                    uint8_t t_eff_dst = 255u, f_eff_dst = 255u;
+                                    uint32_t t_eff_n = t_raw_n, f_eff_n = f_raw_n;
                                     bool all_ok = true;
-                                    for (uint32_t k = 0u; k < t_raw_n; k++) {
-                                        uint8_t d = 255u; bool wf = false;
-                                        if (!is_trap_free_arm_op(t_raw[k], sm, is_o3, d, wf)) { all_ok = false; break; }
-                                        if (dst == 255u) dst = d;
-                                        else if (d != dst) { all_ok = false; break; }
-                                    }
-                                    for (uint32_t k = 0u; all_ok && k < f_raw_n; k++) {
-                                        uint8_t d = 255u; bool wf = false;
-                                        if (!is_trap_free_arm_op(f_raw[k], sm, is_o3, d, wf)) { all_ok = false; break; }
-                                        if (d != dst) { all_ok = false; break; }
+                                    auto check_arm = [&](const IrOp* raw, uint32_t rn, uint8_t& out_final_dst, uint8_t& out_eff_dst, uint32_t& out_eff_n) -> bool {
+                                        uint8_t d0 = 255u;
+                                        bool single_ok = true;
+                                        for (uint32_t k = 0u; k < rn; k++) {
+                                            uint8_t d = 255u; bool wf = false;
+                                            if (!is_trap_free_arm_op(raw[k], sm, is_o3, d, wf)) return false;
+                                            if (d0 == 255u) d0 = d;
+                                            else if (d != d0) { single_ok = false; break; }
+                                        }
+                                        if (single_ok && d0 < 16u) {
+                                            out_final_dst = d0; out_eff_dst = d0; out_eff_n = rn;
+                                            return true;
+                                        }
+                                        // Allow trailing `MOV_RR64/32 final_dst, r_scr` where r_scr is dead at join and all prior ops write r_scr!
+                                        if (rn >= 2u) {
+                                            const IrOp& last = raw[rn - 1u];
+                                            if ((last.op == IR_MOV_RR64 || last.op == IR_MOV_RR32) &&
+                                                last.r1 != last.r2 && is_caller_scratch_gp(last.r1) && is_caller_scratch_gp(last.r2) &&
+                                                (last.flags & 0x30u) == 0u &&
+                                                (live_join_gp & (uint16_t)(1u << last.r2)) == 0u) {
+                                                if (last.op == IR_MOV_RR32 && !is_zext32_producer(raw[rn - 2u])) return false;
+                                                uint8_t r_scr = last.r2;
+                                                for (uint32_t k = 0u; k + 1u < rn; k++) {
+                                                    uint8_t d = 255u; bool wf = false;
+                                                    if (!is_trap_free_arm_op(raw[k], sm, is_o3, d, wf) || d != r_scr) return false;
+                                                }
+                                                out_final_dst = last.r1;
+                                                out_eff_dst   = r_scr;
+                                                out_eff_n     = rn - 1u;
+                                                return true;
+                                            }
+                                        }
+                                        return false;
+                                    };
+                                    uint8_t t_fin = 255u, f_fin = 255u;
+                                    if (!check_arm(t_raw, t_raw_n, t_fin, t_eff_dst, t_eff_n) ||
+                                        !check_arm(f_raw, f_raw_n, f_fin, f_eff_dst, f_eff_n) ||
+                                        t_fin != f_fin || t_fin >= 16u) {
+                                        all_ok = false;
+                                    } else {
+                                        dst = t_fin;
                                     }
                                     // If we sank a store, it must store `dst`!
                                     if (all_ok && has_sink_store && sink_store.r2 != dst) all_ok = false;
@@ -1420,8 +1460,8 @@ __device__ __noinline__ uint32_t cmov_rewrite_pass_lane0(
                                     if (all_ok && bool_reg < 16u) {
                                         uint16_t bbit = (uint16_t)(1u << bool_reg);
                                         uint16_t tin = 0u, fin = 0u; bool tfl = false, ffl = false, tz = false, fz = false;
-                                        arm_use_def_info(t_raw, t_raw_n, tin, tfl, tz);
-                                        arm_use_def_info(f_raw, f_raw_n, fin, ffl, fz);
+                                        arm_use_def_info(t_raw, t_eff_n, tin, tfl, tz);
+                                        arm_use_def_info(f_raw, f_eff_n, fin, ffl, fz);
                                         if ((tin & bbit) != 0u || (fin & bbit) != 0u) all_ok = false;
                                         if (dst != bool_reg && (live_join_gp & bbit) != 0u) all_ok = false;
                                     }
@@ -1430,8 +1470,8 @@ __device__ __noinline__ uint32_t cmov_rewrite_pass_lane0(
                                         IrOp* seq = wsc.seq;
                                         uint32_t seq_n = 0u;
                                         if (emit_branchless_diamond(
-                                                cmp_op, cc_false, dst, t_raw, t_raw_n, f_raw, f_raw_n,
-                                                live_join_gp, seq, seq_n, 22u)) {
+                                                cmp_op, cc_false, dst, t_raw, t_eff_n, f_raw, f_eff_n,
+                                                live_join_gp, seq, seq_n, 22u, t_eff_dst, f_eff_dst)) {
                                             if (has_sink_store) seq[seq_n++] = sink_store;
                                             if (need_trail_jmp) seq[seq_n++] = {IR_JMP, 0, 0, 0u, 0u, (uint64_t)join_idx};
                                             if ((out_changed ? out_n : i) + seq_n <= MAX_CMOV_IR_OPS) {
@@ -1441,6 +1481,107 @@ __device__ __noinline__ uint32_t cmov_rewrite_pass_lane0(
                                                 out_changed = true;
                                                 matched = true;
                                                 i = region_end;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Pattern 1b (-O3): 2-temp binary ALU arm (4-op or 5-op Fast-Path 3) vs 1-op arm
+                                // e.g. zlib `m >= wsize ? m - wsize : 0` where t_raw is:
+                                //   4-op: {LD d0; LD d1; ALU d0, d1; MOV df, d0}
+                                //   5-op: {LD d0; MOV d1, d0; LD d0; ALU d1, d0; MOV df, d1}
+                                if (!matched && is_o3 && !has_sink_store &&
+                                    (((t_raw_n == 4u || t_raw_n == 5u) && f_raw_n == 1u) ||
+                                     ((f_raw_n == 4u || f_raw_n == 5u) && t_raw_n == 1u))) {
+                                    bool t_is_big = (t_raw_n >= 4u);
+                                    const IrOp* ab = t_is_big ? t_raw : f_raw;
+                                    uint32_t    nb = t_is_big ? t_raw_n : f_raw_n;
+                                    const IrOp* a1 = t_is_big ? f_raw : t_raw;
+                                    const IrOp& op_a   = ab[0];
+                                    const IrOp& op_b   = (nb == 5u) ? ab[2] : ab[1];
+                                    const IrOp& op_alu = (nb == 5u) ? ab[3] : ab[2];
+                                    const IrOp& op_fin = (nb == 5u) ? ab[4] : ab[3];
+                                    uint8_t da = 255u, db = 255u, dalu = 255u, dfin = 255u, df = 255u;
+                                    bool wa = false, wb = false, walu = false, wfin = false, wf1 = false;
+                                    bool shape_ok =
+                                        is_trap_free_arm_op(op_a,   sm, true, da,   wa) &&
+                                        is_trap_free_arm_op(op_b,   sm, true, db,   wb) &&
+                                        is_trap_free_arm_op(op_alu, sm, true, dalu, walu) &&
+                                        is_trap_free_arm_op(op_fin, sm, true, dfin, wfin) &&
+                                        is_trap_free_arm_op(a1[0],  sm, true, df,   wf1) &&
+                                        dfin == df &&
+                                        (op_fin.op == IR_MOV_RR32 || op_fin.op == IR_MOV_RR64) &&
+                                        op_fin.r1 == df && op_fin.r2 == dalu &&
+                                        (op_fin.op != IR_MOV_RR32 || is_zext32_producer(op_alu)) &&
+                                        (op_alu.op == IR_SUB_RR32 || op_alu.op == IR_SUB_RR64 ||
+                                         op_alu.op == IR_ADD_RR32 || op_alu.op == IR_ADD_RR64 ||
+                                         op_alu.op == IR_AND_RR32 || op_alu.op == IR_AND_RR64 ||
+                                         op_alu.op == IR_OR_RR32  || op_alu.op == IR_OR_RR64  ||
+                                         op_alu.op == IR_XOR_RR32 || op_alu.op == IR_XOR_RR64);
+                                    uint8_t lhs_r = 255u, rhs_r = 255u;
+                                    if (shape_ok) {
+                                        if (nb == 4u) {
+                                            lhs_r = da; rhs_r = db;
+                                            if (da == db || dalu != da || op_alu.r1 != da || op_alu.r2 != db) shape_ok = false;
+                                        } else {
+                                            const IrOp& op_cp = ab[1];
+                                            uint8_t dcp = 255u; bool wcp = false;
+                                            if (!is_trap_free_arm_op(op_cp, sm, true, dcp, wcp) ||
+                                                (op_cp.op != IR_MOV_RR64 && !(op_cp.op == IR_MOV_RR32 && is_zext32_producer(op_a))) ||
+                                                op_cp.r2 != da || dcp == da || db != da ||
+                                                dalu != dcp || op_alu.r1 != dcp || op_alu.r2 != db) {
+                                                shape_ok = false;
+                                            }
+                                            lhs_r = dcp; rhs_r = db;
+                                        }
+                                    }
+                                    if (shape_ok &&
+                                        (lhs_r == df || (live_join_gp & (uint16_t)(1u << lhs_r)) == 0u) &&
+                                        (rhs_r == df || (live_join_gp & (uint16_t)(1u << rhs_r)) == 0u)) {
+                                        SelOpEff ea    = sel_op_effects(op_a);
+                                        SelOpEff eb    = sel_op_effects(op_b);
+                                        SelOpEff e_a1  = sel_op_effects(a1[0]);
+                                        SelOpEff e_cmp = sel_op_effects(cmp_op);
+                                        bool reg_indep =
+                                            (ea.gu & (uint16_t)(1u << da)) == 0u &&
+                                            (eb.gu & (uint16_t)((1u << lhs_r) | (1u << rhs_r) | (1u << da))) == 0u;
+                                        if (reg_indep && bool_reg < 16u) {
+                                            uint16_t bbit = (uint16_t)(1u << bool_reg);
+                                            if (((ea.gu | eb.gu | e_a1.gu) & bbit) != 0u) reg_indep = false;
+                                            if (df != bool_reg && (live_join_gp & bbit) != 0u) reg_indep = false;
+                                        }
+                                        if (reg_indep) {
+                                            uint16_t live_other = (uint16_t)(live_join_gp & ~(uint16_t)(1u << df));
+                                            uint16_t base_forb  = (uint16_t)(e_cmp.gu | live_other | ea.gu | eb.gu | e_a1.gu);
+                                            int r_a = pick_scratch_gp((uint16_t)(base_forb | (1u << df)));
+                                            int r_b = (r_a >= 0) ? pick_scratch_gp((uint16_t)(base_forb | (1u << df) | (1u << r_a))) : -1;
+                                            int r_c = (r_b >= 0) ? pick_scratch_gp((uint16_t)(base_forb | (1u << df) | (1u << r_a) | (1u << r_b))) : -1;
+                                            if (r_a >= 0 && r_b >= 0 && r_c >= 0) {
+                                                IrOp* seq = wsc.seq;
+                                                uint32_t seq_n = 0u;
+                                                IrOp o0 = op_a;   o0.flags &= 0x30u; o0.r1 = (uint8_t)r_a;
+                                                IrOp o1 = op_b;   o1.flags &= 0x30u; o1.r1 = (uint8_t)r_b;
+                                                IrOp o2 = op_alu; o2.flags &= 0x30u; o2.r1 = (uint8_t)r_a; o2.r2 = (uint8_t)r_b;
+                                                seq[seq_n++] = o0;
+                                                seq[seq_n++] = o1;
+                                                seq[seq_n++] = o2;
+                                                if (emit_renamed_arm(a1, 1u, df, (uint8_t)r_c, seq, seq_n, 20u)) {
+                                                    IrOp clean_cmp = cmp_op; clean_cmp.flags &= 0x30u;
+                                                    seq[seq_n++] = clean_cmp;
+                                                    uint8_t cm_op = (is_zext32_producer(op_alu) && is_zext32_producer(a1[0])) ? IR_CMOVCC32 : IR_CMOVCC64;
+                                                    uint8_t cm_cc = t_is_big ? cc_false : (uint8_t)(cc_false ^ 1u);
+                                                    seq[seq_n++] = {cm_op, (uint8_t)r_a, (uint8_t)r_c, 0u, cm_cc, 0ULL};
+                                                    seq[seq_n++] = {IR_MOV_RR64, df, (uint8_t)r_a, 0u, 0u, 0ULL};
+                                                    if (need_trail_jmp) seq[seq_n++] = {IR_JMP, 0, 0, 0u, 0u, (uint64_t)join_idx};
+                                                    if ((out_changed ? out_n : i) + seq_n <= MAX_CMOV_IR_OPS) {
+                                                        ensure_prefix_copied(i);
+                                                        for (uint32_t m = i; m < region_end; m++) wsc.idx_map[m] = (uint16_t)out_n;
+                                                        for (uint32_t s = 0u; s < seq_n; s++) out[out_n++] = seq[s];
+                                                        out_changed = true;
+                                                        matched = true;
+                                                        i = region_end;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1929,7 +2070,7 @@ __device__ __forceinline__ bool post_ra_gp_dead_at(
     uint32_t k = start_idx;
     bool jumped = false;
     int live_steps = 0;
-    for (int tot = 0; tot < 24 && live_steps < 10 && k < n; tot++) {
+    for (int tot = 0; tot < 48 && live_steps < 28 && k < n; tot++) {
         const IrOp& o = ops[k];
         uint8_t op = o.op;
         if (op == IR_NOP) { k++; continue; }
@@ -1968,14 +2109,30 @@ __device__ __forceinline__ int32_t post_ra_next_in_bb(const IrOp* ops, uint32_t 
     return (int32_t)k;
 }
 
+__device__ __forceinline__ bool post_ra_is_inplace_gp64(uint8_t op) {
+    return op == IR_ADD_RI64 || op == IR_SUB_RI64 || op == IR_AND_RI64 || op == IR_OR_RI64 || op == IR_XOR_RI64 ||
+           op == IR_ADD_RR64 || op == IR_SUB_RR64 || op == IR_AND_RR64 || op == IR_OR_RR64 || op == IR_XOR_RR64 ||
+           op == IR_IMUL_RR64 ||
+           op == IR_SHL_I64 || op == IR_SHR_I64 || op == IR_SAR_I64 || op == IR_ROL_I64 || op == IR_ROR_I64 ||
+           op == IR_NEG64 || op == IR_NOT64 || op == IR_BSWAP64;
+}
+
+__device__ __forceinline__ bool post_ra_is_inplace_gp32(uint8_t op) {
+    return op == IR_ADD_RI32 || op == IR_SUB_RI32 || op == IR_AND_RI32 || op == IR_OR_RI32 || op == IR_XOR_RI32 ||
+           op == IR_ADD_RR32 || op == IR_SUB_RR32 || op == IR_AND_RR32 || op == IR_OR_RR32 || op == IR_XOR_RR32 ||
+           op == IR_IMUL_RR32 ||
+           op == IR_SHL_I32 || op == IR_SHR_I32 || op == IR_SAR_I32 || op == IR_ROL_I32 || op == IR_ROR_I32 ||
+           op == IR_NEG32 || op == IR_NOT32 || op == IR_BSWAP32;
+}
+
 __device__ __forceinline__ bool post_ra_is_peep_cand(const IrOp& o0) {
     uint8_t op = o0.op;
     if (op == IR_NOP || (o0.flags & 0x30u) != 0u) return false;
     if (op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSD_RR || op == IR_MOVSS_RR ||
         op == IR_MOVSXD_RR || op == IR_MOVSXD_RM ||
         op == IR_MOV_RI64 || op == IR_MOV_RI32 ||
-        op == IR_LEA || op == IR_LEA_SIB || op == IR_IMUL_RRI64 ||
-        post_ra_is_comm_gp64(op) || is_zext32_producer(o0)) {
+        op == IR_LEA || op == IR_LEA_SIB || op == IR_IMUL_RRI64 || op == IR_IMUL_RRI32 ||
+        post_ra_is_comm_gp64(op) || post_ra_is_comm_gp32(op) || is_zext32_producer(o0)) {
         return true;
     }
     uint8_t lw = 0u;
@@ -1983,7 +2140,7 @@ __device__ __forceinline__ bool post_ra_is_peep_cand(const IrOp& o0) {
 }
 
 __device__ __noinline__ bool post_ra_peephole_warp(IrOp* ops, uint32_t n, uint32_t lane) {
-    const int max_passes = (n > 2048u) ? 1 : 2;
+    const int max_passes = (n > 2048u) ? 2 : 3;
     bool any_chg = false;
     for (int pass = 0; pass < max_passes; pass++) {
         uint32_t chg_u = 0u;
@@ -1993,36 +2150,22 @@ __device__ __noinline__ bool post_ra_peephole_warp(IrOp* ops, uint32_t n, uint32
             if (idx_l < n) {
                 const IrOp o0 = ops[idx_l];
                 if (post_ra_is_peep_cand(o0)) {
-                    // Tight pair pre-filter across all 32 lanes (eliminates >90% of non-matching ops in parallel!)
                     uint8_t op = o0.op;
                     if ((op == IR_MOV_RR64 || op == IR_MOVSD_RR || op == IR_MOVSS_RR) && o0.r1 == o0.r2) {
                         cand = true;
-                    } else if (op == IR_MOV_RR64) {
-                        if (o0.r1 != o0.r2 && o0.r1 < 16u && o0.r2 < 16u &&
-                            o0.r1 != RSP && o0.r1 != RBP && o0.r2 != RSP && idx_l + 1u < n) {
-                            const IrOp o1 = ops[idx_l + 1u];
-                            if (o1.op == IR_NOP) {
-                                cand = true;
-                            } else if ((o1.flags & 1u) == 0u) {
-                                uint8_t rt = o0.r1;
-                                if (o1.r1 == rt || o1.r2 == rt || (o1.op == IR_LEA_SIB && (o1.aux & 0xFFu) == rt)) {
-                                    cand = true;
-                                } else if (!post_ra_is_ctrl_flow(o1.op) && idx_l + 2u < n) {
-                                    const IrOp o2 = ops[idx_l + 2u];
-                                    if (o2.op == IR_NOP || ((o2.flags & 1u) == 0u && (o2.r1 == rt || o2.r2 == rt))) cand = true;
-                                }
-                            }
+                    } else if (op == IR_MOV_RR64 || op == IR_MOV_RR32) {
+                        if (o0.r1 < 16u && o0.r2 < 16u && o0.r1 != RSP && o0.r1 != RBP && o0.r2 != RSP) {
+                            // Always check dead-mov / shuttle / copy-fold candidates!
+                            cand = true;
                         }
                     } else if (idx_l + 1u < n) {
                         const IrOp o1 = ops[idx_l + 1u];
                         uint8_t op1 = o1.op;
                         if (op1 == IR_NOP) {
-                            cand = true; // fall back to next_in_bb check
+                            cand = true;
                         } else if ((o1.flags & 1u) == 0u) {
-                            if (op1 == IR_MOV_RR64 && o1.r2 == o0.r1) cand = true;
-                            else if (op1 == IR_MOV_RR32 && o1.r1 == o0.r1 && o1.r2 == o0.r1) cand = true;
+                            if ((op1 == IR_MOV_RR64 || op1 == IR_MOV_RR32) && o1.r2 == o0.r1) cand = true;
                             else if (op1 == IR_MOVSXD_RR && o1.r1 == o0.r1 && o1.r2 == o0.r1) cand = true;
-                            else if (op == IR_MOV_RR32 && op1 == IR_CMOVCC32 && o1.r2 == o0.r1) cand = true;
                         }
                     }
                 }
@@ -2040,6 +2183,15 @@ __device__ __noinline__ bool post_ra_peephole_warp(IrOp* ops, uint32_t n, uint32
 
                     // 1. Identity move elimination (NEVER IR_MOV_RR32 r, r blindly because it zero-extends!)
                     if ((op == IR_MOV_RR64 || op == IR_MOVSD_RR || op == IR_MOVSS_RR) && o0.r1 == o0.r2) {
+                        ops[i].op = IR_NOP;
+                        chg_u = 1u;
+                        continue;
+                    }
+
+                    // 1b. Dead flag-free GP move elimination (`MOV_RR64/32 rt, rs` where `rt` is dead at i+1!)
+                    if ((op == IR_MOV_RR64 || op == IR_MOV_RR32) &&
+                        o0.r1 < 16u && o0.r1 != RSP && o0.r1 != RBP &&
+                        post_ra_gp_dead_at(ops, n, o0.r1, i + 1u)) {
                         ops[i].op = IR_NOP;
                         chg_u = 1u;
                         continue;
@@ -2063,7 +2215,7 @@ __device__ __noinline__ bool post_ra_peephole_warp(IrOp* ops, uint32_t n, uint32
                         }
                     }
 
-                    // 4. Post-RA `MOV_RR64 r_tmp, r_src` single-use copy folding (NEVER changes any write reg!)
+                    // 4. Post-RA `MOV_RR64 r_tmp, r_src` single-use copy & shuttle folding
                     if (op == IR_MOV_RR64 && o0.r1 != o0.r2 && o0.r1 < 16u && o0.r2 < 16u &&
                         o0.r1 != RSP && o0.r1 != RBP && o0.r2 != RSP) {
                         uint8_t rt = o0.r1;
@@ -2084,6 +2236,44 @@ __device__ __noinline__ bool post_ra_peephole_warp(IrOp* ops, uint32_t n, uint32
                                 chg_u = 1u;
                                 continue;
                             }
+                        }
+
+                        // 4a2. In-place 2-address ALU/Shift/Rotate shuttle collapse:
+                        // `MOV_RR64 rt, rs; OP_INPLACE rt [, r2]; MOV_RR64/32 rs, rt` (rt dead) -> `OP_INPLACE rs [, r2]`!
+                        if (rs != RBP && o1.r1 == rt &&
+                            (post_ra_is_inplace_gp64(o1.op) || post_ra_is_inplace_gp32(o1.op))) {
+                            bool is32_inpl = post_ra_is_inplace_gp32(o1.op);
+                            int32_t i2 = post_ra_next_in_bb(ops, n, (uint32_t)i1);
+                            if (i2 >= 0 && (ops[i2].flags & 0x30u) == 0u &&
+                                ops[i2].r1 == rs && ops[i2].r2 == rt &&
+                                (ops[i2].op == IR_MOV_RR64 || (is32_inpl && ops[i2].op == IR_MOV_RR32)) &&
+                                post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u)) {
+                                o1.r1 = rs;
+                                if ((o1.op == IR_ADD_RR64 || o1.op == IR_SUB_RR64 || o1.op == IR_AND_RR64 ||
+                                     o1.op == IR_OR_RR64  || o1.op == IR_XOR_RR64 || o1.op == IR_IMUL_RR64 ||
+                                     o1.op == IR_ADD_RR32 || o1.op == IR_SUB_RR32 || o1.op == IR_AND_RR32 ||
+                                     o1.op == IR_OR_RR32  || o1.op == IR_XOR_RR32 || o1.op == IR_IMUL_RR32) &&
+                                    o1.r2 == rt) {
+                                    o1.r2 = rs;
+                                }
+                                ops[i].op  = IR_NOP;
+                                ops[i2].op = IR_NOP;
+                                chg_u = 1u;
+                                continue;
+                            }
+                        }
+
+                        // 4a3. Swap-forward `MOV_RR64 rt, rs; MOV_RR64 r2, rt` (`r2 != rt, rs`) -> `MOV_RR64 r2, rs; MOV_RR64 rt, rs`!
+                        // Unlocks immediate 4a2 collapse for `*(s++)` / `*(d++)` (`mov rbx,rax; mov rax,r11; add $4,rax; mov rax,rbx`)!
+                        if (o1.op == IR_MOV_RR64 && o1.r2 == rt && o1.r1 != rt && o1.r1 != rs &&
+                            o1.r1 < 16u && o1.r1 != RSP && o1.r1 != RBP && !post_ra_gp_dead_at(ops, n, rt, (uint32_t)i1 + 1u)) {
+                            uint8_t r2_dst = o1.r1;
+                            ops[i].r1  = r2_dst;
+                            ops[i].r2  = rs;
+                            ops[i1].r1 = rt;
+                            ops[i1].r2 = rs;
+                            chg_u = 1u;
+                            continue;
                         }
 
                         // 4b. BST Address-Select pair collapse
@@ -2191,6 +2381,13 @@ __device__ __noinline__ bool post_ra_peephole_warp(IrOp* ops, uint32_t n, uint32
                                 int32_t i2 = post_ra_next_in_bb(ops, n, (uint32_t)i1);
                                 if (i2 >= 0 && (ops[i2].flags & 0x30u) == 0u) {
                                     IrOp& o2 = ops[i2];
+                                    // Round-trip `MOV_RR64 rt, rs; <indep>; MOV_RR64 rs, rt` -> kill redundant `o2` (and `o0` if rt dead)!
+                                    if (o2.op == IR_MOV_RR64 && o2.r1 == rs && o2.r2 == rt) {
+                                        o2.op = IR_NOP;
+                                        if (post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u)) ops[i].op = IR_NOP;
+                                        chg_u = 1u;
+                                        continue;
+                                    }
                                     if ((o2.op == IR_CMP_RR64 || o2.op == IR_CMP_RR32) &&
                                         (o2.r1 == rt || o2.r2 == rt) &&
                                         post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u)) {
@@ -2219,32 +2416,173 @@ __device__ __noinline__ bool post_ra_peephole_warp(IrOp* ops, uint32_t n, uint32
                                 }
                             }
                         }
+
+                        // 4g. Post-increment/decrement load & store collapse (`*p++`, `*p++ = v`):
+                        // `MOV_RR64 rt, rs; ADD/SUB_RI64 rs, imm (or LEA rs, [rs+imm]); LOAD/STORE [rt + d]`
+                        // -> `LOAD/STORE [rs + d]; ADD/SUB_RI64 rs, imm` (preserves EFLAGS identically & kills MOV!)
+                        if (rs != RBP && o1.r1 == rs &&
+                            (o1.op == IR_ADD_RI64 || o1.op == IR_SUB_RI64 || (o1.op == IR_LEA && o1.r2 == rs))) {
+                            int32_t i2 = post_ra_next_in_bb(ops, n, (uint32_t)i1);
+                            if (i2 >= 0 && (ops[i2].flags & 0x30u) == 0u) {
+                                IrOp o2 = ops[i2];
+                                uint8_t lw2 = 0u;
+                                bool is_gp_ld = is_gp_load_op(o2.op, lw2);
+                                bool is_fp_ld = (o2.op == IR_MOVSD_XM || o2.op == IR_MOVSS_XM);
+                                if (((is_gp_ld && o2.r2 == rt && o2.r1 != rs &&
+                                      (o2.r1 == rt || post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u))) ||
+                                     (is_fp_ld && o2.r2 == rt &&
+                                      post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u)))) {
+                                    IrOp new_ld = o2;
+                                    new_ld.r2 = rs;
+                                    new_ld.flags = (uint8_t)((o2.flags & 0x30u) | (ops[i].flags & 1u));
+                                    IrOp new_inc = o1;
+                                    new_inc.flags &= 0x30u;
+                                    ops[i]  = new_ld;
+                                    ops[i1] = new_inc;
+                                    ops[i2].op = IR_NOP;
+                                    chg_u = 1u;
+                                    continue;
+                                }
+                                bool is_gp_st = (o2.op == IR_MOV_MR64 || o2.op == IR_MOV_MR32 ||
+                                                 o2.op == IR_MOV_MR16 || o2.op == IR_MOV_MR8);
+                                bool is_fp_st = (o2.op == IR_MOVSD_MX || o2.op == IR_MOVSS_MX);
+                                if (((is_gp_st && o2.r1 == rt && o2.r2 != rs && o2.r2 != rt) ||
+                                     (is_fp_st && o2.r1 == rt)) &&
+                                    post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u)) {
+                                    IrOp new_st = o2;
+                                    new_st.r1 = rs;
+                                    new_st.flags = (uint8_t)((o2.flags & 0x30u) | (ops[i].flags & 1u));
+                                    IrOp new_inc = o1;
+                                    new_inc.flags &= 0x30u;
+                                    ops[i]  = new_st;
+                                    ops[i1] = new_inc;
+                                    ops[i2].op = IR_NOP;
+                                    chg_u = 1u;
+                                    continue;
+                                }
+                            }
+                        }
                     }
 
-                    // 5. `MOV_RR32 rt, rs; CMOVCC32 cc, dst, rt` (rt dead) -> `CMOVCC32 cc, dst, rs`
+                    // 5. Post-RA `MOV_RR32 rt, rs` folding into 32-bit consumers & 32-bit in-place shuttles!
                     if (op == IR_MOV_RR32 && o0.r1 != o0.r2 && o0.r1 < 16u && o0.r2 < 16u &&
                         o0.r1 != RSP && o0.r1 != RBP && o0.r2 != RSP) {
+                        uint8_t rt = o0.r1;
+                        uint8_t rs = o0.r2;
                         int32_t i1 = post_ra_next_in_bb(ops, n, i);
-                        if (i1 >= 0 && ops[i1].op == IR_CMOVCC32 && ops[i1].r2 == o0.r1 && ops[i1].r1 != o0.r1 &&
-                            post_ra_gp_dead_at(ops, n, o0.r1, (uint32_t)i1 + 1u)) {
-                            ops[i1].r2 = o0.r2;
+                        if (i1 < 0) continue;
+                        IrOp& o1 = ops[i1];
+                        if ((o1.flags & 0x30u) != 0u) continue;
+
+                        // 5a. 32-bit in-place shuttle: `MOV_RR32 rt, rs; OP32 rt; MOV_RR32/64 rs, rt` (rt dead) -> `OP32 rs`!
+                        if (rs != RBP && o1.r1 == rt && post_ra_is_inplace_gp32(o1.op)) {
+                            int32_t i2 = post_ra_next_in_bb(ops, n, (uint32_t)i1);
+                            if (i2 >= 0 && (ops[i2].flags & 0x30u) == 0u &&
+                                (ops[i2].op == IR_MOV_RR32 || ops[i2].op == IR_MOV_RR64) &&
+                                ops[i2].r1 == rs && ops[i2].r2 == rt &&
+                                post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u)) {
+                                o1.r1 = rs;
+                                if ((post_ra_is_comm_gp32(o1.op) || o1.op == IR_SUB_RR32) && o1.r2 == rt) o1.r2 = rs;
+                                ops[i].op  = IR_NOP;
+                                ops[i2].op = IR_NOP;
+                                chg_u = 1u;
+                                continue;
+                            }
+                        }
+                        // 5b. `MOV_RR32 rt, rs; CMOVCC32 dst, rt` (rt dead) -> `CMOVCC32 dst, rs`
+                        if (o1.op == IR_CMOVCC32 && o1.r2 == rt && o1.r1 != rt &&
+                            post_ra_gp_dead_at(ops, n, rt, (uint32_t)i1 + 1u)) {
+                            o1.r2 = rs;
                             ops[i].op = IR_NOP;
                             chg_u = 1u;
                             continue;
                         }
+                        // 5c. 32-bit only consumers (strictly reading low 32 bits of rt!)
+                        if (o1.op == IR_CMP_RI32 && o1.r1 == rt &&
+                            post_ra_gp_dead_at(ops, n, rt, (uint32_t)i1 + 1u)) {
+                            o1.r1 = rs;
+                            ops[i].op = IR_NOP;
+                            chg_u = 1u;
+                            continue;
+                        }
+                        if ((o1.op == IR_CMP_RR32 || o1.op == IR_TEST_RR32) && (o1.r1 == rt || o1.r2 == rt) &&
+                            post_ra_gp_dead_at(ops, n, rt, (uint32_t)i1 + 1u)) {
+                            if (o1.r1 == rt) o1.r1 = rs;
+                            if (o1.r2 == rt) o1.r2 = rs;
+                            ops[i].op = IR_NOP;
+                            chg_u = 1u;
+                            continue;
+                        }
+                        if ((post_ra_is_comm_gp32(o1.op) || o1.op == IR_SUB_RR32) && o1.r2 == rt && o1.r1 != rt &&
+                            post_ra_gp_dead_at(ops, n, rt, (uint32_t)i1 + 1u)) {
+                            o1.r2 = rs;
+                            ops[i].op = IR_NOP;
+                            chg_u = 1u;
+                            continue;
+                        }
+                        if ((o1.op == IR_MOV_MR32 || o1.op == IR_MOV_MR16 || o1.op == IR_MOV_MR8) &&
+                            o1.r2 == rt && o1.r1 != rt &&
+                            post_ra_gp_dead_at(ops, n, rt, (uint32_t)i1 + 1u)) {
+                            o1.r2 = rs;
+                            ops[i].op = IR_NOP;
+                            chg_u = 1u;
+                            continue;
+                        }
+                        if ((o1.op == IR_MOV_RR32 || o1.op == IR_MOVSXD_RR ||
+                             o1.op == IR_MOVZX_RR8 || o1.op == IR_MOVSX_RR8 ||
+                             o1.op == IR_MOVZX_RR16 || o1.op == IR_MOVSX_RR16 || o1.op == IR_IMUL_RRI32) &&
+                            o1.r2 == rt && (o1.r1 == rt || post_ra_gp_dead_at(ops, n, rt, (uint32_t)i1 + 1u))) {
+                            o1.r2 = rs;
+                            ops[i].op = IR_NOP;
+                            chg_u = 1u;
+                            continue;
+                        }
+                        // 5d. Fold `MOV_RR32 rt, rs` across 1 independent non-control op into 32-bit ALU/CMP/store-val `o2`!
+                        if (!post_ra_is_ctrl_flow(o1.op)) {
+                            SelOpEff e1 = sel_op_effects(o1);
+                            uint16_t rt_bit = (uint16_t)(1u << rt);
+                            uint16_t rs_bit = (uint16_t)(1u << rs);
+                            if (((e1.gu | e1.gd) & rt_bit) == 0u && (e1.gd & rs_bit) == 0u) {
+                                int32_t i2 = post_ra_next_in_bb(ops, n, (uint32_t)i1);
+                                if (i2 >= 0 && (ops[i2].flags & 0x30u) == 0u) {
+                                    IrOp& o2 = ops[i2];
+                                    if ((post_ra_is_comm_gp32(o2.op) || o2.op == IR_SUB_RR32) &&
+                                        o2.r2 == rt && o2.r1 != rt &&
+                                        post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u)) {
+                                        o2.r2 = rs;
+                                        ops[i].op = IR_NOP;
+                                        chg_u = 1u;
+                                        continue;
+                                    }
+                                    if ((o2.op == IR_CMP_RR32 || o2.op == IR_TEST_RR32) &&
+                                        (o2.r1 == rt || o2.r2 == rt) &&
+                                        post_ra_gp_dead_at(ops, n, rt, (uint32_t)i2 + 1u)) {
+                                        if (o2.r1 == rt) o2.r1 = rs;
+                                        if (o2.r2 == rt) o2.r2 = rs;
+                                        ops[i].op = IR_NOP;
+                                        chg_u = 1u;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    // 6. Post-RA Destination Folding (`PRODUCER rt; MOV_RR64 dst, rt`)
+                    // 6. Post-RA Destination Folding (`PRODUCER rt; MOV_RR64/32 dst, rt`)
                     {
                         uint8_t lw = 0u;
-                        bool is_dest_foldable =
+                        bool is_dest_foldable64 =
                             is_gp_load_op(op, lw) ||
                             op == IR_MOV_RI64 || op == IR_MOV_RI32 ||
-                            op == IR_LEA || op == IR_LEA_SIB || op == IR_IMUL_RRI64;
-                        if (is_dest_foldable && o0.r1 < 16u && o0.r1 != RSP && o0.r1 != RBP) {
+                            op == IR_LEA || op == IR_LEA_SIB || op == IR_IMUL_RRI64 || op == IR_IMUL_RRI32;
+                        bool is_dest_foldable32 =
+                            op == IR_MOV_RM32 || op == IR_MOVZX_RM8 || op == IR_MOVZX_RM16 ||
+                            op == IR_MOV_RI32 || op == IR_IMUL_RRI32;
+                        if (is_dest_foldable64 && o0.r1 < 16u && o0.r1 != RSP && o0.r1 != RBP) {
                             uint8_t rt = o0.r1;
                             int32_t i1 = post_ra_next_in_bb(ops, n, i);
-                            if (i1 >= 0 && ops[i1].op == IR_MOV_RR64 && ops[i1].r2 == rt &&
+                            if (i1 >= 0 && ops[i1].r2 == rt &&
+                                (ops[i1].op == IR_MOV_RR64 || (is_dest_foldable32 && ops[i1].op == IR_MOV_RR32)) &&
                                 ops[i1].r1 != rt && ops[i1].r1 < 16u &&
                                 ops[i1].r1 != RSP && ops[i1].r1 != RBP &&
                                 (ops[i1].flags & 0x30u) == 0u &&
@@ -2255,12 +2593,16 @@ __device__ __noinline__ bool post_ra_peephole_warp(IrOp* ops, uint32_t n, uint32
                                 continue;
                             }
                         }
-                        if (post_ra_is_comm_gp64(op) && o0.r1 < 16u && o0.r2 < 16u && o0.r1 != o0.r2 &&
+                        if ((post_ra_is_comm_gp64(op) || post_ra_is_comm_gp32(op)) &&
+                            o0.r1 < 16u && o0.r2 < 16u && o0.r1 != o0.r2 &&
                             o0.r1 != RSP && o0.r1 != RBP && o0.r2 != RSP && o0.r2 != RBP) {
+                            bool is32_c = post_ra_is_comm_gp32(op);
                             uint8_t rt  = o0.r1;
                             uint8_t dst = o0.r2;
                             int32_t i1 = post_ra_next_in_bb(ops, n, i);
-                            if (i1 >= 0 && ops[i1].op == IR_MOV_RR64 && ops[i1].r1 == dst && ops[i1].r2 == rt &&
+                            if (i1 >= 0 &&
+                                (ops[i1].op == IR_MOV_RR64 || (is32_c && ops[i1].op == IR_MOV_RR32)) &&
+                                ops[i1].r1 == dst && ops[i1].r2 == rt &&
                                 (ops[i1].flags & 0x30u) == 0u &&
                                 post_ra_gp_dead_at(ops, n, rt, (uint32_t)i1 + 1u)) {
                                 ops[i].r1 = dst;

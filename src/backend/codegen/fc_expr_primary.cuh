@@ -443,7 +443,12 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     if (stack_bytes > 0) a.add_ri64(RSP, stack_bytes);
     if (!fast_self_rec_align) a.mov_rm64(RSP, RSP, 0);
     // Reclaim dead call-argument & fn-ptr temp slots (cuts kernel stack frame sizes ~2-3x!)
-    if (!any_arg_expr_alloc && frame_used > f_before_args) frame_used = f_before_args;
+    if (!any_arg_expr_alloc && frame_used > f_before_args) {
+        frame_used = f_before_args;
+        for (int d = 0; d < 4; d++) {
+            if (lv_addr_slots[d] < -frame_used) lv_addr_slots[d] = 0;
+        }
+    }
 
     // Handle struct return values (copy from rax:rdx / xmm0:xmm1 into ret_slot and return addr in RAX!)
     if (ty_is_agg(env->types[rtid]) && env->types[rtid].size > 0) {
@@ -1431,9 +1436,13 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                     }
                     uint32_t res_tid = tu_strip_atomic(*env, tid);
                     if (cf_opt_level(env->compile_flags) >= 2u &&
-                        (src_t.kind == TY_I128 || src_t.kind == TY_U128) && ty_is_int(dst_t) &&
-                        fc_opt_arith::try_fold_i128_shr_to_scalar(a, cast_un_ir_s, src_t.kind == TY_U128)) {
-                        emit_cast((src_t.kind == TY_U128) ? TID_U64 : TID_I64, res_tid);
+                        (src_t.kind == TY_I128 || src_t.kind == TY_U128) && ty_is_int(dst_t) && dst_t.kind != TY_BOOL) {
+                        if (fc_opt_arith::try_fold_i128_shr_to_scalar(a, cast_un_ir_s, src_t.kind == TY_U128) ||
+                            fc_opt_arith::try_fold_i128_lea_load(a, cast_un_ir_s, 0)) {
+                            emit_cast((src_t.kind == TY_U128) ? TID_U64 : TID_I64, res_tid);
+                        } else {
+                            emit_cast(from, res_tid);
+                        }
                     } else {
                         emit_cast(from, res_tid);
                     }

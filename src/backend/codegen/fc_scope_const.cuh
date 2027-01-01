@@ -1105,6 +1105,9 @@ __device__ inline void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::pop
             num_labels == sc->scope_label_base[scope_depth] &&
             frame_used > sc->scope_frame_base[scope_depth]) {
             frame_used = sc->scope_frame_base[scope_depth];
+            for (int d = 0; d < 4; d++) {
+                if (lv_addr_slots[d] < -frame_used) lv_addr_slots[d] = 0;
+            }
         }
     }
 }

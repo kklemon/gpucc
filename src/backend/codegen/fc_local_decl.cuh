@@ -1877,6 +1877,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     uint8_t ck = has_char ? (has_signed ? 1u : (has_unsigned ? 3u : 2u)) : 0u;
                     sc->local_const_mask[num_locals - 1] = (uint8_t)((ck << 6) | local_cm);
                     sc->local_vol_mask[num_locals - 1]   = (uint8_t)(vm & 0x3Fu);
+                    if (vm != 0u || (dflags & SF_VOLATILE) != 0u) func_has_volatile = true;
                     if (dflags & SF_REGISTER) sc->local_flags[num_locals - 1] |= LVF_REGISTER;
                     if (is_constexpr) sc->local_flags[num_locals - 1] |= LVF_CONSTEXPR;
                     if (!has_double && nstars == 0) {

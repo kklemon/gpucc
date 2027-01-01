@@ -1048,11 +1048,24 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                         // Already scalar value in RAX (e.g. cast/bit-pattern return of <=8B struct) — do NOT deref!
                     } else if (sret_rbp_off != 0) {
                         // Copy struct at [RAX] to hidden sret ptr at [rbp + sret_rbp_off] and return sret ptr in RAX!
-                        a.mov_rm64(RDI, RBP, sret_rbp_off);
-                        a.mov_rr64(RSI, RAX);
-                        a.mov_ri64(RCX, env->types[ret_tid].size);
-                        a.rep_movsb();
-                        a.mov_rm64(RAX, RBP, sret_rbp_off);
+                        uint32_t ssz = env->types[ret_tid].size;
+                        uint32_t opt_lv = cf_opt_level(env->compile_flags);
+                        uint32_t max_direct = (opt_lv >= 1u) ? (cf_is_opt_size(env->compile_flags) ? 16u : 64u) : 0u;
+                        if (ssz <= max_direct) {
+                            a.mov_rm64(R10, RBP, sret_rbp_off);
+                            uint32_t off = 0u;
+                            while (off + 8u <= ssz) { a.mov_rm64(RDX, RAX, (int32_t)off); a.mov_mr64(R10, (int32_t)off, RDX); off += 8u; }
+                            if (off + 4u <= ssz) { a.mov_rm32(RDX, RAX, (int32_t)off); a.mov_mr32(R10, (int32_t)off, RDX); off += 4u; }
+                            if (off + 2u <= ssz) { a.movzx_rm16(RDX, RAX, (int32_t)off); a.mov_mr16(R10, (int32_t)off, RDX); off += 2u; }
+                            if (off + 1u <= ssz) { a.movzx_rm8(RDX, RAX, (int32_t)off); a.mov_mr8(R10, (int32_t)off, RDX); }
+                            a.mov_rr64(RAX, R10);
+                        } else {
+                            a.mov_rm64(RDI, RBP, sret_rbp_off);
+                            a.mov_rr64(RSI, RAX);
+                            a.mov_ri64(RCX, ssz);
+                            a.rep_movsb();
+                            a.mov_rm64(RAX, RBP, sret_rbp_off);
+                        }
                     } else {
                         SysvClass rc = classify_sysv_agg(*env, ret_tid);
                         a.mov_rr64(R10, RAX);
@@ -1348,6 +1361,9 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     diag_suppress = 0;
     last_member_tok = UINT32_MAX;
     discard_call_tok = UINT32_MAX;
+    lv_addr_slots[0] = lv_addr_slots[1] = lv_addr_slots[2] = lv_addr_slots[3] = 0;
+    lv_addr_depth = 0;
+    func_has_volatile = false;
     if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
     if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
     if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
@@ -1775,6 +1791,9 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     par_in_chunk          = true;
     par_chunk_abort       = false;
     discard_call_tok      = UINT32_MAX;
+    lv_addr_slots[0] = lv_addr_slots[1] = lv_addr_slots[2] = lv_addr_slots[3] = 0;
+    lv_addr_depth         = 0;
+    func_has_volatile     = false;
     par_ifchain_top       = (pd.mode == PAR_IFCHAIN) && (cur.kind() == TK_IF);
     par_ifchain_has_more  = (pd.mode == PAR_IFCHAIN) && (res.chunk_idx + 1u < pd.num_chunks);
 
@@ -1782,6 +1801,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         sc->locals[i]           = pd.snap_locals[i];
         sc->local_const_mask[i] = pd.snap_local_const_mask[i];
         sc->local_vol_mask[i]   = pd.snap_local_vol_mask[i];
+        if (pd.snap_local_vol_mask[i] != 0u) func_has_volatile = true;
         sc->local_flags[i]      = pd.snap_local_flags[i];
     }
     for (uint32_t b = 0; b < 256u; b++) local_hash_ptr[b] = pd.snap_local_hash[b];

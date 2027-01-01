@@ -317,6 +317,62 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         case TY_F64: case TY_F80: a.movsd_mx(base_reg, disp, XMM0); break;
         case TY_STRUCT: case TY_UNION: case TY_I128: case TY_U128:
             if (t.size > 0) {
+                uint32_t opt_lv = cf_opt_level(env->compile_flags);
+                uint32_t max_direct = (opt_lv >= 1u)
+                    ? (cf_is_opt_size(env->compile_flags) ? 16u : 64u)
+                    : ((t.kind == TY_I128 || t.kind == TY_U128) ? 16u : 0u);
+                if (t.size <= max_direct && seg == 0u &&
+                    base_reg != RDX && base_reg != R8 && base_reg != R9 && base_reg != R11) {
+                    if (t.size <= 16u) {
+                        // Load all chunks before storing -> 100% overlap & self-assignment safe, zero push/pop/rep movsb/LEA!
+                        const uint8_t regs[4] = {RDX, R8, R9, R11};
+                        uint8_t  ch_w[4];
+                        int32_t  ch_o[4];
+                        int nc = 0;
+                        uint32_t off = 0u;
+                        while (off < t.size && nc < 4) {
+                            uint32_t rem = t.size - off;
+                            uint8_t w = (rem >= 8u) ? 8u : ((rem >= 4u) ? 4u : ((rem >= 2u) ? 2u : 1u));
+                            ch_w[nc] = w;
+                            ch_o[nc] = (int32_t)off;
+                            if (w == 8u) a.mov_rm64(regs[nc], RAX, (int32_t)off);
+                            else if (w == 4u) a.mov_rm32(regs[nc], RAX, (int32_t)off);
+                            else if (w == 2u) a.movzx_rm16(regs[nc], RAX, (int32_t)off);
+                            else a.movzx_rm8(regs[nc], RAX, (int32_t)off);
+                            off += w;
+                            nc++;
+                        }
+                        for (int k = 0; k < nc; k++) {
+                            if (ch_w[k] == 8u) a.mov_mr64(base_reg, disp + ch_o[k], regs[k]);
+                            else if (ch_w[k] == 4u) a.mov_mr32(base_reg, disp + ch_o[k], regs[k]);
+                            else if (ch_w[k] == 2u) a.mov_mr16(base_reg, disp + ch_o[k], regs[k]);
+                            else a.mov_mr8(base_reg, disp + ch_o[k], regs[k]);
+                        }
+                    } else {
+                        // Direct 8B/4B/2B/1B copy for 17..64B structs (C99 §6.5.16.1p3: non-overlapping or exact self-assign)
+                        uint32_t off = 0u;
+                        while (off + 8u <= t.size) {
+                            a.mov_rm64(RDX, RAX, (int32_t)off);
+                            a.mov_mr64(base_reg, disp + (int32_t)off, RDX);
+                            off += 8u;
+                        }
+                        if (off + 4u <= t.size) {
+                            a.mov_rm32(RDX, RAX, (int32_t)off);
+                            a.mov_mr32(base_reg, disp + (int32_t)off, RDX);
+                            off += 4u;
+                        }
+                        if (off + 2u <= t.size) {
+                            a.movzx_rm16(RDX, RAX, (int32_t)off);
+                            a.mov_mr16(base_reg, disp + (int32_t)off, RDX);
+                            off += 2u;
+                        }
+                        if (off + 1u <= t.size) {
+                            a.movzx_rm8(RDX, RAX, (int32_t)off);
+                            a.mov_mr8(base_reg, disp + (int32_t)off, RDX);
+                        }
+                    }
+                    break;
+                }
                 a.push(RDI); a.push(RSI); a.push(RCX);
                 a.mov_rr64(RSI, RAX);
                 a.lea(RDI, base_reg, disp, t.size ? t.size : 8);

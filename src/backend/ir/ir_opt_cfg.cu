@@ -310,6 +310,12 @@ struct alignas(16) CfgWorkerScratch {
 
     // GVN hash table (epoch-indexed O(1) reset; VN provenance now lives in SMEM `sm.vn[MAX_GVN_VNS]`!)
     GvnSlot  gvn_ht[GVN_HT_CAP];
+    // Per-VN defining expression metadata (in global L1-cached scratch, 0 bytes SMEM!)
+    uint8_t  vn_tag[MAX_GVN_VNS];
+    uint8_t  vn_aux[MAX_GVN_VNS];
+    uint16_t vn_v1[MAX_GVN_VNS];
+    uint16_t vn_v2[MAX_GVN_VNS];
+    uint64_t vn_imm[MAX_GVN_VNS];
 };
 
 // ============================================================
@@ -1515,6 +1521,16 @@ struct FwdCtx {
     uint32_t          npend;
     uint32_t          cfg_chg;
     uint32_t          ir_chg;
+    uint8_t           add_cf_width;  // 0=invalid, 4=32-bit ADD CF valid, 8=64-bit ADD CF valid
+    uint16_t          add_cf_sum_vn;
+    uint16_t          add_cf_op1_vn;
+    uint16_t          add_cf_op2_vn;
+    uint16_t          reg_def_idx[16]; // current-BB IR index of shift op that defined GP reg `r` (0xFFFF=none)
+
+    __device__ __forceinline__ void clear_reg_defs() {
+        #pragma unroll
+        for (int r = 0; r < 16; r++) reg_def_idx[r] = 0xFFFFu;
+    }
 
     __device__ __forceinline__ void clobber_gp(uint8_t r) {
         if (r >= 16u) return;
@@ -1524,6 +1540,7 @@ struct FwdCtx {
         sm.copy_of[r] = -1;
         sm.reg_vn[r]  = 0u;
         sm.cur_reg_gen[r]++;
+        reg_def_idx[r] = 0xFFFFu;
     }
 
     __device__ __forceinline__ void clobber_xmm(uint8_t x) {
@@ -1553,6 +1570,11 @@ struct FwdCtx {
         stk_sp     = 0;
         fl_valid   = false;
         fl_cc_mask = 0u;
+        add_cf_width = 0u;
+        add_cf_sum_vn = 0u;
+        add_cf_op1_vn = 0u;
+        add_cf_op2_vn = 0u;
+        clear_reg_defs();
         npend      = 0u;
         uint64_t* p_cv  = reinterpret_cast<uint64_t*>(sm.c_valid);
         uint64_t* p_z32 = reinterpret_cast<uint64_t*>(sm.zext32);
@@ -1595,6 +1617,11 @@ struct FwdCtx {
         if (next_vn >= MAX_GVN_VNS) return 0u;
         uint16_t v = next_vn++;
         sm.vn[v] = VnInfo{-1, (uint8_t)((is_z32 & 1u) | ((is_s32 & 1u) << 1)), 0u, -1, 0u};
+        wsc.vn_tag[v] = GVN_NONE;
+        wsc.vn_aux[v] = 0u;
+        wsc.vn_v1[v]  = 0u;
+        wsc.vn_v2[v]  = 0u;
+        wsc.vn_imm[v] = 0ULL;
         return v;
     }
 
@@ -1665,6 +1692,11 @@ struct FwdCtx {
                 gs.v2     = v2;
                 gs.imm    = imm;
                 gs.res_vn = nv;
+                wsc.vn_tag[nv] = tag;
+                wsc.vn_aux[nv] = aux;
+                wsc.vn_v1[nv]  = v1;
+                wsc.vn_v2[nv]  = v2;
+                wsc.vn_imm[nv] = imm;
                 return nv;
             }
             if (gs.tag == tag && gs.aux == aux && gs.v1 == v1 && gs.v2 == v2 && gs.imm == imm) {
@@ -1891,7 +1923,7 @@ struct FwdCtx {
 };
 
 // Inlined per-category forward step handlers (eliminates STACK:288 ABI spill/reload on every single IR op!)
-__device__ __forceinline__ void fwd_handle_bin_rr(FwdCtx& ctx, IrOp& o, uint32_t i, uint8_t fl, bool fl_dead);
+__device__ __forceinline__ void fwd_handle_bin_rr(FwdCtx& ctx, IrOp* ops, uint32_t bs, uint32_t i, uint8_t fl, bool fl_dead);
 __device__ __forceinline__ void fwd_handle_bin_ri(FwdCtx& ctx, IrOp& o, uint32_t i, uint8_t fl, bool fl_dead);
 __device__ __forceinline__ void fwd_handle_shifts(FwdCtx& ctx, IrOp& o, uint32_t i, uint8_t fl, bool fl_dead);
 __device__ __forceinline__ void fwd_handle_mem_store(FwdCtx& ctx, IrOp* ops, uint32_t i, uint8_t b, uint8_t mw, bool is_xmm, bool allow_non_rbp_mem_opt);
@@ -2039,8 +2071,10 @@ __device__ __forceinline__ void fwd_handle_bin_ri(FwdCtx& ctx, IrOp& o, uint32_t
     ctx.bind_vn_to_reg(rvn, o.r1);
 }
 
-__device__ __forceinline__ void fwd_handle_bin_rr(FwdCtx& ctx, IrOp& o, uint32_t i, uint8_t fl, bool fl_dead) {
+__device__ __forceinline__ void fwd_handle_bin_rr(FwdCtx& ctx, IrOp* ops, uint32_t bs, uint32_t i, uint8_t fl, bool fl_dead) {
     CfgWarpSmem& sm = ctx.sm;
+    CfgWorkerScratch& wsc = ctx.wsc;
+    IrOp& o = ops[i];
     uint8_t op = o.op;
     if (o.r1 != o.r2) ctx.resolve_gp_src(o.r2);
     bool is64 = (op == IR_ADD_RR64 || op == IR_SUB_RR64 || op == IR_AND_RR64 ||
@@ -2180,8 +2214,129 @@ __device__ __forceinline__ void fwd_handle_bin_rr(FwdCtx& ctx, IrOp& o, uint32_t
         }
     }
 
-    uint16_t v1 = ctx.get_gp_vn(o.r1);
-    uint16_t v2 = ctx.get_gp_vn(o.r2);
+    uint16_t v1_raw = ctx.get_gp_vn(o.r1);
+    uint16_t v2_raw = ctx.get_gp_vn(o.r2);
+
+    // GVN Bitwise Rotate Idiom Fusion (`(x >> k) | (x << (W-k))` -> `IR_ROR_I32/64`, plus variable-count `OR`!)
+    if (fl_dead && v1_raw > 0u && v1_raw < MAX_GVN_VNS && v2_raw > 0u && v2_raw < MAX_GVN_VNS &&
+        (op == IR_OR_RR32 || op == IR_XOR_RR32 || op == IR_ADD_RR32 ||
+         op == IR_OR_RR64 || op == IR_XOR_RR64 || op == IR_ADD_RR64) &&
+        o.r1 < 16u && o.r1 != RSP && o.r1 != RBP) {
+        uint8_t dst_r = o.r1;
+        uint16_t dk = ctx.reg_def_idx[dst_r];
+        if (dk >= bs && dk < i) {
+            auto strip_z32 = [&](uint16_t v) -> uint16_t {
+                if (!is64) {
+                    for (int s = 0; s < 2 && v > 0u && v < MAX_GVN_VNS; s++) {
+                        if (wsc.vn_tag[v] == GVN_ZEXT32) v = wsc.vn_v1[v];
+                        else if (wsc.vn_tag[v] == GVN_AND_IMM32 && (uint32_t)wsc.vn_imm[v] == 0xFFFFFFFFu) v = wsc.vn_v1[v];
+                        else if (wsc.vn_tag[v] == GVN_AND_IMM64 && wsc.vn_imm[v] == 0xFFFFFFFFULL) v = wsc.vn_v1[v];
+                        else break;
+                    }
+                }
+                return v;
+            };
+            uint8_t t1 = wsc.vn_tag[v1_raw], t2 = wsc.vn_tag[v2_raw];
+            uint8_t a1 = wsc.vn_aux[v1_raw], a2 = wsc.vn_aux[v2_raw];
+            uint16_t b1 = strip_z32(wsc.vn_v1[v1_raw]);
+            uint16_t b2 = strip_z32(wsc.vn_v1[v2_raw]);
+            uint8_t new_rot_op = IR_NOP;
+            uint8_t rot_sh = 0u;
+            uint8_t rot_gvn_tag = GVN_NONE;
+            uint16_t rot_v2 = 0u;
+
+            if (b1 != 0u && b1 == b2) {
+                if (!is64) {
+                    bool is_1_shl = (t1 == GVN_SHL_I32 || t1 == GVN_SHL_I64);
+                    bool is_1_shr = (t1 == GVN_SHR_I32) || (t1 == GVN_SHR_I64 && wsc.vn_v1[v1_raw] < MAX_GVN_VNS && sm.vn[wsc.vn_v1[v1_raw]].zext32());
+                    bool is_2_shl = (t2 == GVN_SHL_I32 || t2 == GVN_SHL_I64);
+                    bool is_2_shr = (t2 == GVN_SHR_I32) || (t2 == GVN_SHR_I64 && wsc.vn_v1[v2_raw] < MAX_GVN_VNS && sm.vn[wsc.vn_v1[v2_raw]].zext32());
+                    if (is_1_shl && is_2_shr && a1 >= 1u && a1 <= 31u && a2 >= 1u && a2 <= 31u && (uint32_t)a1 + (uint32_t)a2 == 32u) {
+                        new_rot_op = IR_ROR_I32; rot_sh = a2; rot_gvn_tag = GVN_ROR_I32;
+                    } else if (is_1_shr && is_2_shl && a1 >= 1u && a1 <= 31u && a2 >= 1u && a2 <= 31u && (uint32_t)a1 + (uint32_t)a2 == 32u) {
+                        new_rot_op = IR_ROR_I32; rot_sh = a1; rot_gvn_tag = GVN_ROR_I32;
+                    } else if (op == IR_OR_RR32 &&
+                               ((t1 == GVN_SHL_CL32 && t2 == GVN_SHR_CL32) || (t1 == GVN_SHR_CL32 && t2 == GVN_SHL_CL32))) {
+                        uint16_t c1 = wsc.vn_v2[v1_raw], c2 = wsc.vn_v2[v2_raw];
+                        auto is_comp32 = [&](uint16_t x, uint16_t y) -> bool {
+                            if (y == 0u || y >= MAX_GVN_VNS) return false;
+                            uint8_t yt = wsc.vn_tag[y];
+                            if (yt == GVN_AND_IMM32 && (uint32_t)wsc.vn_imm[y] == 31u) { y = wsc.vn_v1[y]; if (y == 0u || y >= MAX_GVN_VNS) return false; yt = wsc.vn_tag[y]; }
+                            if (x < MAX_GVN_VNS && wsc.vn_tag[x] == GVN_AND_IMM32 && (uint32_t)wsc.vn_imm[x] == 31u) x = wsc.vn_v1[x];
+                            if ((yt == GVN_NEG32 || yt == GVN_NEG64) && strip_z32(wsc.vn_v1[y]) == strip_z32(x)) return true;
+                            if ((yt == GVN_SUB32 || yt == GVN_SUB64) && wsc.vn_v1[y] < MAX_GVN_VNS &&
+                                wsc.vn_tag[wsc.vn_v1[y]] == GVN_CONST &&
+                                (wsc.vn_imm[wsc.vn_v1[y]] == 32ULL || wsc.vn_imm[wsc.vn_v1[y]] == 0ULL) &&
+                                strip_z32(wsc.vn_v2[y]) == strip_z32(x)) return true;
+                            return false;
+                        };
+                        if (is_comp32(c1, c2) || is_comp32(c2, c1)) {
+                            new_rot_op = (t1 == GVN_SHL_CL32) ? IR_ROL_CL32 : IR_ROR_CL32;
+                            rot_gvn_tag = (t1 == GVN_SHL_CL32) ? GVN_ROL_CL32 : GVN_ROR_CL32;
+                            rot_v2 = c1;
+                        }
+                    }
+                } else {
+                    if (t1 == GVN_SHL_I64 && t2 == GVN_SHR_I64 && a1 >= 1u && a1 <= 63u && a2 >= 1u && a2 <= 63u && (uint32_t)a1 + (uint32_t)a2 == 64u) {
+                        new_rot_op = IR_ROR_I64; rot_sh = a2; rot_gvn_tag = GVN_ROR_I64;
+                    } else if (t1 == GVN_SHR_I64 && t2 == GVN_SHL_I64 && a1 >= 1u && a1 <= 63u && a2 >= 1u && a2 <= 63u && (uint32_t)a1 + (uint32_t)a2 == 64u) {
+                        new_rot_op = IR_ROR_I64; rot_sh = a1; rot_gvn_tag = GVN_ROR_I64;
+                    } else if (op == IR_OR_RR64 &&
+                               ((t1 == GVN_SHL_CL64 && t2 == GVN_SHR_CL64) || (t1 == GVN_SHR_CL64 && t2 == GVN_SHL_CL64))) {
+                        uint16_t c1 = wsc.vn_v2[v1_raw], c2 = wsc.vn_v2[v2_raw];
+                        auto is_comp64 = [&](uint16_t x, uint16_t y) -> bool {
+                            if (y == 0u || y >= MAX_GVN_VNS) return false;
+                            uint8_t yt = wsc.vn_tag[y];
+                            if ((yt == GVN_AND_IMM64 || yt == GVN_AND_IMM32) && (wsc.vn_imm[y] & 63ULL) == 63ULL) { y = wsc.vn_v1[y]; if (y == 0u || y >= MAX_GVN_VNS) return false; yt = wsc.vn_tag[y]; }
+                            if (x < MAX_GVN_VNS && (wsc.vn_tag[x] == GVN_AND_IMM64 || wsc.vn_tag[x] == GVN_AND_IMM32) && (wsc.vn_imm[x] & 63ULL) == 63ULL) x = wsc.vn_v1[x];
+                            if ((yt == GVN_NEG64 || yt == GVN_NEG32) && wsc.vn_v1[y] == x) return true;
+                            if ((yt == GVN_SUB64 || yt == GVN_SUB32) && wsc.vn_v1[y] < MAX_GVN_VNS &&
+                                wsc.vn_tag[wsc.vn_v1[y]] == GVN_CONST &&
+                                (wsc.vn_imm[wsc.vn_v1[y]] == 64ULL || wsc.vn_imm[wsc.vn_v1[y]] == 0ULL) &&
+                                wsc.vn_v2[y] == x) return true;
+                            return false;
+                        };
+                        if (is_comp64(c1, c2) || is_comp64(c2, c1)) {
+                            new_rot_op = (t1 == GVN_SHL_CL64) ? IR_ROL_CL64 : IR_ROR_CL64;
+                            rot_gvn_tag = (t1 == GVN_SHL_CL64) ? GVN_ROL_CL64 : GVN_ROR_CL64;
+                            rot_v2 = c1;
+                        }
+                    }
+                }
+            }
+
+            if (new_rot_op != IR_NOP) {
+                const IrOp& kd = ops[dk];
+                bool dk_ok = (kd.r1 == dst_r && (kd.flags & 0x30u) == 0u);
+                if (dk_ok) {
+                    uint16_t rbit = (uint16_t)(1u << dst_r);
+                    for (uint32_t j = (uint32_t)dk + 1u; j < i; j++) {
+                        if (ops[j].op == IR_NOP) continue;
+                        if ((ops[j].flags & 1u) != 0u || ((wsc.op_gu[j] | wsc.op_gd[j]) & rbit) != 0u ||
+                            (wsc.op_fl[j] & 2u) != 0u) {
+                            dk_ok = false; break;
+                        }
+                    }
+                }
+                if (dk_ok) {
+                    ops[dk] = {new_rot_op, dst_r, rot_sh, (uint8_t)(kd.flags & 1u), 0u, 0ULL};
+                    o       = {IR_NOP, 0, 0, fl, 0u, 0ULL};
+                    ctx.fl_valid = false;
+                    ctx.add_cf_width = 0u;
+                    bool rhit = false;
+                    uint16_t rvn_rot = ctx.gvn_lookup_or_insert(rot_gvn_tag, rot_sh, b1, rot_v2, 0ULL, is64 ? 0u : 1u, 0u, rhit);
+                    ctx.clobber_gp(dst_r);
+                    if (!is64) sm.zext32[dst_r] = 1u;
+                    ctx.bind_vn_to_reg(rvn_rot, dst_r);
+                    ctx.ir_chg = 1u;
+                    return;
+                }
+            }
+        }
+    }
+
+    uint16_t v1 = v1_raw;
+    uint16_t v2 = v2_raw;
     if (comm && v1 > v2) { uint16_t t = v1; v1 = v2; v2 = t; }
     uint8_t tag = GVN_NONE;
     switch (op) {
@@ -2201,10 +2356,17 @@ __device__ __forceinline__ void fwd_handle_bin_rr(FwdCtx& ctx, IrOp& o, uint32_t
     bool hit = false;
     uint16_t rvn = (v1 && v2) ? ctx.gvn_lookup_or_insert(tag, 0u, v1, v2, 0ULL, is64 ? 0u : 1u, 0u, hit) : 0u;
     ctx.fl_valid = false;
+    ctx.add_cf_width = 0u;
     if (ctx.try_gvn_replace(o, i, o.r1, false, !is64, rvn, hit, true)) return;
     ctx.clobber_gp(o.r1);
     if (!is64) sm.zext32[o.r1] = 1u;
     ctx.bind_vn_to_reg(rvn, o.r1);
+    if ((op == IR_ADD_RR64 || op == IR_ADD_RR32) && rvn != 0u && v1_raw != 0u && v2_raw != 0u) {
+        ctx.add_cf_width  = is64 ? 8u : 4u;
+        ctx.add_cf_sum_vn = rvn;
+        ctx.add_cf_op1_vn = v1_raw;
+        ctx.add_cf_op2_vn = v2_raw;
+    }
 }
 
 __device__ __forceinline__ void fwd_handle_shifts(FwdCtx& ctx, IrOp& o, uint32_t i, uint8_t fl, bool fl_dead) {
@@ -2258,6 +2420,9 @@ __device__ __forceinline__ void fwd_handle_shifts(FwdCtx& ctx, IrOp& o, uint32_t
             ctx.clobber_gp(o.r1);
             if (!is64) sm.zext32[o.r1] = 1u;
             ctx.bind_vn_to_reg(rvn, o.r1);
+            if (o.r1 < 16u && (op == IR_SHL_CL64 || op == IR_SHR_CL64 || op == IR_SHL_CL32 || op == IR_SHR_CL32)) {
+                ctx.reg_def_idx[o.r1] = (uint16_t)i;
+            }
             return;
         }
     }
@@ -2317,6 +2482,9 @@ __device__ __forceinline__ void fwd_handle_shifts(FwdCtx& ctx, IrOp& o, uint32_t
     ctx.clobber_gp(o.r1);
     if (!is64) sm.zext32[o.r1] = 1u;
     ctx.bind_vn_to_reg(rvn, o.r1);
+    if (o.r1 < 16u && (op == IR_SHL_I64 || op == IR_SHR_I64 || op == IR_SHL_I32 || op == IR_SHR_I32)) {
+        ctx.reg_def_idx[o.r1] = (uint16_t)i;
+    }
 }
 
 __device__ __forceinline__ void fwd_handle_mem_store(
@@ -2619,7 +2787,7 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
         }
         wsc.persist_fn_epoch = fn_ep;
 
-        FwdCtx ctx{sm, wsc, 0, false, 0u, 1u, wsc.persist_gvn_epoch, 1u, 1u, 1u, fn_ep, 1u, 1u, 0u, 0u, 0u};
+        FwdCtx ctx{sm, wsc, 0, false, 0u, 1u, wsc.persist_gvn_epoch, 1u, 1u, 1u, fn_ep, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, {0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu,0xFFFFu}};
         int16_t prev_bb = -1;
 
         for (uint32_t ri = 0u; ri < num_rpo; ri++) {
@@ -2677,17 +2845,20 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
 
             uint32_t bs = wsc.bb_start[b];
             uint32_t be = wsc.bb_end[b];
+            ctx.clear_reg_defs();
+            ctx.add_cf_width = 0u;
 
             for (uint32_t i = bs; i < be; i++) {
                 IrOp& o = ops[i];
                 uint8_t op = o.op;
                 if (op == IR_NOP || i < 3u) continue;
+                uint8_t orig_op = op;
                 if ((o.flags & 0x30u) != 0u) {
                     ctx.npend = 0u;
                     ctx.mem_epoch++;
                     ctx.bump_esc_epoch();
                     ctx.bump_esc_pend_epoch();
-                    if (wsc.op_fl[i] & 1u) ctx.fl_valid = false;
+                    if (wsc.op_fl[i] & 1u) { ctx.fl_valid = false; ctx.add_cf_width = 0u; }
                     uint16_t gd = wsc.op_gd[i], xd = wsc.op_xd[i];
                     while (gd) { int r = __ffs((uint32_t)gd) - 1; gd &= (uint16_t)(gd - 1u); ctx.clobber_gp((uint8_t)r); }
                     while (xd) { int x = __ffs((uint32_t)xd) - 1; xd &= (uint16_t)(xd - 1u); ctx.clobber_xmm((uint8_t)x); }
@@ -2828,6 +2999,7 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
                         ctx.resolve_gp_src(o.r2);
                         if (!sm.c_valid[o.r1] && !sm.c_valid[o.r2] && o.r1 != o.r2) {
                             ctx.fl_valid = false;
+                            ctx.add_cf_width = 0u;
                             ctx.clobber_gp(o.r1);
                             if (op == IR_ADD_RR32 || op == IR_SUB_RR32 || op == IR_AND_RR32 ||
                                 op == IR_OR_RR32  || op == IR_XOR_RR32 || op == IR_IMUL_RR32) {
@@ -2836,7 +3008,7 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
                             break;
                         }
                     }
-                    fwd_handle_bin_rr(ctx, o, i, fl, fl_dead);
+                    fwd_handle_bin_rr(ctx, ops, bs, i, fl, fl_dead);
                     break;
                 }
                 case IR_ADD_RI64: case IR_SUB_RI64: case IR_AND_RI64: case IR_OR_RI64: case IR_XOR_RI64:
@@ -3007,13 +3179,46 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
                     if (is_cmp && (o.r1 == o.r2 || (v1 != 0u && v1 == v2))) {
                         ctx.fl_valid = true;
                         ctx.fl_cc_mask = eval_cmp_test_cc(op, 0ULL, 0ULL);
+                        ctx.add_cf_width = 0u;
                         break;
+                    }
+                    // Redundant unsigned-carry CMP elimination right after `ADD`:
+                    // For ALL unsigned W-bit A, B: `((A + B) mod 2^W < A) == ((A + B) mod 2^W < B) == CF(ADD A, B)`!
+                    if (is_cmp && ctx.add_cf_width == (is64 ? 8u : 4u) && ctx.add_cf_sum_vn != 0u &&
+                        v1 != 0u && v2 != 0u) {
+                        bool dir_ok = (v1 == ctx.add_cf_sum_vn && (v2 == ctx.add_cf_op1_vn || v2 == ctx.add_cf_op2_vn));
+                        bool rev_ok = !dir_ok && (v2 == ctx.add_cf_sum_vn && (v1 == ctx.add_cf_op1_vn || v1 == ctx.add_cf_op2_vn));
+                        if (dir_ok || rev_ok) {
+                            uint32_t k = i + 1u;
+                            while (k < be && ops[k].op == IR_NOP && (ops[k].flags & 1u) == 0u) k++;
+                            if (k < be && (ops[k].flags & 1u) == 0u && wsc.op_fl_live[k] == 0u) {
+                                uint8_t kop = ops[k].op;
+                                bool is_fl_cons = (kop == IR_SETCC || kop == IR_JCC || kop == IR_CMOVCC64 || kop == IR_CMOVCC32);
+                                if (is_fl_cons) {
+                                    uint8_t cc = (kop == IR_CMOVCC64 || kop == IR_CMOVCC32) ? (uint8_t)ops[k].aux : ops[k].r1;
+                                    if (dir_ok && (cc == CC_B || cc == CC_AE)) {
+                                        o = {IR_NOP, 0, 0, fl, 0u, 0ULL};
+                                        ctx.ir_chg = 1u;
+                                        break;
+                                    }
+                                    if (rev_ok && (cc == CC_A || cc == CC_BE)) {
+                                        uint8_t new_cc = (cc == CC_A) ? CC_B : CC_AE;
+                                        if (kop == IR_CMOVCC64 || kop == IR_CMOVCC32) ops[k].aux = new_cc;
+                                        else ops[k].r1 = new_cc;
+                                        o = {IR_NOP, 0, 0, fl, 0u, 0ULL};
+                                        ctx.ir_chg = 1u;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (is_cmp && sm.c_valid[o.r2] && (!is64 || fits_i32(sm.c_val[o.r2]))) {
                         o = {is64 ? IR_CMP_RI64 : IR_CMP_RI32, o.r1, 0, o.flags, 0u, (uint64_t)(int64_t)(int32_t)sm.c_val[o.r2]};
                         ctx.ir_chg = 1u;
                     }
                     ctx.fl_valid = false;
+                    ctx.add_cf_width = 0u;
                     break;
                 }
                 case IR_CMP_RI64: case IR_CMP_RI32: {
@@ -3241,13 +3446,26 @@ __device__ __noinline__ void run_forward_cfg_dataflow(
                             ctx.stk_sp = 0;
                         }
                     }
-                    if (wsc.op_fl[i] & 1u) ctx.fl_valid = false;
+                    if (wsc.op_fl[i] & 1u) { ctx.fl_valid = false; ctx.add_cf_width = 0u; }
                     uint16_t gd = wsc.op_gd[i], xd = wsc.op_xd[i];
                     if (gd & (1u << RSP)) ctx.stk_sp = 0;
                     while (gd != 0u) { int r = __ffs((uint32_t)gd) - 1; gd &= (uint16_t)(gd - 1u); ctx.clobber_gp((uint8_t)r); }
                     while (xd != 0u) { int x = __ffs((uint32_t)xd) - 1; xd &= (uint16_t)(xd - 1u); ctx.clobber_xmm((uint8_t)x); }
                     break;
                 }
+                }
+                // Maintain exact ADD-CF validity across any flag-modifying op (including `MOV_RI 0` -> `xor`!)
+                if (o.op != IR_NOP && o.op != IR_ADD_RR64 && o.op != IR_ADD_RR32) {
+                    if (o.op != orig_op) {
+                        if (o.op != IR_MOV_RR64 && o.op != IR_MOV_RR32 &&
+                            o.op != IR_MOVSXD_RR && o.op != IR_MOVZX_RR8 && o.op != IR_MOVSX_RR8 &&
+                            o.op != IR_MOVZX_RR16 && o.op != IR_MOVSX_RR16 && o.op != IR_LEA && o.op != IR_LEA_SIB) {
+                            ctx.add_cf_width = 0u;
+                        }
+                    } else if ((wsc.op_fl[i] & 1u) != 0u ||
+                               ((o.op == IR_MOV_RI64 || o.op == IR_MOV_RI32) && o.imm == 0ULL)) {
+                        ctx.add_cf_width = 0u;
+                    }
                 }
             }
 
@@ -3299,7 +3517,7 @@ __device__ __noinline__ bool run_push_pop_elim(IrOp* ops, uint32_t n, uint32_t l
                 uint16_t mid_touch = 0u;
                 bool ok = true;
                 uint32_t j = i + 1u;
-                for (; j < n && mid_cnt <= 4u; j++) {
+                for (; j < n && mid_cnt <= 8u; j++) {
                     const IrOp& mj = ops[j];
                     if (mj.flags & 1u) { ok = false; break; }
                     if (mj.op == IR_NOP) continue;
@@ -3672,7 +3890,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
         bool fn_vol = detect_fn_has_volatile(fj, d_tus[fj.tu_id], ts, pch_ts, ops, n, tu_vfl, lane);
         bool allow_non_rbp_mem_opt = ((tu_vfl & TU_VOL_TYPE) == 0u) && !fn_vol;
 
-        const uint32_t max_rounds = (n > 1024u) ? 1u : 2u;
+        const uint32_t max_rounds = (n > 2048u) ? 1u : 2u;
         for (uint32_t round = 0u; round < max_rounds; round++) {
             refresh_branch_targets(ops, n, lane);
 
@@ -3735,7 +3953,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
                 n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
             }
 
-            if (!cfg_pruned_bb) break;
+            if (!cfg_pruned_bb && !(ir_chg && n <= 2048u)) break;
         }
 
         if (lane == 0u && n != fm.ir_len) {

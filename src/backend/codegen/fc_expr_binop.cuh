@@ -1089,6 +1089,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     uint32_t lhs_tok_s = cur.pos;
     uint32_t clause_tok_s = cur.pos;
     uint32_t lhs_ir_s  = a.pos;
+    uint32_t cur_lhs_ir_s = a.pos;
     uint32_t lhs_rel_s = a.num_relocs;
     bool     lhs_ovf_s = a.overflow;
     int8_t   lhs_known_bool = -1;
@@ -1195,6 +1196,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     };
 
 fetch_operand:
+    cur_lhs_ir_s = a.pos;
     lhs_loc_slot = 0; lhs_loc_li = -1; lhs_loc_ir_end = 0;
     while (true) {
         uint32_t next_p = 0, tid_f = 0;
@@ -1625,9 +1627,27 @@ fetch_operand:
                         cur_is_imm = false;
                         has_runtime_lhs = true;
                         lhs_loc_slot = 0;
+                        cur_lhs_ir_s = (uint32_t)f.imm;
                         continue;
                     }
                     a.pos = save_p;
+                }
+                if (cf_opt_level(env->compile_flags) >= 2u && !lfloat && !func_has_volatile &&
+                    !a.overflow && a.num_relocs == f.u3 &&
+                    (f.op == TK_PIPE || f.op == TK_CARET || f.op == TK_PLUS) &&
+                    ty_is_int(env->types[f.u0]) && ty_is_int(env->types[rtid])) {
+                    uint32_t rot_ctid = ty_usual_arith(*env, f.u0, rtid);
+                    uint32_t rot_sz   = env->types[rot_ctid].size;
+                    if ((rot_sz == 4u || rot_sz == 8u) &&
+                        fc_opt_arith::try_fuse_ir_rotate_binop(
+                            a, (uint32_t)f.imm, f.u1, f.u2, rot_sz == 8u, env->types[rot_ctid].is_unsigned != 0)) {
+                        lhs = {rot_ctid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                        cur_is_imm = false;
+                        has_runtime_lhs = true;
+                        lhs_loc_slot = 0;
+                        cur_lhs_ir_s = (uint32_t)f.imm;
+                        continue;
+                    }
                 }
                 if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
                 else a.pop(RCX);
@@ -1642,6 +1662,7 @@ fetch_operand:
             cur_is_imm = false;
             has_runtime_lhs = true;
             lhs_loc_slot = 0;
+            if (!lhs_in_imm) cur_lhs_ir_s = (uint32_t)f.imm;
         }
 
         // Step 2B: Close opened parenthesized frame `kind == 1`
@@ -1651,6 +1672,7 @@ fetch_operand:
                 sc->bin_sp = sp_base + (uint32_t)sp;
                 cur.end = f.u0;
                 cur.pos = f.u1 + 1u;
+                cur_lhs_ir_s = f.u3;
                 continue;
             }
             if (prec < 3) {
@@ -2115,6 +2137,29 @@ fetch_operand:
                     has_runtime_lhs = true;
                     continue;
                 }
+                if ((op == TK_PIPE || op == TK_CARET || op == TK_PLUS) &&
+                    (fp3_op2 == TK_SHL || fp3_op2 == TK_SHR) && !func_has_volatile &&
+                    (fp3_li < 0 || (sc->local_vol_mask[fp3_li] & 1u) == 0u)) {
+                    uint32_t r_pt = tu_strip_atomic(*env, ty_int_promote(*env, r_ltid));
+                    uint32_t rot_ctid = ty_usual_arith(*env, ltid, r_pt);
+                    uint32_t rot_sz = env->types[rot_ctid].size;
+                    bool r_u = (env->types[r_pt].is_unsigned != 0);
+                    if ((rot_sz == 4u || rot_sz == 8u) && (fp3_op2 == TK_SHL || r_u) &&
+                        env->types[r_pt].size == rot_sz &&
+                        fc_opt_arith::try_fuse_ir_rotate_local_fp3(
+                            a, cur_lhs_ir_s, fp3_slot, fp3_op2, fp3_rval2,
+                            rot_sz == 8u, env->types[rot_ctid].is_unsigned != 0)) {
+                        check_binop_types(fp3_op2, r_ltid, r_rtid, fp3_op2_tok, 0u,
+                                          (fp3_rval2 == 0) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u);
+                        check_binop_types(op, ltid, r_pt, op_tok, (uint8_t)lhs.lval_flags, 0u);
+                        cur.pos = fp3_end_pos;
+                        lhs = {rot_ctid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                        cur_is_imm = false;
+                        has_runtime_lhs = true;
+                        lhs_loc_slot = 0;
+                        continue;
+                    }
+                }
                 uint32_t save_ir3 = a.pos, save_rel3 = a.num_relocs;
                 a.mov_rr64(R9, RAX);
                 emit_load(fp3_loc_tid, RBP, fp3_slot);
@@ -2161,7 +2206,7 @@ fetch_operand:
                 if (lfloat) { a.sub_ri64(RSP, 8); a.movsd_mx(RSP, 0, XMM0); }
                 else a.push(RAX);
                 uint32_t after_push = a.pos;
-                stk[sp++] = {0, op, (uint8_t)prec, lfloat ? (uint8_t)1u : (uint8_t)0u, ltid, push_ir, after_push, push_rel, op_tok, lcm, {(uint8_t)lhs.lval_flags, lhs_widen, 0}, 0};
+                stk[sp++] = {0, op, (uint8_t)prec, lfloat ? (uint8_t)1u : (uint8_t)0u, ltid, push_ir, after_push, push_rel, op_tok, lcm, {(uint8_t)lhs.lval_flags, lhs_widen, 0}, (int64_t)cur_lhs_ir_s};
                 has_runtime_lhs = true;
             }
             sc->bin_sp = sp_base + (uint32_t)sp;
@@ -2353,13 +2398,30 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                             }
                         }
                         uint32_t rtid = ty_decay(*env, rhs.type_id);
-                        emit_cast(rtid, ltid);
+                        const TypeRec& rt_a = env->types[rtid];
+                        if (cf_opt_level(env->compile_flags) >= 2u &&
+                            (rt_a.kind == TY_I128 || rt_a.kind == TY_U128) && ty_is_int(lt) && lt.kind != TY_BOOL &&
+                            (fc_opt_arith::try_fold_i128_shr_to_scalar(a, rhs_ir_s, rt_a.kind == TY_U128) ||
+                             fc_opt_arith::try_fold_i128_lea_load(a, rhs_ir_s, 0))) {
+                            emit_cast((rt_a.kind == TY_U128) ? TID_U64 : TID_I64, ltid);
+                        } else {
+                            emit_cast(rtid, ltid);
+                        }
                         if (lt.kind == TY_I128 || lt.kind == TY_U128) {
                             // Direct 2x64-bit move into local slot (NO REP MOVSB, NO LEA -> unlocks SROA & RegAlloc!)
-                            a.mov_rm64(R8, RAX, 0);
-                            a.mov_rm64(R9, RAX, 8);
-                            a.mov_mr64(RBP, slot, R8);
-                            a.mov_mr64(RBP, slot + 8, R9);
+                            int32_t src_d = 0;
+                            if (cf_opt_level(env->compile_flags) >= 2u && cur.kind() == TK_SEMI &&
+                                fc_opt_arith::try_fold_i128_lea_assign(a, rhs_ir_s, src_d)) {
+                                a.mov_rm64(R8, RBP, src_d);
+                                a.mov_rm64(R9, RBP, src_d + 8);
+                                a.mov_mr64(RBP, slot, R8);
+                                a.mov_mr64(RBP, slot + 8, R9);
+                            } else {
+                                a.mov_rm64(R8, RAX, 0);
+                                a.mov_rm64(R9, RAX, 8);
+                                a.mov_mr64(RBP, slot, R8);
+                                a.mov_mr64(RBP, slot + 8, R9);
+                            }
                         } else {
                             emit_store(ltid, RBP, slot);
                         }
@@ -2578,15 +2640,35 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         if (prof) { prof->clk_assign_rw += (clock64() - pt_rw0); prof->cnt_assign_rw++; }
     }
     cur.pos++; // consume assignment operator
+    uint32_t push_pos = a.pos;
     a.push(RAX); // save lvalue address on stack
 
     if (op == TK_ASSIGN) {
+        uint8_t cur_lv_d = lv_addr_depth;
+        if (lv_addr_depth < 255u) lv_addr_depth++;
         ExprVal rhs = gen_assign(depth + 1);
+        lv_addr_depth = cur_lv_d;
         uint32_t lv_unqual = tu_strip_atomic(*env, lv.type_id);
         check_assign_compat(lv.type_id, lv.const_mask, rhs, op_tok, false);
         uint32_t rtid = ty_decay(*env, rhs.type_id);
         if (!ty_is_agg(env->types[lv_unqual]) || env->types[lv_unqual].kind == TY_I128 || env->types[lv_unqual].kind == TY_U128) emit_cast(rtid, lv_unqual);
-        a.pop(RCX); // lvalue addr
+        uint32_t post_rhs_pos = a.pos;
+        int32_t opt_lv_slot = 0;
+        int opt_lv_kind = (cf_opt_level(env->compile_flags) >= 1u)
+            ? fc_opt_arith::try_optimize_assign_lval_push(a, save_code, push_pos, post_rhs_pos, func_has_volatile, opt_lv_slot)
+            : 0;
+        if (opt_lv_kind == 1) {
+            a.mov_rm64(RCX, RBP, opt_lv_slot);
+        } else if (opt_lv_kind == 2 && cur_lv_d < 4u) {
+            if (lv_addr_slots[cur_lv_d] == 0) {
+                if (frame_used < max_frame_used) frame_used = max_frame_used;
+                lv_addr_slots[cur_lv_d] = alloc_stack(8, 8);
+            }
+            fc_opt_arith::patch_assign_push_to_slot(a, push_pos, lv_addr_slots[cur_lv_d]);
+            a.mov_rm64(RCX, RBP, lv_addr_slots[cur_lv_d]);
+        } else {
+            a.pop(RCX); // lvalue addr
+        }
         if (env->types[lv.type_id].is_atomic && lv.bit_width == 0) {
             emit_atomic_store_val(lv.type_id, RCX, lv.addr_space);
             if (ty_is_agg(env->types[lv_unqual])) a.mov_rr64(RAX, RCX);
