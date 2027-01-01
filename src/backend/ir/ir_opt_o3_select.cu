@@ -4,7 +4,7 @@
 
 namespace {
 
-static constexpr uint32_t MAX_CMOV_IR_OPS     = 4096u;
+static constexpr uint32_t MAX_CMOV_IR_OPS     = 8192u;
 static constexpr uint32_t MAX_POST_RA_COMPACT = 4096u;
 static constexpr uint32_t MAX_CFG_BBS         = 256u;
 static constexpr uint32_t SLOT_HT_CAP         = 256u;
