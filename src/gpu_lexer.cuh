@@ -249,6 +249,68 @@ __device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t le
 // ============================================================
 // Literal Parsers (device helpers used by parallel classifier)
 // ============================================================
+// Is m * 10^e10 less than, equal to, or greater than (2f + 1) * 2^(q - 1), the number between f * 2^q and its successor?
+static __device__ __noinline__ int cmp_decimal_to_midpoint(unsigned __int128 m, int e10, uint64_t f, int q) {
+    struct Big {
+        uint32_t w[40];
+        int n;
+        __device__ void set(unsigned __int128 v) { for (n = 0; v != 0; v >>= 32) w[n++] = (uint32_t)v; }
+        __device__ void mul(uint32_t k) {
+            uint64_t c = 0;
+            for (int i = 0; i < n; i++) { c += (uint64_t)w[i] * k; w[i] = (uint32_t)c; c >>= 32; }
+            if (c && n < 40) w[n++] = (uint32_t)c;
+        }
+        __device__ void mul_pow5(int e) { for (; e >= 13; e -= 13) mul(1220703125u); for (; e > 0; e--) mul(5u); }
+        __device__ void shl(int s) { for (; s >= 31; s -= 31) mul(1u << 31); if (s > 0) mul(1u << s); }
+    } l, r;
+    l.set(m);
+    r.set(((unsigned __int128)f << 1) | 1u);
+    int s = e10 - (q - 1);
+    if (e10 > 0) l.mul_pow5(e10); else r.mul_pow5(-e10);
+    if (s > 0) l.shl(s); else r.shl(-s);
+    if (l.n != r.n) return (l.n < r.n) ? -1 : 1;
+    for (int i = l.n - 1; i >= 0; i--) if (l.w[i] != r.w[i]) return (l.w[i] < r.w[i]) ? -1 : 1;
+    return 0;
+}
+
+// The double nearest to m * 10^e10. `more` tells that nonzero digits follow after the 38 of m: enough for all but
+// constructed cases, as the exact middle between two doubles with more digits.
+static __device__ __noinline__ double decimal_to_double(unsigned __int128 m, int digits, int e10, bool more) {
+    if (m == 0 || digits + e10 < -325) return 0.0;
+    if (digits + e10 > 310) return ldexp(1.0, 1024);
+    double p = 1.0;
+    if (!more && m < ((unsigned __int128)1 << 53) && e10 >= -22 && e10 <= 22) {  // both are exact
+        for (int i = (e10 < 0) ? -e10 : e10; i > 0; i--) p *= 10.0;
+        return (e10 < 0) ? (double)(uint64_t)m / p : (double)(uint64_t)m * p;
+    }
+    // Start close to it, and step to the nearest one
+    double d = (double)m;
+    if (e10 < -290) d = d * pow(10.0, (double)(e10 + 60)) * 1e-60;
+    else d *= pow(10.0, (double)e10);
+    uint64_t b;
+    memcpy(&b, &d, 8);
+    const uint64_t INF = 0x7FF0000000000000ULL;
+    if (b >= INF) b = INF - 1u;
+    auto cmp_above = [&](uint64_t x) {
+        int ex = (int)(x >> 52);
+        uint64_t f = x & 0xFFFFFFFFFFFFFULL;
+        int c = ex ? cmp_decimal_to_midpoint(m, e10, f | (1ULL << 52), ex - 1075) : cmp_decimal_to_midpoint(m, e10, f, -1074);
+        return (c == 0 && more) ? 1 : c;
+    };
+    while (b < INF) {
+        int c = cmp_above(b);
+        if (c < 0 || (c == 0 && !(b & 1u))) break;
+        b++;
+    }
+    while (b > 0) {
+        int c = cmp_above(b - 1u);
+        if (c > 0 || (c == 0 && !(b & 1u))) break;
+        b--;
+    }
+    memcpy(&d, &b, 8);
+    return d;
+}
+
 // Cold float literal parser (keeps k_lex_emit_chunks register-lean!)
 __device__ __noinline__ void parse_float_token(
     const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
@@ -290,27 +352,19 @@ __device__ __noinline__ void parse_float_token(
         dv = ldexp(mant, exp2);
     } else {
         uint32_t i = 0;
-        double mant = 0.0;
+        unsigned __int128 mant = 0;
         int exp10 = 0;
         int sig_digits = 0;
-        while (i < end && is_digit_ch((unsigned char)s[i])) {
-            if (sig_digits < 19) {
-                mant = mant * 10.0 + (s[i] - '0');
-                if (mant > 0.0) sig_digits++;
+        bool more = false;
+        for (bool frac = false; i < end && (is_digit_ch((unsigned char)s[i]) || (s[i] == '.' && !frac)); i++) {
+            if (s[i] == '.') { frac = true; continue; }
+            if (sig_digits < 38) {
+                mant = mant * 10u + (unsigned)(s[i] - '0');
+                if (mant != 0) sig_digits++;
+                if (frac) exp10--;
             } else {
-                exp10++;
-            }
-            i++;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (sig_digits < 19) {
-                    mant = mant * 10.0 + (s[i] - '0');
-                    if (mant > 0.0) sig_digits++;
-                    exp10--;
-                }
-                i++;
+                if (s[i] != '0') more = true;
+                if (!frac) exp10++;
             }
         }
         if (i < end && (s[i] == 'e' || s[i] == 'E')) {
@@ -324,11 +378,7 @@ __device__ __noinline__ void parse_float_token(
             }
             exp10 += sign * e;
         }
-        if (exp10 != 0 && mant != 0.0) {
-            dv = mant * pow(10.0, (double)exp10);
-        } else {
-            dv = mant;
-        }
+        dv = decimal_to_double(mant, sig_digits, exp10, more);
     }
     uint64_t bits = 0;
     memcpy(&bits, &dv, sizeof(double));
