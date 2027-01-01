@@ -770,7 +770,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)S.total_funcs * 64ULL  + 4096ULL;
     }
     uint64_t max_ir_cap = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (224ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
-    if (exact_ir_need > 160ULL * 1024 * 1024) {
+    if (exact_ir_need > 32ULL * 1024 * 1024) {
         size_t mfree = 0, mtotal = 0;
         if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess) {
             size_t pool_free = 0;

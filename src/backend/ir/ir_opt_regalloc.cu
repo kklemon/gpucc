@@ -4151,20 +4151,21 @@ void launch_opt_regalloc(
     if (blocks > 246u) blocks = 246u;
     if (blocks < 1u) blocks = 1u;
 
-    static std::mutex s_scr_mu;
-    static DevBuf s_scr_buf;
-    RegAllocWarpScratch* d_scr = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(s_scr_mu);
-        d_scr = s_scr_buf.ensure<RegAllocWarpScratch>((size_t)blocks * 4ULL);
-    }
-
     static std::once_flag s_attr_once;
     std::call_once(s_attr_once, []() {
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool) {
+            uint64_t thresh = UINT64_MAX;
+            cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thresh);
+        }
         cudaFuncSetAttribute(k_arch_d_opt_regalloc, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     });
+
+    RegAllocWarpScratch* d_scr = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&d_scr, (size_t)blocks * 4ULL * sizeof(RegAllocWarpScratch), 0));
     k_arch_d_opt_regalloc<<<blocks, 128>>>(
         d_jobs, d_sorted_job_idx, d_envs, d_src, num_jobs, d_next_job, d_ir_arena, d_meta, d_opt_tr, d_scr);
+    CUDA_CHECK(cudaFreeAsync(d_scr, 0));
 }
 
 } // namespace arch_d
