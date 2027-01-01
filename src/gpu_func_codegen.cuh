@@ -9140,8 +9140,21 @@ struct FuncCompilerT {
     // Is the identifier at `cur` one of the labels before the loop?
     __device__ __noinline__ bool names_loop(uint32_t start_tok) const {
         if (start_tok >= cur.ts->total_tokens) return false;
-        for (uint32_t p = start_tok; p >= 2u && cur.kinds[p - 1u] == TK_COLON && cur.kinds[p - 2u] == TK_IDENT; p -= 2u) {
-            if (cur.vals[p - 2u] == cur.tok_val() && cur.lens[p - 2u] == cur.tok_len()) return true;
+        for (uint32_t p = start_tok; p >= 2u;) {
+            bool colon = (cur.kinds[p - 1u] == TK_COLON);
+            if (colon && cur.kinds[p - 2u] == TK_IDENT && (p < 3u || cur.kinds[p - 3u] != TK_CASE)) {
+                if (cur.vals[p - 2u] == cur.tok_val() && cur.lens[p - 2u] == cur.tok_len()) return true;
+                p -= 2u;
+                continue;
+            }
+            // `case 1:`, or attributes or a #pragma between the labels and the loop
+            uint32_t q = p - 1u;
+            for (;; q--) {
+                uint8_t k = cur.kinds[q];
+                if (colon ? (k == TK_CASE || k == TK_DEFAULT) : (k == TK_ATTRIBUTE || k == TK_HASH)) break;
+                if (q == 0 || p - q > 32u || k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE || (k == TK_COLON && q != p - 1u)) return false;
+            }
+            p = q;
         }
         return false;
     }
