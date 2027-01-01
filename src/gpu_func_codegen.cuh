@@ -142,6 +142,35 @@ struct FuncScratch {
     char              asm_inst[8192];
     DeclScratch       dscr;
     FuncProf          prof_buf;
+    uint32_t          far_sp;
+    uint64_t          far_stack[1024];  // of SplitArray
+};
+
+// Local array for recursive functions. Only its first NEAR elements are on the small GPU stack; the others are in the
+// scratch memory, a second stack: it grows while the array is filled, which is fine as the arrays of inner calls are
+// gone by then, and it shrinks at the end of the scope.
+template <typename T, int NEAR>
+struct SplitArray {
+    static_assert(sizeof(T) % 8u == 0, "far_stack is counted in 8 byte words");
+    T            near_items[NEAR];
+    FuncScratch* sc;
+    int32_t      far_base = -1;
+
+    __device__ __forceinline__ explicit SplitArray(FuncScratch* scratch) : sc(scratch) {}
+    SplitArray(const SplitArray&) = delete;
+    SplitArray& operator=(const SplitArray&) = delete;
+    __device__ __forceinline__ ~SplitArray() { if (far_base >= 0) sc->far_sp = (uint32_t)far_base; }
+    __device__ __forceinline__ T& operator[](int i) { return (i < NEAR) ? near_items[i] : far_item(i); }
+    __device__ __noinline__ T& far_item(int i) {
+        if (far_base < 0) far_base = (int32_t)sc->far_sp;
+        uint32_t top = (uint32_t)far_base + (uint32_t)(i - NEAR + 1) * (uint32_t)(sizeof(T) / 8u);
+        if (top > sizeof(sc->far_stack) / 8u) {  // full: the function is an error
+            sc->dscr.stack_hit = 1;
+            return near_items[0];
+        }
+        if (sc->far_sp < top) sc->far_sp = top;
+        return ((T*)(sc->far_stack + far_base))[i - NEAR];
+    }
 };
 
 // Expression result metadata
@@ -547,6 +576,14 @@ struct FuncCompilerT {
         lt.off_tag     = tag_cur_off(0);
         return lt;
     }
+    // Gives up on a function before its nesting overflows the GPU stack, which would end the process. This leaves
+    // more room than gpu_stack_low, for a level of an expression.
+    __device__ __noinline__ bool too_deep() {
+        if (gpu_stack_used(sc->dscr.stack_base) <= GPU_STACK_BYTES - 6u * 1024u) return false;
+        sc->dscr.stack_hit = 1;
+        cur.pos = cur.end;
+        return true;
+    }
     __device__ __noinline__ bool has_local_enumerators() const {
         for (uint32_t i = 0; i < num_locals; i++) if (sc->locals[i].kind == 3) return true;
         return false;
@@ -622,6 +659,13 @@ struct FuncCompilerT {
     }
 
     // ---- Strict Compile-Time Integer Constant Checker & Dead-Branch Skippers ----
+    // For checks whether an expression is constant: "no" is a safe answer, so it is no error if they lack the stack
+    struct StackHitGuard {
+        DeclScratch& ds;
+        uint32_t     hit;
+        __device__ __forceinline__ explicit StackHitGuard(DeclScratch& scratch) : ds(scratch), hit(scratch.stack_hit) {}
+        __device__ __forceinline__ ~StackHitGuard() { ds.stack_hit = hit; }
+    };
     struct ConstProfGuard {
         FuncProf* p;
         uint64_t  t0;
@@ -812,7 +856,8 @@ struct FuncCompilerT {
 
     __device__ __noinline__ bool is_range_pure_const(uint32_t s, uint32_t e, int64_t& out_val, int pdep = 0) {
         ConstProfGuard _pg(prof);
-        if (pdep > 48 || s >= e || e - s > 16384) return false;
+        if (pdep > 48 || s >= e || e - s > 16384 || gpu_stack_low(&sc->dscr, false)) return false;
+        StackHitGuard _sg(sc->dscr);
         uint32_t orig_s = s, orig_e = e;
         if (orig_e - orig_s >= 6u) {
             const ConstMemoEntry& me = sc->const_memo[memo_idx(orig_s, orig_e)];
@@ -1147,7 +1192,8 @@ struct FuncCompilerT {
     // be evaluated for side effects before taking the known constant branch!
     __device__ __noinline__ bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr) {
         ConstProfGuard _pg(prof);
-        if (bdep > 48 || s >= e || e - s > 16384) return false;
+        if (bdep > 48 || s >= e || e - s > 16384 || gpu_stack_low(&sc->dscr, false)) return false;
+        StackHitGuard _sg(sc->dscr);
         uint32_t orig_s = s, orig_e = e;
         if (orig_e - orig_s >= 6u) {
             const ConstMemoEntry& me = sc->const_memo[memo_idx(orig_s, orig_e)];
@@ -3095,7 +3141,7 @@ struct FuncCompilerT {
 
     // Evaluate lvalue address into RAX (does NOT dereference final object!)
     __device__ __noinline__ ExprVal gen_addr(int depth) {
-        if (depth > 128) return {TID_I32, true, 0, 0};
+        if (too_deep()) return {TID_I32, true, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_STAR) {
             cur.pos++;
@@ -3287,7 +3333,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_primary(int depth) {
-        if (depth > 128) return {TID_I32, false, 0, 0};
+        if (too_deep()) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
 
         if (k == TK_INT) {
@@ -4237,7 +4283,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_unary(int depth) {
-        if (depth > 128) return {TID_I32, false, 0, 0};
+        if (too_deep()) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
 
@@ -5168,7 +5214,8 @@ struct FuncCompilerT {
 
     // Iterative non-recursive binary + parenthesized expression parser with direct imm/leaf emission & const folding!
     __device__ __noinline__ ExprVal gen_binop(int min_prec, int depth) {
-        BinFrame stk[16];
+        if (too_deep()) return {TID_I32, false, 0, 0};
+        SplitArray<BinFrame, 3> stk(sc);
         int sp = 0;
         uint32_t lhs_tok_s = cur.pos;
         uint32_t clause_tok_s = cur.pos;
@@ -6032,7 +6079,7 @@ struct FuncCompilerT {
     // Initializes the members of `tid` from a list whose braces were left out (C99 6.7.8p20). With
     // have_tid != TID_VOID the first scalar was already evaluated: it is in RAX / XMM0, of that type.
     __device__ __noinline__ void gen_elided_init(uint32_t tid, int32_t rbp_off, uint32_t have_tid, int depth) {
-        if (depth > 128) return;
+        if (too_deep()) return;
         const TypeRec& t = env->types[tid];
         bool is_arr = (t.kind == TY_ARRAY);
         for (uint32_t i = 0, seen = 0; i < init_member_count(t); i++) {
@@ -6068,7 +6115,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
-        if (depth > 128) return;
+        if (too_deep()) return;
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
         // ONLY when initializing an aggregate/array AND the compound literal is the ENTIRE initializer (no trailing `.field` or binary ops!).
         const TypeRec& t = env->types[tid];
@@ -8306,7 +8353,7 @@ struct FuncCompilerT {
     // ---- Statement Codegen ----
     __device__ __noinline__ void gen_stmt(int depth) {
         stmt_terminated = false;
-        if (depth > 128 || cur.pos >= cur.end) return;
+        if (too_deep() || cur.pos >= cur.end) return;
         uint8_t k = cur.kind();
 
         if (k == TK_SEMI) { cur.pos++; return; }
@@ -8993,6 +9040,8 @@ struct FuncCompilerT {
         last_inval_gen = 0;
         last_inval_end = 0;
         err_code = 0;
+        sc->dscr.start_stack();
+        sc->far_sp = 0;
         if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
         if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
         if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
@@ -9162,6 +9211,7 @@ struct FuncCompilerT {
         // Patch stack frame allocation (16-byte aligned!)
         uint32_t aligned_frame = ((uint32_t)max_frame_used + 15u) & ~15u;
         a.patch32(frame_imm_at, aligned_frame);
+        if (sc->dscr.stack_hit) err_code = FERR_NESTING;
 
 #ifdef GPUCC_ARCH_D_ONLY
         // Persist const_memo_epoch back to scratch (may have incremented during function!)
@@ -9275,6 +9325,8 @@ struct FuncCompilerT {
             cache_epoch = sc->cache_epoch = 1u;
         }
         err_code              = 0;
+        sc->dscr.start_stack();
+        sc->far_sp = 0;
         par_desc              = nullptr;
         par_chunk_res         = &res;
         par_root_scope_depth  = scope_depth;
@@ -9384,6 +9436,7 @@ struct FuncCompilerT {
         sc->memo_epoch = const_memo_epoch;
         // Restore local_hash[] to all -1 so subsequent compile_function() calls on this worker see a clean table!
         for (uint32_t b = 0; b < 256u; b++) local_hash_ptr[b] = -1;
+        if (sc->dscr.stack_hit) err_code = FERR_NESTING;
         if (par_chunk_abort || has_any_cleanup || a.overflow || err_code != 0 ||
             nc > 256u || num_breaks > 256u || num_conts > 128u || num_rets > 128u || num_labels > 128u) {
             res.abort_flag = 1u;

@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+static constexpr unsigned GPU_STACK_BYTES = 49152;  // per thread
+
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
     if (_err != cudaSuccess) { \

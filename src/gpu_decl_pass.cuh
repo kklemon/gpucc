@@ -75,6 +75,15 @@ struct PreDeclItem {
     uint32_t extra; // tag_tok when is_typedef && has_tag
 };
 
+static constexpr uint32_t MAX_FUNC_PARAMS = 128;  // C guarantees 127
+
+// GPU stack used since `base`, another address on the stack of this thread. It grows down on NVIDIA and up on AMD.
+static __device__ __forceinline__ uint32_t gpu_stack_used(uint64_t base) {
+    volatile char mark;
+    uint64_t here = (uint64_t)&mark;
+    return (uint32_t)(here < base ? base - here : here - base);
+}
+
 struct DeclScratchHdr {
     uint32_t           field_sp;
     uint32_t           param_sp;
@@ -88,6 +97,8 @@ struct DeclScratchHdr {
     uint32_t           max_deferred_structs;
     uint32_t           cur_tu_id;
     uint32_t           is_hdr_only;
+    uint32_t           stack_hit;   // a parser gave up as the GPU stack was nearly full
+    uint64_t           stack_base;  // address on the GPU stack where the worker started; 0: not measured
 };
 
 struct DeclScratch {
@@ -103,14 +114,22 @@ struct DeclScratch {
     uint32_t           max_deferred_structs;
     uint32_t           cur_tu_id;
     uint32_t           is_hdr_only;
+    uint32_t           stack_hit;   // a parser gave up as the GPU stack was nearly full
+    uint64_t           stack_base;  // address on the GPU stack where the worker started; 0: not measured
     FieldRec           field_stack[2048];
     FuncParamRec       param_stack[256];
 
+    __device__ __forceinline__ void start_stack() {
+        volatile char mark;
+        stack_base = (uint64_t)&mark;
+        stack_hit  = 0;
+    }
     __device__ __forceinline__ void init(
         DeferredFuncDecl* def = nullptr,
         DeferredStructDef* dstr = nullptr, uint32_t* dstr_cnt = nullptr,
         uint32_t max_dstr = 0, uint32_t tu_id = 0)
     {
+        start_stack();
         field_sp             = 0;
         param_sp             = 0;
         pbuf                 = param_stack;
@@ -186,6 +205,15 @@ struct TokCursor {
         }
     }
 };
+
+// True if the GPU stack is nearly full. An overflow ends the process, so the recursive parsers give up before it;
+// a function in which that happened is an error. The rest is enough for what they call without checking again.
+static __device__ __noinline__ bool gpu_stack_low(void* dscr, bool is_error = true) {
+    DeclScratchHdr* ds = (DeclScratchHdr*)dscr;
+    if (!ds || ds->stack_base == 0 || gpu_stack_used(ds->stack_base) <= GPU_STACK_BYTES - 5u * 1024u) return false;
+    if (is_error) ds->stack_hit = 1;
+    return true;
+}
 
 // Parsed storage class & specifiers flags
 enum SpecFlags : uint16_t {
@@ -726,11 +754,94 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
     }
 }
 
+// Parses the declaration of a function that was left for later. Not part of resolve_expr_type_id, as that recurses.
+static __device__ __noinline__ uint32_t parse_deferred_func_type(const TokenStreamSoA* ts, TuEnv& env, DeclScratchHdr* dsh, uint32_t sid, int depth) {
+    uint32_t didx = (uint32_t)env.syms[sid].val;
+    const DeferredFuncDecl& df = dsh->deferred_arr[didx];
+    DeclScratchHdr fdsh{};
+    fdsh.pbuf         = (dsh->pbuf || dsh->is_hdr_only) ? dsh->pbuf : ((DeclScratch*)dsh)->param_stack;
+    fdsh.param_cap    = (dsh->pbuf || dsh->is_hdr_only) ? dsh->param_cap : 256u;
+    fdsh.param_sp     = dsh->param_sp;
+    fdsh.fbuf         = dsh->fbuf;
+    fdsh.field_cap    = dsh->field_cap;
+    fdsh.field_sp     = dsh->field_sp;
+    fdsh.deferred_arr = dsh->deferred_arr;
+    fdsh.deferred_structs     = dsh->deferred_structs;
+    fdsh.deferred_struct_cnt  = dsh->deferred_struct_cnt;
+    fdsh.max_deferred_structs = dsh->max_deferred_structs;
+    fdsh.cur_tu_id    = dsh->cur_tu_id;
+    fdsh.is_hdr_only  = 1u;
+    fdsh.stack_base   = dsh->stack_base;
+    TokCursor fcur{ts, df.start_pos, df.end_pos, &fdsh};
+    uint16_t ff = 0, fa = 0;
+    DeclAttrInfo fa_info{};
+    uint32_t fbase = parse_type_specifiers(fcur, env, ff, fa, depth, nullptr, &fa_info);
+    uint32_t fnt = UINT32_MAX;
+    uint32_t ftid = parse_declarator(fcur, env, fbase, fnt, false, depth);
+    dsh->stack_hit |= fdsh.stack_hit;
+    env.syms[sid].type_id = ftid;
+    tu_hot_update_sym(env, env.syms[sid].name_hash, env.syms[sid].name_len, sid, SYM_FUNC, ftid);
+    return ftid;
+}
+
+static __device__ __noinline__ uint32_t resolve_expr_type_id(TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth);
+
+// C11 `_Generic(ctrl, T1: e1, ..., default: ed)`: moves `tc` behind it and returns the selected expression, empty if none
+static __device__ __noinline__ TokCursor generic_selection(TokCursor& tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
+    TokCursor none{tc.ts, tc.pos, tc.pos, tc.dscr};
+    tc.pos++;
+    if (!tc.match(TK_LPAREN)) return none;
+    uint32_t ctrl_s = tc.pos;
+    int pd = 0, bd = 0;
+    while (tc.pos < tc.end) {
+        uint8_t k = tc.kind();
+        if (k == TK_LPAREN) pd++;
+        else if (k == TK_RPAREN) { if (pd == 0) break; pd--; }
+        else if (k == TK_LBRACE) bd++;
+        else if (k == TK_RBRACE) { if (bd > 0) bd--; }
+        else if (k == TK_COMMA && pd == 0 && bd == 0) break;
+        tc.pos++;
+    }
+    uint32_t ctrl_e = tc.pos;
+    TokCursor csub{tc.ts, ctrl_s, ctrl_e, tc.dscr};
+    uint32_t ctrl_tid = resolve_expr_type_id(csub, env, ltabs, depth + 1);
+    if (ctrl_tid != UINT32_MAX) ctrl_tid = ty_decay(env, ctrl_tid);
+    tc.match(TK_COMMA);
+    uint32_t matched_s = UINT32_MAX, matched_e = UINT32_MAX;
+    uint32_t def_s = UINT32_MAX, def_e = UINT32_MAX;
+    while (tc.pos < tc.end && tc.kind() != TK_RPAREN) {
+        bool is_def = tc.match(TK_DEFAULT);
+        uint32_t cand_tid = TID_VOID;
+        if (!is_def) cand_tid = parse_type_name(tc, env, depth + 1, ltabs);
+        tc.match(TK_COLON);
+        uint32_t es = tc.pos;
+        pd = 0; bd = 0;
+        while (tc.pos < tc.end) {
+            uint8_t k = tc.kind();
+            if (k == TK_LPAREN) pd++;
+            else if (k == TK_RPAREN) { if (pd == 0) break; pd--; }
+            else if (k == TK_LBRACE) bd++;
+            else if (k == TK_RBRACE) { if (bd > 0) bd--; }
+            else if (k == TK_COMMA && pd == 0 && bd == 0) break;
+            tc.pos++;
+        }
+        uint32_t ee = tc.pos;
+        if (is_def) { def_s = es; def_e = ee; }
+        else if (matched_s == UINT32_MAX && ctrl_tid != UINT32_MAX && ty_are_compatible(env, ctrl_tid, cand_tid)) {
+            matched_s = es; matched_e = ee;
+        }
+        if (!tc.match(TK_COMMA)) break;
+    }
+    tc.match(TK_RPAREN);
+    if (matched_s != UINT32_MAX) return TokCursor{tc.ts, matched_s, matched_e, tc.dscr};
+    return (def_s != UINT32_MAX) ? TokCursor{tc.ts, def_s, def_e, tc.dscr} : none;
+}
+
 // Resolve the type of a C expression inside typeof(expr) or sizeof(expr) / alignof(expr)
 static __device__ __noinline__ uint32_t resolve_expr_type_id(
     TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth)
 {
-    if (depth > 24) return UINT32_MAX;
+    if (depth > 24 || gpu_stack_low(tc.dscr)) return UINT32_MAX;
     uint32_t end_p = tc.end;
     if (is_type_start(tc, env, ltabs)) {
         uint32_t save_p = tc.pos;
@@ -918,33 +1029,7 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                     res_tid = env.syms[sid].type_id;
                     if (res_tid == UINT32_MAX && env.syms[sid].kind == SYM_FUNC && tc.dscr) {
                         DeclScratchHdr* dsh = (DeclScratchHdr*)tc.dscr;
-                        if (dsh->deferred_arr) {
-                            uint32_t didx = (uint32_t)env.syms[sid].val;
-                            const DeferredFuncDecl& df = dsh->deferred_arr[didx];
-                            FuncParamRec local_fp[24];
-                            DeclScratchHdr fdsh{};
-                            fdsh.pbuf         = dsh->pbuf ? dsh->pbuf : local_fp;
-                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : 24u;
-                            fdsh.param_sp     = dsh->pbuf ? dsh->param_sp : 0u;
-                            fdsh.fbuf         = dsh->fbuf;
-                            fdsh.field_cap    = dsh->field_cap;
-                            fdsh.field_sp     = dsh->field_sp;
-                            fdsh.deferred_arr = dsh->deferred_arr;
-                            fdsh.deferred_structs     = dsh->deferred_structs;
-                            fdsh.deferred_struct_cnt  = dsh->deferred_struct_cnt;
-                            fdsh.max_deferred_structs = dsh->max_deferred_structs;
-                            fdsh.cur_tu_id    = dsh->cur_tu_id;
-                            fdsh.is_hdr_only  = 1u;
-                            TokCursor fcur{tc.ts, df.start_pos, df.end_pos, &fdsh};
-                            uint16_t ff = 0, fa = 0;
-                            DeclAttrInfo fa_info{};
-                            uint32_t fbase = parse_type_specifiers(fcur, env, ff, fa, depth + 1, nullptr, &fa_info);
-                            uint32_t fnt = UINT32_MAX;
-                            uint32_t ftid = parse_declarator(fcur, env, fbase, fnt, false, depth + 1);
-                            env.syms[sid].type_id = ftid;
-                            tu_hot_update_sym(env, env.syms[sid].name_hash, env.syms[sid].name_len, sid, SYM_FUNC, ftid);
-                            res_tid = ftid;
-                        }
+                        if (dsh->deferred_arr) res_tid = parse_deferred_func_type(tc.ts, env, dsh, sid, depth + 1);
                     }
                 }
             }
@@ -1366,7 +1451,7 @@ struct ConstEval {
     }
 
     __device__ int64_t eval_primary() {
-        if (depth > 32) { last_ct = 0; return 0; }
+        if (depth > 32 || gpu_stack_low(cur.dscr)) { last_ct = 0; return 0; }
         uint8_t k = cur.kind();
         int64_t elem = 0;
         if ((k == TK_STR || (k == TK_LPAREN && (cur.kind(1) == TK_STR || cur.kind(1) == TK_LPAREN))) && eval_string_element(elem)) return elem;
@@ -2406,9 +2491,14 @@ static __device__ __noinline__ FpConst cast_const(const FpConst& v, const TuEnv&
 
 static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth, bool& failed) {
     FpConst v{};
-    if (failed || depth > 40) { failed = true; return v; }
+    if (failed || depth > 40 || gpu_stack_low(cur.dscr)) { failed = true; return v; }
     uint8_t k = cur.kind();
     if (k == TK_EXTENSION) { cur.pos++; return eval_fp_const_unary(cur, env, ltabs, depth + 1, failed); }
+    if (k == TK_GENERIC) {
+        TokCursor sel = generic_selection(cur, env, ltabs, depth);
+        if (sel.pos >= sel.end) { failed = true; return v; }
+        return eval_fp_const(sel, env, ltabs, 1, depth + 1, failed);
+    }
     if (k == TK_FLOAT) {
         uint64_t bits = cur.tok_val();
         double d; memcpy(&d, &bits, 8);
@@ -4048,7 +4138,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
     const LocalTypedefTable* ltabs,
     uint16_t* io_flags, uint16_t* io_align, DeclAttrInfo* io_attr)
 {
-    if (depth > 24) return base_tid;
+    if (depth > 24 || gpu_stack_low(cur.dscr)) return base_tid;
     if (!ltabs && depth == 0 && params_define_types(cur)) {
         return parse_declarator_with_scope(cur, env, base_tid, out_name_tok, allow_abstract, io_flags, io_align, io_attr);
     }
@@ -4365,7 +4455,7 @@ __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uin
 
 static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs = nullptr) {
     GlobalInitVal res{};
-    if (depth > 20) return res;
+    if (depth > 20 || gpu_stack_low(cur.dscr)) return res;
 
     // Strip leading casts like (void*)0 or (const char*)"foo" or ((void *)&sysctl_vals[1]) AND grouping parens!
     uint32_t outer_save = cur.pos;
