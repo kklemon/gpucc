@@ -300,6 +300,46 @@ static int complex_test(void) {
     return failures;
 }
 
+// _Generic in the initializers of objects with static storage
+struct gen_s { int x; };
+static struct gen_s gen_obj;
+static int gen_sel;
+static struct gen_s *gen_ptr = _Generic(gen_sel, int: &gen_obj, default: 0);
+static const char *gen_str = (_Generic((char *)0, int *: "int", char *: "char"));
+static int gen_arr[] = { _Generic(1L, int: 1, long: 2), 1 + _Generic(1.0f, double: 10, default: 20) * 2 };
+static double gen_dbl = _Generic(gen_sel, int: 1.5, default: 2.5) + 1;
+static struct { int a; struct gen_s *p; } gen_struct = { _Generic(gen_sel, default: 7), _Generic(&gen_obj, struct gen_s *: &gen_obj) };
+static int generic_inits(void) {
+    static struct gen_s *lp = _Generic(1u, unsigned: &gen_obj);
+    return gen_ptr == &gen_obj && gen_str[0] == 'c' && gen_arr[0] == 2 && gen_arr[1] == 41 && gen_dbl == 2.5 && gen_struct.a == 7 &&
+           gen_struct.p == &gen_obj && lp == &gen_obj;
+}
+
+// More arguments than fit the registers, and nested calls
+#define ARGS8(t, n) t n##0, t n##1, t n##2, t n##3, t n##4, t n##5, t n##6, t n##7
+__attribute__((noinline)) static int args40(ARGS8(int, a), ARGS8(int, b), ARGS8(int, c), ARGS8(int, d), ARGS8(int, e)) {
+    return a0 == 0 && a7 == 7 && b3 == 11 && c0 == 16 && d7 == 31 && e0 == 32 && e1 == 33 && e7 == 39;
+}
+static int add2(int a, int b) { return a + b; }
+static int many_args(void) {
+    int x = 1;
+    if (!args40(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+                30, 31, 31 + x, 33 * x, 34, 35, 36, 37, 38, add2(38, add2(x, 0)))) return 0;
+#define N4(e) add2(1, x * (1 + add2(1, x * (1 + add2(1, x * (1 + add2(1, x * (1 + (e)))))))))
+    return N4(N4(N4(x))) == 25;
+}
+
+// A long chain of static inline calls: all of them are reachable
+#define LINK(n, next) static inline int link##n(int x) { return next(x) + 1; }
+static inline int link0(int x) { return x; }
+#define LINKS(a, b, c, d, e, f, g, h, prev) LINK(a, link##prev) LINK(b, link##a) LINK(c, link##b) LINK(d, link##c) \
+    LINK(e, link##d) LINK(f, link##e) LINK(g, link##f) LINK(h, link##g)
+LINKS(1, 2, 3, 4, 5, 6, 7, 8, 0)
+LINKS(9, 10, 11, 12, 13, 14, 15, 16, 8)
+LINKS(17, 18, 19, 20, 21, 22, 23, 24, 16)
+LINKS(25, 26, 27, 28, 29, 30, 31, 32, 24)
+LINKS(33, 34, 35, 36, 37, 38, 39, 40, 32)
+
 int main(void) {
     // va_arg of a struct in registers, then on the stack
     struct mixed m = { 1, 2.5 };
@@ -344,6 +384,9 @@ int main(void) {
     CHECK(inner_tags() == 319316 && outer_tags() == 13 && sizeof(struct scoped) == 4);
     CHECK(param_scope(0, 0, (void *)"abc") == 2816 + 98 && param_scope2(0) == 3 && after_params() == 14);
     CHECK(static_inits());
+    CHECK(link40(2) == 42);
+    CHECK(many_args());
+    CHECK(generic_inits());
     struct crossing cr;
     __builtin_memset(&cr, 0xff, sizeof cr);
     cr.a = 31; cr.b = 0x2aaaaaaa; cr.c = -5; cr.t = 2; cr.d = 0x3edcba9876543210ULL;
