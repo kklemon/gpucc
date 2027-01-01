@@ -3249,6 +3249,7 @@ __device__ __noinline__ bool run_scalar_fp_peephole(
 // ============================================================
 static constexpr uint32_t MAX_JT_SPAN   = 256u;
 static constexpr uint32_t MAX_JT_TREES  = 16u;
+static constexpr uint32_t MAX_JT_CANDS  = 256u;
 
 struct JtPlan {
     uint32_t tree_start;
@@ -3263,66 +3264,109 @@ struct JtPlan {
     uint32_t targets[MAX_JT_SPAN];
 };
 
-__device__ __noinline__ bool is_gp_dead_at_target(
-    const IrOp* ops, uint32_t n, uint32_t start_pc, uint8_t reg, uint16_t ret_gp,
-    uint32_t known_dead_pc = UINT32_MAX)
-{
-    uint16_t rbit = (uint16_t)(1u << reg);
-    uint32_t wl[64];
-    uint32_t vis[128];
-    uint32_t wl_sz = 0u, vis_sz = 0u;
-    wl[wl_sz++] = start_pc;
-    vis[vis_sz++] = start_pc;
-    uint32_t steps = 0u;
+// Overlaid onto SimdWorkerScratch::work (64 KB) during post-SIMD run_jt so k_ir_opt_simd uses 0 stack lmem!
+struct JtWarpScratch {
+    uint32_t cand_roots[MAX_JT_CANDS];
+    int64_t  c_vals[MAX_JT_SPAN];
+    uint32_t c_tgts[MAX_JT_SPAN];
+    uint32_t wl[256];
+    uint32_t vis[256];
+    uint32_t uniq[MAX_JT_TREES][MAX_JT_SPAN + 1u];
+    uint16_t n_uniq[MAX_JT_TREES];
+    uint16_t seen_tmp_mask[MAX_JT_TREES];
+    uint32_t dfs_pc[32][32];
+    uint16_t dfs_kill[32][32];
+    uint32_t vis_pc[32][64];
+    uint16_t vis_kill[32][64];
+};
+static_assert(sizeof(JtWarpScratch) <= MAX_SIMD_IR_OPS * sizeof(IrOp), "JtWarpScratch must fit in sc.work");
+static_assert(sizeof(JtPlan) * MAX_JT_TREES <= MAX_SIMD_IR_OPS * sizeof(IrOp), "JtPlan array must fit in sc.out_buf");
 
-    auto push_pc = [&](uint32_t pc) -> bool {
-        if (pc == known_dead_pc) return true;
-        if (pc >= n) return false;
-        for (uint32_t v = 0u; v < vis_sz; v++) if (vis[v] == pc) return true;
-        if (vis_sz >= 128u || wl_sz >= 64u) return false;
-        vis[vis_sz++] = pc;
-        wl[wl_sz++] = pc;
-        return true;
+// Bit-parallel 16-GP liveness walk from start_pc (1 walk checks all candidate GP regs simultaneously!)
+__device__ __noinline__ uint16_t live_gp_mask_at_target(
+    const IrOp* ops, uint32_t n, uint32_t start_pc, uint16_t cand_mask, uint16_t ret_gp,
+    uint32_t known_dead_pc, JtWarpScratch& jts, uint32_t lane)
+{
+    if (cand_mask == 0u) return 0u;
+    if (start_pc == known_dead_pc) return 0u;
+    if (start_pc >= n) return cand_mask;
+
+    uint32_t* wl_pc   = jts.dfs_pc[lane];
+    uint16_t* wl_kill = jts.dfs_kill[lane];
+    uint32_t* v_pc    = jts.vis_pc[lane];
+    uint16_t* v_kill  = jts.vis_kill[lane];
+
+    uint32_t wl_sz = 0u, vis_sz = 0u, steps = 0u;
+    uint16_t live = 0u;
+
+    wl_pc[0] = start_pc; wl_kill[0] = 0u; wl_sz = 1u;
+    v_pc[0]  = start_pc; v_kill[0]  = 0u; vis_sz = 1u;
+
+    auto push_pc = [&](uint32_t pc, uint16_t killed) {
+        uint16_t rem = (uint16_t)(cand_mask & ~killed & ~live);
+        if (rem == 0u || pc == known_dead_pc) return;
+        if (pc >= n) { live |= rem; return; }
+        for (uint32_t v = 0u; v < vis_sz; v++) {
+            if (v_pc[v] == pc) {
+                if ((v_kill[v] & ~killed) == 0u) return;
+                uint16_t merged_kill = (uint16_t)(v_kill[v] & killed);
+                v_kill[v] = merged_kill;
+                if (wl_sz >= 32u) { live |= rem; return; }
+                wl_pc[wl_sz] = pc;
+                wl_kill[wl_sz] = merged_kill;
+                wl_sz++;
+                return;
+            }
+        }
+        if (vis_sz >= 64u || wl_sz >= 32u) { live |= rem; return; }
+        v_pc[vis_sz] = pc; v_kill[vis_sz] = killed; vis_sz++;
+        wl_pc[wl_sz] = pc; wl_kill[wl_sz] = killed; wl_sz++;
     };
 
-    while (wl_sz > 0u) {
-        uint32_t pc = wl[--wl_sz];
-        while (pc < n) {
-            if (pc == known_dead_pc) break;
-            if (++steps > 512u) return false;
+    while (wl_sz > 0u && (cand_mask & ~live) != 0u) {
+        --wl_sz;
+        uint32_t pc     = wl_pc[wl_sz];
+        uint16_t killed = wl_kill[wl_sz];
+        while (true) {
+            uint16_t rem = (uint16_t)(cand_mask & ~killed & ~live);
+            if (rem == 0u || pc == known_dead_pc) break;
+            if (pc >= n || ++steps > 256u) { live |= rem; break; }
             const IrOp& o = ops[pc];
             if (o.op == IR_NOP) { pc++; continue; }
             if (o.op == IR_RET || o.op == IR_LEAVE) {
-                if ((ret_gp & rbit) != 0u) return false;
+                live |= (uint16_t)(rem & ret_gp);
                 break;
             }
             if (o.op == IR_JMP) {
-                if (!push_pc((uint32_t)o.imm)) return false;
+                push_pc((uint32_t)o.imm, killed);
                 break;
             }
             if (o.op == IR_JCC) {
-                if (!push_pc((uint32_t)o.imm)) return false;
+                push_pc((uint32_t)o.imm, killed);
                 pc++;
                 continue;
             }
             if (o.op == IR_UD2 || o.op == IR_JTABLE_JMP || o.op == IR_JTABLE_TARGET ||
                 o.op == IR_INLINE_ASM || o.op == IR_ASM_BARRIER || o.op == IR_RAW_BYTES) {
-                return false;
+                live |= rem;
+                break;
             }
             SimdOpEff ef = simd_op_effects(o);
-            if ((ef.gu & rbit) != 0u) return false;
-            if ((ef.gd & rbit) != 0u) break; // killed before any use on this path!
-            if (o.op == IR_CALL_R64 && o.r2 == 1u) return false;
+            live |= (uint16_t)(rem & ef.gu);
+            if (o.op == IR_CALL_R64 && o.r2 == 1u) {
+                live |= (uint16_t)(cand_mask & ~killed & ~live);
+                break;
+            }
+            killed |= ef.gd;
             pc++;
         }
     }
-    return true;
+    return live;
 }
 
-__device__ __noinline__ bool try_parse_switch_tree(
+__device__ __noinline__ bool try_parse_switch_tree_structure(
     const IrOp* ops, uint32_t n, uint32_t root,
-    uint8_t used_callee_mask, uint16_t ret_gp,
-    JtPlan& plan)
+    JtWarpScratch& jts, uint32_t plan_idx, JtPlan& plan)
 {
     if (root + 6u >= n) return false;
     uint8_t cmp_op = ops[root].op;
@@ -3349,16 +3393,16 @@ __device__ __noinline__ bool try_parse_switch_tree(
     uint8_t mov_op = is_32bit ? IR_MOV_RR32 : IR_MOV_RR64;
     uint8_t sub_op = is_32bit ? IR_SUB_RI32 : IR_SUB_RI64;
 
-    int64_t  c_vals[MAX_JT_SPAN];
-    uint32_t c_tgts[MAX_JT_SPAN];
+    int64_t*  c_vals = jts.c_vals;
+    uint32_t* c_tgts = jts.c_tgts;
+    uint32_t* wl     = jts.wl;
+    uint32_t* vis    = jts.vis;
     uint32_t n_cases = 0u;
     uint32_t def_tgt = UINT32_MAX;
     uint32_t tree_end = root;
     uint32_t covered_ops = 0u;
     uint16_t seen_tmp_mask = 0u;
 
-    uint32_t wl[256];
-    uint32_t vis[256];
     uint32_t wl_sz = 0u, vis_sz = 0u;
     wl[wl_sz++] = root;
     vis[vis_sz++] = root;
@@ -3388,12 +3432,10 @@ __device__ __noinline__ bool try_parse_switch_tree(
         return (int64_t)(int32_t)(int64_t)imm;
     };
 
-    // Sort/process worklist blocks (track each visited block's start so we detect fallthrough into another block!)
     while (wl_sz > 0u) {
         uint32_t cur = wl[--wl_sz];
         while (true) {
             if (cur >= n || cur > root + 2048u) return false;
-            // 1. Binary split node (point): CMP r_key, mid; JE tgt; JG/JA right_pc
             if (cur + 2u < n &&
                 ops[cur].op == cmp_op && ops[cur].r1 == r_key &&
                 ops[cur + 1u].op == IR_JCC && ops[cur + 1u].r1 == CC_E &&
@@ -3406,7 +3448,6 @@ __device__ __noinline__ bool try_parse_switch_tree(
                 cur += 3u;
                 continue;
             }
-            // 1b. Binary split node (range [lo..hi]): CMP r_key, lo; JL/JB left_pc; CMP r_key, hi; JLE/JBE tgt
             if (cur + 3u < n &&
                 ops[cur].op == cmp_op && ops[cur].r1 == r_key &&
                 ops[cur + 1u].op == IR_JCC && ops[cur + 1u].r1 == lt_cc &&
@@ -3431,7 +3472,6 @@ __device__ __noinline__ bool try_parse_switch_tree(
                 cur += 4u;
                 continue;
             }
-            // 2. Contiguous range test: MOV r_tmp, r_key; SUB r_tmp, lo; CMP r_tmp, len; JBE tgt
             if (cur + 3u < n &&
                 (ops[cur].op == mov_op || ops[cur].op == IR_MOV_RR64) &&
                 ops[cur].r2 == r_key && ops[cur].r1 < 16u && ops[cur].r1 != r_key &&
@@ -3456,7 +3496,6 @@ __device__ __noinline__ bool try_parse_switch_tree(
                 }
                 continue;
             }
-            // 3. Leaf equality test: CMP r_key, val; JE tgt
             if (cur + 1u < n &&
                 ops[cur].op == cmp_op && ops[cur].r1 == r_key &&
                 ops[cur + 1u].op == IR_JCC && ops[cur + 1u].r1 == CC_E) {
@@ -3471,7 +3510,6 @@ __device__ __noinline__ bool try_parse_switch_tree(
                 }
                 continue;
             }
-            // 4. Default JMP
             if (ops[cur].op == IR_JMP) {
                 uint32_t dt = (uint32_t)ops[cur].imm;
                 if (dt >= n) return false;
@@ -3507,19 +3545,7 @@ __device__ __noinline__ bool try_parse_switch_tree(
     if (span_u > 64ULL && (uint64_t)n_cases * 20ULL < span_u) return false;
     if (min_v < INT32_MIN || min_v > INT32_MAX) return false;
 
-    // Verify NO instruction outside [root .. tree_end] targets (root .. tree_end]
-    for (uint32_t i = 0u; i < n; i++) {
-        if (i >= root && i <= tree_end) continue;
-        uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC || (op == IR_LEA && ops[i].r2 == 255u) ||
-            op == IR_JTABLE_JMP || op == IR_JTABLE_TARGET) {
-            uint32_t t = (uint32_t)ops[i].imm;
-            if (t > root && t <= tree_end) return false;
-        }
-    }
-
-    // Collect unique exit targets (all case targets + def_tgt)
-    uint32_t uniq[MAX_JT_SPAN + 1u];
+    uint32_t* uniq = jts.uniq[plan_idx];
     uint32_t n_uniq = 0u;
     uniq[n_uniq++] = def_tgt;
     for (uint32_t i = 0u; i < n_cases; i++) {
@@ -3527,44 +3553,8 @@ __device__ __noinline__ bool try_parse_switch_tree(
         for (uint32_t u = 0u; u < n_uniq; u++) if (uniq[u] == c_tgts[i]) { dup = true; break; }
         if (!dup) uniq[n_uniq++] = c_tgts[i];
     }
-
-    auto reg_dead_all = [&](uint8_t r) -> bool {
-        if (!can_write_gp(r, used_callee_mask)) return false;
-        if (!is_gp_dead_at_target(ops, n, def_tgt, r, ret_gp)) return false;
-        for (uint32_t u = 1u; u < n_uniq; u++) {
-            if (!is_gp_dead_at_target(ops, n, uniq[u], r, ret_gp, def_tgt)) return false;
-        }
-        return true;
-    };
-
-    static const uint8_t GP_ORDER[14] = {RAX, RCX, RDX, R8, R9, R10, R11, RSI, RDI, RBX, R12, R13, R14, R15};
-    uint8_t r_idx = NO_REG, r_base = NO_REG;
-    if (reg_dead_all(r_key)) r_idx = r_key;
-    if (r_idx == NO_REG) {
-        for (int i = 0; i < 14; i++) {
-            uint8_t r = GP_ORDER[i];
-            if ((seen_tmp_mask & (1u << r)) != 0u && reg_dead_all(r)) { r_idx = r; break; }
-        }
-    }
-    if (r_idx == NO_REG) {
-        for (int i = 0; i < 14; i++) {
-            uint8_t r = GP_ORDER[i];
-            if (reg_dead_all(r)) { r_idx = r; break; }
-        }
-    }
-    if (r_idx == NO_REG) return false;
-
-    for (int i = 0; i < 14; i++) {
-        uint8_t r = GP_ORDER[i];
-        if (r != r_idx && (seen_tmp_mask & (1u << r)) != 0u && reg_dead_all(r)) { r_base = r; break; }
-    }
-    if (r_base == NO_REG) {
-        for (int i = 0; i < 14; i++) {
-            uint8_t r = GP_ORDER[i];
-            if (r != r_idx && reg_dead_all(r)) { r_base = r; break; }
-        }
-    }
-    if (r_base == NO_REG) return false;
+    jts.n_uniq[plan_idx] = (uint16_t)n_uniq;
+    jts.seen_tmp_mask[plan_idx] = seen_tmp_mask;
 
     plan.tree_start = root;
     plan.tree_end   = tree_end;
@@ -3572,8 +3562,8 @@ __device__ __noinline__ bool try_parse_switch_tree(
     plan.span       = (uint32_t)span_u;
     plan.min_v      = min_v;
     plan.r_key      = r_key;
-    plan.r_idx      = r_idx;
-    plan.r_base     = r_base;
+    plan.r_idx      = NO_REG;
+    plan.r_base     = NO_REG;
     plan.is_32bit   = is_32bit;
     for (uint32_t s = 0u; s < plan.span; s++) plan.targets[s] = def_tgt;
     for (uint32_t i = 0u; i < n_cases; i++) {
@@ -3920,83 +3910,194 @@ __global__ void k_ir_opt_simd(
         }
         } // end if (run_simd)
 
-        // Post-RA O(1) PIC-safe Switch Jump-Table Tree Collapser (runs LAST on functions of ANY size!)
+        // Post-RA O(1) PIC-safe Switch Jump-Table Tree Collapser (32-lane warp-parallel + bit-parallel liveness!)
         if (run_jt && cur_n >= 16u && cur_n <= 60000u) {
             const IrOp* cur_ops = d_ir_arena + cur_off;
-            // Store up to MAX_JT_TREES plans in sc.out_buf (sizeof(sc.out_buf) = 65536B >> 8*sizeof(JtPlan)!)
-            JtPlan* plans = reinterpret_cast<JtPlan*>(sc.out_buf);
-            uint32_t n_plans = 0u;
-            uint32_t extra_ops = 0u;
-            if (lane == 0u) {
-                // Only safe to append tables after IR_RET (guaranteed unreachable by fallthrough!)
-                if (cur_ops[cur_n - 1u].op == IR_RET) {
-                    for (uint32_t i = 0u; i + 6u < cur_n && n_plans < MAX_JT_TREES; i++) {
+            if (cur_ops[cur_n - 1u].op == IR_RET) {
+                JtWarpScratch& jts = *reinterpret_cast<JtWarpScratch*>(sc.work);
+                JtPlan* plans      = reinterpret_cast<JtPlan*>(sc.out_buf);
+
+                // Stage 1: 32-lane coalesced candidate switch-root scan
+                uint32_t n_cands = 0u;
+                for (uint32_t base = 0u; base + 6u < cur_n && n_cands < MAX_JT_CANDS; base += 32u) {
+                    uint32_t i = base + lane;
+                    bool is_cand = false;
+                    if (i + 6u < cur_n) {
                         uint8_t op = cur_ops[i].op;
                         if ((op == IR_CMP_RI32 || op == IR_CMP_RI64) &&
                             cur_ops[i + 1u].op == IR_JCC && cur_ops[i + 1u].r1 == CC_E &&
                             cur_ops[i + 2u].op == IR_JCC &&
                             (cur_ops[i + 2u].r1 == CC_G || cur_ops[i + 2u].r1 == CC_A)) {
-                            if (try_parse_switch_tree(cur_ops, cur_n, i, fm.used_callee_mask, ret_gp, plans[n_plans])) {
+                            is_cand = true;
+                        }
+                    }
+                    uint32_t mask = __ballot_sync(0xFFFFFFFFu, is_cand);
+                    if (mask != 0u) {
+                        uint32_t pre = __popc(mask & ((1u << lane) - 1u));
+                        if (is_cand && n_cands + pre < MAX_JT_CANDS) {
+                            jts.cand_roots[n_cands + pre] = i;
+                        }
+                        n_cands += __popc(mask);
+                        if (n_cands > MAX_JT_CANDS) n_cands = MAX_JT_CANDS;
+                    }
+                }
+                __syncwarp();
+
+                // Stage 2: Parse switch-tree local structures (<= 2048 ops/tree, zero 0..cur_n scans)
+                uint32_t raw_plans = 0u;
+                if (lane == 0u) {
+                    uint32_t skip_until = 0u;
+                    for (uint32_t c = 0u; c < n_cands && raw_plans < MAX_JT_TREES; c++) {
+                        uint32_t root = jts.cand_roots[c];
+                        if (c > 0u && root <= skip_until) continue;
+                        if (try_parse_switch_tree_structure(cur_ops, cur_n, root, jts, raw_plans, plans[raw_plans])) {
+                            skip_until = plans[raw_plans].tree_end;
+                            raw_plans++;
+                        }
+                    }
+                }
+                raw_plans = __shfl_sync(0xFFFFFFFFu, raw_plans, 0);
+                __syncwarp();
+
+                if (raw_plans > 0u) {
+                    // Stage 3: Single 32-lane coalesced scan checking external branches into (tree_start..tree_end]
+                    uint32_t bad_mask = 0u;
+                    for (uint32_t i = lane; i < cur_n; i += 32u) {
+                        uint8_t op = cur_ops[i].op;
+                        if (op == IR_JMP || op == IR_JCC || (op == IR_LEA && cur_ops[i].r2 == 255u) ||
+                            op == IR_JTABLE_JMP || op == IR_JTABLE_TARGET) {
+                            uint32_t t = (uint32_t)cur_ops[i].imm;
+                            for (uint32_t p = 0u; p < raw_plans; p++) {
+                                uint32_t ts = plans[p].tree_start, te = plans[p].tree_end;
+                                if ((i < ts || i > te) && (t > ts && t <= te)) {
+                                    bad_mask |= (1u << p);
+                                }
+                            }
+                        }
+                    }
+                    for (int off = 16; off > 0; off >>= 1) {
+                        bad_mask |= __shfl_xor_sync(0xFFFFFFFFu, bad_mask, off);
+                    }
+
+                    // Stage 4: 32-lane parallel + 16-GP bit-parallel dead scratch register selection
+                    static const uint8_t GP_ORDER[14] = {RAX, RCX, RDX, R8, R9, R10, R11, RSI, RDI, RBX, R12, R13, R14, R15};
+                    uint16_t avail_mask = 0u;
+                    for (int g = 0; g < 14; g++) {
+                        uint8_t r = GP_ORDER[g];
+                        if (can_write_gp(r, fm.used_callee_mask)) avail_mask |= (uint16_t)(1u << r);
+                    }
+
+                    uint32_t n_plans = 0u;
+                    uint32_t extra_ops = 0u;
+                    for (uint32_t p = 0u; p < raw_plans; p++) {
+                        if ((bad_mask & (1u << p)) != 0u) continue;
+                        uint32_t nu      = jts.n_uniq[p];
+                        uint32_t def_tgt = plans[p].def_tgt;
+                        uint16_t my_live = 0u;
+                        for (uint32_t u = lane; u < nu; u += 32u) {
+                            uint16_t cand = (uint16_t)(avail_mask & ~my_live);
+                            if (cand == 0u) break;
+                            uint32_t kd = (u == 0u) ? UINT32_MAX : def_tgt;
+                            my_live |= live_gp_mask_at_target(cur_ops, cur_n, jts.uniq[p][u], cand, ret_gp, kd, jts, lane);
+                        }
+                        uint32_t live_all = (uint32_t)my_live;
+                        for (int off = 16; off > 0; off >>= 1) {
+                            live_all |= __shfl_xor_sync(0xFFFFFFFFu, live_all, off);
+                        }
+                        uint16_t dead_mask = (uint16_t)(avail_mask & ~(uint16_t)live_all);
+
+                        if (lane == 0u) {
+                            uint16_t seen_tmp = jts.seen_tmp_mask[p];
+                            uint8_t r_key = plans[p].r_key;
+                            uint8_t r_idx = NO_REG, r_base = NO_REG;
+                            if ((dead_mask & (1u << r_key)) != 0u) r_idx = r_key;
+                            if (r_idx == NO_REG) {
+                                for (int g = 0; g < 14; g++) {
+                                    uint8_t r = GP_ORDER[g];
+                                    if ((seen_tmp & (1u << r)) != 0u && (dead_mask & (1u << r)) != 0u) { r_idx = r; break; }
+                                }
+                            }
+                            if (r_idx == NO_REG) {
+                                for (int g = 0; g < 14; g++) {
+                                    uint8_t r = GP_ORDER[g];
+                                    if ((dead_mask & (1u << r)) != 0u) { r_idx = r; break; }
+                                }
+                            }
+                            if (r_idx != NO_REG) {
+                                for (int g = 0; g < 14; g++) {
+                                    uint8_t r = GP_ORDER[g];
+                                    if (r != r_idx && (seen_tmp & (1u << r)) != 0u && (dead_mask & (1u << r)) != 0u) { r_base = r; break; }
+                                }
+                                if (r_base == NO_REG) {
+                                    for (int g = 0; g < 14; g++) {
+                                        uint8_t r = GP_ORDER[g];
+                                        if (r != r_idx && (dead_mask & (1u << r)) != 0u) { r_base = r; break; }
+                                    }
+                                }
+                            }
+                            if (r_idx != NO_REG && r_base != NO_REG) {
+                                plans[p].r_idx  = r_idx;
+                                plans[p].r_base = r_base;
+                                if (n_plans != p) plans[n_plans] = plans[p];
                                 extra_ops += plans[n_plans].span;
-                                i = plans[n_plans].tree_end; // skip past collapsed tree!
                                 n_plans++;
                             }
                         }
                     }
-                }
-            }
-            n_plans   = __shfl_sync(0xFFFFFFFFu, n_plans, 0);
-            extra_ops = __shfl_sync(0xFFFFFFFFu, extra_ops, 0);
-            if (n_plans > 0u && extra_ops > 0u) {
-                uint32_t new_n = cur_n + extra_ops;
-                uint32_t dst_off = 0u;
-                if (lane == 0u) dst_off = atomicAdd(d_ir_bump, new_n);
-                dst_off = __shfl_sync(0xFFFFFFFFu, dst_off, 0);
-                if (dst_off + new_n <= ir_arena_cap) {
-                    IrOp* dst_ops = d_ir_arena + dst_off;
-                    for (uint32_t i = lane; i < cur_n; i += 32u) dst_ops[i] = cur_ops[i];
-                    __syncwarp();
-                    if (lane == 0u) {
-                        uint32_t tbl_pos = cur_n;
-                        for (uint32_t p = 0u; p < n_plans; p++) {
-                            const JtPlan& pl = plans[p];
-                            uint32_t tbl_ir = tbl_pos;
-                            for (uint32_t s = 0u; s < pl.span; s++) {
-                                uint32_t tgt = pl.targets[s];
-                                dst_ops[tbl_pos++] = IrOp{IR_JTABLE_TARGET, 0u, 0u, (uint8_t)(s == 0u ? 1u : 0u), tbl_ir, (uint64_t)tgt};
-                                dst_ops[tgt].flags |= 1u;
+                    n_plans   = __shfl_sync(0xFFFFFFFFu, n_plans, 0);
+                    extra_ops = __shfl_sync(0xFFFFFFFFu, extra_ops, 0);
+                    if (n_plans > 0u && extra_ops > 0u) {
+                        uint32_t new_n = cur_n + extra_ops;
+                        uint32_t dst_off = 0u;
+                        if (lane == 0u) dst_off = atomicAdd(d_ir_bump, new_n);
+                        dst_off = __shfl_sync(0xFFFFFFFFu, dst_off, 0);
+                        if (dst_off + new_n <= ir_arena_cap) {
+                            IrOp* dst_ops = d_ir_arena + dst_off;
+                            for (uint32_t i = lane; i < cur_n; i += 32u) dst_ops[i] = cur_ops[i];
+                            __syncwarp();
+                            if (lane == 0u) {
+                                uint32_t tbl_pos = cur_n;
+                                for (uint32_t p = 0u; p < n_plans; p++) {
+                                    const JtPlan& pl = plans[p];
+                                    uint32_t tbl_ir = tbl_pos;
+                                    for (uint32_t s = 0u; s < pl.span; s++) {
+                                        uint32_t tgt = pl.targets[s];
+                                        dst_ops[tbl_pos++] = IrOp{IR_JTABLE_TARGET, 0u, 0u, (uint8_t)(s == 0u ? 1u : 0u), tbl_ir, (uint64_t)tgt};
+                                        dst_ops[tgt].flags |= 1u;
+                                    }
+                                    uint8_t orig_fl = dst_ops[pl.tree_start].flags;
+                                    uint32_t w = pl.tree_start;
+                                    if (pl.is_32bit) {
+                                        if (pl.r_idx != pl.r_key || pl.min_v == 0) {
+                                            dst_ops[w++] = IrOp{IR_MOV_RR32, pl.r_idx, pl.r_key, 0u, 0u, 0ULL};
+                                        }
+                                        if (pl.min_v != 0) {
+                                            dst_ops[w++] = IrOp{IR_SUB_RI32, pl.r_idx, 0u, 0u, 0u, (uint64_t)(int64_t)(int32_t)pl.min_v};
+                                        }
+                                        dst_ops[w++] = IrOp{IR_CMP_RI32, pl.r_idx, 0u, 0u, 0u, (uint64_t)(uint32_t)(pl.span - 1u)};
+                                    } else {
+                                        if (pl.r_idx != pl.r_key) {
+                                            dst_ops[w++] = IrOp{IR_MOV_RR64, pl.r_idx, pl.r_key, 0u, 0u, 0ULL};
+                                        }
+                                        if (pl.min_v != 0) {
+                                            dst_ops[w++] = IrOp{IR_SUB_RI64, pl.r_idx, 0u, 0u, 0u, (uint64_t)pl.min_v};
+                                        }
+                                        dst_ops[w++] = IrOp{IR_CMP_RI64, pl.r_idx, 0u, 0u, 0u, (uint64_t)(pl.span - 1u)};
+                                    }
+                                    dst_ops[w++] = IrOp{IR_JCC, CC_A, 0u, 0u, 0u, (uint64_t)pl.def_tgt};
+                                    dst_ops[w++] = IrOp{IR_JTABLE_JMP, pl.r_base, pl.r_idx, 0u, pl.span, (uint64_t)tbl_ir};
+                                    while (w <= pl.tree_end) {
+                                        dst_ops[w++] = IrOp{IR_NOP, 0u, 0u, 0u, 0u, 0ULL};
+                                    }
+                                    dst_ops[pl.tree_start].flags = orig_fl;
+                                    dst_ops[pl.def_tgt].flags |= 1u;
+                                }
+                                d_meta[jid].ir_off = dst_off;
+                                d_meta[jid].ir_len = new_n;
                             }
-                            uint8_t orig_fl = dst_ops[pl.tree_start].flags;
-                            uint32_t w = pl.tree_start;
-                            if (pl.is_32bit) {
-                                if (pl.r_idx != pl.r_key || pl.min_v == 0) {
-                                    dst_ops[w++] = IrOp{IR_MOV_RR32, pl.r_idx, pl.r_key, 0u, 0u, 0ULL};
-                                }
-                                if (pl.min_v != 0) {
-                                    dst_ops[w++] = IrOp{IR_SUB_RI32, pl.r_idx, 0u, 0u, 0u, (uint64_t)(int64_t)(int32_t)pl.min_v};
-                                }
-                                dst_ops[w++] = IrOp{IR_CMP_RI32, pl.r_idx, 0u, 0u, 0u, (uint64_t)(uint32_t)(pl.span - 1u)};
-                            } else {
-                                if (pl.r_idx != pl.r_key) {
-                                    dst_ops[w++] = IrOp{IR_MOV_RR64, pl.r_idx, pl.r_key, 0u, 0u, 0ULL};
-                                }
-                                if (pl.min_v != 0) {
-                                    dst_ops[w++] = IrOp{IR_SUB_RI64, pl.r_idx, 0u, 0u, 0u, (uint64_t)pl.min_v};
-                                }
-                                dst_ops[w++] = IrOp{IR_CMP_RI64, pl.r_idx, 0u, 0u, 0u, (uint64_t)(pl.span - 1u)};
-                            }
-                            dst_ops[w++] = IrOp{IR_JCC, CC_A, 0u, 0u, 0u, (uint64_t)pl.def_tgt};
-                            dst_ops[w++] = IrOp{IR_JTABLE_JMP, pl.r_base, pl.r_idx, 0u, pl.span, (uint64_t)tbl_ir};
-                            while (w <= pl.tree_end) {
-                                dst_ops[w++] = IrOp{IR_NOP, 0u, 0u, 0u, 0u, 0ULL};
-                            }
-                            dst_ops[pl.tree_start].flags = orig_fl;
-                            dst_ops[pl.def_tgt].flags |= 1u;
+                            __syncwarp();
                         }
-                        d_meta[jid].ir_off = dst_off;
-                        d_meta[jid].ir_len = new_n;
                     }
-                    __syncwarp();
                 }
             }
         }
