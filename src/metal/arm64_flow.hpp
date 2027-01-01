@@ -454,7 +454,7 @@ struct ArmFlowParser {
     // Parse a cast to an unnamed function pointer. Match the declarator
     // against the signatures already used by this translation unit.
     __attribute__((noinline)) uint32_t callback_cast(uint32_t result) {
-        if (!p.take(TK_LPAREN) || !p.take(TK_STAR) || !p.take(TK_RPAREN) ||
+        if (!p.take(TK_LPAREN) || !p.parameter_attributes(true) || !p.take(TK_STAR) || !p.take(TK_RPAREN) ||
             !p.take(TK_LPAREN)) return ARM_INVALID;
         uint16_t args[32];
         uint32_t arity = 0;
@@ -1211,7 +1211,7 @@ struct ArmFlowParser {
                 else if (op == TK_PLUS) op = p.plus;
                 else if (op == TK_AMP) op = address;
                 else if (op == TK_STAR) op = indirect;
-                else if (op == TK_SIZEOF || op == TK_ALIGNOF || (op == TK_LPAREN && p.type_at(p.pos))) {
+                else if (op == TK_SIZEOF || op == TK_ALIGNOF || (op == TK_LPAREN && (p.peek() == TK_ATTRIBUTE || p.type_at(p.pos)))) {
                     bool size = op == TK_SIZEOF || op == TK_ALIGNOF;
                     if (size && (p.peek() != TK_LPAREN || p.pos+1 >= p.end || !p.type_at(p.pos+1))) {
                         if (p.top == ARM_OPERATORS) return false;
@@ -1231,6 +1231,7 @@ struct ArmFlowParser {
                         op = measure;
                     } else {
                         if (size) ++p.pos;
+                        if (!p.parameter_attributes(true)) return false;
                         uint32_t spec = p.pos;
                         uint32_t t = arm_pointer(p, arm_specifier(p));
                         if (p.peek() == TK_LPAREN && t != ARM_INVALID) {

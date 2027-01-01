@@ -4933,6 +4933,23 @@ with tempfile.TemporaryDirectory() as d:
     """)
     run("--check","log.i")
 
+    # Darwin ignores x86 stdcall. Attributes in either position in an
+    # abstract declarator must preserve the callback's actual ABI.
+    (work / "attributes_cast.i").write_text("""
+        extern int twice(int) __attribute__((stdcall));
+        int __attribute__((stdcall)) twice(int x) { return 2*x; }
+        int main(void) {
+            void *fn = &twice;
+            int a = ((__attribute__((__noinline__)) int (*)(int))fn)(21);
+            int b = ((int (__attribute__((noinline)) *)(int))fn)(13);
+            return a != 42 || b != 26;
+        }
+    """)
+    run("--check", "attributes_cast.i")
+    if metal and platform.machine() == "arm64":
+        subprocess.run(["clang", "attributes_cast.o", "-o", "attributes_cast"], cwd=work, check=True)
+        subprocess.run([work / "attributes_cast"], cwd=work, check=True, timeout=10)
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -5100,6 +5117,7 @@ with tempfile.TemporaryDirectory() as d:
                 'void f(char *p){__builtin_os_log_format(p,"%ld",42);}',
                 'void f(char *p){__builtin_os_log_format(p,"%d");}',
                 'long f(char *p){return __builtin_os_log_format_buffer_size(p);}',
+                "int f(void *p){return ((int (__attribute__((ms_abi)) *)(int))p)(1);}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

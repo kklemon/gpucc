@@ -380,7 +380,7 @@ struct ArmEmitter {
                 a += 2;
                 n -= 4;
             }
-            bool known = arm_word(a,n,"cold") || arm_word(a,n,"hot") || arm_word(a,n,"unused") ||
+            bool known = arm_word(a,n,"stdcall") || arm_word(a,n,"cold") || arm_word(a,n,"hot") || arm_word(a,n,"unused") ||
                          arm_word(a,n,"noreturn") || arm_word(a,n,"noinline") || arm_word(a,n,"always_inline");
             if (arm_word(a,n,"constructor") || arm_word(a,n,"destructor")) {
                 if (take(TK_LPAREN) && (!(take(TK_INT) || take(PENDING_LITERAL)) || !take(TK_RPAREN))) return false;
@@ -424,7 +424,9 @@ struct ArmEmitter {
         }
         return true;
     }
-    bool parameter_attributes() {
+    // Darwin ARM64 ignores the x86 stdcall convention. In type names
+    // Clang also accepts noinline but it cannot affect the call ABI.
+    bool parameter_attributes(bool type_name = false) {
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN) || peek() != TK_IDENT) return false;
             ARM_DEVICE const char* c = src+off[pos];
@@ -438,7 +440,8 @@ struct ArmEmitter {
             bool unused = n == 6 && c[0]=='u' && c[1]=='n' && c[2]=='u' && c[3]=='s' &&
                           c[4]=='e' && c[5]=='d';
             bool retained = arm_word(c,n,"cf_returns_retained") || arm_word(c,n,"cf_returns_not_retained");
-            if ((!escape && !unused && !retained) || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+            bool ignored = type_name && (arm_word(c,n,"noinline") || arm_word(c,n,"stdcall"));
+            if ((!escape && !unused && !retained && !ignored) || !take(TK_RPAREN) || !take(TK_RPAREN)) return false;
         }
         return true;
     }

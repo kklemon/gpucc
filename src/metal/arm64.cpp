@@ -81,7 +81,7 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
                    key != "swift_newtype" && key != "swift_wrapper" && key != "objc_boxable" && key != "nothrow" && key != "swift_attr" && key != "swift_private" && key != "objc_bridge" &&
                    key != "objc_bridge_related" && key != "objc_bridge_mutable" && key != "availability" && key != "swift_name" &&
                    key != "pure" && key != "const" && key != "nodebug" &&
-                   key != "unused" && key != "noinline" && key != "always_inline" &&
+                   key != "stdcall" && key != "unused" && key != "noinline" && key != "always_inline" &&
                    key != "no_sanitize_thread" && key != "cold" && key != "hot" && key != "format" &&
                    key != "warn_unused_result" && key != "nonnull") unsupported = true;
         pos = past;
@@ -185,7 +185,7 @@ bool ArmUnit::callback_parameters(ArmEmitter<ArmFlowCode>& p, ArmPrototype& sig,
 uint32_t ArmUnit::callback_object(ArmEmitter<ArmFlowCode>& p, uint32_t result, uint32_t& id, unsigned depth, uint32_t* array,
                                   const TokenStreamSoA* field) {
     id = UINT32_MAX;
-    if (!p.take(TK_LPAREN) || !p.take(TK_STAR)) return ARM_INVALID;
+    if (!p.take(TK_LPAREN) || !p.parameter_attributes(true) || !p.take(TK_STAR)) return ARM_INVALID;
     bool factory = p.take(TK_LPAREN);
     if (factory && !p.take(TK_STAR)) return ARM_INVALID;
     uint32_t extra = 0;
@@ -1673,7 +1673,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                     flow = true;
                     continue;
                 }
-                if (op == TK_LPAREN && k+2 < j && ts.d_kind[k+1] == TK_STAR &&
+                if (op == TK_LPAREN && k+2 < j && (ts.d_kind[k+1] == TK_STAR || ts.d_kind[k+1] == TK_ATTRIBUTE) &&
                     ts.d_match[k] > k && ts.d_match[k]+1 < j && (ts.d_kind[ts.d_match[k]+1] == TK_LPAREN ||
                     ts.d_kind[ts.d_match[k]+1] == TK_LBRACK)) {
                     uint32_t base = local_type(k);
