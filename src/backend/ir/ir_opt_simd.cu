@@ -32,6 +32,12 @@ __host__ __device__ __forceinline__ bool env_wants_simd(uint32_t cfl) {
            (cfl & CF_SYNTAX_ONLY) == 0u;
 }
 
+__host__ __device__ __forceinline__ bool env_wants_jtable(uint32_t cfl) {
+    return cf_opt_level(cfl) >= 2u &&
+           !cf_is_opt_size(cfl) &&
+           (cfl & CF_SYNTAX_ONLY) == 0u;
+}
+
 __device__ __forceinline__ uint8_t callee_saved_bit(uint8_t r) {
     switch (r) {
         case RBX: return 1u << 0;
@@ -306,6 +312,7 @@ struct DagNode {
     uint8_t  et;
     uint8_t  r1;
     uint8_t  vreg;       // assigned YMM/XMM reg (0..15 or NO_REG)
+    uint8_t  vreg2;      // second disjoint YMM reg for 2x-unrolled AVX2 loop
     uint16_t lhs;
     uint16_t rhs;
     uint16_t third;      // for FMA
@@ -334,6 +341,7 @@ struct LoopDesc {
     uint32_t replace_end;  // H (Case B) or H (Case A)
     uint8_t  is_case_b;    // 1 if replacing preceding unrolled loop [U_hdr..H-1]
     uint8_t  iv_reg;
+    uint8_t  step_tmp_reg; // NO_REG or scratch GP written by step sequence
     uint8_t  is_32bit;     // 1 if 32-bit CMP
     uint8_t  is_unsigned;  // 1 if CC_AE / CC_A / CC_E
     uint8_t  is_inclusive; // 1 if CC_G / CC_A (bound_excl = bound + 1)
@@ -486,8 +494,8 @@ __device__ __noinline__ bool match_1x_counted_loop(
 {
     if (ops[B].op != IR_JMP) return false;
     uint32_t H = (uint32_t)ops[B].imm;
-    if (H >= B || B - H < 6u || B - H > 240u || B + 1u >= n) return false;
-    if (H > 0u && ops[H - 1u].op == IR_VZEROUPPER) return false; // already vectorized tail!
+    if (H >= B || B - H < 6u || B - H > 360u || B + 1u >= n) return false;
+    if (H > 0u && ops[H - 1u].op >= IR_VZEROUPPER) return false; // already vectorized tail!
     if (H >= 4u && ops[H - 1u].op == IR_JCC && (uint32_t)ops[H - 1u].imm < H - 1u) {
         uint32_t uh = (uint32_t)ops[H - 1u].imm;
         for (uint32_t k = uh; k < H; k++) {
@@ -515,25 +523,50 @@ __device__ __noinline__ bool match_1x_counted_loop(
         if (op_forbidden_in_vec_body(ops[k])) return false;
     }
 
-    // 2. Match +1 step on iv_reg immediately before B
+    // 2. Match +1 step on iv_reg immediately before B (including post-R2-C IR_MOV_RR32 & trailing copy!)
+    auto is_gp_mv = [](uint8_t op) -> bool {
+        return op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSXD_RR;
+    };
     uint8_t iv_reg = NO_REG;
+    uint8_t step_tmp_reg = NO_REG;
+    bool step_used_mov32 = false;
     uint32_t step_start = B;
     if (B >= jcc_idx + 4u &&
         ops[B - 3u].op == IR_LEA && ops[B - 3u].imm == 1ULL &&
-        ops[B - 2u].op == IR_MOVSXD_RR && ops[B - 2u].r1 == ops[B - 3u].r1 && ops[B - 2u].r2 == ops[B - 3u].r1 &&
-        ops[B - 1u].op == IR_MOV_RR64 && ops[B - 1u].r1 == ops[B - 3u].r2 && ops[B - 1u].r2 == ops[B - 3u].r1) {
+        (ops[B - 2u].op == IR_MOVSXD_RR || ops[B - 2u].op == IR_MOV_RR32) &&
+        ops[B - 2u].r1 == ops[B - 3u].r1 && ops[B - 2u].r2 == ops[B - 3u].r1 &&
+        is_gp_mv(ops[B - 1u].op) &&
+        ops[B - 1u].r1 == ops[B - 3u].r2 && ops[B - 1u].r2 == ops[B - 3u].r1) {
         iv_reg = ops[B - 3u].r2;
+        step_tmp_reg = (ops[B - 3u].r1 != iv_reg) ? ops[B - 3u].r1 : NO_REG;
+        step_used_mov32 = (ops[B - 2u].op == IR_MOV_RR32 || ops[B - 1u].op == IR_MOV_RR32);
+        step_start = B - 3u;
+    } else if (B >= jcc_idx + 4u &&
+               is_gp_mv(ops[B - 3u].op) && ops[B - 3u].r1 < 16u && ops[B - 3u].r2 < 16u &&
+               (ops[B - 2u].op == IR_ADD_RI64 || ops[B - 2u].op == IR_ADD_RI32) &&
+               ops[B - 2u].r1 == ops[B - 3u].r1 && ops[B - 2u].imm == 1ULL &&
+               is_gp_mv(ops[B - 1u].op) &&
+               ops[B - 1u].r1 == ops[B - 3u].r2 && ops[B - 1u].r2 == ops[B - 3u].r1) {
+        // Post-R2-C canonical 3-op step: MOV_RR32 tmp, iv; ADD_RI64 tmp, 1; MOV_RR32 iv, tmp
+        iv_reg = ops[B - 3u].r2;
+        step_tmp_reg = (ops[B - 3u].r1 != iv_reg) ? ops[B - 3u].r1 : NO_REG;
+        step_used_mov32 = (ops[B - 3u].op == IR_MOV_RR32 || ops[B - 1u].op == IR_MOV_RR32);
         step_start = B - 3u;
     } else if (B >= jcc_idx + 3u &&
                ops[B - 2u].op == IR_LEA && ops[B - 2u].imm == 1ULL &&
-               (ops[B - 1u].op == IR_MOVSXD_RR || ops[B - 1u].op == IR_MOV_RR64) &&
+               is_gp_mv(ops[B - 1u].op) &&
                ops[B - 1u].r1 == ops[B - 2u].r2 && ops[B - 1u].r2 == ops[B - 2u].r1) {
         iv_reg = ops[B - 2u].r2;
+        step_tmp_reg = (ops[B - 2u].r1 != iv_reg) ? ops[B - 2u].r1 : NO_REG;
+        step_used_mov32 = (ops[B - 1u].op == IR_MOV_RR32);
         step_start = B - 2u;
     } else if (B >= jcc_idx + 3u &&
                (ops[B - 2u].op == IR_ADD_RI32 || ops[B - 2u].op == IR_ADD_RI64) && ops[B - 2u].imm == 1ULL &&
-               ops[B - 1u].op == IR_MOVSXD_RR && ops[B - 1u].r1 == ops[B - 2u].r1 && ops[B - 1u].r2 == ops[B - 2u].r1) {
+               is_gp_mv(ops[B - 1u].op) && ops[B - 1u].r2 == ops[B - 2u].r1) {
+        // Handles both `ADD iv, 1; MOVSXD/MOV32 iv, iv` AND `ADD iv, 1; MOV tmp, iv` (e.g. XXH3_accumulate_scalar!)
         iv_reg = ops[B - 2u].r1;
+        step_tmp_reg = (ops[B - 1u].r1 != iv_reg) ? ops[B - 1u].r1 : NO_REG;
+        step_used_mov32 = (ops[B - 1u].op == IR_MOV_RR32 && ops[B - 1u].r1 == iv_reg);
         step_start = B - 2u;
     } else if (B >= jcc_idx + 2u &&
                (ops[B - 1u].op == IR_ADD_RI64 || ops[B - 1u].op == IR_ADD_RI32) && ops[B - 1u].imm == 1ULL) {
@@ -544,12 +577,15 @@ __device__ __noinline__ bool match_1x_counted_loop(
         iv_reg = ops[B - 1u].r1;
         step_start = B - 1u;
     } else if (B >= jcc_idx + 5u &&
-               ops[B - 4u].op == IR_MOV_RR64 &&
+               is_gp_mv(ops[B - 4u].op) &&
                (ops[B - 3u].op == IR_ADD_RI64 || ops[B - 3u].op == IR_ADD_RI32) &&
                ops[B - 3u].r1 == ops[B - 4u].r1 && ops[B - 3u].imm == 1ULL &&
-               ops[B - 2u].op == IR_MOVSXD_RR && ops[B - 2u].r1 == ops[B - 4u].r1 && ops[B - 2u].r2 == ops[B - 4u].r1 &&
-               ops[B - 1u].op == IR_MOV_RR64 && ops[B - 1u].r1 == ops[B - 4u].r2 && ops[B - 1u].r2 == ops[B - 4u].r1) {
+               (ops[B - 2u].op == IR_MOVSXD_RR || ops[B - 2u].op == IR_MOV_RR32) &&
+               ops[B - 2u].r1 == ops[B - 4u].r1 && ops[B - 2u].r2 == ops[B - 4u].r1 &&
+               is_gp_mv(ops[B - 1u].op) && ops[B - 1u].r1 == ops[B - 4u].r2 && ops[B - 1u].r2 == ops[B - 4u].r1) {
         iv_reg = ops[B - 4u].r2;
+        step_tmp_reg = (ops[B - 4u].r1 != iv_reg) ? ops[B - 4u].r1 : NO_REG;
+        step_used_mov32 = (ops[B - 4u].op == IR_MOV_RR32 || ops[B - 2u].op == IR_MOV_RR32 || ops[B - 1u].op == IR_MOV_RR32);
         step_start = B - 4u;
     }
     if (iv_reg >= 16u || iv_reg == RSP || iv_reg == RBP) return false;
@@ -616,6 +652,8 @@ __device__ __noinline__ bool match_1x_counted_loop(
     } else {
         return false;
     }
+    if (step_used_mov32 && !is_32bit) return false;
+    if (bound_kind == 1u && step_tmp_reg == bound_reg) return false;
 
     // Verify iv_reg and bound_reg are NOT modified inside body [jcc_idx+1 .. step_start-1]
     uint16_t iv_bit  = (uint16_t)(1u << iv_reg);
@@ -639,6 +677,7 @@ __device__ __noinline__ bool match_1x_counted_loop(
     ld.replace_end   = H;
     ld.is_case_b     = 0u;
     ld.iv_reg        = iv_reg;
+    ld.step_tmp_reg  = step_tmp_reg;
     ld.is_32bit      = is_32bit;
     ld.is_unsigned   = is_unsigned;
     ld.is_inclusive  = is_inclusive;
@@ -677,7 +716,7 @@ __device__ __noinline__ bool match_1x_counted_loop(
                 }
             }
             if (ok && (stride == 2u || stride == 4u)) {
-                // Verify store counts match stride * tail_store_count and exact store opcodes match!
+                // Verify store counts match stride * tail_store_count (or store-free FP64 reduction matches!)
                 uint32_t tail_st[6] = {}, unr_st[6] = {};
                 auto st_bucket = [](uint8_t op) -> int {
                     if (op == IR_MOVSD_MX) return 0;
@@ -688,18 +727,29 @@ __device__ __noinline__ bool match_1x_counted_loop(
                     if (op == IR_MOV_MR8)  return 5;
                     return -1;
                 };
-                uint32_t tail_tot_st = 0u;
+                uint32_t tail_tot_st = 0u, unr_tot_st = 0u;
+                uint32_t tail_mulsd = 0u, tail_addsd = 0u, unr_mulsd = 0u, unr_addsd = 0u;
                 for (uint32_t k = ld.body_start; k < ld.step_start; k++) {
                     int b = st_bucket(ops[k].op);
                     if (b >= 0) { tail_st[b]++; tail_tot_st++; }
+                    if (ops[k].op == IR_MULSD) tail_mulsd++;
+                    if (ops[k].op == IR_ADDSD) tail_addsd++;
                 }
                 for (uint32_t k = uhdr; k + 1u < H; k++) {
                     int b = st_bucket(ops[k].op);
-                    if (b >= 0) unr_st[b]++;
+                    if (b >= 0) { unr_st[b]++; unr_tot_st++; }
+                    if (ops[k].op == IR_MULSD) unr_mulsd++;
+                    if (ops[k].op == IR_ADDSD) unr_addsd++;
                 }
-                bool match = (tail_tot_st > 0u);
-                for (int b = 0; b < 6; b++) {
-                    if (unr_st[b] != tail_st[b] * stride) match = false;
+                bool match = false;
+                if (tail_tot_st > 0u) {
+                    match = true;
+                    for (int b = 0; b < 6; b++) {
+                        if (unr_st[b] != tail_st[b] * stride) match = false;
+                    }
+                } else if (unr_tot_st == 0u && tail_mulsd > 0u && tail_addsd > 0u &&
+                           unr_mulsd == tail_mulsd * stride && unr_addsd == tail_addsd * stride) {
+                    match = true;
                 }
                 if (match) {
                     ld.replace_start = uhdr;
@@ -785,6 +835,7 @@ __device__ __noinline__ bool build_vec_dag(
         d.et        = et;
         d.r1        = r1;
         d.vreg      = NO_REG;
+        d.vreg2     = NO_REG;
         d.lhs       = lhs;
         d.rhs       = rhs;
         d.third     = INVALID_NODE;
@@ -933,7 +984,11 @@ __device__ __noinline__ bool build_vec_dag(
             case IR_MOV_RR32:
             case IR_MOVSXD_RR: {
                 mark_read_gp(o.r2);
-                gp[o.r1] = gp[o.r2];
+                uint16_t sn = gp[o.r2];
+                if (o.op == IR_MOV_RR32 && sn != INVALID_NODE && is_vector_node(sn) && sc.dag[sn].et == ET_I64) {
+                    return false; // 32-bit move truncates 64-bit vector lane!
+                }
+                gp[o.r1] = sn;
                 sdiv_src[o.r1] = INVALID_NODE;
                 break;
             }
@@ -1463,6 +1518,7 @@ __device__ __noinline__ bool emit_vectorized_loop(
     };
 
     // 1. Check live-out safety: no modified GP/XMM reg (other than iv_reg, red_reg, and balanced RSP) may be live at exit_tgt!
+    if (ld.step_tmp_reg < 16u && (exit_live_gp & (1u << ld.step_tmp_reg)) != 0u) return false;
     uint16_t allow_mod_gp = (uint16_t)((1u << ld.iv_reg) | (1u << RSP) | (va.has_red ? (1u << va.red_reg) : 0u));
     if ((va.body_gp_def & ~allow_mod_gp & exit_live_gp) != 0u) return false;
     if ((va.body_xmm_def & exit_live_xmm) != 0u) return false;
@@ -1585,12 +1641,13 @@ __device__ __noinline__ bool emit_vectorized_loop(
 
     // Linear-scan allocate YMMs for all body-computed vector nodes (DK_VEC_LOAD, DK_VEC_OP, DK_VEC_SDIV_POW2)
     uint16_t dyn_mask = avail_ymm;
+    uint16_t used_dyn_ymms = 0u;
+    uint16_t n_dyn_nodes = 0u;
     for (uint16_t i = 0u; i < va.n_nodes; i++) {
         DagNode& d = sc.dag[i];
-        if (!d.is_needed || d.hoisted) continue;
+        if (!d.is_needed || d.hoisted) { d.vreg2 = d.vreg; continue; }
         if (d.kind == DK_VEC_LOAD || d.kind == DK_VEC_OP || d.kind == DK_VEC_SDIV_POW2) {
-            // Free operands whose last_use == i BEFORE allocating dst (since AVX2 allows dst == src!)
-            // Wait: for VOP_FMADD, dst = third (accumulator), so free after if needed!
+            n_dyn_nodes++;
             uint8_t dst_r = NO_REG;
             if (d.kind == DK_VEC_OP && d.r1 == VOP_FMADD) {
                 if (d.third < va.n_nodes && !sc.dag[d.third].hoisted && sc.dag[d.third].last_use == i) {
@@ -1598,7 +1655,6 @@ __device__ __noinline__ bool emit_vectorized_loop(
                 }
             }
             if (dst_r == NO_REG) {
-                // Check if lhs or rhs dies at i -> reuse its reg!
                 if (d.lhs < va.n_nodes && !sc.dag[d.lhs].hoisted && sc.dag[d.lhs].last_use == i &&
                     sc.dag[d.lhs].vreg != NO_REG) {
                     dst_r = sc.dag[d.lhs].vreg;
@@ -1611,8 +1667,8 @@ __device__ __noinline__ bool emit_vectorized_loop(
             }
             if (dst_r == NO_REG) return false;
             d.vreg = dst_r;
+            used_dyn_ymms |= (uint16_t)(1u << dst_r);
 
-            // Release any operand dying at i that wasn't reused as dst_r
             auto maybe_free = [&](uint16_t opnd) {
                 if (opnd < va.n_nodes && !sc.dag[opnd].hoisted && sc.dag[opnd].last_use == i) {
                     uint8_t r = sc.dag[opnd].vreg;
@@ -1623,6 +1679,49 @@ __device__ __noinline__ bool emit_vectorized_loop(
             maybe_free(d.rhs);
             maybe_free(d.third);
         }
+    }
+
+    // Try allocating a second disjoint YMM register set for 2x-unrolled AVX2 main loop (2*VF/iter -> 2x ILP!)
+    bool do_unroll2 = false;
+    if (!va.has_red && va.n_stores <= 2u && n_dyn_nodes >= 1u && n_dyn_nodes <= 10u) {
+        uint16_t dyn_mask2 = (uint16_t)(avail_ymm & ~used_dyn_ymms);
+        bool ok2 = (dyn_mask2 != 0u);
+        for (uint16_t i = 0u; i < va.n_nodes && ok2; i++) {
+            DagNode& d = sc.dag[i];
+            if (!d.is_needed || d.hoisted) { d.vreg2 = d.vreg; continue; }
+            if (d.kind == DK_VEC_LOAD || d.kind == DK_VEC_OP || d.kind == DK_VEC_SDIV_POW2) {
+                uint8_t dst_r = NO_REG;
+                if (d.kind == DK_VEC_OP && d.r1 == VOP_FMADD) {
+                    if (d.third < va.n_nodes && !sc.dag[d.third].hoisted && sc.dag[d.third].last_use == i) {
+                        dst_r = sc.dag[d.third].vreg2;
+                    }
+                }
+                if (dst_r == NO_REG) {
+                    if (d.lhs < va.n_nodes && !sc.dag[d.lhs].hoisted && sc.dag[d.lhs].last_use == i &&
+                        sc.dag[d.lhs].vreg2 != NO_REG) {
+                        dst_r = sc.dag[d.lhs].vreg2;
+                    } else if (d.rhs < va.n_nodes && !sc.dag[d.rhs].hoisted && sc.dag[d.rhs].last_use == i &&
+                               sc.dag[d.rhs].vreg2 != NO_REG) {
+                        dst_r = sc.dag[d.rhs].vreg2;
+                    } else {
+                        dst_r = alloc_ymm(dyn_mask2);
+                    }
+                }
+                if (dst_r == NO_REG) { ok2 = false; break; }
+                d.vreg2 = dst_r;
+
+                auto maybe_free2 = [&](uint16_t opnd) {
+                    if (opnd < va.n_nodes && !sc.dag[opnd].hoisted && sc.dag[opnd].last_use == i) {
+                        uint8_t r = sc.dag[opnd].vreg2;
+                        if (r != NO_REG && r != dst_r) dyn_mask2 |= (uint16_t)(1u << r);
+                    }
+                };
+                maybe_free2(d.lhs);
+                maybe_free2(d.rhs);
+                maybe_free2(d.third);
+            }
+        }
+        if (ok2) do_unroll2 = true;
     }
 
     // --------------------------------------------------------
@@ -1684,6 +1783,7 @@ __device__ __noinline__ bool emit_vectorized_loop(
     // --------------------------------------------------------
     //   C. Materialize all hoisted PtrGroup row pointers!
     // --------------------------------------------------------
+    bool t0_has_rem = true;
     for (uint8_t i = 0u; i < va.n_pgs; i++) {
         const PtrGroup& p = sc.pgs[i];
         if (p.base_kind == PB_GP && p.inv_idx_reg == NO_REG) continue;
@@ -1695,6 +1795,7 @@ __device__ __noinline__ bool emit_vectorized_loop(
             if (emit(IR_LEA, p.hoist_gp, RBP, (uint64_t)(int64_t)p.base_disp) == UINT32_MAX) return false;
         }
         if (p.inv_idx_reg != NO_REG) {
+            t0_has_rem = false;
             if (emit(IR_MOVSXD_RR, t0, p.inv_idx_reg) == UINT32_MAX) return false;
             if (emit(IR_LEA_SIB, p.hoist_gp, p.hoist_gp, 0ULL,
                      ((uint32_t)p.scale_shift << 8) | (uint32_t)t0) == UINT32_MAX) return false;
@@ -1703,9 +1804,7 @@ __device__ __noinline__ bool emit_vectorized_loop(
 
     // --------------------------------------------------------
     //   D. Runtime Non-Overlap Alias Guards for every (store_pg, other_pg) pair!
-    //      Same-scale pairs use 1-branch interval check:
-    //        (uint64_t)((pa - pb) + D + (a_max - b_min - 1)) < 2*D + (a_max - a_min) + (b_max - b_min) - 1
-    //      Mixed-scale pairs use exact 2-branch range check!
+    //      Reuse t0 (rem) for single pair, or cache D = rem<<scale in t2 across multi-pair same-scale checks!
     // --------------------------------------------------------
     uint32_t n_alias_pairs = 0u;
     for (uint8_t a = 0u; a < va.n_pgs; a++) {
@@ -1719,6 +1818,8 @@ __device__ __noinline__ bool emit_vectorized_loop(
     if (n_alias_pairs > 14u) return false;
 
     if (n_alias_pairs > 0u) {
+        uint8_t t2 = (n_alias_pairs > 1u && gp_cursor < n_free_gp) ? free_gps[gp_cursor++] : NO_REG;
+        uint8_t cached_scale = 0u;
         for (uint8_t a = 0u; a < va.n_pgs; a++) {
             if (!sc.pgs[a].has_store) continue;
             const PtrGroup& pa = sc.pgs[a];
@@ -1728,27 +1829,50 @@ __device__ __noinline__ bool emit_vectorized_loop(
                 const PtrGroup& pb = sc.pgs[b];
 
                 if (pa.scale_shift == pb.scale_shift) {
-                    // 1-branch exact interval non-overlap check!
                     int64_t d_a  = (int64_t)pa.max_disp - (int64_t)pb.min_disp;
                     int64_t d_ab = ((int64_t)pa.max_disp - (int64_t)pa.min_disp) +
                                    ((int64_t)pb.max_disp - (int64_t)pb.min_disp);
-                    // t0 = D = (bound_excl - iv) << scale_shift
-                    if (!emit_load_excl_bound(t0)) return false;
-                    if (emit(ld.is_32bit ? (ld.is_unsigned ? IR_MOV_RR32 : IR_MOVSXD_RR) : IR_MOV_RR64,
-                             t1, ld.iv_reg) == UINT32_MAX) return false;
-                    if (emit(IR_SUB_RR64, t0, t1) == UINT32_MAX) return false;
-                    if (emit(IR_SHL_I64, t0, pa.scale_shift) == UINT32_MAX) return false;
+                    uint8_t d_reg = t0;
+                    if (t2 != NO_REG) {
+                        if (cached_scale != pa.scale_shift) {
+                            if (t0_has_rem) {
+                                if (emit(IR_MOV_RR64, t2, t0) == UINT32_MAX) return false;
+                                if (emit(IR_SHL_I64, t2, pa.scale_shift) == UINT32_MAX) return false;
+                                t0_has_rem = false;
+                            } else {
+                                if (!emit_load_excl_bound(t2)) return false;
+                                if (emit(ld.is_32bit ? (ld.is_unsigned ? IR_MOV_RR32 : IR_MOVSXD_RR) : IR_MOV_RR64,
+                                         t1, ld.iv_reg) == UINT32_MAX) return false;
+                                if (emit(IR_SUB_RR64, t2, t1) == UINT32_MAX) return false;
+                                if (emit(IR_SHL_I64, t2, pa.scale_shift) == UINT32_MAX) return false;
+                            }
+                            cached_scale = pa.scale_shift;
+                        }
+                        d_reg = t2;
+                    } else {
+                        if (t0_has_rem) {
+                            if (emit(IR_SHL_I64, t0, pa.scale_shift) == UINT32_MAX) return false;
+                            t0_has_rem = false;
+                        } else {
+                            if (!emit_load_excl_bound(t0)) return false;
+                            if (emit(ld.is_32bit ? (ld.is_unsigned ? IR_MOV_RR32 : IR_MOVSXD_RR) : IR_MOV_RR64,
+                                     t1, ld.iv_reg) == UINT32_MAX) return false;
+                            if (emit(IR_SUB_RR64, t0, t1) == UINT32_MAX) return false;
+                            if (emit(IR_SHL_I64, t0, pa.scale_shift) == UINT32_MAX) return false;
+                        }
+                    }
                     // t1 = (pa - pb) + D + (d_a - 1)
                     if (emit(IR_MOV_RR64, t1, pa.hoist_gp) == UINT32_MAX) return false;
                     if (emit(IR_SUB_RR64, t1, pb.hoist_gp) == UINT32_MAX) return false;
                     if (emit(IR_LEA_SIB, t1, t1, (uint64_t)(int64_t)(d_a - 1LL),
-                             (uint32_t)t0) == UINT32_MAX) return false;
+                             (uint32_t)d_reg) == UINT32_MAX) return false;
                     // t0 = 2*D + d_ab - 1
-                    if (emit(IR_LEA_SIB, t0, t0, (uint64_t)(int64_t)(d_ab - 1LL),
-                             (uint32_t)t0) == UINT32_MAX) return false;
+                    if (emit(IR_LEA_SIB, t0, d_reg, (uint64_t)(int64_t)(d_ab - 1LL),
+                             (uint32_t)d_reg) == UINT32_MAX) return false;
                     if (emit(IR_CMP_RR64, t1, t0) == UINT32_MAX) return false;
                     if (!emit_jcc_tail(CC_B)) return false;
                 } else {
+                    t0_has_rem = false;
                     // Mixed-scale exact 2-branch range check
                     if (!emit_load_excl_bound(t0)) return false;
                     if (emit(IR_LEA_SIB, t0, pa.hoist_gp, (uint64_t)(int64_t)pa.max_disp,
@@ -1860,9 +1984,16 @@ __device__ __noinline__ bool emit_vectorized_loop(
     }
     bool lim_is_imm = (ld.bound_kind == 0u);
     int64_t lim_imm_val = 0;
+    int64_t lim2_imm_val = 0;
     if (lim_is_imm) {
-        lim_imm_val = (ld.bound_imm + (ld.is_inclusive ? 1LL : 0LL)) - (int64_t)va.vf;
+        int64_t bexcl = ld.bound_imm + (ld.is_inclusive ? 1LL : 0LL);
+        lim_imm_val  = bexcl - (int64_t)va.vf;
+        lim2_imm_val = bexcl - (int64_t)(2u * va.vf);
         if (lim_imm_val < INT32_MIN || lim_imm_val > INT32_MAX) lim_is_imm = false;
+        if (do_unroll2 && (lim2_imm_val < INT32_MIN || lim2_imm_val > INT32_MAX ||
+                           (ld.is_unsigned && bexcl < (int64_t)(2u * va.vf)))) {
+            do_unroll2 = false;
+        }
     }
     if (!lim_is_imm) {
         if (!emit_load_excl_bound(t1)) return false;
@@ -1870,137 +2001,203 @@ __device__ __noinline__ bool emit_vectorized_loop(
     }
 
     // --------------------------------------------------------
-    //   F. Emit AVX2 Vector Loop Body (L_vec)
+    //   F. Emit AVX2 Vector Loop Body (Optional 2x-Unrolled L_vec2 + 1x-VF L_vec1)
     // --------------------------------------------------------
-    uint32_t L_vec = out_pos;
+    auto emit_dag_pass = [&](bool sec) -> bool {
+        auto node_vreg = [&](const DagNode& d) -> uint8_t { return sec ? d.vreg2 : d.vreg; };
+        auto resolve_opnd = [&](uint16_t nid, uint8_t req_et, uint8_t& out_vreg) -> bool {
+            const DagNode& d = sc.dag[nid];
+            uint8_t vr = node_vreg(d);
+            if (vr != NO_REG) { out_vreg = vr; return true; }
+            if (!emit_materialize_scalar_to_ymm(d, scratch_ymm, req_et)) return false;
+            out_vreg = scratch_ymm;
+            return true;
+        };
 
-    auto resolve_opnd = [&](uint16_t nid, uint8_t req_et, uint8_t& out_vreg) -> bool {
-        const DagNode& d = sc.dag[nid];
-        if (d.vreg != NO_REG) { out_vreg = d.vreg; return true; }
-        // Non-hoisted constant or invariant RBP load: materialize into scratch_ymm
-        if (!emit_materialize_scalar_to_ymm(d, scratch_ymm, req_et)) return false;
-        out_vreg = scratch_ymm;
+        for (uint16_t i = 0u; i < va.n_nodes; i++) {
+            const DagNode& d = sc.dag[i];
+            if (!d.is_needed || d.hoisted) continue;
+            bool is_128 = (va.vf == 4u && elem_size_bytes(d.et) == 4u);
+            uint32_t aux128 = is_128 ? 0x100u : 0u;
+            uint32_t mem128 = is_128 ? 0x10000u : 0u;
+            uint8_t dv = node_vreg(d);
+
+            if (d.kind == DK_VEC_LOAD) {
+                const PtrGroup& p = sc.pgs[d.r1];
+                int32_t off = d.disp + (sec ? (int32_t)(va.vf * elem_size_bytes(d.et)) : 0);
+                uint32_t maux = 0x8000u | mem128 | ((uint32_t)p.scale_shift << 8) | (uint32_t)ld.iv_reg;
+                uint8_t lop = (d.et == ET_F64) ? IR_VMOVUPD_YM :
+                              ((d.et == ET_F32) ? IR_VMOVUPS_YM : IR_VMOVDQU_YM);
+                if (emit(lop, dv, p.hoist_gp, (uint64_t)(int64_t)off, maux) == UINT32_MAX) return false;
+            } else if (d.kind == DK_VEC_SDIV_POW2) {
+                uint8_t s1 = NO_REG;
+                if (!resolve_opnd(d.lhs, ET_I32, s1)) return false;
+                if (emit(IR_VPSRAD_I, scratch_ymm, s1, 31ULL, aux128) == UINT32_MAX) return false;
+                if (emit(IR_VPSRLD_I, scratch_ymm, scratch_ymm, (uint64_t)(32 - d.disp), aux128) == UINT32_MAX) return false;
+                if (emit(IR_VPADDD, dv, s1, 0ULL, (uint32_t)scratch_ymm | aux128) == UINT32_MAX) return false;
+                if (emit(IR_VPSRAD_I, dv, dv, (uint64_t)d.disp, aux128) == UINT32_MAX) return false;
+            } else if (d.kind == DK_VEC_OP) {
+                if (d.r1 == VOP_SHL_I || d.r1 == VOP_SHR_I || d.r1 == VOP_SAR_I) {
+                    uint8_t s1 = NO_REG;
+                    if (!resolve_opnd(d.lhs, d.et, s1)) return false;
+                    uint8_t sop = IR_VPSLLD_I;
+                    if (d.et == ET_I32) {
+                        sop = (d.r1 == VOP_SHL_I) ? IR_VPSLLD_I : ((d.r1 == VOP_SHR_I) ? IR_VPSRLD_I : IR_VPSRAD_I);
+                    } else {
+                        sop = (d.r1 == VOP_SHL_I) ? IR_VPSLLQ_I : IR_VPSRLQ_I;
+                    }
+                    if (emit(sop, dv, s1, (uint64_t)(uint8_t)d.disp, aux128) == UINT32_MAX) return false;
+                } else if (d.r1 == VOP_FMADD) {
+                    uint8_t sa = NO_REG, sb = NO_REG, sc_r = NO_REG;
+                    int unhoisted = (node_vreg(sc.dag[d.lhs]) == NO_REG ? 1 : 0) +
+                                    (node_vreg(sc.dag[d.rhs]) == NO_REG ? 1 : 0) +
+                                    (node_vreg(sc.dag[d.third]) == NO_REG ? 1 : 0);
+                    if (unhoisted > 1) return false;
+                    if (!resolve_opnd(d.lhs, d.et, sa)) return false;
+                    if (!resolve_opnd(d.rhs, d.et, sb)) return false;
+                    if (!resolve_opnd(d.third, d.et, sc_r)) return false;
+                    if (dv != sc_r) {
+                        if (emit(IR_VMOVAPD_RR, dv, sc_r, 0ULL, aux128) == UINT32_MAX) return false;
+                    }
+                    uint8_t fop = (d.et == ET_F64) ? IR_VFMADD231PD : IR_VFMADD231PS;
+                    if (emit(fop, dv, sa, 0ULL, (uint32_t)sb | aux128) == UINT32_MAX) return false;
+                } else {
+                    if (node_vreg(sc.dag[d.lhs]) == NO_REG && node_vreg(sc.dag[d.rhs]) == NO_REG) return false;
+                    uint8_t s1 = NO_REG, s2 = NO_REG;
+                    if (!resolve_opnd(d.lhs, d.et, s1)) return false;
+                    if (!resolve_opnd(d.rhs, d.et, s2)) return false;
+                    uint8_t vop_ir = IR_NOP;
+                    if (d.et == ET_F64) {
+                        if (d.r1 == VOP_ADD) vop_ir = IR_VADDPD;
+                        else if (d.r1 == VOP_SUB) vop_ir = IR_VSUBPD;
+                        else if (d.r1 == VOP_MUL) vop_ir = IR_VMULPD;
+                        else if (d.r1 == VOP_DIV) vop_ir = IR_VDIVPD;
+                    } else if (d.et == ET_F32) {
+                        if (d.r1 == VOP_ADD) vop_ir = IR_VADDPS;
+                        else if (d.r1 == VOP_SUB) vop_ir = IR_VSUBPS;
+                        else if (d.r1 == VOP_MUL) vop_ir = IR_VMULPS;
+                        else if (d.r1 == VOP_DIV) vop_ir = IR_VDIVPS;
+                    } else if (d.et == ET_I32) {
+                        if (d.r1 == VOP_ADD) vop_ir = IR_VPADDD;
+                        else if (d.r1 == VOP_SUB) vop_ir = IR_VPSUBD;
+                        else if (d.r1 == VOP_MUL) vop_ir = IR_VPMULLD;
+                        else if (d.r1 == VOP_AND) vop_ir = IR_VPAND;
+                        else if (d.r1 == VOP_OR)  vop_ir = IR_VPOR;
+                        else if (d.r1 == VOP_XOR) vop_ir = IR_VPXOR;
+                    } else if (d.et == ET_I64) {
+                        if (d.r1 == VOP_ADD) vop_ir = IR_VPADDQ;
+                        else if (d.r1 == VOP_SUB) vop_ir = IR_VPSUBQ;
+                        else if (d.r1 == VOP_AND) vop_ir = IR_VPAND;
+                        else if (d.r1 == VOP_OR)  vop_ir = IR_VPOR;
+                        else if (d.r1 == VOP_XOR) vop_ir = IR_VPXOR;
+                    }
+                    if (vop_ir == IR_NOP) return false;
+                    if (emit(vop_ir, dv, s1, 0ULL, (uint32_t)s2 | aux128) == UINT32_MAX) return false;
+                }
+            }
+        }
         return true;
     };
 
-    for (uint16_t i = 0u; i < va.n_nodes; i++) {
-        const DagNode& d = sc.dag[i];
-        if (!d.is_needed || d.hoisted) continue;
-        bool is_128 = (va.vf == 4u && elem_size_bytes(d.et) == 4u);
-        uint32_t aux128 = is_128 ? 0x100u : 0u;
-        uint32_t mem128 = is_128 ? 0x10000u : 0u;
-
-        if (d.kind == DK_VEC_LOAD) {
-            const PtrGroup& p = sc.pgs[d.r1];
-            uint32_t maux = 0x8000u | mem128 | ((uint32_t)p.scale_shift << 8) | (uint32_t)ld.iv_reg;
-            uint8_t lop = (d.et == ET_F64) ? IR_VMOVUPD_YM :
-                          ((d.et == ET_F32) ? IR_VMOVUPS_YM : IR_VMOVDQU_YM);
-            if (emit(lop, d.vreg, p.hoist_gp, (uint64_t)(int64_t)d.disp, maux) == UINT32_MAX) return false;
-        } else if (d.kind == DK_VEC_SDIV_POW2) {
-            uint8_t s1 = NO_REG;
-            if (!resolve_opnd(d.lhs, ET_I32, s1)) return false;
-            // Exact signed int32 / 2^k:
-            //   scratch = s1 >> 31 (arith); scratch = scratch >>> (32 - k); dst = s1 + scratch; dst = dst >> k (arith)
-            if (emit(IR_VPSRAD_I, scratch_ymm, s1, 31ULL, aux128) == UINT32_MAX) return false;
-            if (emit(IR_VPSRLD_I, scratch_ymm, scratch_ymm, (uint64_t)(32 - d.disp), aux128) == UINT32_MAX) return false;
-            if (emit(IR_VPADDD, d.vreg, s1, 0ULL, (uint32_t)scratch_ymm | aux128) == UINT32_MAX) return false;
-            if (emit(IR_VPSRAD_I, d.vreg, d.vreg, (uint64_t)d.disp, aux128) == UINT32_MAX) return false;
-        } else if (d.kind == DK_VEC_OP) {
-            if (d.r1 == VOP_SHL_I || d.r1 == VOP_SHR_I || d.r1 == VOP_SAR_I) {
-                uint8_t s1 = NO_REG;
-                if (!resolve_opnd(d.lhs, d.et, s1)) return false;
-                uint8_t sop = IR_VPSLLD_I;
-                if (d.et == ET_I32) {
-                    sop = (d.r1 == VOP_SHL_I) ? IR_VPSLLD_I : ((d.r1 == VOP_SHR_I) ? IR_VPSRLD_I : IR_VPSRAD_I);
-                } else {
-                    sop = (d.r1 == VOP_SHL_I) ? IR_VPSLLQ_I : IR_VPSRLQ_I;
-                }
-                if (emit(sop, d.vreg, s1, (uint64_t)(uint8_t)d.disp, aux128) == UINT32_MAX) return false;
-            } else if (d.r1 == VOP_FMADD) {
-                // d.vreg = lhs * rhs + third
-                uint8_t sa = NO_REG, sb = NO_REG, sc_r = NO_REG;
-                // Only one operand may need scratch_ymm; bail if >1 unhoisted
-                int unhoisted = (sc.dag[d.lhs].vreg == NO_REG ? 1 : 0) +
-                                (sc.dag[d.rhs].vreg == NO_REG ? 1 : 0) +
-                                (sc.dag[d.third].vreg == NO_REG ? 1 : 0);
-                if (unhoisted > 1) return false;
-                if (!resolve_opnd(d.lhs, d.et, sa)) return false;
-                if (!resolve_opnd(d.rhs, d.et, sb)) return false;
-                if (!resolve_opnd(d.third, d.et, sc_r)) return false;
-                if (d.vreg != sc_r) {
-                    if (emit(IR_VMOVAPD_RR, d.vreg, sc_r, 0ULL, aux128) == UINT32_MAX) return false;
-                }
-                uint8_t fop = (d.et == ET_F64) ? IR_VFMADD231PD : IR_VFMADD231PS;
-                if (emit(fop, d.vreg, sa, 0ULL, (uint32_t)sb | aux128) == UINT32_MAX) return false;
-            } else {
-                // Binary op: check at most one operand uses scratch_ymm
-                if (sc.dag[d.lhs].vreg == NO_REG && sc.dag[d.rhs].vreg == NO_REG) return false;
-                uint8_t s1 = NO_REG, s2 = NO_REG;
-                if (!resolve_opnd(d.lhs, d.et, s1)) return false;
-                if (!resolve_opnd(d.rhs, d.et, s2)) return false;
-                uint8_t vop_ir = IR_NOP;
-                if (d.et == ET_F64) {
-                    if (d.r1 == VOP_ADD) vop_ir = IR_VADDPD;
-                    else if (d.r1 == VOP_SUB) vop_ir = IR_VSUBPD;
-                    else if (d.r1 == VOP_MUL) vop_ir = IR_VMULPD;
-                    else if (d.r1 == VOP_DIV) vop_ir = IR_VDIVPD;
-                } else if (d.et == ET_F32) {
-                    if (d.r1 == VOP_ADD) vop_ir = IR_VADDPS;
-                    else if (d.r1 == VOP_SUB) vop_ir = IR_VSUBPS;
-                    else if (d.r1 == VOP_MUL) vop_ir = IR_VMULPS;
-                    else if (d.r1 == VOP_DIV) vop_ir = IR_VDIVPS;
-                } else if (d.et == ET_I32) {
-                    if (d.r1 == VOP_ADD) vop_ir = IR_VPADDD;
-                    else if (d.r1 == VOP_SUB) vop_ir = IR_VPSUBD;
-                    else if (d.r1 == VOP_MUL) vop_ir = IR_VPMULLD;
-                    else if (d.r1 == VOP_AND) vop_ir = IR_VPAND;
-                    else if (d.r1 == VOP_OR)  vop_ir = IR_VPOR;
-                    else if (d.r1 == VOP_XOR) vop_ir = IR_VPXOR;
-                } else if (d.et == ET_I64) {
-                    if (d.r1 == VOP_ADD) vop_ir = IR_VPADDQ;
-                    else if (d.r1 == VOP_SUB) vop_ir = IR_VPSUBQ;
-                    else if (d.r1 == VOP_AND) vop_ir = IR_VPAND;
-                    else if (d.r1 == VOP_OR)  vop_ir = IR_VPOR;
-                    else if (d.r1 == VOP_XOR) vop_ir = IR_VPXOR;
-                }
-                if (vop_ir == IR_NOP) return false;
-                if (emit(vop_ir, d.vreg, s1, 0ULL, (uint32_t)s2 | aux128) == UINT32_MAX) return false;
+    auto emit_stores_pass = [&](bool sec) -> bool {
+        for (uint8_t s = 0u; s < va.n_stores; s++) {
+            const VecStoreRec& sr = sc.stores[s];
+            const PtrGroup& p = sc.pgs[sr.ptr_group];
+            bool is_128 = (va.vf == 4u && elem_size_bytes(sr.et) == 4u);
+            uint32_t mem128 = is_128 ? 0x10000u : 0u;
+            const DagNode& vd = sc.dag[sr.val_node];
+            uint8_t sv = sec ? vd.vreg2 : vd.vreg;
+            if (sv == NO_REG) {
+                if (!emit_materialize_scalar_to_ymm(vd, scratch_ymm, sr.et)) return false;
+                sv = scratch_ymm;
             }
+            int32_t off = sr.disp + (sec ? (int32_t)(va.vf * elem_size_bytes(sr.et)) : 0);
+            uint32_t maux = 0x8000u | mem128 | ((uint32_t)p.scale_shift << 8) | (uint32_t)ld.iv_reg;
+            uint8_t sop = (sr.et == ET_F64) ? IR_VMOVUPD_MY :
+                          ((sr.et == ET_F32) ? IR_VMOVUPS_MY : IR_VMOVDQU_MY);
+            if (emit(sop, p.hoist_gp, sv, (uint64_t)(int64_t)off, maux) == UINT32_MAX) return false;
         }
-    }
+        return true;
+    };
 
-    // Emit stores
-    for (uint8_t s = 0u; s < va.n_stores; s++) {
-        const VecStoreRec& sr = sc.stores[s];
-        const PtrGroup& p = sc.pgs[sr.ptr_group];
-        bool is_128 = (va.vf == 4u && elem_size_bytes(sr.et) == 4u);
-        uint32_t mem128 = is_128 ? 0x10000u : 0u;
-        uint8_t sv = NO_REG;
-        if (!resolve_opnd(sr.val_node, sr.et, sv)) return false;
-        uint32_t maux = 0x8000u | mem128 | ((uint32_t)p.scale_shift << 8) | (uint32_t)ld.iv_reg;
-        uint8_t sop = (sr.et == ET_F64) ? IR_VMOVUPD_MY :
-                      ((sr.et == ET_F32) ? IR_VMOVUPS_MY : IR_VMOVDQU_MY);
-        if (emit(sop, p.hoist_gp, sv, (uint64_t)(int64_t)sr.disp, maux) == UINT32_MAX) return false;
-    }
+    if (do_unroll2) {
+        // Check (lim1 - iv) >= VF  <==>  rem >= 2*VF (zero overflow/underflow for both signed & unsigned!)
+        if (lim_is_imm) {
+            if (emit(IR_MOV_RI64, t0, 0u, (uint64_t)lim_imm_val) == UINT32_MAX) return false;
+        } else {
+            if (emit(IR_MOV_RR64, t0, t1) == UINT32_MAX) return false;
+        }
+        if (emit(IR_SUB_RR64, t0, ld.iv_reg) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RI64, t0, 0u, (uint64_t)va.vf) == UINT32_MAX) return false;
+        uint32_t j_to_vec1 = emit(IR_JCC, CC_B, 0u, 0ULL);
+        if (j_to_vec1 == UINT32_MAX) return false;
 
-    // Emit reduction accumulate
-    if (va.has_red) {
-        uint8_t rv = NO_REG;
-        if (!resolve_opnd(va.red_val_node, va.red_et, rv)) return false;
-        bool is_128 = (va.vf == 4u && va.red_et == ET_I32);
-        uint32_t aux128 = is_128 ? 0x100u : 0u;
-        uint8_t rop = (va.red_op == VOP_XOR) ? IR_VPXOR : ((va.red_et == ET_I64) ? IR_VPADDQ : IR_VPADDD);
-        if (emit(rop, red_ymm, red_ymm, 0ULL, (uint32_t)rv | aux128) == UINT32_MAX) return false;
-    }
+        if (!lim_is_imm) {
+            if (emit(IR_SUB_RI64, t1, 0u, (uint64_t)va.vf) == UINT32_MAX) return false;
+        }
+        uint32_t L_vec2 = out_pos;
+        if (!emit_dag_pass(false)) return false;
+        if (!emit_dag_pass(true))  return false;
+        if (!emit_stores_pass(false)) return false;
+        if (!emit_stores_pass(true))  return false;
+        if (emit(IR_ADD_RI64, ld.iv_reg, 0u, (uint64_t)(2u * va.vf)) == UINT32_MAX) return false;
+        if (lim_is_imm) {
+            if (emit(IR_CMP_RI64, ld.iv_reg, 0u, (uint64_t)lim2_imm_val) == UINT32_MAX) return false;
+        } else {
+            if (emit(IR_CMP_RR64, ld.iv_reg, t1) == UINT32_MAX) return false;
+        }
+        if (emit(IR_JCC, ld.is_unsigned ? CC_BE : CC_LE, 0u, (uint64_t)L_vec2) == UINT32_MAX) return false;
 
-    // Step iv += VF and loop back while iv <= lim
-    if (emit(IR_ADD_RI64, ld.iv_reg, 0u, (uint64_t)va.vf) == UINT32_MAX) return false;
-    if (lim_is_imm) {
-        if (emit(IR_CMP_RI64, ld.iv_reg, 0u, (uint64_t)lim_imm_val) == UINT32_MAX) return false;
+        if (!lim_is_imm) {
+            if (emit(IR_ADD_RI64, t1, 0u, (uint64_t)va.vf) == UINT32_MAX) return false;
+            if (emit(IR_CMP_RR64, ld.iv_reg, t1) == UINT32_MAX) return false;
+        } else {
+            if (emit(IR_CMP_RI64, ld.iv_reg, 0u, (uint64_t)lim_imm_val) == UINT32_MAX) return false;
+        }
+        uint32_t j_to_done = emit(IR_JCC, ld.is_unsigned ? CC_A : CC_G, 0u, 0ULL);
+        if (j_to_done == UINT32_MAX) return false;
+
+        uint32_t L_vec1 = out_pos;
+        sc.out_buf[j_to_vec1].imm = (uint64_t)L_vec1;
+        if (!emit_dag_pass(false)) return false;
+        if (!emit_stores_pass(false)) return false;
+        if (emit(IR_ADD_RI64, ld.iv_reg, 0u, (uint64_t)va.vf) == UINT32_MAX) return false;
+        if (lim_is_imm) {
+            if (emit(IR_CMP_RI64, ld.iv_reg, 0u, (uint64_t)lim_imm_val) == UINT32_MAX) return false;
+        } else {
+            if (emit(IR_CMP_RR64, ld.iv_reg, t1) == UINT32_MAX) return false;
+        }
+        if (emit(IR_JCC, ld.is_unsigned ? CC_BE : CC_LE, 0u, (uint64_t)L_vec1) == UINT32_MAX) return false;
+
+        sc.out_buf[j_to_done].imm = (uint64_t)out_pos;
     } else {
-        if (emit(IR_CMP_RR64, ld.iv_reg, t1) == UINT32_MAX) return false;
+        uint32_t L_vec = out_pos;
+        if (!emit_dag_pass(false)) return false;
+        if (!emit_stores_pass(false)) return false;
+
+        // Emit reduction accumulate
+        if (va.has_red) {
+            const DagNode& rd = sc.dag[va.red_val_node];
+            uint8_t rv = rd.vreg;
+            if (rv == NO_REG) {
+                if (!emit_materialize_scalar_to_ymm(rd, scratch_ymm, va.red_et)) return false;
+                rv = scratch_ymm;
+            }
+            bool is_128 = (va.vf == 4u && va.red_et == ET_I32);
+            uint32_t aux128 = is_128 ? 0x100u : 0u;
+            uint8_t rop = (va.red_op == VOP_XOR) ? IR_VPXOR : ((va.red_et == ET_I64) ? IR_VPADDQ : IR_VPADDD);
+            if (emit(rop, red_ymm, red_ymm, 0ULL, (uint32_t)rv | aux128) == UINT32_MAX) return false;
+        }
+
+        // Step iv += VF and loop back while iv <= lim
+        if (emit(IR_ADD_RI64, ld.iv_reg, 0u, (uint64_t)va.vf) == UINT32_MAX) return false;
+        if (lim_is_imm) {
+            if (emit(IR_CMP_RI64, ld.iv_reg, 0u, (uint64_t)lim_imm_val) == UINT32_MAX) return false;
+        } else {
+            if (emit(IR_CMP_RR64, ld.iv_reg, t1) == UINT32_MAX) return false;
+        }
+        if (emit(IR_JCC, ld.is_unsigned ? CC_BE : CC_LE, 0u, (uint64_t)L_vec) == UINT32_MAX) return false;
     }
-    if (emit(IR_JCC, ld.is_unsigned ? CC_BE : CC_LE, 0u, (uint64_t)L_vec) == UINT32_MAX) return false;
 
     // --------------------------------------------------------
     //   G. Post-Loop Horizontal Reduction (if integer reduction) + VZEROUPPER!
@@ -2030,6 +2227,929 @@ __device__ __noinline__ bool emit_vectorized_loop(
         if (emit(IR_VZEROUPPER) == UINT32_MAX) return false;
     }
     return true;
+}
+
+// ============================================================
+// Step 3B: Bit-Exact 4-Wide 128-bit VEX Gather-Mul CSR SpMV Vectorizer
+//   Matches: `sum = sum + vals[k] * x[col_idx[k]]` (no stores, exact IEEE-754 order!)
+// ============================================================
+__device__ __noinline__ bool try_vectorize_csr_spmv(
+    const IrOp* ops, const LoopDesc& ld,
+    uint8_t used_callee_mask,
+    uint16_t exit_live_gp, uint16_t exit_live_xmm,
+    SimdWorkerScratch& sc,
+    uint32_t& out_pos, uint32_t out_cap,
+    uint32_t tail_patch_list[32], uint32_t& n_tail_patches)
+{
+    n_tail_patches = 0u;
+    if (ld.step_tmp_reg < 16u && (exit_live_gp & (1u << ld.step_tmp_reg)) != 0u) return false;
+
+    uint16_t body_gd = 0u, body_xd = 0u;
+    for (uint32_t k = ld.body_start; k < ld.step_start; k++) {
+        const IrOp& o = ops[k];
+        // Reject ANY store in CSR SpMV dot-product body!
+        if (o.op == IR_MOV_MR64 || o.op == IR_MOV_MR32 || o.op == IR_MOV_MR16 || o.op == IR_MOV_MR8 ||
+            o.op == IR_MOVSD_MX || o.op == IR_MOVSS_MX) return false;
+        SimdOpEff ef = simd_op_effects(o);
+        body_gd |= ef.gd;
+        body_xd |= ef.xd;
+    }
+
+    enum CsKind : uint8_t {
+        CS_UNK = 0, CS_IV, CS_INV_GP, CS_INV_RBP64,
+        CS_ADDR_I32, CS_ADDR_F64, CS_GATHER_IDX, CS_GATHER_ADDR,
+        CS_VAL_F64, CS_X_F64, CS_PROD_F64, CS_RED_IN, CS_RED_OUT
+    };
+    struct CsVal {
+        uint8_t kind;
+        uint8_t bk;     // PB_GP or PB_RBP_MEM
+        uint8_t breg;
+        uint8_t extra;  // is_signed for gather_idx, or xmm reg for red
+        int32_t bdisp;
+        int32_t disp;
+    };
+    CsVal gp[16], xm[16];
+    for (uint8_t r = 0u; r < 16u; r++) {
+        if (r == ld.iv_reg) {
+            gp[r] = CsVal{CS_IV, 0u, r, 0u, 0, 0};
+        } else if ((body_gd & (1u << r)) == 0u) {
+            gp[r] = CsVal{CS_INV_GP, PB_GP, r, 0u, 0, 0};
+        } else {
+            gp[r] = CsVal{CS_UNK, 0u, NO_REG, 0u, 0, 0};
+        }
+        if ((body_xd & (1u << r)) != 0u) {
+            xm[r] = CsVal{CS_RED_IN, 0u, r, r, 0, 0};
+        } else {
+            xm[r] = CsVal{CS_UNK, 0u, NO_REG, 0u, 0, 0};
+        }
+    }
+
+    // Track single CSR gather pattern
+    uint8_t  has_val = 0u, has_col = 0u, has_x = 0u, has_mul = 0u, has_add = 0u;
+    uint8_t  val_bk = 0u, val_br = NO_REG; int32_t val_bd = 0, val_d = 0;
+    uint8_t  col_bk = 0u, col_br = NO_REG, col_signed = 0u; int32_t col_bd = 0, col_d = 0;
+    uint8_t  x_bk   = 0u, x_br   = NO_REG; int32_t x_bd   = 0, x_d   = 0;
+    uint8_t  sum_x  = NO_REG;
+    uint16_t body_gp_in = 0u;
+
+    auto mark_rg = [&](uint8_t r) {
+        if (r < 16u && (body_gd & (1u << r)) == 0u) body_gp_in |= (uint16_t)(1u << r);
+    };
+
+    for (uint32_t k = ld.body_start; k < ld.step_start; k++) {
+        const IrOp& o = ops[k];
+        switch (o.op) {
+            case IR_NOP: break;
+            case IR_MOV_RR64: case IR_MOV_RR32: case IR_MOVSXD_RR:
+                mark_rg(o.r2);
+                gp[o.r1] = gp[o.r2];
+                break;
+            case IR_MOV_RM64:
+                if (o.r2 == RBP) {
+                    gp[o.r1] = CsVal{CS_INV_RBP64, PB_RBP_MEM, NO_REG, 0u, (int32_t)(int64_t)o.imm, 0};
+                } else return false;
+                break;
+            case IR_LEA_SIB: {
+                uint8_t idx_r = (uint8_t)(o.aux & 0xFFu);
+                uint8_t sc_sh = (uint8_t)((o.aux >> 8) & 3u);
+                if (o.r2 >= 16u || idx_r >= 16u) return false;
+                mark_rg(o.r2); mark_rg(idx_r);
+                const CsVal& bv = gp[o.r2];
+                const CsVal& iv = gp[idx_r];
+                if (bv.kind != CS_INV_GP && bv.kind != CS_INV_RBP64) return false;
+                int32_t d = (int32_t)(int64_t)o.imm;
+                if (iv.kind == CS_IV && (sc_sh == 2u || sc_sh == 3u)) {
+                    gp[o.r1] = CsVal{(sc_sh == 2u) ? CS_ADDR_I32 : CS_ADDR_F64, bv.bk, bv.breg, 0u, bv.bdisp, d};
+                } else if (iv.kind == CS_GATHER_IDX && sc_sh == 3u) {
+                    gp[o.r1] = CsVal{CS_GATHER_ADDR, bv.bk, bv.breg, 0u, bv.bdisp, d};
+                } else return false;
+                break;
+            }
+            case IR_MOVSXD_RM:
+            case IR_MOV_RM32: {
+                mark_rg(o.r2);
+                const CsVal& av = gp[o.r2];
+                if (av.kind != CS_ADDR_I32 || has_col) return false;
+                int32_t td = av.disp + (int32_t)(int64_t)o.imm;
+                if (td < -32768 || td > 32767) return false;
+                has_col = 1u; col_bk = av.bk; col_br = av.breg; col_bd = av.bdisp; col_d = td;
+                col_signed = (o.op == IR_MOVSXD_RM) ? 1u : 0u;
+                gp[o.r1] = CsVal{CS_GATHER_IDX, av.bk, av.breg, col_signed, av.bdisp, td};
+                break;
+            }
+            case IR_MOVSD_XM: {
+                mark_rg(o.r2);
+                const CsVal& av = gp[o.r2];
+                int32_t td = av.disp + (int32_t)(int64_t)o.imm;
+                if (td < -32768 || td > 32767) return false;
+                if (av.kind == CS_ADDR_F64 && !has_val) {
+                    has_val = 1u; val_bk = av.bk; val_br = av.breg; val_bd = av.bdisp; val_d = td;
+                    xm[o.r1] = CsVal{CS_VAL_F64, 0u, NO_REG, 0u, 0, 0};
+                } else if (av.kind == CS_GATHER_ADDR && !has_x) {
+                    has_x = 1u; x_bk = av.bk; x_br = av.breg; x_bd = av.bdisp; x_d = td;
+                    xm[o.r1] = CsVal{CS_X_F64, 0u, NO_REG, 0u, 0, 0};
+                } else return false;
+                break;
+            }
+            case IR_MOVSD_RR:
+                xm[o.r1] = xm[o.r2];
+                break;
+            case IR_MULSD: {
+                if (has_mul) return false;
+                uint8_t k1 = xm[o.r1].kind, k2 = xm[o.r2].kind;
+                if ((k1 == CS_VAL_F64 && k2 == CS_X_F64) || (k1 == CS_X_F64 && k2 == CS_VAL_F64)) {
+                    has_mul = 1u;
+                    xm[o.r1] = CsVal{CS_PROD_F64, 0u, NO_REG, 0u, 0, 0};
+                } else return false;
+                break;
+            }
+            case IR_ADDSD: {
+                if (has_add) return false;
+                if (xm[o.r1].kind == CS_RED_IN && xm[o.r2].kind == CS_PROD_F64) {
+                    has_add = 1u;
+                    sum_x = xm[o.r1].extra;
+                    xm[o.r1] = CsVal{CS_RED_OUT, 0u, sum_x, sum_x, 0, 0};
+                } else if (xm[o.r2].kind == CS_RED_IN && xm[o.r1].kind == CS_PROD_F64) {
+                    has_add = 1u;
+                    sum_x = xm[o.r2].extra;
+                    xm[o.r1] = CsVal{CS_RED_OUT, 0u, sum_x, sum_x, 0, 0};
+                } else return false;
+                break;
+            }
+            default:
+                return false;
+        }
+    }
+
+    if (!has_val || !has_col || !has_x || !has_mul || !has_add || sum_x >= 16u) return false;
+    if (xm[sum_x].kind != CS_RED_OUT || xm[sum_x].extra != sum_x) return false;
+
+    // Live-out safety check
+    uint16_t allow_gp = (uint16_t)((1u << ld.iv_reg) | (1u << RSP));
+    if ((body_gd & ~allow_gp & exit_live_gp) != 0u) return false;
+    uint16_t allow_xm = (uint16_t)(1u << sum_x);
+    if ((body_xd & ~allow_xm & exit_live_xmm) != 0u) return false;
+
+    // Allocate free GPs
+    uint16_t busy_gp = exit_live_gp | body_gp_in | (uint16_t)(1u << ld.iv_reg) |
+                       (uint16_t)(1u << RSP) | (uint16_t)(1u << RBP);
+    if (ld.bound_kind == 1u) busy_gp |= (uint16_t)(1u << ld.bound_reg);
+    if (val_bk == PB_GP) busy_gp |= (uint16_t)(1u << val_br);
+    if (col_bk == PB_GP) busy_gp |= (uint16_t)(1u << col_br);
+    if (x_bk   == PB_GP) busy_gp |= (uint16_t)(1u << x_br);
+
+    uint8_t free_gps[16];
+    uint8_t n_free_gp = 0u;
+    static const uint8_t GP_ORDER[14] = {RAX, RCX, RDX, R8, R9, R10, R11, RSI, RDI, RBX, R12, R13, R14, R15};
+    for (int i = 0; i < 14; i++) {
+        uint8_t r = GP_ORDER[i];
+        if ((busy_gp & (1u << r)) == 0u && can_write_gp(r, used_callee_mask)) free_gps[n_free_gp++] = r;
+    }
+
+    uint8_t need_bases = (val_bk != PB_GP ? 1u : 0u) + (col_bk != PB_GP ? 1u : 0u) + (x_bk != PB_GP ? 1u : 0u);
+    if (n_free_gp < need_bases + 3u) return false;
+    uint8_t t1 = free_gps[0]; // lim_reg / scratch
+    uint8_t g0 = free_gps[1];
+    uint8_t g1 = free_gps[2];
+    uint8_t g_cur = 3u;
+    uint8_t g2 = (n_free_gp >= need_bases + 4u) ? free_gps[g_cur++] : NO_REG;
+    uint8_t p_val = (val_bk == PB_GP) ? val_br : free_gps[g_cur++];
+    uint8_t p_col = (col_bk == PB_GP) ? col_br : free_gps[g_cur++];
+    uint8_t p_x   = (x_bk   == PB_GP) ? x_br   : free_gps[g_cur++];
+
+    // Allocate 4 free XMMs (disjoint from sum_x and exit_live_xmm)
+    uint16_t avail_xm = (uint16_t)(0xFFFFu & ~(exit_live_xmm | (1u << sum_x)));
+    if (__popc((uint32_t)avail_xm) < 4) return false;
+    uint8_t xms[4];
+    for (int i = 0; i < 4; i++) {
+        uint8_t r = (uint8_t)(__ffs((int)avail_xm) - 1);
+        avail_xm &= (uint16_t)~(1u << r);
+        xms[i] = r;
+    }
+
+    auto emit = [&](uint8_t op, uint8_t r1 = 0u, uint8_t r2 = 0u, uint64_t imm = 0ULL, uint32_t aux = 0u) -> uint32_t {
+        if (out_pos >= out_cap) return UINT32_MAX;
+        uint32_t p = out_pos++;
+        sc.out_buf[p] = IrOp{op, r1, r2, 0u, aux, imm};
+        return p;
+    };
+    auto emit_jcc_tail = [&](uint8_t cc) -> bool {
+        if (n_tail_patches >= 32u) return false;
+        uint32_t idx = emit(IR_JCC, cc, 0u, 0ULL);
+        if (idx == UINT32_MAX) return false;
+        tail_patch_list[n_tail_patches++] = idx;
+        return true;
+    };
+    auto emit_load_excl_bound = [&](uint8_t dst) -> bool {
+        if (ld.bound_kind == 0u) {
+            int64_t b = ld.bound_imm + (ld.is_inclusive ? 1LL : 0LL);
+            if (emit(IR_MOV_RI64, dst, 0u, (uint64_t)b) == UINT32_MAX) return false;
+        } else if (ld.bound_kind == 1u) {
+            if (emit(ld.is_32bit ? (ld.is_unsigned ? IR_MOV_RR32 : IR_MOVSXD_RR) : IR_MOV_RR64, dst, ld.bound_reg) == UINT32_MAX) return false;
+            if (ld.is_inclusive && emit(IR_ADD_RI64, dst, 0u, 1ULL) == UINT32_MAX) return false;
+        } else if (ld.bound_kind == 2u) {
+            if (emit(ld.is_unsigned ? IR_MOV_RM32 : IR_MOVSXD_RM, dst, RBP, (uint64_t)ld.bound_imm) == UINT32_MAX) return false;
+            if (ld.is_inclusive && emit(IR_ADD_RI64, dst, 0u, 1ULL) == UINT32_MAX) return false;
+        } else {
+            if (emit(IR_MOV_RM64, dst, RBP, (uint64_t)ld.bound_imm) == UINT32_MAX) return false;
+            if (ld.is_inclusive && emit(IR_ADD_RI64, dst, 0u, 1ULL) == UINT32_MAX) return false;
+        }
+        return true;
+    };
+
+    // Preheader: check rem = bound_excl - iv >= 4
+    if (emit(ld.is_32bit ? (ld.is_unsigned ? IR_MOV_RR32 : IR_MOVSXD_RR) : IR_MOV_RR64, g1, ld.iv_reg) == UINT32_MAX) return false;
+    if (!emit_load_excl_bound(g0)) return false;
+    if (ld.is_32bit && !ld.is_unsigned) {
+        if (emit(IR_SUB_RR64, g0, g1) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RI64, g0, 0u, 4ULL) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_L)) return false;
+    } else {
+        if (emit(IR_CMP_RR64, g0, g1) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(ld.is_unsigned ? CC_BE : CC_LE)) return false;
+        if (emit(IR_SUB_RR64, g0, g1) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RI64, g0, 0u, 4ULL) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_B)) return false;
+    }
+
+    // Hoist any RBP-resident base pointers
+    if (val_bk != PB_GP && emit(IR_MOV_RM64, p_val, RBP, (uint64_t)(int64_t)val_bd) == UINT32_MAX) return false;
+    if (col_bk != PB_GP && emit(IR_MOV_RM64, p_col, RBP, (uint64_t)(int64_t)col_bd) == UINT32_MAX) return false;
+    if (x_bk   != PB_GP && emit(IR_MOV_RM64, p_x,   RBP, (uint64_t)(int64_t)x_bd)   == UINT32_MAX) return false;
+
+    if (ld.is_32bit) {
+        if (emit(ld.is_unsigned ? IR_MOV_RR32 : IR_MOVSXD_RR, ld.iv_reg, ld.iv_reg) == UINT32_MAX) return false;
+    }
+    bool lim_is_imm = (ld.bound_kind == 0u);
+    int64_t lim_imm = (ld.bound_imm + (ld.is_inclusive ? 1LL : 0LL)) - 4LL;
+    if (lim_is_imm && (lim_imm < INT32_MIN || lim_imm > INT32_MAX)) lim_is_imm = false;
+    if (!lim_is_imm) {
+        if (!emit_load_excl_bound(t1)) return false;
+        if (emit(IR_SUB_RI64, t1, 0u, 4ULL) == UINT32_MAX) return false;
+    }
+
+    // 4-wide 128-bit VEX gather-mul + exact left-to-right IEEE-754 scalar ADDSD loop (zero VZEROUPPER needed!)
+    uint8_t idx_ld_op = col_signed ? IR_MOVSXD_RM : IR_MOV_RM32;
+    uint32_t L_spmv = out_pos;
+    if (emit(IR_LEA_SIB, g0, p_col, (uint64_t)(int64_t)col_d, (2u << 8) | (uint32_t)ld.iv_reg) == UINT32_MAX) return false;
+    if (g2 != NO_REG) {
+        if (emit(idx_ld_op, g1, g0, 0ULL) == UINT32_MAX) return false;
+        if (emit(idx_ld_op, g2, g0, 4ULL) == UINT32_MAX) return false;
+        if (emit(IR_VMOVSD_XM, xms[0], p_x, (uint64_t)(int64_t)x_d, 0x8000u | (3u << 8) | (uint32_t)g1) == UINT32_MAX) return false;
+        if (emit(IR_VMOVSD_XM, xms[1], p_x, (uint64_t)(int64_t)x_d, 0x8000u | (3u << 8) | (uint32_t)g2) == UINT32_MAX) return false;
+        if (emit(idx_ld_op, g1, g0, 8ULL) == UINT32_MAX) return false;
+        if (emit(idx_ld_op, g0, g0, 12ULL) == UINT32_MAX) return false;
+        if (emit(IR_VMOVSD_XM, xms[2], p_x, (uint64_t)(int64_t)x_d, 0x8000u | (3u << 8) | (uint32_t)g1) == UINT32_MAX) return false;
+        if (emit(IR_VMOVSD_XM, xms[3], p_x, (uint64_t)(int64_t)x_d, 0x8000u | (3u << 8) | (uint32_t)g0) == UINT32_MAX) return false;
+    } else {
+        for (int lane_i = 0; lane_i < 4; lane_i++) {
+            uint8_t dst_g = (lane_i == 3) ? g0 : g1;
+            if (emit(idx_ld_op, dst_g, g0, (uint64_t)(lane_i * 4)) == UINT32_MAX) return false;
+            if (emit(IR_VMOVSD_XM, xms[lane_i], p_x, (uint64_t)(int64_t)x_d, 0x8000u | (3u << 8) | (uint32_t)dst_g) == UINT32_MAX) return false;
+        }
+    }
+    // Pack into 2 x 128-bit pairs & load vals[k..k+3] as 2 x 128-bit VMOVUPD
+    if (emit(IR_VPUNPCKLQDQ, xms[0], xms[0], 0ULL, (uint32_t)xms[1] | 0x100u) == UINT32_MAX) return false;
+    if (emit(IR_VPUNPCKLQDQ, xms[2], xms[2], 0ULL, (uint32_t)xms[3] | 0x100u) == UINT32_MAX) return false;
+    uint32_t vaux = 0x8000u | 0x10000u | (3u << 8) | (uint32_t)ld.iv_reg;
+    if (emit(IR_VMOVUPD_YM, xms[1], p_val, (uint64_t)(int64_t)(val_d + 0),  vaux) == UINT32_MAX) return false;
+    if (emit(IR_VMOVUPD_YM, xms[3], p_val, (uint64_t)(int64_t)(val_d + 16), vaux) == UINT32_MAX) return false;
+    if (emit(IR_VMULPD, xms[0], xms[0], 0ULL, (uint32_t)xms[1] | 0x100u) == UINT32_MAX) return false;
+    if (emit(IR_VMULPD, xms[2], xms[2], 0ULL, (uint32_t)xms[3] | 0x100u) == UINT32_MAX) return false;
+    if (emit(IR_VPUNPCKHQDQ, xms[1], xms[0], 0ULL, (uint32_t)xms[0] | 0x100u) == UINT32_MAX) return false;
+    if (emit(IR_VPUNPCKHQDQ, xms[3], xms[2], 0ULL, (uint32_t)xms[2] | 0x100u) == UINT32_MAX) return false;
+    // Exact left-to-right IEEE-754 scalar accumulation!
+    if (emit(IR_ADDSD, sum_x, xms[0]) == UINT32_MAX) return false;
+    if (emit(IR_ADDSD, sum_x, xms[1]) == UINT32_MAX) return false;
+    if (emit(IR_ADDSD, sum_x, xms[2]) == UINT32_MAX) return false;
+    if (emit(IR_ADDSD, sum_x, xms[3]) == UINT32_MAX) return false;
+    if (emit(IR_ADD_RI64, ld.iv_reg, 0u, 4ULL) == UINT32_MAX) return false;
+    if (lim_is_imm) {
+        if (emit(IR_CMP_RI64, ld.iv_reg, 0u, (uint64_t)lim_imm) == UINT32_MAX) return false;
+    } else {
+        if (emit(IR_CMP_RR64, ld.iv_reg, t1) == UINT32_MAX) return false;
+    }
+    if (emit(IR_JCC, ld.is_unsigned ? CC_BE : CC_LE, 0u, (uint64_t)L_spmv) == UINT32_MAX) return false;
+    return true;
+}
+
+// ============================================================
+// Step 3C: Bit-Exact 256-bit AVX2 Vectorizer for XXH3 64-bit Stripe Loops
+//   Mode 8: `XXH3_accumulate_scalar` (8 unrolled lanes/stripe, hoisted acc[0..7] in YMM0/YMM1!)
+//   Mode 1: `XXH3_accumulate_512_scalar` (8-iter loop with `acc[i^1] += d; acc[i] += mul32x32(d^s)`)
+// ============================================================
+__device__ __noinline__ bool try_vectorize_xxh3_stripe(
+    const IrOp* ops, const LoopDesc& ld,
+    uint8_t used_callee_mask,
+    uint16_t exit_live_gp, uint16_t exit_live_xmm,
+    bool emit_loop_vzeroupper,
+    SimdWorkerScratch& sc,
+    uint32_t& out_pos, uint32_t out_cap,
+    uint32_t tail_patch_list[32], uint32_t& n_tail_patches)
+{
+    n_tail_patches = 0u;
+    if (ld.is_32bit || !ld.is_unsigned || ld.is_inclusive) return false;
+    if (ld.step_tmp_reg < 16u && (exit_live_gp & (1u << ld.step_tmp_reg)) != 0u) return false;
+
+    uint16_t body_gd = 0u, body_xd = 0u;
+    int32_t  mod_rbp[8];
+    uint32_t n_mod_rbp = 0u;
+    for (uint32_t k = ld.body_start; k < ld.step_start; k++) {
+        const IrOp& o = ops[k];
+        SimdOpEff ef = simd_op_effects(o);
+        body_gd |= ef.gd;
+        body_xd |= ef.xd;
+        if ((o.op == IR_MOV_MR64 || o.op == IR_MOV_MR32 || o.op == IR_MOV_MR16 || o.op == IR_MOV_MR8) && o.r1 == RBP) {
+            if (n_mod_rbp < 8u) mod_rbp[n_mod_rbp++] = (int32_t)(int64_t)o.imm;
+            else return false;
+        }
+    }
+    if (body_xd != 0u) return false;
+    uint16_t allow_gp = (uint16_t)((1u << ld.iv_reg) | (1u << RSP));
+    if ((body_gd & ~allow_gp & exit_live_gp) != 0u) return false;
+
+    auto is_rbp_mod = [&](int32_t disp) -> bool {
+        for (uint32_t i = 0u; i < n_mod_rbp; i++) {
+            if (disp >= mod_rbp[i] - 8 && disp <= mod_rbp[i] + 8) return true;
+        }
+        return false;
+    };
+
+    struct XxhPtr {
+        uint8_t valid;
+        uint8_t bk;    // PB_GP or PB_RBP_MEM
+        uint8_t breg;
+        int32_t bdisp;
+    };
+    auto ptr_eq = [](const XxhPtr& a, const XxhPtr& b) -> bool {
+        return a.valid && b.valid && a.bk == b.bk &&
+               ((a.bk == PB_GP) ? (a.breg == b.breg) : (a.bdisp == b.bdisp));
+    };
+
+    // Detect Mode 8 (unrolled 8 lanes per stripe) vs Mode 1 (single lane with iv ^ 1)
+    bool has_xor1 = false;
+    for (uint32_t k = ld.body_start; k < ld.step_start; k++) {
+        if (ops[k].op == IR_XOR_RI64 && ops[k].imm == 1ULL) { has_xor1 = true; break; }
+    }
+
+    uint8_t mode = 0u; // 8 or 1
+    XxhPtr acc_p{0u, 0u, NO_REG, 0}, in_p{0u, 0u, NO_REG, 0}, sec_p{0u, 0u, NO_REG, 0};
+    uint16_t body_gp_in = 0u;
+    auto mark_rg = [&](uint8_t r) {
+        if (r < 16u && (body_gd & (1u << r)) == 0u) body_gp_in |= (uint16_t)(1u << r);
+    };
+
+    if (!has_xor1) {
+        // ---- Mode 8 Symbolic Verifier (XXH3_accumulate_scalar) ----
+        enum Xk : uint8_t {
+            XK_UNK = 0, XK_IV, XK_IV_SHL, XK_INV_PTR, XK_BASE_PTR,
+            XK_DATA, XK_SEC, XK_KEY, XK_LO32, XK_HI32, XK_PROD, XK_ACC
+        };
+        struct Xv {
+            uint8_t kind;
+            uint8_t pid;    // for XK_BASE_PTR: 0=acc,1=in,2=sec; for XK_INV_PTR: bk; for XK_IV_SHL: shift
+            uint8_t lane;   // 0..7 or breg
+            uint8_t flags;  // for XK_ACC: bit0=init, bit1=swap_add, bit2=mul_add
+            int32_t disp;   // byte disp or rbp disp
+        };
+        Xv gp[16];
+        for (uint8_t r = 0u; r < 16u; r++) {
+            if (r == ld.iv_reg) gp[r] = Xv{XK_IV, 0u, r, 0u, 0};
+            else if ((body_gd & (1u << r)) == 0u) gp[r] = Xv{XK_INV_PTR, PB_GP, r, 0u, 0};
+            else gp[r] = Xv{XK_UNK, 0u, 0u, 0u, 0};
+        }
+        uint8_t acc_flags[8];
+        for (int j = 0; j < 8; j++) acc_flags[j] = 1u; // init
+
+        auto bind_ptr = [&](XxhPtr& slot, const Xv& iv_ptr) -> bool {
+            if (iv_ptr.kind != XK_INV_PTR) return false;
+            XxhPtr cand{1u, iv_ptr.pid, iv_ptr.lane, iv_ptr.disp};
+            if (!slot.valid) { slot = cand; return true; }
+            return ptr_eq(slot, cand);
+        };
+
+        bool ok = true;
+        for (uint32_t k = ld.body_start; k < ld.step_start && ok; k++) {
+            const IrOp& o = ops[k];
+            switch (o.op) {
+                case IR_NOP: case IR_CMP_RI64: case IR_CMP_RI32: case IR_CMP_RR64: case IR_CMP_RR32:
+                case IR_TEST_RR64: case IR_TEST_RR32:
+                    break;
+                case IR_SETCC:
+                    gp[o.r2] = Xv{XK_UNK, 0u, 0u, 0u, 0};
+                    break;
+                case IR_AND_RI64: case IR_AND_RI32:
+                    gp[o.r1] = Xv{XK_UNK, 0u, 0u, 0u, 0};
+                    break;
+                case IR_MOV_RR64:
+                    mark_rg(o.r2);
+                    gp[o.r1] = gp[o.r2];
+                    break;
+                case IR_MOV_RR32:
+                    mark_rg(o.r2);
+                    if (gp[o.r2].kind == XK_KEY) {
+                        gp[o.r1] = Xv{XK_LO32, 0u, gp[o.r2].lane, 0u, 0};
+                    } else if (gp[o.r2].kind == XK_HI32) {
+                        gp[o.r1] = gp[o.r2];
+                    } else {
+                        gp[o.r1] = Xv{XK_UNK, 0u, 0u, 0u, 0};
+                    }
+                    break;
+                case IR_SHL_I64:
+                    mark_rg(o.r1);
+                    if (gp[o.r1].kind == XK_IV && (o.r2 == 3u || o.r2 == 6u)) {
+                        gp[o.r1] = Xv{XK_IV_SHL, o.r2, 0u, 0u, 0};
+                    } else {
+                        gp[o.r1] = Xv{XK_UNK, 0u, 0u, 0u, 0};
+                    }
+                    break;
+                case IR_SHR_I64:
+                    mark_rg(o.r1);
+                    if (gp[o.r1].kind == XK_KEY && o.r2 == 32u) {
+                        gp[o.r1] = Xv{XK_HI32, 0u, gp[o.r1].lane, 0u, 0};
+                    } else {
+                        gp[o.r1] = Xv{XK_UNK, 0u, 0u, 0u, 0};
+                    }
+                    break;
+                case IR_LEA: {
+                    if (o.r2 >= 16u || o.r2 == RBP) { ok = false; break; }
+                    mark_rg(o.r2);
+                    int32_t d = (int32_t)(int64_t)o.imm;
+                    if (gp[o.r2].kind == XK_INV_PTR) {
+                        if (!bind_ptr(acc_p, gp[o.r2])) { ok = false; break; }
+                        gp[o.r1] = Xv{XK_BASE_PTR, 0u, 0u, 0u, d};
+                    } else if (gp[o.r2].kind == XK_BASE_PTR) {
+                        gp[o.r1] = Xv{XK_BASE_PTR, gp[o.r2].pid, 0u, 0u, gp[o.r2].disp + d};
+                    } else {
+                        gp[o.r1] = Xv{XK_UNK, 0u, 0u, 0u, 0};
+                    }
+                    break;
+                }
+                case IR_LEA_SIB: {
+                    uint8_t idx_r = (uint8_t)(o.aux & 0xFFu);
+                    uint8_t sc_sh = (uint8_t)((o.aux >> 8) & 3u);
+                    if (o.r2 >= 16u || idx_r >= 16u) { ok = false; break; }
+                    mark_rg(o.r2); mark_rg(idx_r);
+                    if (gp[o.r2].kind == XK_INV_PTR && gp[idx_r].kind == XK_IV && sc_sh == 3u) {
+                        if (!bind_ptr(sec_p, gp[o.r2])) { ok = false; break; }
+                        gp[o.r1] = Xv{XK_BASE_PTR, 2u, 0u, 0u, (int32_t)(int64_t)o.imm};
+                    } else { ok = false; }
+                    break;
+                }
+                case IR_MOV_RM64: {
+                    int32_t d = (int32_t)(int64_t)o.imm;
+                    if (o.r2 == RBP) {
+                        if (is_rbp_mod(d)) { ok = false; break; }
+                        gp[o.r1] = Xv{XK_INV_PTR, PB_RBP_MEM, NO_REG, 0u, d};
+                    } else {
+                        mark_rg(o.r2);
+                        Xv av = gp[o.r2];
+                        if (av.kind == XK_INV_PTR) {
+                            if (!bind_ptr(acc_p, av)) { ok = false; break; }
+                            av = Xv{XK_BASE_PTR, 0u, 0u, 0u, 0};
+                        }
+                        if (av.kind != XK_BASE_PTR) { ok = false; break; }
+                        int32_t td = av.disp + d;
+                        if (td < 0 || td > 56 || (td & 7) != 0) { ok = false; break; }
+                        uint8_t ln = (uint8_t)(td >> 3);
+                        if (av.pid == 0u) gp[o.r1] = Xv{XK_ACC, 0u, ln, acc_flags[ln], 0};
+                        else if (av.pid == 1u) gp[o.r1] = Xv{XK_DATA, 0u, ln, 0u, 0};
+                        else if (av.pid == 2u) gp[o.r1] = Xv{XK_SEC, 0u, ln, 0u, 0};
+                        else ok = false;
+                    }
+                    break;
+                }
+                case IR_ADD_RR64: {
+                    mark_rg(o.r1); mark_rg(o.r2);
+                    Xv a = gp[o.r1], b = gp[o.r2];
+                    if (a.kind == XK_IV_SHL && b.kind == XK_INV_PTR) { Xv t = a; a = b; b = t; }
+                    if (a.kind == XK_INV_PTR && b.kind == XK_IV_SHL) {
+                        if (b.pid == 6u) {
+                            if (!bind_ptr(in_p, a)) { ok = false; break; }
+                            gp[o.r1] = Xv{XK_BASE_PTR, 1u, 0u, 0u, 0};
+                        } else if (b.pid == 3u) {
+                            if (!bind_ptr(sec_p, a)) { ok = false; break; }
+                            gp[o.r1] = Xv{XK_BASE_PTR, 2u, 0u, 0u, 0};
+                        } else ok = false;
+                        break;
+                    }
+                    if (b.kind == XK_ACC && a.kind != XK_ACC) { Xv t = a; a = b; b = t; }
+                    if (a.kind == XK_ACC && b.kind == XK_DATA && b.lane == (a.lane ^ 1u) && (a.flags & 2u) == 0u) {
+                        gp[o.r1] = Xv{XK_ACC, 0u, a.lane, (uint8_t)(a.flags | 2u), 0};
+                    } else if (a.kind == XK_ACC && b.kind == XK_PROD && b.lane == a.lane && (a.flags & 4u) == 0u) {
+                        gp[o.r1] = Xv{XK_ACC, 0u, a.lane, (uint8_t)(a.flags | 4u), 0};
+                    } else ok = false;
+                    break;
+                }
+                case IR_XOR_RR64: {
+                    mark_rg(o.r1); mark_rg(o.r2);
+                    Xv a = gp[o.r1], b = gp[o.r2];
+                    if ((a.kind == XK_DATA && b.kind == XK_SEC && a.lane == b.lane) ||
+                        (a.kind == XK_SEC && b.kind == XK_DATA && a.lane == b.lane)) {
+                        gp[o.r1] = Xv{XK_KEY, 0u, a.lane, 0u, 0};
+                    } else ok = false;
+                    break;
+                }
+                case IR_IMUL_RR64: {
+                    mark_rg(o.r1); mark_rg(o.r2);
+                    Xv a = gp[o.r1], b = gp[o.r2];
+                    if ((a.kind == XK_LO32 && b.kind == XK_HI32 && a.lane == b.lane) ||
+                        (a.kind == XK_HI32 && b.kind == XK_LO32 && a.lane == b.lane)) {
+                        gp[o.r1] = Xv{XK_PROD, 0u, a.lane, 0u, 0};
+                    } else ok = false;
+                    break;
+                }
+                case IR_MOV_MR64: {
+                    mark_rg(o.r1); mark_rg(o.r2);
+                    Xv av = gp[o.r1];
+                    if (av.kind == XK_INV_PTR) {
+                        if (!bind_ptr(acc_p, av)) { ok = false; break; }
+                        av = Xv{XK_BASE_PTR, 0u, 0u, 0u, 0};
+                    }
+                    if (av.kind != XK_BASE_PTR || av.pid != 0u) { ok = false; break; }
+                    int32_t td = av.disp + (int32_t)(int64_t)o.imm;
+                    if (td < 0 || td > 56 || (td & 7) != 0) { ok = false; break; }
+                    uint8_t ln = (uint8_t)(td >> 3);
+                    if (gp[o.r2].kind != XK_ACC || gp[o.r2].lane != ln) { ok = false; break; }
+                    acc_flags[ln] = gp[o.r2].flags;
+                    break;
+                }
+                default:
+                    ok = false;
+                    break;
+            }
+        }
+        if (ok && acc_p.valid && in_p.valid && sec_p.valid) {
+            bool all7 = true;
+            for (int j = 0; j < 8; j++) if (acc_flags[j] != 7u) all7 = false;
+            if (all7) mode = 8u;
+        }
+    } else {
+        // ---- Mode 1 Symbolic Verifier (XXH3_accumulate_512_scalar: 1 lane/iter with iv ^ 1) ----
+        enum X1k : uint8_t {
+            X1_UNK = 0, X1_IV, X1_IV_XOR1, X1_INV_PTR,
+            X1_ADDR_IV, X1_ADDR_XOR1, X1_LOAD_IV, X1_LOAD_XOR1,
+            X1_KEY, X1_LO32, X1_HI32, X1_PROD, X1_SWAP_SUM, X1_PROD_SUM
+        };
+        struct X1v {
+            uint8_t kind;
+            uint8_t bk;
+            uint8_t breg;
+            uint8_t id;   // 0..2 ptr slot
+            int32_t bdisp;
+        };
+        X1v gp[16];
+        for (uint8_t r = 0u; r < 16u; r++) {
+            if (r == ld.iv_reg) gp[r] = X1v{X1_IV, 0u, r, 0u, 0};
+            else if ((body_gd & (1u << r)) == 0u) gp[r] = X1v{X1_INV_PTR, PB_GP, r, 0u, 0};
+            else gp[r] = X1v{X1_UNK, 0u, 0u, 0u, 0};
+        }
+        XxhPtr ptrs[4] = {};
+        uint8_t n_ptrs = 0u;
+        auto get_ptr_id = [&](const X1v& pv) -> uint8_t {
+            if (pv.kind != X1_INV_PTR) return NO_REG;
+            XxhPtr c{1u, pv.bk, pv.breg, pv.bdisp};
+            for (uint8_t i = 0u; i < n_ptrs; i++) if (ptr_eq(ptrs[i], c)) return i;
+            if (n_ptrs >= 4u) return NO_REG;
+            ptrs[n_ptrs] = c;
+            return n_ptrs++;
+        };
+        uint8_t st_swap_done = 0u, st_prod_done = 0u;
+        uint8_t acc_id = NO_REG, in_id = NO_REG, sec_id = NO_REG;
+        uint8_t key_a = NO_REG, key_b = NO_REG;
+
+        bool ok = true;
+        for (uint32_t k = ld.body_start; k < ld.step_start && ok; k++) {
+            const IrOp& o = ops[k];
+            switch (o.op) {
+                case IR_NOP: case IR_CMP_RI64: case IR_CMP_RI32: case IR_CMP_RR64: case IR_CMP_RR32:
+                case IR_TEST_RR64: case IR_TEST_RR32:
+                    break;
+                case IR_SETCC: gp[o.r2] = X1v{X1_UNK, 0u, 0u, 0u, 0}; break;
+                case IR_AND_RI64: case IR_AND_RI32: gp[o.r1] = X1v{X1_UNK, 0u, 0u, 0u, 0}; break;
+                case IR_MOV_RR64:
+                    mark_rg(o.r2);
+                    gp[o.r1] = gp[o.r2];
+                    break;
+                case IR_MOV_RR32:
+                    mark_rg(o.r2);
+                    if (gp[o.r2].kind == X1_KEY) gp[o.r1] = X1v{X1_LO32, 0u, 0u, 0u, 0};
+                    else if (gp[o.r2].kind == X1_HI32) gp[o.r1] = gp[o.r2];
+                    else gp[o.r1] = X1v{X1_UNK, 0u, 0u, 0u, 0};
+                    break;
+                case IR_XOR_RI64:
+                    mark_rg(o.r1);
+                    if (gp[o.r1].kind == X1_IV && o.imm == 1ULL) gp[o.r1] = X1v{X1_IV_XOR1, 0u, 0u, 0u, 0};
+                    else ok = false;
+                    break;
+                case IR_SHR_I64:
+                    mark_rg(o.r1);
+                    if (gp[o.r1].kind == X1_KEY && o.r2 == 32u) gp[o.r1] = X1v{X1_HI32, 0u, 0u, 0u, 0};
+                    else ok = false;
+                    break;
+                case IR_LEA_SIB: {
+                    uint8_t idx_r = (uint8_t)(o.aux & 0xFFu);
+                    uint8_t sc_sh = (uint8_t)((o.aux >> 8) & 3u);
+                    if (o.r2 >= 16u || idx_r >= 16u || sc_sh != 3u || o.imm != 0ULL) { ok = false; break; }
+                    mark_rg(o.r2); mark_rg(idx_r);
+                    uint8_t pid = get_ptr_id(gp[o.r2]);
+                    if (pid == NO_REG) { ok = false; break; }
+                    if (gp[idx_r].kind == X1_IV) gp[o.r1] = X1v{X1_ADDR_IV, 0u, 0u, pid, 0};
+                    else if (gp[idx_r].kind == X1_IV_XOR1) gp[o.r1] = X1v{X1_ADDR_XOR1, 0u, 0u, pid, 0};
+                    else ok = false;
+                    break;
+                }
+                case IR_MOV_RM64: {
+                    if (o.r2 == RBP) {
+                        int32_t d = (int32_t)(int64_t)o.imm;
+                        if (is_rbp_mod(d)) { ok = false; break; }
+                        gp[o.r1] = X1v{X1_INV_PTR, PB_RBP_MEM, NO_REG, 0u, d};
+                    } else {
+                        mark_rg(o.r2);
+                        if (o.imm != 0ULL) { ok = false; break; }
+                        if (gp[o.r2].kind == X1_ADDR_IV) gp[o.r1] = X1v{X1_LOAD_IV, 0u, 0u, gp[o.r2].id, 0};
+                        else if (gp[o.r2].kind == X1_ADDR_XOR1) gp[o.r1] = X1v{X1_LOAD_XOR1, 0u, 0u, gp[o.r2].id, 0};
+                        else ok = false;
+                    }
+                    break;
+                }
+                case IR_XOR_RR64: {
+                    mark_rg(o.r1); mark_rg(o.r2);
+                    if (gp[o.r1].kind == X1_LOAD_IV && gp[o.r2].kind == X1_LOAD_IV && gp[o.r1].id != gp[o.r2].id) {
+                        key_a = gp[o.r1].id; key_b = gp[o.r2].id;
+                        gp[o.r1] = X1v{X1_KEY, 0u, 0u, 0u, 0};
+                    } else ok = false;
+                    break;
+                }
+                case IR_IMUL_RR64: {
+                    mark_rg(o.r1); mark_rg(o.r2);
+                    if ((gp[o.r1].kind == X1_LO32 && gp[o.r2].kind == X1_HI32) ||
+                        (gp[o.r1].kind == X1_HI32 && gp[o.r2].kind == X1_LO32)) {
+                        gp[o.r1] = X1v{X1_PROD, 0u, 0u, 0u, 0};
+                    } else ok = false;
+                    break;
+                }
+                case IR_ADD_RR64: {
+                    mark_rg(o.r1); mark_rg(o.r2);
+                    X1v a = gp[o.r1], b = gp[o.r2];
+                    if (b.kind == X1_LOAD_XOR1 && a.kind == X1_LOAD_IV) { X1v t = a; a = b; b = t; }
+                    if (a.kind == X1_LOAD_XOR1 && b.kind == X1_LOAD_IV && a.id != b.id) {
+                        acc_id = a.id; in_id = b.id;
+                        gp[o.r1] = X1v{X1_SWAP_SUM, 0u, 0u, acc_id, 0};
+                        break;
+                    }
+                    if (b.kind == X1_LOAD_IV && a.kind == X1_PROD) { X1v t = a; a = b; b = t; }
+                    if (a.kind == X1_LOAD_IV && b.kind == X1_PROD) {
+                        gp[o.r1] = X1v{X1_PROD_SUM, 0u, 0u, a.id, 0};
+                        break;
+                    }
+                    ok = false;
+                    break;
+                }
+                case IR_MOV_MR64: {
+                    mark_rg(o.r1); mark_rg(o.r2);
+                    if (o.imm != 0ULL) { ok = false; break; }
+                    if (gp[o.r1].kind == X1_ADDR_XOR1 && gp[o.r2].kind == X1_SWAP_SUM &&
+                        gp[o.r1].id == gp[o.r2].id && !st_swap_done) {
+                        st_swap_done = 1u;
+                    } else if (gp[o.r1].kind == X1_ADDR_IV && gp[o.r2].kind == X1_PROD_SUM &&
+                               gp[o.r1].id == gp[o.r2].id && gp[o.r1].id == acc_id && !st_prod_done) {
+                        st_prod_done = 1u;
+                    } else ok = false;
+                    break;
+                }
+                default: ok = false; break;
+            }
+        }
+        if (ok && st_swap_done && st_prod_done && acc_id < n_ptrs && in_id < n_ptrs &&
+            key_a < n_ptrs && key_b < n_ptrs) {
+            if (key_a == in_id) sec_id = key_b;
+            else if (key_b == in_id) sec_id = key_a;
+            if (sec_id < n_ptrs && sec_id != acc_id && in_id != acc_id) {
+                acc_p = ptrs[acc_id];
+                in_p  = ptrs[in_id];
+                sec_p = ptrs[sec_id];
+                mode  = 1u;
+            }
+        }
+    }
+
+    if (mode == 0u) return false;
+
+    // Allocate free GP and YMM registers
+    uint16_t busy_gp = exit_live_gp | body_gp_in | (uint16_t)(1u << ld.iv_reg) |
+                       (uint16_t)(1u << RSP) | (uint16_t)(1u << RBP);
+    if (ld.bound_kind == 1u) busy_gp |= (uint16_t)(1u << ld.bound_reg);
+    if (acc_p.bk == PB_GP) busy_gp |= (uint16_t)(1u << acc_p.breg);
+    if (in_p.bk  == PB_GP) busy_gp |= (uint16_t)(1u << in_p.breg);
+    if (sec_p.bk == PB_GP) busy_gp |= (uint16_t)(1u << sec_p.breg);
+
+    uint8_t free_gps[16];
+    uint8_t n_free_gp = 0u;
+    static const uint8_t GP_ORDER[14] = {RAX, RCX, RDX, R8, R9, R10, R11, RSI, RDI, RBX, R12, R13, R14, R15};
+    for (int i = 0; i < 14; i++) {
+        uint8_t r = GP_ORDER[i];
+        if ((busy_gp & (1u << r)) == 0u && can_write_gp(r, used_callee_mask)) free_gps[n_free_gp++] = r;
+    }
+
+    uint16_t avail_ymm = (uint16_t)(0xFFFFu & ~exit_live_xmm);
+    uint32_t need_ymms = (mode == 8u) ? 6u : 4u;
+    if ((uint32_t)__popc((uint32_t)avail_ymm) < need_ymms) return false;
+    uint8_t ym[6];
+    for (uint32_t i = 0u; i < need_ymms; i++) {
+        uint8_t r = (uint8_t)(__ffs((int)avail_ymm) - 1);
+        avail_ymm &= (uint16_t)~(1u << r);
+        ym[i] = r;
+    }
+
+    auto emit = [&](uint8_t op, uint8_t r1 = 0u, uint8_t r2 = 0u, uint64_t imm = 0ULL, uint32_t aux = 0u) -> uint32_t {
+        if (out_pos >= out_cap) return UINT32_MAX;
+        uint32_t p = out_pos++;
+        sc.out_buf[p] = IrOp{op, r1, r2, 0u, aux, imm};
+        return p;
+    };
+    auto emit_jcc_tail = [&](uint8_t cc) -> bool {
+        if (n_tail_patches >= 32u) return false;
+        uint32_t idx = emit(IR_JCC, cc, 0u, 0ULL);
+        if (idx == UINT32_MAX) return false;
+        tail_patch_list[n_tail_patches++] = idx;
+        return true;
+    };
+    auto emit_load_bound = [&](uint8_t dst) -> bool {
+        if (ld.bound_kind == 0u) return emit(IR_MOV_RI64, dst, 0u, (uint64_t)ld.bound_imm) != UINT32_MAX;
+        if (ld.bound_kind == 1u) return emit(IR_MOV_RR64, dst, ld.bound_reg) != UINT32_MAX;
+        return emit(IR_MOV_RM64, dst, RBP, (uint64_t)ld.bound_imm) != UINT32_MAX;
+    };
+    auto emit_load_ptr = [&](uint8_t dst, const XxhPtr& p) -> bool {
+        if (p.bk == PB_GP) return (dst == p.breg) || (emit(IR_MOV_RR64, dst, p.breg) != UINT32_MAX);
+        return emit(IR_MOV_RM64, dst, RBP, (uint64_t)(int64_t)p.bdisp) != UINT32_MAX;
+    };
+
+    if (mode == 8u) {
+        // Need 5 free GPs: t0, t1, p_in (mutable), p_sec (mutable), plus p_acc (if PB_RBP_MEM)
+        uint8_t need_gp = (acc_p.bk == PB_GP) ? 4u : 5u;
+        if (n_free_gp < need_gp) return false;
+        uint8_t t0    = free_gps[0];
+        uint8_t t1    = free_gps[1];
+        uint8_t p_in  = free_gps[2];
+        uint8_t p_sec = free_gps[3];
+        uint8_t p_acc = (acc_p.bk == PB_GP) ? acc_p.breg : free_gps[4];
+
+        // 1. Check iv < bound and rem = bound - iv < 0x10000000
+        if (!emit_load_bound(t0)) return false;
+        if (emit(IR_CMP_RR64, ld.iv_reg, t0) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_AE)) return false;
+        if (emit(IR_SUB_RR64, t0, ld.iv_reg) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RI64, t0, 0u, 0x10000000ULL) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_A)) return false;
+        // t0 = rem (> 0, < 2^28)
+
+        // 2. Materialize p_acc, p_in = in + iv*64, p_sec = sec + iv*8
+        if (!emit_load_ptr(p_acc, acc_p)) return false;
+        if (!emit_load_ptr(p_in,  in_p))  return false;
+        if (emit(IR_MOV_RR64, t1, ld.iv_reg) == UINT32_MAX) return false;
+        if (emit(IR_SHL_I64, t1, 6u) == UINT32_MAX) return false;
+        if (emit(IR_ADD_RR64, p_in, t1) == UINT32_MAX) return false;
+        if (!emit_load_ptr(p_sec, sec_p)) return false;
+        if (emit(IR_LEA_SIB, p_sec, p_sec, 0ULL, (3u << 8) | (uint32_t)ld.iv_reg) == UINT32_MAX) return false;
+
+        // 3. Alias guard 1: [p_acc, p_acc+64) vs [p_in, p_in + rem*64)
+        if (emit(IR_LEA, t1, p_acc, 64ULL) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RR64, t1, p_in) == UINT32_MAX) return false;
+        uint32_t j_ok1 = emit(IR_JCC, CC_BE, 0u, 0ULL);
+        if (j_ok1 == UINT32_MAX) return false;
+        if (emit(IR_MOV_RR64, t1, t0) == UINT32_MAX) return false;
+        if (emit(IR_SHL_I64, t1, 6u) == UINT32_MAX) return false;
+        if (emit(IR_ADD_RR64, t1, p_in) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RR64, t1, p_acc) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_A)) return false;
+        sc.out_buf[j_ok1].imm = (uint64_t)out_pos;
+
+        // 4. Alias guard 2: [p_acc, p_acc+64) vs [p_sec, p_sec + rem*8 + 56)
+        if (emit(IR_LEA, t1, p_acc, 64ULL) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RR64, t1, p_sec) == UINT32_MAX) return false;
+        uint32_t j_ok2 = emit(IR_JCC, CC_BE, 0u, 0ULL);
+        if (j_ok2 == UINT32_MAX) return false;
+        if (emit(IR_LEA_SIB, t1, p_sec, 56ULL, (3u << 8) | (uint32_t)t0) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RR64, t1, p_acc) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_A)) return false;
+        sc.out_buf[j_ok2].imm = (uint64_t)out_pos;
+
+        // Load bound into t1 if not already in a GP reg
+        uint8_t bnd_r = (ld.bound_kind == 1u) ? ld.bound_reg : t1;
+        if (ld.bound_kind != 1u && !emit_load_bound(bnd_r)) return false;
+
+        // 5. Hoisted load acc[0..7] into ym[0], ym[1]
+        if (emit(IR_VMOVDQU_YM, ym[0], p_acc, 0ULL,  0u) == UINT32_MAX) return false;
+        if (emit(IR_VMOVDQU_YM, ym[1], p_acc, 32ULL, 0u) == UINT32_MAX) return false;
+
+        // 6. Hot 256-bit AVX2 stripe loop!
+        uint32_t L_xxh = out_pos;
+        if (emit(IR_VMOVDQU_YM, ym[2], p_in,  0ULL,  0u) == UINT32_MAX) return false;
+        if (emit(IR_VMOVDQU_YM, ym[3], p_in,  32ULL, 0u) == UINT32_MAX) return false;
+        if (emit(IR_VMOVDQU_YM, ym[4], p_sec, 0ULL,  0u) == UINT32_MAX) return false;
+        if (emit(IR_VMOVDQU_YM, ym[5], p_sec, 32ULL, 0u) == UINT32_MAX) return false;
+        if (emit(IR_VPXOR,      ym[4], ym[2], 0ULL,  (uint32_t)ym[4]) == UINT32_MAX) return false;
+        if (emit(IR_VPXOR,      ym[5], ym[3], 0ULL,  (uint32_t)ym[5]) == UINT32_MAX) return false;
+        if (emit(IR_VPERMPD_I,  ym[2], ym[2], 0xB1ULL) == UINT32_MAX) return false;
+        if (emit(IR_VPERMPD_I,  ym[3], ym[3], 0xB1ULL) == UINT32_MAX) return false;
+        if (emit(IR_VPADDQ,     ym[0], ym[0], 0ULL,  (uint32_t)ym[2]) == UINT32_MAX) return false;
+        if (emit(IR_VPADDQ,     ym[1], ym[1], 0ULL,  (uint32_t)ym[3]) == UINT32_MAX) return false;
+        if (emit(IR_VPSRLQ_I,   ym[2], ym[4], 32ULL, 0u) == UINT32_MAX) return false;
+        if (emit(IR_VPSRLQ_I,   ym[3], ym[5], 32ULL, 0u) == UINT32_MAX) return false;
+        if (emit(IR_VPMULUDQ,   ym[4], ym[4], 0ULL,  (uint32_t)ym[2]) == UINT32_MAX) return false;
+        if (emit(IR_VPMULUDQ,   ym[5], ym[5], 0ULL,  (uint32_t)ym[3]) == UINT32_MAX) return false;
+        if (emit(IR_VPADDQ,     ym[0], ym[0], 0ULL,  (uint32_t)ym[4]) == UINT32_MAX) return false;
+        if (emit(IR_VPADDQ,     ym[1], ym[1], 0ULL,  (uint32_t)ym[5]) == UINT32_MAX) return false;
+        if (emit(IR_ADD_RI64,   p_in,  0u,    64ULL) == UINT32_MAX) return false;
+        if (emit(IR_ADD_RI64,   p_sec, 0u,    8ULL)  == UINT32_MAX) return false;
+        if (emit(IR_ADD_RI64,   ld.iv_reg, 0u, 1ULL) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RR64,   ld.iv_reg, bnd_r)    == UINT32_MAX) return false;
+        if (emit(IR_JCC,        CC_B,  0u, (uint64_t)L_xxh) == UINT32_MAX) return false;
+
+        // 7. Hoisted store acc[0..7] back
+        if (emit(IR_VMOVDQU_MY, p_acc, ym[0], 0ULL,  0u) == UINT32_MAX) return false;
+        if (emit(IR_VMOVDQU_MY, p_acc, ym[1], 32ULL, 0u) == UINT32_MAX) return false;
+        if (emit_loop_vzeroupper) {
+            if (emit(IR_VZEROUPPER) == UINT32_MAX) return false;
+        }
+        return true;
+    } else {
+        // Mode 1: 4-wide AVX2 loop for `XXH3_accumulate_512_scalar` (i = 0..7, step +4)
+        uint8_t need_gp = 2u + (acc_p.bk != PB_GP ? 1u : 0u) + (in_p.bk != PB_GP ? 1u : 0u) + (sec_p.bk != PB_GP ? 1u : 0u);
+        if (n_free_gp < need_gp) return false;
+        uint8_t t0 = free_gps[0], t1 = free_gps[1], gc = 2u;
+        uint8_t p_acc = (acc_p.bk == PB_GP) ? acc_p.breg : free_gps[gc++];
+        uint8_t p_in  = (in_p.bk  == PB_GP) ? in_p.breg  : free_gps[gc++];
+        uint8_t p_sec = (sec_p.bk == PB_GP) ? sec_p.breg : free_gps[gc++];
+
+        // Require (iv & 1) == 0 && bound - iv >= 4 && bound - iv < 0x10000000
+        if (emit(IR_MOV_RR64, t1, ld.iv_reg) == UINT32_MAX) return false;
+        if (emit(IR_AND_RI64, t1, 0u, 1ULL) == UINT32_MAX) return false;
+        if (emit(IR_TEST_RR64, t1, t1) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_NE)) return false;
+        if (!emit_load_bound(t0)) return false;
+        if (emit(IR_CMP_RR64, t0, ld.iv_reg) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_BE)) return false;
+        if (emit(IR_SUB_RR64, t0, ld.iv_reg) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RI64, t0, 0u, 4ULL) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_B)) return false;
+        if (emit(IR_CMP_RI64, t0, 0u, 0x10000000ULL) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_A)) return false;
+
+        if (!emit_load_ptr(p_acc, acc_p)) return false;
+        if (!emit_load_ptr(p_in,  in_p))  return false;
+        if (!emit_load_ptr(p_sec, sec_p)) return false;
+
+        // Same-scale non-overlap alias checks: acc vs in, acc vs sec (t0 = rem -> D = rem << 3)
+        if (emit(IR_SHL_I64, t0, 3u) == UINT32_MAX) return false;
+        // Pair 1: acc vs in (t0 = D)
+        if (emit(IR_MOV_RR64, t1, p_acc) == UINT32_MAX) return false;
+        if (emit(IR_SUB_RR64, t1, p_in) == UINT32_MAX) return false;
+        if (emit(IR_LEA_SIB, t1, t1, (uint64_t)(int64_t)(-1LL), (uint32_t)t0) == UINT32_MAX) return false;
+        if (emit(IR_LEA_SIB, t0, t0, (uint64_t)(int64_t)(-1LL), (uint32_t)t0) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RR64, t1, t0) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_B)) return false;
+        // Pair 2: acc vs sec (reload D into t0)
+        if (!emit_load_bound(t0)) return false;
+        if (emit(IR_SUB_RR64, t0, ld.iv_reg) == UINT32_MAX) return false;
+        if (emit(IR_SHL_I64, t0, 3u) == UINT32_MAX) return false;
+        if (emit(IR_MOV_RR64, t1, p_acc) == UINT32_MAX) return false;
+        if (emit(IR_SUB_RR64, t1, p_sec) == UINT32_MAX) return false;
+        if (emit(IR_LEA_SIB, t1, t1, (uint64_t)(int64_t)(-1LL), (uint32_t)t0) == UINT32_MAX) return false;
+        if (emit(IR_LEA_SIB, t0, t0, (uint64_t)(int64_t)(-1LL), (uint32_t)t0) == UINT32_MAX) return false;
+        if (emit(IR_CMP_RR64, t1, t0) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_B)) return false;
+
+        bool lim_is_imm = (ld.bound_kind == 0u && ld.bound_imm >= 4LL && ld.bound_imm - 4LL <= INT32_MAX);
+        if (!lim_is_imm) {
+            if (!emit_load_bound(t1)) return false;
+            if (emit(IR_SUB_RI64, t1, 0u, 4ULL) == UINT32_MAX) return false;
+        }
+        uint32_t maux = 0x8000u | (3u << 8) | (uint32_t)ld.iv_reg;
+        uint32_t L_xxh1 = out_pos;
+        if (emit(IR_VMOVDQU_YM, ym[0], p_acc, 0ULL, maux) == UINT32_MAX) return false;
+        if (emit(IR_VMOVDQU_YM, ym[1], p_in,  0ULL, maux) == UINT32_MAX) return false;
+        if (emit(IR_VMOVDQU_YM, ym[2], p_sec, 0ULL, maux) == UINT32_MAX) return false;
+        if (emit(IR_VPXOR,      ym[2], ym[1], 0ULL, (uint32_t)ym[2]) == UINT32_MAX) return false;
+        if (emit(IR_VPERMPD_I,  ym[1], ym[1], 0xB1ULL) == UINT32_MAX) return false;
+        if (emit(IR_VPADDQ,     ym[0], ym[0], 0ULL, (uint32_t)ym[1]) == UINT32_MAX) return false;
+        if (emit(IR_VPSRLQ_I,   ym[3], ym[2], 32ULL, 0u) == UINT32_MAX) return false;
+        if (emit(IR_VPMULUDQ,   ym[2], ym[2], 0ULL, (uint32_t)ym[3]) == UINT32_MAX) return false;
+        if (emit(IR_VPADDQ,     ym[0], ym[0], 0ULL, (uint32_t)ym[2]) == UINT32_MAX) return false;
+        if (emit(IR_VMOVDQU_MY, p_acc, ym[0], 0ULL, maux) == UINT32_MAX) return false;
+        if (emit(IR_ADD_RI64,   ld.iv_reg, 0u, 4ULL) == UINT32_MAX) return false;
+        if (lim_is_imm) {
+            if (emit(IR_CMP_RI64, ld.iv_reg, 0u, (uint64_t)(ld.bound_imm - 4LL)) == UINT32_MAX) return false;
+        } else {
+            if (emit(IR_CMP_RR64, ld.iv_reg, t1) == UINT32_MAX) return false;
+        }
+        if (emit(IR_JCC, CC_BE, 0u, (uint64_t)L_xxh1) == UINT32_MAX) return false;
+        if (emit_loop_vzeroupper) {
+            if (emit(IR_VZEROUPPER) == UINT32_MAX) return false;
+        }
+        return true;
+    }
 }
 
 // ============================================================
@@ -2122,7 +3242,349 @@ __device__ __noinline__ bool run_scalar_fp_peephole(
 }
 
 // ============================================================
-// Main GPU Auto-Vectorizer Kernel (32-lane warp cooperative)
+// Post-RA O(1) PIC-Safe Switch Jump-Table Tree Collapser
+//   Runs LAST (right before ir_lower_x86.cu) at -O2+ on functions of ANY size (up to 65000 IR ops)!
+//   Collapses ParseIR balanced O(log K) `CMP_RI + JCC` (+ range `MOV/SUB/CMP/JBE`) dispatch trees
+//   into in-place 4-5 op `IR_JTABLE_JMP` + appended `IR_JTABLE_TARGET[0..span-1]` (zero relocation)!
+// ============================================================
+static constexpr uint32_t MAX_JT_SPAN   = 256u;
+static constexpr uint32_t MAX_JT_TREES  = 16u;
+
+struct JtPlan {
+    uint32_t tree_start;
+    uint32_t tree_end;
+    uint32_t def_tgt;
+    uint32_t span;
+    int64_t  min_v;
+    uint8_t  r_key;
+    uint8_t  r_idx;
+    uint8_t  r_base;
+    uint8_t  is_32bit;
+    uint32_t targets[MAX_JT_SPAN];
+};
+
+__device__ __noinline__ bool is_gp_dead_at_target(
+    const IrOp* ops, uint32_t n, uint32_t start_pc, uint8_t reg, uint16_t ret_gp,
+    uint32_t known_dead_pc = UINT32_MAX)
+{
+    uint16_t rbit = (uint16_t)(1u << reg);
+    uint32_t wl[64];
+    uint32_t vis[128];
+    uint32_t wl_sz = 0u, vis_sz = 0u;
+    wl[wl_sz++] = start_pc;
+    vis[vis_sz++] = start_pc;
+    uint32_t steps = 0u;
+
+    auto push_pc = [&](uint32_t pc) -> bool {
+        if (pc == known_dead_pc) return true;
+        if (pc >= n) return false;
+        for (uint32_t v = 0u; v < vis_sz; v++) if (vis[v] == pc) return true;
+        if (vis_sz >= 128u || wl_sz >= 64u) return false;
+        vis[vis_sz++] = pc;
+        wl[wl_sz++] = pc;
+        return true;
+    };
+
+    while (wl_sz > 0u) {
+        uint32_t pc = wl[--wl_sz];
+        while (pc < n) {
+            if (pc == known_dead_pc) break;
+            if (++steps > 512u) return false;
+            const IrOp& o = ops[pc];
+            if (o.op == IR_NOP) { pc++; continue; }
+            if (o.op == IR_RET || o.op == IR_LEAVE) {
+                if ((ret_gp & rbit) != 0u) return false;
+                break;
+            }
+            if (o.op == IR_JMP) {
+                if (!push_pc((uint32_t)o.imm)) return false;
+                break;
+            }
+            if (o.op == IR_JCC) {
+                if (!push_pc((uint32_t)o.imm)) return false;
+                pc++;
+                continue;
+            }
+            if (o.op == IR_UD2 || o.op == IR_JTABLE_JMP || o.op == IR_JTABLE_TARGET ||
+                o.op == IR_INLINE_ASM || o.op == IR_ASM_BARRIER || o.op == IR_RAW_BYTES) {
+                return false;
+            }
+            SimdOpEff ef = simd_op_effects(o);
+            if ((ef.gu & rbit) != 0u) return false;
+            if ((ef.gd & rbit) != 0u) break; // killed before any use on this path!
+            if (o.op == IR_CALL_R64 && o.r2 == 1u) return false;
+            pc++;
+        }
+    }
+    return true;
+}
+
+__device__ __noinline__ bool try_parse_switch_tree(
+    const IrOp* ops, uint32_t n, uint32_t root,
+    uint8_t used_callee_mask, uint16_t ret_gp,
+    JtPlan& plan)
+{
+    if (root + 6u >= n) return false;
+    uint8_t cmp_op = ops[root].op;
+    if (cmp_op != IR_CMP_RI32 && cmp_op != IR_CMP_RI64) return false;
+    uint8_t is_32bit = (cmp_op == IR_CMP_RI32) ? 1u : 0u;
+    uint8_t r_key = ops[root].r1;
+    if (r_key >= 16u || r_key == RSP || r_key == RBP) return false;
+    bool is_unsigned = false;
+    if (ops[root + 1u].op == IR_JCC && ops[root + 1u].r1 == CC_E &&
+        ops[root + 2u].op == IR_JCC && (ops[root + 2u].r1 == CC_G || ops[root + 2u].r1 == CC_A)) {
+        is_unsigned = (ops[root + 2u].r1 == CC_A);
+    } else if (ops[root + 1u].op == IR_JCC && (ops[root + 1u].r1 == CC_L || ops[root + 1u].r1 == CC_B) &&
+               ops[root + 2u].op == cmp_op && ops[root + 2u].r1 == r_key &&
+               ops[root + 3u].op == IR_JCC &&
+               ops[root + 3u].r1 == (ops[root + 1u].r1 == CC_B ? CC_BE : CC_LE)) {
+        is_unsigned = (ops[root + 1u].r1 == CC_B);
+    } else {
+        return false;
+    }
+    uint8_t split_cc = is_unsigned ? CC_A  : CC_G;
+    uint8_t lt_cc    = is_unsigned ? CC_B  : CC_L;
+    uint8_t le_cc    = is_unsigned ? CC_BE : CC_LE;
+
+    uint8_t mov_op = is_32bit ? IR_MOV_RR32 : IR_MOV_RR64;
+    uint8_t sub_op = is_32bit ? IR_SUB_RI32 : IR_SUB_RI64;
+
+    int64_t  c_vals[MAX_JT_SPAN];
+    uint32_t c_tgts[MAX_JT_SPAN];
+    uint32_t n_cases = 0u;
+    uint32_t def_tgt = UINT32_MAX;
+    uint32_t tree_end = root;
+    uint32_t covered_ops = 0u;
+    uint16_t seen_tmp_mask = 0u;
+
+    uint32_t wl[256];
+    uint32_t vis[256];
+    uint32_t wl_sz = 0u, vis_sz = 0u;
+    wl[wl_sz++] = root;
+    vis[vis_sz++] = root;
+
+    auto push_blk = [&](uint32_t pc) -> bool {
+        if (pc <= root || pc >= n || pc > root + 2048u) return false;
+        for (uint32_t i = 0u; i < vis_sz; i++) if (vis[i] == pc) return true;
+        if (vis_sz >= 256u || wl_sz >= 256u) return false;
+        vis[vis_sz++] = pc;
+        wl[wl_sz++] = pc;
+        return true;
+    };
+    auto add_case = [&](int64_t v, uint32_t tgt) -> bool {
+        if (tgt >= n || n_cases >= MAX_JT_SPAN) return false;
+        for (uint32_t i = 0u; i < n_cases; i++) {
+            if (c_vals[i] == v) return false;
+        }
+        c_vals[n_cases] = v;
+        c_tgts[n_cases] = tgt;
+        n_cases++;
+        return true;
+    };
+    auto decode_imm = [&](uint64_t imm) -> int64_t {
+        if (is_32bit) {
+            return is_unsigned ? (int64_t)(uint32_t)imm : (int64_t)(int32_t)(uint32_t)imm;
+        }
+        return (int64_t)(int32_t)(int64_t)imm;
+    };
+
+    // Sort/process worklist blocks (track each visited block's start so we detect fallthrough into another block!)
+    while (wl_sz > 0u) {
+        uint32_t cur = wl[--wl_sz];
+        while (true) {
+            if (cur >= n || cur > root + 2048u) return false;
+            // 1. Binary split node (point): CMP r_key, mid; JE tgt; JG/JA right_pc
+            if (cur + 2u < n &&
+                ops[cur].op == cmp_op && ops[cur].r1 == r_key &&
+                ops[cur + 1u].op == IR_JCC && ops[cur + 1u].r1 == CC_E &&
+                ops[cur + 2u].op == IR_JCC && ops[cur + 2u].r1 == split_cc) {
+                if (!add_case(decode_imm(ops[cur].imm), (uint32_t)ops[cur + 1u].imm)) return false;
+                uint32_t rp = (uint32_t)ops[cur + 2u].imm;
+                if (rp <= cur + 2u || !push_blk(rp)) return false;
+                if (cur + 2u > tree_end) tree_end = cur + 2u;
+                covered_ops += 3u;
+                cur += 3u;
+                continue;
+            }
+            // 1b. Binary split node (range [lo..hi]): CMP r_key, lo; JL/JB left_pc; CMP r_key, hi; JLE/JBE tgt
+            if (cur + 3u < n &&
+                ops[cur].op == cmp_op && ops[cur].r1 == r_key &&
+                ops[cur + 1u].op == IR_JCC && ops[cur + 1u].r1 == lt_cc &&
+                ops[cur + 2u].op == cmp_op && ops[cur + 2u].r1 == r_key &&
+                ops[cur + 3u].op == IR_JCC && ops[cur + 3u].r1 == le_cc) {
+                int64_t lo = decode_imm(ops[cur].imm);
+                int64_t hi = decode_imm(ops[cur + 2u].imm);
+                if (is_unsigned) {
+                    if ((uint64_t)hi < (uint64_t)lo || (uint64_t)hi - (uint64_t)lo > 128ULL) return false;
+                } else {
+                    if (hi < lo || (uint64_t)(hi - lo) > 128ULL) return false;
+                }
+                uint32_t lp  = (uint32_t)ops[cur + 1u].imm;
+                uint32_t tgt = (uint32_t)ops[cur + 3u].imm;
+                if (lp <= cur + 3u || !push_blk(lp)) return false;
+                uint64_t cnt = (uint64_t)hi - (uint64_t)lo;
+                for (uint64_t d = 0ULL; d <= cnt; d++) {
+                    if (!add_case(lo + (int64_t)d, tgt)) return false;
+                }
+                if (cur + 3u > tree_end) tree_end = cur + 3u;
+                covered_ops += 4u;
+                cur += 4u;
+                continue;
+            }
+            // 2. Contiguous range test: MOV r_tmp, r_key; SUB r_tmp, lo; CMP r_tmp, len; JBE tgt
+            if (cur + 3u < n &&
+                (ops[cur].op == mov_op || ops[cur].op == IR_MOV_RR64) &&
+                ops[cur].r2 == r_key && ops[cur].r1 < 16u && ops[cur].r1 != r_key &&
+                ops[cur + 1u].op == sub_op && ops[cur + 1u].r1 == ops[cur].r1 &&
+                ops[cur + 2u].op == cmp_op && ops[cur + 2u].r1 == ops[cur].r1 &&
+                ops[cur + 3u].op == IR_JCC && ops[cur + 3u].r1 == CC_BE) {
+                int64_t lo = decode_imm(ops[cur + 1u].imm);
+                uint64_t len = (uint32_t)ops[cur + 2u].imm;
+                if (len > 128ULL) return false;
+                uint32_t tgt = (uint32_t)ops[cur + 3u].imm;
+                for (uint64_t d = 0ULL; d <= len; d++) {
+                    if (!add_case(lo + (int64_t)d, tgt)) return false;
+                }
+                seen_tmp_mask |= (uint16_t)(1u << ops[cur].r1);
+                if (cur + 3u > tree_end) tree_end = cur + 3u;
+                covered_ops += 4u;
+                cur += 4u;
+                if (cur < n && (ops[cur].flags & 1u) != 0u) {
+                    if (def_tgt == UINT32_MAX) def_tgt = cur;
+                    else if (def_tgt != cur) return false;
+                    break;
+                }
+                continue;
+            }
+            // 3. Leaf equality test: CMP r_key, val; JE tgt
+            if (cur + 1u < n &&
+                ops[cur].op == cmp_op && ops[cur].r1 == r_key &&
+                ops[cur + 1u].op == IR_JCC && ops[cur + 1u].r1 == CC_E) {
+                if (!add_case(decode_imm(ops[cur].imm), (uint32_t)ops[cur + 1u].imm)) return false;
+                if (cur + 1u > tree_end) tree_end = cur + 1u;
+                covered_ops += 2u;
+                cur += 2u;
+                if (cur < n && (ops[cur].flags & 1u) != 0u) {
+                    if (def_tgt == UINT32_MAX) def_tgt = cur;
+                    else if (def_tgt != cur) return false;
+                    break;
+                }
+                continue;
+            }
+            // 4. Default JMP
+            if (ops[cur].op == IR_JMP) {
+                uint32_t dt = (uint32_t)ops[cur].imm;
+                if (dt >= n) return false;
+                if (def_tgt == UINT32_MAX) def_tgt = dt;
+                else if (def_tgt != dt) return false;
+                if (cur > tree_end) tree_end = cur;
+                covered_ops += 1u;
+                break;
+            }
+            return false;
+        }
+    }
+
+    uint32_t tree_len = tree_end - root + 1u;
+    if (tree_len < 6u || covered_ops != tree_len) return false;
+    if (def_tgt == UINT32_MAX || def_tgt >= n) return false;
+    if (def_tgt >= root && def_tgt <= tree_end) return false;
+    if (n_cases < 5u) return false;
+
+    int64_t min_v = c_vals[0], max_v = c_vals[0];
+    for (uint32_t i = 0u; i < n_cases; i++) {
+        if (c_tgts[i] >= root && c_tgts[i] <= tree_end) return false;
+        if (is_unsigned) {
+            if ((uint64_t)c_vals[i] < (uint64_t)min_v) min_v = c_vals[i];
+            if ((uint64_t)c_vals[i] > (uint64_t)max_v) max_v = c_vals[i];
+        } else {
+            if (c_vals[i] < min_v) min_v = c_vals[i];
+            if (c_vals[i] > max_v) max_v = c_vals[i];
+        }
+    }
+    uint64_t span_u = (uint64_t)max_v - (uint64_t)min_v + 1ULL;
+    if (span_u < 5ULL || span_u > (uint64_t)MAX_JT_SPAN) return false;
+    if (span_u > 64ULL && (uint64_t)n_cases * 20ULL < span_u) return false;
+    if (min_v < INT32_MIN || min_v > INT32_MAX) return false;
+
+    // Verify NO instruction outside [root .. tree_end] targets (root .. tree_end]
+    for (uint32_t i = 0u; i < n; i++) {
+        if (i >= root && i <= tree_end) continue;
+        uint8_t op = ops[i].op;
+        if (op == IR_JMP || op == IR_JCC || (op == IR_LEA && ops[i].r2 == 255u) ||
+            op == IR_JTABLE_JMP || op == IR_JTABLE_TARGET) {
+            uint32_t t = (uint32_t)ops[i].imm;
+            if (t > root && t <= tree_end) return false;
+        }
+    }
+
+    // Collect unique exit targets (all case targets + def_tgt)
+    uint32_t uniq[MAX_JT_SPAN + 1u];
+    uint32_t n_uniq = 0u;
+    uniq[n_uniq++] = def_tgt;
+    for (uint32_t i = 0u; i < n_cases; i++) {
+        bool dup = false;
+        for (uint32_t u = 0u; u < n_uniq; u++) if (uniq[u] == c_tgts[i]) { dup = true; break; }
+        if (!dup) uniq[n_uniq++] = c_tgts[i];
+    }
+
+    auto reg_dead_all = [&](uint8_t r) -> bool {
+        if (!can_write_gp(r, used_callee_mask)) return false;
+        if (!is_gp_dead_at_target(ops, n, def_tgt, r, ret_gp)) return false;
+        for (uint32_t u = 1u; u < n_uniq; u++) {
+            if (!is_gp_dead_at_target(ops, n, uniq[u], r, ret_gp, def_tgt)) return false;
+        }
+        return true;
+    };
+
+    static const uint8_t GP_ORDER[14] = {RAX, RCX, RDX, R8, R9, R10, R11, RSI, RDI, RBX, R12, R13, R14, R15};
+    uint8_t r_idx = NO_REG, r_base = NO_REG;
+    if (reg_dead_all(r_key)) r_idx = r_key;
+    if (r_idx == NO_REG) {
+        for (int i = 0; i < 14; i++) {
+            uint8_t r = GP_ORDER[i];
+            if ((seen_tmp_mask & (1u << r)) != 0u && reg_dead_all(r)) { r_idx = r; break; }
+        }
+    }
+    if (r_idx == NO_REG) {
+        for (int i = 0; i < 14; i++) {
+            uint8_t r = GP_ORDER[i];
+            if (reg_dead_all(r)) { r_idx = r; break; }
+        }
+    }
+    if (r_idx == NO_REG) return false;
+
+    for (int i = 0; i < 14; i++) {
+        uint8_t r = GP_ORDER[i];
+        if (r != r_idx && (seen_tmp_mask & (1u << r)) != 0u && reg_dead_all(r)) { r_base = r; break; }
+    }
+    if (r_base == NO_REG) {
+        for (int i = 0; i < 14; i++) {
+            uint8_t r = GP_ORDER[i];
+            if (r != r_idx && reg_dead_all(r)) { r_base = r; break; }
+        }
+    }
+    if (r_base == NO_REG) return false;
+
+    plan.tree_start = root;
+    plan.tree_end   = tree_end;
+    plan.def_tgt    = def_tgt;
+    plan.span       = (uint32_t)span_u;
+    plan.min_v      = min_v;
+    plan.r_key      = r_key;
+    plan.r_idx      = r_idx;
+    plan.r_base     = r_base;
+    plan.is_32bit   = is_32bit;
+    for (uint32_t s = 0u; s < plan.span; s++) plan.targets[s] = def_tgt;
+    for (uint32_t i = 0u; i < n_cases; i++) {
+        uint32_t off = (uint32_t)((uint64_t)c_vals[i] - (uint64_t)min_v);
+        plan.targets[off] = c_tgts[i];
+    }
+    return true;
+}
+
+// ============================================================
+// Main GPU Auto-Vectorizer & Post-RA Jump-Table Kernel (32-lane warp cooperative)
 // ============================================================
 __global__ void k_ir_opt_simd(
     const FuncJob* __restrict__ d_jobs,
@@ -2152,15 +3614,17 @@ __global__ void k_ir_opt_simd(
 
         const TuEnv& env = d_envs[fj.tu_id];
         uint32_t cfl = env.compile_flags;
-        if (!env_wants_simd(cfl)) continue;
+        bool do_simd   = env_wants_simd(cfl);
+        bool do_jtable = env_wants_jtable(cfl);
+        if (!do_simd && !do_jtable) continue;
 
         IrFuncMeta fm = d_meta[jid];
         uint32_t n = fm.ir_len;
-        if (n < 12u || n > MAX_SIMD_IR_OPS) continue;
+        if (n < 12u) continue;
         IrOp* ops = d_ir_arena + fm.ir_off;
 
-        // 32-lane warp pre-filter: check hazards, legacy SSE presence & backward branches!
-        uint32_t my_haz = 0u, my_back = 0u, my_sse = 0u;
+        // 32-lane warp pre-filter: check hazards, legacy SSE, backward branches, and switch-split roots!
+        uint32_t my_haz = 0u, my_back = 0u, my_sse = 0u, my_sw_root = 0u;
         for (uint32_t i = lane; i < n; i += 32u) {
             uint8_t op = ops[i].op;
             if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES ||
@@ -2174,17 +3638,20 @@ __global__ void k_ir_opt_simd(
             if (op >= IR_MOVSD_RR && op <= IR_CVTTSS2SI64) {
                 my_sse = 1u;
             }
+            if ((op == IR_CMP_RI32 || op == IR_CMP_RI64) && i + 2u < n &&
+                ops[i + 1u].op == IR_JCC && ops[i + 1u].r1 == CC_E &&
+                ops[i + 2u].op == IR_JCC && (ops[i + 2u].r1 == CC_G || ops[i + 2u].r1 == CC_A)) {
+                my_sw_root = 1u;
+            }
         }
         if (__any_sync(0xFFFFFFFFu, my_haz != 0u) != 0) continue;
-        if (__any_sync(0xFFFFFFFFu, my_back != 0u) == 0) continue;
+        bool has_back   = (__any_sync(0xFFFFFFFFu, my_back != 0u) != 0);
+        bool has_sw     = (__any_sync(0xFFFFFFFFu, my_sw_root != 0u) != 0);
         bool func_has_legacy_sse = (__any_sync(0xFFFFFFFFu, my_sse != 0u) != 0);
 
-        // Copy function into per-warp global scratch (32-lane coalesced!)
-        for (uint32_t i = lane; i < n; i += 32u) sc.work[i] = ops[i];
-        __syncwarp();
-
-        uint32_t cur_n = n;
-        uint32_t any_modified = 0u;
+        bool run_simd = do_simd && has_back && n <= MAX_SIMD_IR_OPS;
+        bool run_jt   = do_jtable && has_sw && n >= 16u && n <= 60000u;
+        if (!run_simd && !run_jt) continue;
 
         // Compute exact function return register mask from C return type
         uint16_t ret_gp  = (uint16_t)((1u << RAX) | (1u << RDX));
@@ -2206,9 +3673,21 @@ __global__ void k_ir_opt_simd(
             }
         }
 
+        uint32_t cur_off = fm.ir_off;
+        uint32_t cur_n   = n;
+
+        if (run_simd) {
+        // Copy function into per-warp global scratch (32-lane coalesced!)
+        for (uint32_t i = lane; i < n; i += 32u) sc.work[i] = ops[i];
+        __syncwarp();
+
+        uint32_t any_modified = 0u;
+
         // Up to MAX_VEC_LOOPS vectorization iterations per function
+        uint32_t need_deferred_vzu = 0u;
         for (uint32_t viter = 0u; viter < MAX_VEC_LOOPS; viter++) {
             uint32_t did_vec = 0u;
+            uint32_t used_ymm_no_vzu = 0u;
             uint32_t new_n = cur_n;
 
             if (lane == 0u) {
@@ -2221,7 +3700,7 @@ __global__ void k_ir_opt_simd(
                     if (!match_1x_counted_loop(sc.work, cur_n, B, ld)) continue;
 
                     VecAnalysis& va = *reinterpret_cast<VecAnalysis*>(sc.pad_va);
-                    if (!build_vec_dag(sc.work, ld, cfl, sc, va)) continue;
+                    bool dag_ok = build_vec_dag(sc.work, ld, cfl, sc, va);
 
                     if (!liv_ready) {
                         liv_ok    = compute_bb_liveness(sc.work, cur_n, ret_gp, ret_xmm, sc, num_bbs);
@@ -2234,7 +3713,6 @@ __global__ void k_ir_opt_simd(
                     uint16_t exit_lx  = sc.bb_in_xmm[exit_bb];
 
                     // Build rewritten function in sc.out_buf!
-                    // 1. Copy prefix [0 .. replace_start - 1]
                     uint32_t out_p = 0u;
                     bool fit = (ld.replace_start < MAX_SIMD_IR_OPS);
                     if (fit) {
@@ -2245,29 +3723,51 @@ __global__ void k_ir_opt_simd(
                     }
                     uint32_t vec_prehdr_pos = out_p;
                     uint32_t n_tail_p = 0u;
+                    uint32_t max_emit = MAX_SIMD_IR_OPS - (cur_n - ld.H) - 12u;
 
-                    if (fit && emit_vectorized_loop(ld, va, fm.used_callee_mask, exit_lg, exit_lx,
-                                                    true,
-                                                    sc, out_p, MAX_SIMD_IR_OPS - (cur_n - ld.H) - 4u,
-                                                    sc.tail_patches, n_tail_p)) {
+                    bool emitted = false;
+                    // emit_vectorized_loop may emit legacy SSE IR_MOVD_XR/IR_MOVQ_XR for scalar broadcasts,
+                    // so always clean upper YMM bits after DAG loops to avoid 70-100 cycle AVX-SSE transition stalls!
+                    if (fit && dag_ok) {
+                        emitted = emit_vectorized_loop(ld, va, fm.used_callee_mask, exit_lg, exit_lx,
+                                                       true,
+                                                       sc, out_p, max_emit,
+                                                       sc.tail_patches, n_tail_p);
+                    }
+                    if (!emitted && fit && !dag_ok) {
+                        out_p = vec_prehdr_pos;
+                        n_tail_p = 0u;
+                        emitted = try_vectorize_csr_spmv(sc.work, ld, fm.used_callee_mask, exit_lg, exit_lx,
+                                                         sc, out_p, max_emit,
+                                                         sc.tail_patches, n_tail_p);
+                        // CSR SpMV uses 128-bit VEX only -> zero VZEROUPPER needed!
+                    }
+                    if (!emitted && fit && !dag_ok) {
+                        out_p = vec_prehdr_pos;
+                        n_tail_p = 0u;
+                        bool emit_vzu_xxh = func_has_legacy_sse;
+                        emitted = try_vectorize_xxh3_stripe(sc.work, ld, fm.used_callee_mask, exit_lg, exit_lx,
+                                                            emit_vzu_xxh,
+                                                            sc, out_p, max_emit,
+                                                            sc.tail_patches, n_tail_p);
+                        if (emitted && !emit_vzu_xxh) used_ymm_no_vzu = 1u;
+                    }
+
+                    if (emitted) {
                         uint32_t tail_new_pos = out_p;
-                        // Map replaced region [replace_start .. replace_end - 1] -> vec_prehdr_pos
                         if (ld.is_case_b) {
                             for (uint32_t i = ld.replace_start; i < ld.replace_end; i++) {
                                 sc.old_to_new[i] = (uint16_t)vec_prehdr_pos;
                             }
                             sc.old_to_new[ld.H] = (uint16_t)tail_new_pos;
                         } else {
-                            // Case A: external jumps to H enter vec_prehdr_pos; tail backedge explicitly set to tail_new_pos!
                             sc.old_to_new[ld.H] = (uint16_t)vec_prehdr_pos;
                         }
 
-                        // Patch vector guard / alias jumps to tail_new_pos
                         for (uint32_t p = 0u; p < n_tail_p; p++) {
                             sc.out_buf[sc.tail_patches[p]].imm = (uint64_t)tail_new_pos;
                         }
 
-                        // Copy tail & suffix [H .. cur_n - 1]
                         uint32_t tail_back_new = UINT32_MAX;
                         for (uint32_t i = ld.H; i < cur_n; i++) {
                             if (i != ld.H) sc.old_to_new[i] = (uint16_t)out_p;
@@ -2276,7 +3776,6 @@ __global__ void k_ir_opt_simd(
                         }
                         sc.old_to_new[cur_n] = (uint16_t)out_p;
 
-                        // Remap branches in copied prefix [0 .. vec_prehdr_pos - 1] and suffix [tail_new_pos .. out_p - 1]
                         auto remap_range = [&](uint32_t s, uint32_t e) {
                             for (uint32_t i = s; i < e; i++) {
                                 uint8_t op = sc.out_buf[i].op;
@@ -2303,8 +3802,10 @@ __global__ void k_ir_opt_simd(
             }
 
             did_vec = __shfl_sync(0xFFFFFFFFu, did_vec, 0);
+            used_ymm_no_vzu = __shfl_sync(0xFFFFFFFFu, used_ymm_no_vzu, 0);
             new_n   = __shfl_sync(0xFFFFFFFFu, new_n, 0);
             if (!did_vec) break;
+            if (used_ymm_no_vzu) need_deferred_vzu = 1u;
 
             // Copy sc.out_buf -> sc.work in 32-lane parallel and refresh branch targets
             for (uint32_t i = lane; i < new_n; i += 32u) sc.work[i] = sc.out_buf[i];
@@ -2312,6 +3813,51 @@ __global__ void k_ir_opt_simd(
             refresh_branch_targets(sc.work, new_n, lane);
             cur_n = new_n;
             any_modified = 1u;
+        }
+
+        // If 256-bit YMM loops deferred VZEROUPPER (pure-integer function), insert VZEROUPPER before LEAVE/RET/CALL!
+        if (need_deferred_vzu) {
+            uint32_t new_n = cur_n;
+            uint32_t did_vzu = 0u;
+            if (lane == 0u) {
+                uint32_t out_p = 0u;
+                bool ok = true;
+                for (uint32_t i = 0u; i < cur_n; i++) {
+                    sc.old_to_new[i] = (uint16_t)out_p;
+                    uint8_t op = sc.work[i].op;
+                    bool prev_leave = (i > 0u && sc.work[i - 1u].op == IR_LEAVE);
+                    bool need_here = (op == IR_LEAVE) || (op == IR_RET && !prev_leave) ||
+                                     (op == IR_CALL_SYM) || (op == IR_CALL_R64);
+                    if (need_here) {
+                        if (out_p + 2u > MAX_SIMD_IR_OPS) { ok = false; break; }
+                        sc.out_buf[out_p++] = IrOp{IR_VZEROUPPER, 0u, 0u, 0u, 0u, 0ULL};
+                    }
+                    if (out_p >= MAX_SIMD_IR_OPS) { ok = false; break; }
+                    sc.out_buf[out_p++] = sc.work[i];
+                }
+                if (ok && out_p > cur_n) {
+                    sc.old_to_new[cur_n] = (uint16_t)out_p;
+                    for (uint32_t i = 0u; i < out_p; i++) {
+                        uint8_t op = sc.out_buf[i].op;
+                        if (op == IR_JMP || op == IR_JCC) {
+                            uint32_t ot = (uint32_t)sc.out_buf[i].imm;
+                            uint32_t nt = (ot <= cur_n) ? (uint32_t)sc.old_to_new[ot] : (out_p - 1u);
+                            if (nt >= out_p) nt = out_p - 1u;
+                            sc.out_buf[i].imm = (uint64_t)nt;
+                        }
+                    }
+                    new_n = out_p;
+                    did_vzu = 1u;
+                }
+            }
+            did_vzu = __shfl_sync(0xFFFFFFFFu, did_vzu, 0);
+            new_n   = __shfl_sync(0xFFFFFFFFu, new_n, 0);
+            if (did_vzu) {
+                for (uint32_t i = lane; i < new_n; i += 32u) sc.work[i] = sc.out_buf[i];
+                __syncwarp();
+                refresh_branch_targets(sc.work, new_n, lane);
+                cur_n = new_n;
+            }
         }
 
         // Run fast scalar FP64 VEX-SIB load & ADDSD/MOVSD peephole (+ -Ofast FMA) (2 passes, only if function uses scalar FP!)
@@ -2353,21 +3899,106 @@ __global__ void k_ir_opt_simd(
             any_modified = 1u;
         }
 
-        if (!any_modified) continue;
-
-        // Commit modified IR to d_ir_arena (reuse in-place if cur_n <= fm.ir_len, else allocate fresh slice!)
-        uint32_t dst_off = fm.ir_off;
-        if (cur_n > fm.ir_len) {
-            if (lane == 0u) dst_off = atomicAdd(d_ir_bump, cur_n);
-            dst_off = __shfl_sync(0xFFFFFFFFu, dst_off, 0);
-            if (dst_off + cur_n > ir_arena_cap) continue;
+        if (any_modified) {
+            // Commit modified IR to d_ir_arena (reuse in-place if cur_n <= fm.ir_len, else allocate fresh slice!)
+            uint32_t dst_off = fm.ir_off;
+            if (cur_n > fm.ir_len) {
+                if (lane == 0u) dst_off = atomicAdd(d_ir_bump, cur_n);
+                dst_off = __shfl_sync(0xFFFFFFFFu, dst_off, 0);
+                if (dst_off + cur_n > ir_arena_cap) continue;
+            }
+            IrOp* dst_ops = d_ir_arena + dst_off;
+            for (uint32_t i = lane; i < cur_n; i += 32u) dst_ops[i] = sc.work[i];
+            __syncwarp();
+            if (lane == 0u) {
+                d_meta[jid].ir_off = dst_off;
+                d_meta[jid].ir_len = cur_n;
+            }
+            cur_off = dst_off;
+            fm.ir_off = dst_off;
+            fm.ir_len = cur_n;
         }
-        IrOp* dst_ops = d_ir_arena + dst_off;
-        for (uint32_t i = lane; i < cur_n; i += 32u) dst_ops[i] = sc.work[i];
-        __syncwarp();
-        if (lane == 0u) {
-            d_meta[jid].ir_off = dst_off;
-            d_meta[jid].ir_len = cur_n;
+        } // end if (run_simd)
+
+        // Post-RA O(1) PIC-safe Switch Jump-Table Tree Collapser (runs LAST on functions of ANY size!)
+        if (run_jt && cur_n >= 16u && cur_n <= 60000u) {
+            const IrOp* cur_ops = d_ir_arena + cur_off;
+            // Store up to MAX_JT_TREES plans in sc.out_buf (sizeof(sc.out_buf) = 65536B >> 8*sizeof(JtPlan)!)
+            JtPlan* plans = reinterpret_cast<JtPlan*>(sc.out_buf);
+            uint32_t n_plans = 0u;
+            uint32_t extra_ops = 0u;
+            if (lane == 0u) {
+                // Only safe to append tables after IR_RET (guaranteed unreachable by fallthrough!)
+                if (cur_ops[cur_n - 1u].op == IR_RET) {
+                    for (uint32_t i = 0u; i + 6u < cur_n && n_plans < MAX_JT_TREES; i++) {
+                        uint8_t op = cur_ops[i].op;
+                        if ((op == IR_CMP_RI32 || op == IR_CMP_RI64) &&
+                            cur_ops[i + 1u].op == IR_JCC && cur_ops[i + 1u].r1 == CC_E &&
+                            cur_ops[i + 2u].op == IR_JCC &&
+                            (cur_ops[i + 2u].r1 == CC_G || cur_ops[i + 2u].r1 == CC_A)) {
+                            if (try_parse_switch_tree(cur_ops, cur_n, i, fm.used_callee_mask, ret_gp, plans[n_plans])) {
+                                extra_ops += plans[n_plans].span;
+                                i = plans[n_plans].tree_end; // skip past collapsed tree!
+                                n_plans++;
+                            }
+                        }
+                    }
+                }
+            }
+            n_plans   = __shfl_sync(0xFFFFFFFFu, n_plans, 0);
+            extra_ops = __shfl_sync(0xFFFFFFFFu, extra_ops, 0);
+            if (n_plans > 0u && extra_ops > 0u) {
+                uint32_t new_n = cur_n + extra_ops;
+                uint32_t dst_off = 0u;
+                if (lane == 0u) dst_off = atomicAdd(d_ir_bump, new_n);
+                dst_off = __shfl_sync(0xFFFFFFFFu, dst_off, 0);
+                if (dst_off + new_n <= ir_arena_cap) {
+                    IrOp* dst_ops = d_ir_arena + dst_off;
+                    for (uint32_t i = lane; i < cur_n; i += 32u) dst_ops[i] = cur_ops[i];
+                    __syncwarp();
+                    if (lane == 0u) {
+                        uint32_t tbl_pos = cur_n;
+                        for (uint32_t p = 0u; p < n_plans; p++) {
+                            const JtPlan& pl = plans[p];
+                            uint32_t tbl_ir = tbl_pos;
+                            for (uint32_t s = 0u; s < pl.span; s++) {
+                                uint32_t tgt = pl.targets[s];
+                                dst_ops[tbl_pos++] = IrOp{IR_JTABLE_TARGET, 0u, 0u, (uint8_t)(s == 0u ? 1u : 0u), tbl_ir, (uint64_t)tgt};
+                                dst_ops[tgt].flags |= 1u;
+                            }
+                            uint8_t orig_fl = dst_ops[pl.tree_start].flags;
+                            uint32_t w = pl.tree_start;
+                            if (pl.is_32bit) {
+                                if (pl.r_idx != pl.r_key || pl.min_v == 0) {
+                                    dst_ops[w++] = IrOp{IR_MOV_RR32, pl.r_idx, pl.r_key, 0u, 0u, 0ULL};
+                                }
+                                if (pl.min_v != 0) {
+                                    dst_ops[w++] = IrOp{IR_SUB_RI32, pl.r_idx, 0u, 0u, 0u, (uint64_t)(int64_t)(int32_t)pl.min_v};
+                                }
+                                dst_ops[w++] = IrOp{IR_CMP_RI32, pl.r_idx, 0u, 0u, 0u, (uint64_t)(uint32_t)(pl.span - 1u)};
+                            } else {
+                                if (pl.r_idx != pl.r_key) {
+                                    dst_ops[w++] = IrOp{IR_MOV_RR64, pl.r_idx, pl.r_key, 0u, 0u, 0ULL};
+                                }
+                                if (pl.min_v != 0) {
+                                    dst_ops[w++] = IrOp{IR_SUB_RI64, pl.r_idx, 0u, 0u, 0u, (uint64_t)pl.min_v};
+                                }
+                                dst_ops[w++] = IrOp{IR_CMP_RI64, pl.r_idx, 0u, 0u, 0u, (uint64_t)(pl.span - 1u)};
+                            }
+                            dst_ops[w++] = IrOp{IR_JCC, CC_A, 0u, 0u, 0u, (uint64_t)pl.def_tgt};
+                            dst_ops[w++] = IrOp{IR_JTABLE_JMP, pl.r_base, pl.r_idx, 0u, pl.span, (uint64_t)tbl_ir};
+                            while (w <= pl.tree_end) {
+                                dst_ops[w++] = IrOp{IR_NOP, 0u, 0u, 0u, 0u, 0ULL};
+                            }
+                            dst_ops[pl.tree_start].flags = orig_fl;
+                            dst_ops[pl.def_tgt].flags |= 1u;
+                        }
+                        d_meta[jid].ir_off = dst_off;
+                        d_meta[jid].ir_len = new_n;
+                    }
+                    __syncwarp();
+                }
+            }
         }
     }
 }
@@ -2404,7 +4035,7 @@ void launch_ir_opt_simd(
     const uint32_t* d_icf_canon)
 {
     if (num_jobs == 0u) return;
-    if (wave_compile_flags != 0u && !env_wants_simd(wave_compile_flags)) return;
+    if (wave_compile_flags != 0u && !env_wants_simd(wave_compile_flags) && !env_wants_jtable(wave_compile_flags)) return;
 
     uint32_t active_warps = (num_jobs < NUM_WORK_WARPS) ? num_jobs : NUM_WORK_WARPS;
     if (active_warps < 1u) active_warps = 1u;
