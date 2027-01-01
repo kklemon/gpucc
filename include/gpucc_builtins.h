@@ -206,6 +206,27 @@ extern int __gpucc_fpclassifyf(float) __asm__("__fpclassifyf");
 #define __builtin_umull_overflow(a, b, r) __builtin_mul_overflow((unsigned long)(a), (unsigned long)(b), (r))
 #define __builtin_umulll_overflow(a, b, r) __builtin_mul_overflow((unsigned long long)(a), (unsigned long long)(b), (r))
 
+// complex numbers
+#define __builtin_creal(z) ((double)__real__(z))
+#define __builtin_crealf(z) ((float)__real__(z))
+#define __builtin_creall(z) ((long double)__real__(z))
+#define __builtin_cimag(z) ((double)__imag__(z))
+#define __builtin_cimagf(z) ((float)__imag__(z))
+#define __builtin_cimagl(z) ((long double)__imag__(z))
+#define __builtin_conj(z) (~(double _Complex)(z))
+#define __builtin_conjf(z) (~(float _Complex)(z))
+#define __builtin_conjl(z) (~(long double _Complex)(z))
+extern double __builtin_cabs(double _Complex) __asm__("cabs");
+extern float __builtin_cabsf(float _Complex) __asm__("cabsf");
+extern double __builtin_carg(double _Complex) __asm__("carg");
+extern float __builtin_cargf(float _Complex) __asm__("cargf");
+extern double _Complex __builtin_cexp(double _Complex) __asm__("cexp");
+extern float _Complex __builtin_cexpf(float _Complex) __asm__("cexpf");
+extern double _Complex __builtin_csqrt(double _Complex) __asm__("csqrt");
+extern float _Complex __builtin_csqrtf(float _Complex) __asm__("csqrtf");
+extern double _Complex __builtin_cpow(double _Complex, double _Complex) __asm__("cpow");
+extern float _Complex __builtin_cpowf(float _Complex, float _Complex) __asm__("cpowf");
+
 // hints and barriers
 #define __builtin_expect_with_probability(e, v, p) __builtin_expect(e, v)
 #define __builtin_assume_aligned(p, ...) ((void *)(p))

@@ -1827,7 +1827,7 @@ struct HostVfsBuilder {
         static constexpr const char* builtins[] = {
             "va_start", "va_end", "va_arg", "va_copy", "offsetof", "expect", "constant_p", "unreachable", "bswap16",
             "bswap32", "bswap64", "clz", "clzl", "clzll", "ctz", "ctzl", "ctzll", "popcount", "popcountl", "popcountll",
-            "ffs", "ffsl", "ffsll", "inf", "inff", "huge_val", "nan", "nanf", "choose_expr", "types_compatible_p", "trap",
+            "ffs", "ffsl", "ffsll", "inf", "inff", "huge_val", "nan", "nanf", "complex", "choose_expr", "types_compatible_p", "trap",
             "prefetch", "object_size", "dynamic_object_size", "return_address", "frame_address", "memcpy", "memset",
             "memmove", "memcmp", "strlen", "add_overflow", "sub_overflow", "mul_overflow", "alloca" };
         static constexpr const char* attributes[] = {

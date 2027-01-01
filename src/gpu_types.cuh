@@ -27,10 +27,11 @@ enum TypeKind : uint8_t {
     TY_ENUM,
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
-    TY_U128     // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_COMPLEX  // _Complex: two numbers of type `base`
 };
 
-// Builtin fixed type IDs (always present at indices 0..17 of every TU's type pool!)
+// Builtin fixed type IDs (always present at indices 0..28 of every TU's type pool!)
 enum BuiltinTypeId : uint32_t {
     TID_VOID    = 0,
     TID_BOOL    = 1,
@@ -50,7 +51,8 @@ enum BuiltinTypeId : uint32_t {
     TID_VA_LIST = 15,
     TID_I128    = 16,
     TID_U128    = 17,
-    TID_FIRST_CUSTOM = 18
+    TID_COMPLEX = 18,   // _Complex of TID_I8..TID_F80 (GNU has complex integers)
+    TID_FIRST_CUSTOM = TID_COMPLEX + (TID_F80 - TID_I8) + 1
 };
 
 struct TypeRec {
@@ -285,6 +287,8 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
+    for (uint32_t e = TID_I8; e <= TID_F80; e++)
+        set(TID_COMPLEX + (e - TID_I8), TY_COMPLEX, 0, 2u * env.types[e].size, env.types[e].align, e);
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
     env.types[TID_I8].ptr_tid   = TID_CHARPTR;
     env.num_types = TID_FIRST_CUSTOM;
@@ -359,8 +363,13 @@ __device__ __forceinline__ bool ty_is_scalar(const TypeRec& t) {
     return ty_is_arith(t) || t.kind == TY_PTR;
 }
 // A number of several words. Its value is the address of its memory, as with structs, but it converts and calculates.
-__device__ __forceinline__ bool ty_is_wide(const TypeRec& t) {
+__device__ __forceinline__ bool ty_is_128(const TypeRec& t) {
     return t.kind == TY_I128 || t.kind == TY_U128;
+}
+__device__ __forceinline__ bool ty_is_complex(const TypeRec& t) { return t.kind == TY_COMPLEX; }
+__device__ __forceinline__ bool ty_is_wide(const TypeRec& t) { return ty_is_128(t) || ty_is_complex(t); }
+__device__ __forceinline__ uint32_t ty_make_complex(uint32_t elem) {
+    return (elem >= TID_I8 && elem <= TID_F80) ? TID_COMPLEX + (elem - TID_I8) : TID_COMPLEX + (TID_F64 - TID_I8);
 }
 __device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
     return t.kind == TY_STRUCT || t.kind == TY_UNION || ty_is_wide(t);
@@ -375,7 +384,7 @@ __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t ti
 }
 
 // C99 Usual Arithmetic Conversions
-__device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
+__device__ __forceinline__ uint32_t ty_usual_arith_real(const TuEnv& env, uint32_t t1, uint32_t t2) {
     uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
@@ -389,6 +398,19 @@ __device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1
     if (k1 == TY_I64 || k2 == TY_I64) return TID_I64;
     if (k1 == TY_U32 || k2 == TY_U32) return TID_U32;
     return TID_I32;
+}
+__device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
+    uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
+    if (k1 == TY_COMPLEX || k2 == TY_COMPLEX) {
+        uint32_t e1 = (k1 == TY_COMPLEX) ? env.types[t1].base : t1, e2 = (k2 == TY_COMPLEX) ? env.types[t2].base : t2;
+        if (e1 != e2) {
+            uint8_t s1 = env.types[e1].size, s2 = env.types[e2].size;
+            bool small = (ty_is_int(env.types[e1]) && ty_is_int(env.types[e2]) && k1 == k2 && s1 < 4 && s2 < 4);
+            e1 = small ? (s1 >= s2 ? e1 : e2) : ty_usual_arith_real(env, e1, e2);  // GNU does not promote complex integers
+        }
+        return ty_make_complex(e1);
+    }
+    return ty_usual_arith_real(env, t1, t2);
 }
 
 // Array/Function decay to pointer
@@ -431,6 +453,10 @@ __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t
         for (uint32_t i = 0; i < t.array_len && i < 16; i++) {
             sysv_merge_field(env, t.base, base_off + i * et.size, cls, depth + 1);
         }
+        return;
+    }
+    if (t.kind == TY_COMPLEX) {
+        for (uint32_t i = 0; i < 2; i++) sysv_merge_field(env, t.base, base_off + i * env.types[t.base].size, cls, depth + 1);
         return;
     }
     uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64) ? SYSV_SSE : SYSV_INT;

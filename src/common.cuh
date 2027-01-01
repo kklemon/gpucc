@@ -296,6 +296,10 @@ enum TokKind : uint8_t {
     TK_BUILTIN_MUL_OVF,     // __builtin_mul_overflow
     TK_BUILTIN_ALLOCA,      // __builtin_alloca / __builtin_alloca_uninitialized
     TK_INT128,         // __int128
+    TK_IMAG_LIT,       // GNU imaginary constant 1i, 2.0fi (TF_IMAG_FP: d_val is a double)
+    TK_REAL,           // __real__
+    TK_IMAG,           // __imag__
+    TK_BUILTIN_COMPLEX,// __builtin_complex
     TK_FLOAT32,        // _Float32
     TK_FLOAT64,        // _Float64
     TK_FLOAT32X,       // _Float32x
@@ -368,6 +372,7 @@ enum TokFlags : uint16_t {
     // The lexer packs flags into 8 bits, so literals reuse the bits that only numbers have.
     TF_STR32U   = TF_UNSIGNED, // with TF_WIDE: U"", U'' (unsigned 4-byte elements)
     TF_STR_U8   = TF_HEX,      // u8"", u8''
+    TF_IMAG_FP  = TF_WIDE,     // floating TK_IMAG_LIT
 };
 
 // Offset of the first character inside a string or character literal token.

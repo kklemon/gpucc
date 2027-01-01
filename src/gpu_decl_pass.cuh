@@ -1018,7 +1018,10 @@ __device__ __noinline__ static bool const_operand_has_float(const TokCursor& cur
     return false;
 }
 // Any arithmetic constant. rank: 0 = integer of `size` bytes, 1 = float, 2 = double
-struct FpConst { double d; __int128 i; uint8_t rank; uint8_t size; bool is_u; };
+struct FpConst {
+    double d; __int128 i; uint8_t rank; uint8_t size; bool is_u;
+    bool cplx = false; double im_d = 0.0; __int128 im_i = 0;  // _Complex: the imaginary part
+};
 static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth, bool& failed);
 static __device__ __noinline__ int64_t label_address_value(const TokenStreamSoA& ts, uint32_t pos);
 
@@ -2216,6 +2219,105 @@ static __device__ __noinline__ FpConst int_const_of(__int128 i, uint8_t size = 4
     return {(is_u && i < 0) ? (double)(unsigned __int128)i : (double)i, i, 0, size, is_u};
 }
 
+static __device__ FpConst real_part(FpConst v) { v.cplx = false; return v; }
+static __device__ FpConst imag_part(const FpConst& v) {
+    if (!v.cplx) return v.rank ? fp_const_of(0.0, v.rank) : int_const_of(0, v.size, v.is_u);
+    return v.rank ? fp_const_of(v.im_d, v.rank) : int_const_of(v.im_i, v.size, v.is_u);
+}
+static __device__ FpConst complex_const_of(FpConst re, const FpConst& im) {
+    re.cplx = true; re.im_d = im.d; re.im_i = im.i;
+    return re;
+}
+
+static __device__ __noinline__ FpConst apply_const_op(uint8_t op, const FpConst& l, const FpConst& r, bool& failed);
+
+static __device__ __noinline__ FpConst apply_complex_const_op(uint8_t op, const FpConst& l, const FpConst& r, bool& failed) {
+    auto calc = [&](uint8_t o, const FpConst& x, const FpConst& y) { return apply_const_op(o, x, y, failed); };
+    FpConst a = real_part(l), b = imag_part(l), c = real_part(r), d = imag_part(r);
+    switch (op) {
+        case TK_EQ: case TK_NE: {
+            bool eq = calc(TK_EQ, a, c).i != 0 && calc(TK_EQ, b, d).i != 0;
+            return int_const_of(eq == (op == TK_EQ));
+        }
+        case TK_PLUS: case TK_MINUS:
+            return complex_const_of(calc(op, a, c), calc(op, b, d));
+        case TK_STAR:
+            if (!l.cplx) return complex_const_of(calc(op, a, c), calc(op, a, d));
+            if (!r.cplx) return complex_const_of(calc(op, a, c), calc(op, b, c));
+            return complex_const_of(calc(TK_MINUS, calc(op, a, c), calc(op, b, d)), calc(TK_PLUS, calc(op, a, d), calc(op, b, c)));
+        case TK_SLASH: {
+            if (!r.cplx) return complex_const_of(calc(op, a, c), calc(op, b, c));
+            // Smith's algorithm, as GCC uses for integers
+            FpConst zero = int_const_of(0);
+            FpConst abs_c = calc(TK_LT, c, zero).i ? calc(TK_MINUS, zero, c) : c;
+            FpConst abs_d = calc(TK_LT, d, zero).i ? calc(TK_MINUS, zero, d) : d;
+            if (calc(TK_LT, abs_c, abs_d).i) {
+                FpConst ratio = calc(TK_SLASH, c, d), den = calc(TK_PLUS, calc(TK_STAR, c, ratio), d);
+                return complex_const_of(calc(TK_SLASH, calc(TK_PLUS, calc(TK_STAR, a, ratio), b), den),
+                                        calc(TK_SLASH, calc(TK_MINUS, calc(TK_STAR, b, ratio), a), den));
+            }
+            FpConst ratio = calc(TK_SLASH, d, c), den = calc(TK_PLUS, calc(TK_STAR, d, ratio), c);
+            return complex_const_of(calc(TK_SLASH, calc(TK_PLUS, calc(TK_STAR, b, ratio), a), den),
+                                    calc(TK_SLASH, calc(TK_MINUS, b, calc(TK_STAR, a, ratio)), den));
+        }
+        default: failed = true; return l;
+    }
+}
+
+// Arithmetic operators and comparisons
+static __device__ __noinline__ FpConst apply_const_op(uint8_t op, const FpConst& a, const FpConst& r, bool& failed) {
+    if (a.cplx || r.cplx) return apply_complex_const_op(op, a, r, failed);
+    uint8_t rank = (a.rank > r.rank) ? a.rank : r.rank;
+    if (op == TK_SHL || op == TK_SHR) {
+        if (rank || r.i < 0 || r.i >= 8 * a.size) { failed = true; return a; }
+        if (op == TK_SHL) return int_const_of((__int128)((unsigned __int128)a.i << (int)r.i), a.size, a.is_u);
+        return int_const_of(a.is_u ? (__int128)((unsigned __int128)a.i >> (int)r.i) : (a.i >> (int)r.i), a.size, a.is_u);
+    }
+    if (rank) {
+        double x = a.d, y = r.d;
+        switch (op) {
+            case TK_LT: return int_const_of(x < y);
+            case TK_GT: return int_const_of(x > y);
+            case TK_LE: return int_const_of(x <= y);
+            case TK_GE: return int_const_of(x >= y);
+            case TK_EQ: return int_const_of(x == y);
+            case TK_NE: return int_const_of(x != y);
+            case TK_PLUS:  return fp_const_of(x + y, rank);
+            case TK_MINUS: return fp_const_of(x - y, rank);
+            case TK_STAR:  return fp_const_of(x * y, rank);
+            case TK_SLASH: return fp_const_of(x / y, rank);
+            default: failed = true; return a;
+        }
+    }
+    // Usual arithmetic conversions of the integers
+    uint8_t size = (a.size > r.size) ? a.size : r.size;
+    bool is_u = (a.size == r.size) ? (a.is_u || r.is_u) : (a.size > r.size) ? a.is_u : r.is_u;
+    __int128 x = int_const_of(a.i, size, is_u).i, y = int_const_of(r.i, size, is_u).i;
+    unsigned __int128 ux = (unsigned __int128)x, uy = (unsigned __int128)y;
+    bool less = is_u ? (ux < uy) : (x < y);
+    switch (op) {
+        case TK_LT: return int_const_of(less);
+        case TK_GE: return int_const_of(!less);
+        case TK_LE: return int_const_of(less || x == y);
+        case TK_GT: return int_const_of(!less && x != y);
+        case TK_EQ: return int_const_of(x == y);
+        case TK_NE: return int_const_of(x != y);
+        case TK_PLUS:  return int_const_of((__int128)(ux + uy), size, is_u);
+        case TK_MINUS: return int_const_of((__int128)(ux - uy), size, is_u);
+        case TK_STAR:  return int_const_of((__int128)(ux * uy), size, is_u);
+        case TK_AMP:   return int_const_of(x & y, size, is_u);
+        case TK_CARET: return int_const_of(x ^ y, size, is_u);
+        case TK_PIPE:  return int_const_of(x | y, size, is_u);
+    }
+    if (y == 0) { failed = true; return a; }
+    if (op == TK_SLASH) return int_const_of(is_u ? (__int128)(ux / uy) : x / y, size, is_u);
+    return int_const_of(is_u ? (__int128)(ux % uy) : x % y, size, is_u);
+}
+
+static __device__ bool const_is_true(const FpConst& v) {
+    return v.rank ? (v.d != 0.0 || (v.cplx && v.im_d != 0.0)) : (v.i != 0 || (v.cplx && v.im_i != 0));
+}
+
 static __device__ __noinline__ FpConst eval_fp_const(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int min_prec, int depth, bool& failed) {
     FpConst l = eval_fp_const_unary(cur, env, ltabs, depth + 1, failed);
     while (!failed) {
@@ -2236,79 +2338,31 @@ static __device__ __noinline__ FpConst eval_fp_const(TokCursor& cur, TuEnv& env,
         }
         if (prec == 0 || prec < min_prec) break;
         cur.pos++;
-        bool l_true = l.rank ? (l.d != 0.0) : (l.i != 0);
-        FpConst a{}, r;
         if (op == TK_QUEST) {
-            a = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
+            FpConst a = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
             if (!cur.match(TK_COLON)) failed = true;
-            r = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
-        } else {
-            r = eval_fp_const(cur, env, ltabs, prec + 1, depth + 1, failed);
-            if (op == TK_LAND || op == TK_LOR) {
-                bool r_true = r.rank ? (r.d != 0.0) : (r.i != 0);
-                l = int_const_of(op == TK_LAND ? (l_true && r_true) : (l_true || r_true));
-                continue;
-            }
-            a = l;
-        }
-        uint8_t rank = (a.rank > r.rank) ? a.rank : r.rank;
-        if (op == TK_SHL || op == TK_SHR) {
-            if (rank || r.i < 0 || r.i >= 8 * a.size) failed = true;
-            else if (op == TK_SHL) l = int_const_of((__int128)((unsigned __int128)a.i << (int)r.i), a.size, a.is_u);
-            else l = int_const_of(a.is_u ? (__int128)((unsigned __int128)a.i >> (int)r.i) : (a.i >> (int)r.i), a.size, a.is_u);
+            FpConst b = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
+            // Adding 0 of the other type converts to the common one
+            FpConst zero = const_is_true(l) ? b : a;
+            zero.d = zero.im_d = -0.0; zero.i = zero.im_i = 0;
+            l = apply_const_op(TK_PLUS, const_is_true(l) ? a : b, zero, failed);
             continue;
         }
-        if (rank) {
-            double x = a.d, y = r.d;
-            switch (op) {
-                case TK_QUEST: l = fp_const_of(l_true ? x : y, rank); break;
-                case TK_LT: l = int_const_of(x < y); break;
-                case TK_GT: l = int_const_of(x > y); break;
-                case TK_LE: l = int_const_of(x <= y); break;
-                case TK_GE: l = int_const_of(x >= y); break;
-                case TK_EQ: l = int_const_of(x == y); break;
-                case TK_NE: l = int_const_of(x != y); break;
-                case TK_PLUS:  l = fp_const_of(x + y, rank); break;
-                case TK_MINUS: l = fp_const_of(x - y, rank); break;
-                case TK_STAR:  l = fp_const_of(x * y, rank); break;
-                case TK_SLASH: l = fp_const_of(x / y, rank); break;
-                default: failed = true; break;
-            }
-            continue;
-        }
-        // Usual arithmetic conversions of the integers
-        uint8_t size = (a.size > r.size) ? a.size : r.size;
-        bool is_u = (a.size == r.size) ? (a.is_u || r.is_u) : (a.size > r.size) ? a.is_u : r.is_u;
-        __int128 x = int_const_of(a.i, size, is_u).i, y = int_const_of(r.i, size, is_u).i;
-        unsigned __int128 ux = (unsigned __int128)x, uy = (unsigned __int128)y;
-        bool less = is_u ? (ux < uy) : (x < y);
-        switch (op) {
-            case TK_QUEST: l = int_const_of(l_true ? x : y, size, is_u); break;
-            case TK_LT: l = int_const_of(less); break;
-            case TK_GE: l = int_const_of(!less); break;
-            case TK_LE: l = int_const_of(less || x == y); break;
-            case TK_GT: l = int_const_of(!less && x != y); break;
-            case TK_EQ: l = int_const_of(x == y); break;
-            case TK_NE: l = int_const_of(x != y); break;
-            case TK_PLUS:  l = int_const_of((__int128)(ux + uy), size, is_u); break;
-            case TK_MINUS: l = int_const_of((__int128)(ux - uy), size, is_u); break;
-            case TK_STAR:  l = int_const_of((__int128)(ux * uy), size, is_u); break;
-            case TK_AMP:   l = int_const_of(x & y, size, is_u); break;
-            case TK_CARET: l = int_const_of(x ^ y, size, is_u); break;
-            case TK_PIPE:  l = int_const_of(x | y, size, is_u); break;
-            default:
-                if (y == 0) failed = true;
-                else if (op == TK_SLASH) l = int_const_of(is_u ? (__int128)(ux / uy) : x / y, size, is_u);
-                else l = int_const_of(is_u ? (__int128)(ux % uy) : x % y, size, is_u);
-                break;
-        }
+        FpConst r = eval_fp_const(cur, env, ltabs, prec + 1, depth + 1, failed);
+        if (op == TK_LAND)     l = int_const_of(const_is_true(l) && const_is_true(r));
+        else if (op == TK_LOR) l = int_const_of(const_is_true(l) || const_is_true(r));
+        else                   l = apply_const_op(op, l, r, failed);
     }
     return l;
 }
 
-static __device__ __noinline__ FpConst cast_const(const FpConst& v, const TypeRec& t, bool& failed) {
+static __device__ __noinline__ FpConst cast_const(const FpConst& v, const TuEnv& env, const TypeRec& t, bool& failed) {
+    if (t.kind == TY_BOOL) return int_const_of(const_is_true(v));
+    if (ty_is_complex(t)) {
+        const TypeRec& e = env.types[t.base];
+        return complex_const_of(cast_const(real_part(v), env, e, failed), cast_const(imag_part(v), env, e, failed));
+    }
     if (ty_is_float(t)) return fp_const_of(v.d, t.kind == TY_F32 ? 1 : 2);
-    if (t.kind == TY_BOOL) return int_const_of(v.rank ? (v.d != 0.0) : (v.i != 0));
     if (!ty_is_int(t) && !ty_is_wide(t)) failed = true;
     return int_const_of(v.i, (uint8_t)(t.size ? t.size : 4), t.is_unsigned != 0);
 }
@@ -2325,10 +2379,49 @@ static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv
         cur.pos++;
         return fp_const_of(d, rank);
     }
+    if (k == TK_IMAG_LIT) {
+        uint64_t bits = cur.tok_val();
+        uint16_t fl = cur.tok_flags();
+        cur.pos++;
+        if (fl & TF_IMAG_FP) {
+            double d; memcpy(&d, &bits, 8);
+            v = fp_const_of(d, (fl & TF_FLOAT32) ? 1 : 2);
+        } else {
+            uint8_t ct = ConstEval::ce_int_lit_ct(bits, fl);
+            v = int_const_of((__int128)bits, ct >= 2 ? 8 : 4, (ct & 1u) != 0);
+        }
+        return complex_const_of(imag_part(v), v);
+    }
+    if (k == TK_BUILTIN_INF || k == TK_BUILTIN_NAN) {
+        cur.pos++;
+        cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+        uint64_t bits = (k == TK_BUILTIN_INF) ? 0x7FF0000000000000ULL : 0x7FF8000000000000ULL;
+        double d; memcpy(&d, &bits, 8);
+        return fp_const_of(d, 2);
+    }
+    if (k == TK_REAL || k == TK_IMAG) {
+        cur.pos++;
+        v = eval_fp_const_unary(cur, env, ltabs, depth + 1, failed);
+        return (k == TK_REAL) ? real_part(v) : imag_part(v);
+    }
+    if (k == TK_BUILTIN_COMPLEX) {
+        cur.pos++;
+        if (!cur.match(TK_LPAREN)) failed = true;
+        v = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
+        if (!cur.match(TK_COMMA)) failed = true;
+        FpConst im = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
+        if (!cur.match(TK_RPAREN)) failed = true;
+        return complex_const_of(v, im);
+    }
     if (k == TK_MINUS || k == TK_PLUS || k == TK_BANG || k == TK_TILDE) {
         cur.pos++;
         v = eval_fp_const_unary(cur, env, ltabs, depth + 1, failed);
-        if (k == TK_BANG) return int_const_of(v.rank ? (v.d == 0.0) : (v.i == 0));
+        if (k == TK_BANG) return int_const_of(!const_is_true(v));
+        if (v.cplx && k != TK_PLUS) {
+            FpConst zero = v.rank ? fp_const_of(-0.0, v.rank) : int_const_of(0);
+            FpConst im = apply_const_op(TK_MINUS, zero, imag_part(v), failed);
+            return complex_const_of(k == TK_TILDE ? real_part(v) : apply_const_op(TK_MINUS, zero, real_part(v), failed), im);  // ~ conjugates
+        }
         if (v.rank) {
             if (k == TK_TILDE) failed = true;
             return (k == TK_MINUS) ? fp_const_of(-v.d, v.rank) : v;
@@ -2343,7 +2436,7 @@ static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv
             const TypeRec& t = env.types[parse_type_name(cur, env, depth + 1, ltabs)];
             cur.match(TK_RPAREN);
             v = eval_fp_const_unary(cur, env, ltabs, depth + 1, failed);
-            return cast_const(v, t, failed);
+            return cast_const(v, env, t, failed);
         }
         v = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
         if (!cur.match(TK_RPAREN)) failed = true;
@@ -3713,7 +3806,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
     uint16_t fl = 0, al = 0;
     bool has_void = false, has_bool = false, has_char = false, has_short = false;
     bool has_int = false, has_float = false, has_double = false;
-    bool has_signed = false, has_unsigned = false, has_int128 = false;
+    bool has_signed = false, has_unsigned = false, has_int128 = false, has_complex = false;
     int  long_cnt = 0;
     uint32_t custom_tid = UINT32_MAX;
 
@@ -3738,8 +3831,9 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_REGISTER: fl |= SF_REGISTER; pos++; continue;
             case TK_CONST:    fl |= SF_CONST;   pos++; continue;
             case TK_VOLATILE: fl |= SF_VOLATILE; pos++; continue;
-            case TK_AUTO: case TK_RESTRICT: case TK_COMPLEX:
+            case TK_AUTO: case TK_RESTRICT:
                 pos++; continue;
+            case TK_COMPLEX: has_complex = true; pos++; continue;
             case TK_VOID:     has_void = true; pos++; continue;
             case TK_BOOL:     has_bool = true; pos++; continue;
             case TK_CHAR_KW:  has_char = true; pos++; continue;
@@ -3859,6 +3953,8 @@ done_specs:
     else if (has_int128) res_tid = has_unsigned ? TID_U128 : TID_I128;
     else if (long_cnt >= 1) res_tid = has_unsigned ? TID_U64 : TID_I64;
     else if (has_unsigned) res_tid = TID_U32;
+    else if (has_complex && !has_int && !has_signed) res_tid = TID_F64;
+    if (has_complex) res_tid = ty_make_complex(res_tid);
     if (fl & (SF_SEG_GS | SF_SEG_FS)) {
         if (res_tid < env.max_types && !env.types[res_tid].is_complete &&
             (env.types[res_tid].kind == TY_STRUCT || env.types[res_tid].kind == TY_UNION)) {
@@ -4415,7 +4511,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         if (k == TK_LPAREN) bd++;
         else if (k == TK_RPAREN) { if (bd == 0) break; bd--; }
         else if (k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE || (k == TK_COMMA && bd == 0)) break;
-        has_fp = (k == TK_FLOAT || k == TK_INT128);
+        has_fp = (k == TK_FLOAT || k == TK_INT128 || k == TK_IMAG_LIT || k == TK_REAL || k == TK_IMAG);
     }
     if (has_fp) {
         bool failed = false;
@@ -4489,8 +4585,20 @@ static __device__ __noinline__ void emit_global_bitfield(TokCursor& cur, TuEnv& 
 
 static __device__ __noinline__ void emit_global_wide(TokCursor& cur, TuEnv& env, uint32_t off, const TypeRec& t, int depth, const LocalTypedefTable* ltabs) {
     bool failed = false, braced = cur.match(TK_LBRACE);
-    FpConst v = cast_const(eval_fp_const(cur, env, ltabs, 1, depth + 1, failed), t, failed);
-    if (!failed && off + t.size <= env.data_cap) memcpy(env.data + off, &v.i, 16);
+    FpConst v = cast_const(eval_fp_const(cur, env, ltabs, 1, depth + 1, failed), env, t, failed);
+    if (!failed && off + t.size <= env.data_cap) {
+        if (ty_is_complex(t)) {
+            const TypeRec& e = env.types[t.base];
+            for (uint32_t p = 0; p < 2; p++) {
+                FpConst part = p ? imag_part(v) : real_part(v);
+                float f = (float)part.d;
+                memcpy(env.data + off + p * e.size, !v.rank ? (const void*)&part.i : e.kind == TY_F32 ? (const void*)&f : (const void*)&part.d,
+                       e.size < 8 ? e.size : 8);
+            }
+        } else {
+            memcpy(env.data + off, &v.i, 16);
+        }
+    }
     if (braced) { cur.match(TK_COMMA); cur.match(TK_RBRACE); }
 }
 

@@ -2388,7 +2388,7 @@ __device__ inline bool icf_compute_key(
         }
         uint64_t tv = (k == TK_INT || k == TK_CHAR || k == TK_IDENT) ? __ldg(ts.d_val + p) : 0ULL;
         icf_mix(h0, h1, ((uint64_t)k << 56) ^ tv);
-        if (k == TK_FLOAT) {
+        if (k == TK_FLOAT || k == TK_IMAG_LIT) {
             uint32_t off = __ldg(ts.d_off + p), len = __ldg(ts.d_len + p);
             icf_mix(h0, h1, fnv1a_hash(ts.d_src + off, len));
         } else if (k == TK_IDENT && prev_k != TK_DOT && prev_k != TK_ARROW) {

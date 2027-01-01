@@ -1670,6 +1670,15 @@ struct FuncCompilerT {
                 a.mov_rm64(R11, RAX, 0); a.mov_mr64(base_reg, disp, R11);
                 a.mov_rm64(R11, RAX, 8); a.mov_mr64(base_reg, disp + 8, R11);
                 break;
+            case TY_COMPLEX:
+                for (uint32_t off = 0; off < t.size;) {
+                    uint32_t left = t.size - off;
+                    if (left >= 8)      { a.mov_rm64(R11, RAX, (int32_t)off);   a.mov_mr64(base_reg, disp + (int32_t)off, R11); off += 8; }
+                    else if (left >= 4) { a.mov_rm32(R11, RAX, (int32_t)off);   a.mov_mr32(base_reg, disp + (int32_t)off, R11); off += 4; }
+                    else if (left >= 2) { a.movzx_rm16(R11, RAX, (int32_t)off); a.mov_mr16(base_reg, disp + (int32_t)off, R11); off += 2; }
+                    else                { a.movzx_rm8(R11, RAX, (int32_t)off);  a.mov_mr8(base_reg, disp + (int32_t)off, R11);  off += 1; }
+                }
+                break;
             case TY_STRUCT: case TY_UNION:
                 if (t.size > 0) {
                     a.push(RDI); a.push(RSI); a.push(RCX);
@@ -1793,7 +1802,8 @@ struct FuncCompilerT {
         const TypeRec& t = env->types[to_tid];
         if (t.kind == TY_VOID) return;
         if (ty_is_wide(f) || ty_is_wide(t)) {
-            if (!(ty_is_wide(f) && ty_is_wide(t))) emit_cast_128(from_tid, to_tid);
+            if (ty_is_complex(f) || ty_is_complex(t)) emit_cast_complex(from_tid, to_tid);
+            else if (!(ty_is_wide(f) && ty_is_wide(t))) emit_cast_128(from_tid, to_tid);
             return;
         }
         if (ty_is_agg(t) || t.kind == TY_ARRAY) return;
@@ -1920,7 +1930,8 @@ struct FuncCompilerT {
         a.lea(RAX, RBP, slot, 16);
     }
     // RAX = is the number at [RAX] not 0?, as a value to test
-    __device__ __forceinline__ void emit_wide_truth() {
+    __device__ __noinline__ void emit_wide_truth(uint32_t tid) {
+        if (ty_is_complex(env->types[tid])) { emit_cast_complex(tid, TID_BOOL); return; }
         a.mov_rm64(RCX, RAX, 8);
         a.mov_rm64(RAX, RAX, 0);
         a.or_rr64(RAX, RCX);
@@ -1944,7 +1955,7 @@ struct FuncCompilerT {
             return;
         }
         if (t.kind == TY_BOOL) {
-            emit_wide_truth();
+            emit_wide_truth(from_tid);
             a.test_rr64(RAX, RAX);
             a.setcc(CC_NE, RAX);
         } else if (ty_is_float(t)) {
@@ -2082,6 +2093,185 @@ struct FuncCompilerT {
         emit_new_128();
         return ctid;
     }
+    // ---- _Complex: values are addresses, too ----
+    // Save the operand in RAX/XMM0 (its address, if it has several words) for emit_complex_part
+    __device__ __noinline__ int32_t emit_save_operand(uint32_t tid) {
+        int32_t slot = alloc_stack(8, 8);
+        if (ty_is_float(env->types[tid])) a.movsd_mx(RBP, slot, XMM0); else a.mov_mr64(RBP, slot, RAX);
+        return slot;
+    }
+    // RAX/XMM0 = real (0) or imaginary (1) part of a saved operand, converted to `elem`
+    __device__ __noinline__ void emit_complex_part(uint32_t tid, int32_t slot, uint32_t part, uint32_t elem) {
+        const TypeRec& t = env->types[tid];
+        if (ty_is_complex(t)) {
+            a.mov_rm64(RAX, RBP, slot);
+            emit_load(t.base, RAX, (int32_t)(part * env->types[t.base].size));
+            emit_cast(t.base, elem);
+        } else if (part) {
+            if (ty_is_float(env->types[elem])) a.pxor_xx(XMM0, XMM0); else a.xor_rr32(RAX, RAX);
+        } else {
+            if (ty_is_float(t)) emit_load(tid, RBP, slot); else a.mov_rm64(RAX, RBP, slot);
+            emit_cast(tid, elem);
+        }
+    }
+    // [out] = [l] op [r], all of type `elem`
+    __device__ __noinline__ void emit_slot_op(uint8_t op, uint32_t elem, int32_t l, int32_t r, int32_t out) {
+        emit_load(elem, RBP, l);
+        if (ty_is_float(env->types[elem])) a.movsd_rr(XMM1, XMM0); else a.mov_rr64(RCX, RAX);
+        emit_load(elem, RBP, r);
+        uint32_t res = emit_binary_op(op, elem, elem);
+        bool cmp = (op == TK_EQ || op == TK_NE || op == TK_LT);
+        if (!cmp) emit_cast(res, elem);
+        emit_store(cmp ? TID_I64 : elem, RBP, out);
+    }
+    __device__ __noinline__ void emit_cast_complex(uint32_t from_tid, uint32_t to_tid) {
+        const TypeRec& f = env->types[from_tid];
+        const TypeRec& t = env->types[to_tid];
+        int32_t src = emit_save_operand(from_tid);
+        if (t.kind == TY_BOOL) {
+            int32_t re = alloc_stack(8, 8);
+            emit_complex_part(from_tid, src, 0, TID_BOOL);
+            a.mov_mr64(RBP, re, RAX);
+            emit_complex_part(from_tid, src, 1, TID_BOOL);
+            a.mov_rm64(RCX, RBP, re);
+            a.or_rr64(RAX, RCX);
+        } else if (!ty_is_complex(t)) {
+            emit_complex_part(from_tid, src, 0, f.base);
+            emit_cast(f.base, to_tid);
+        } else {
+            uint32_t esz = env->types[t.base].size;
+            int32_t dst = alloc_stack(t.size, t.align);
+            for (uint32_t p = 0; p < 2; p++) {
+                emit_complex_part(from_tid, src, p, t.base);
+                emit_store(t.base, RBP, dst + (int32_t)(p * esz));
+            }
+            a.lea(RAX, RBP, dst, t.size);
+        }
+    }
+    // -z, or with only_im ~z: the conjugate
+    __device__ __noinline__ void emit_neg_complex(uint32_t tid, bool only_im) {
+        const TypeRec& t = env->types[tid];
+        const TypeRec& e = env->types[t.base];
+        int32_t src = emit_save_operand(tid), dst = alloc_stack(t.size, t.align);
+        for (uint32_t p = 0; p < 2; p++) {
+            emit_complex_part(tid, src, p, t.base);
+            if (p == 1 || !only_im) {
+                if (ty_is_float(e)) {
+                    if (e.kind == TY_F32) { a.mov_ri32(RAX, 0x80000000u); a.movd_xr(XMM1, RAX); }
+                    else { a.mov_ri64(RAX, 0x8000000000000000ULL); a.movq_xr(XMM1, RAX); }
+                    a.pxor_xx(XMM0, XMM1);
+                } else {
+                    a.neg64(RAX);
+                }
+            }
+            emit_store(t.base, RBP, dst + (int32_t)(p * e.size));
+        }
+        a.lea(RAX, RBP, dst, t.size);
+    }
+    // Division of complex integers by Smith's algorithm, as GCC does. Operands: (v[0] + v[1]i) / (v[2] + v[3]i)
+    __device__ __noinline__ void emit_complex_int_div(uint32_t elem, const int32_t v[4], int32_t re, int32_t im) {
+        int32_t abs[2], ratio = alloc_stack(8, 8), den = alloc_stack(8, 8);
+        for (int i = 0; i < 2; i++) {
+            abs[i] = alloc_stack(8, 8);
+            emit_load(elem, RBP, v[2 + i]);
+            if (!env->types[elem].is_unsigned) {
+                a.test_rr64(RAX, RAX);
+                uint32_t j_pos = a.jcc_rel32(CC_NS);
+                a.neg64(RAX);
+                a.patch_branch(j_pos, a.pos);
+            }
+            a.mov_mr64(RBP, abs[i], RAX);
+        }
+        a.mov_rm64(RCX, RBP, abs[0]);
+        a.mov_rm64(RAX, RBP, abs[1]);
+        a.cmp_rr64(RCX, RAX);
+        uint32_t j_less = a.jcc_rel32(CC_B), j_end = 0;
+        for (int less = 0; less < 2; less++) {
+            if (less) a.patch_branch(j_less, a.pos);
+            int32_t big = v[less ? 3 : 2], small = v[less ? 2 : 3];
+            emit_slot_op(TK_SLASH, elem, small, big, ratio);
+            emit_slot_op(TK_STAR, elem, small, ratio, den);
+            emit_slot_op(TK_PLUS, elem, den, big, den);
+            emit_slot_op(TK_STAR, elem, v[less ? 0 : 1], ratio, re);
+            emit_slot_op(TK_PLUS, elem, re, v[less ? 1 : 0], re);
+            emit_slot_op(TK_STAR, elem, v[less ? 1 : 0], ratio, im);
+            if (less) emit_slot_op(TK_MINUS, elem, im, v[0], im); else emit_slot_op(TK_MINUS, elem, v[1], im, im);
+            if (!less) j_end = a.jmp_rel32();
+        }
+        a.patch_branch(j_end, a.pos);
+        emit_slot_op(TK_SLASH, elem, re, den, re);
+        emit_slot_op(TK_SLASH, elem, im, den, im);
+    }
+    // LHS in RCX/XMM1, RHS in RAX/XMM0, and at least one of them is complex
+    __device__ __noinline__ uint32_t emit_binary_op_complex(uint8_t op, uint32_t ltid, uint32_t rtid) {
+        uint32_t ctid = ty_usual_arith(*env, ltid, rtid), elem = env->types[ctid].base;
+        const TypeRec& e = env->types[elem];
+        bool lc = ty_is_complex(env->types[ltid]), rc = ty_is_complex(env->types[rtid]);
+        int32_t rhs = emit_save_operand(rtid);
+        if (ty_is_float(env->types[ltid])) a.movsd_rr(XMM0, XMM1); else a.mov_rr64(RAX, RCX);
+        int32_t lhs = emit_save_operand(ltid);
+        int32_t v[4];  // real and imaginary part of the left operand, then of the right one
+        for (uint32_t i = 0; i < 4; i++) {
+            v[i] = alloc_stack(8, 8);
+            emit_complex_part(i < 2 ? ltid : rtid, i < 2 ? lhs : rhs, i & 1u, elem);
+            emit_store(elem, RBP, v[i]);
+        }
+        if (op == TK_EQ || op == TK_NE) {
+            emit_slot_op(TK_EQ, elem, v[0], v[2], v[0]);
+            emit_slot_op(TK_EQ, elem, v[1], v[3], v[1]);
+            a.mov_rm64(RAX, RBP, v[0]);
+            a.mov_rm64(RCX, RBP, v[1]);
+            a.and_rr64(RAX, RCX);
+            if (op == TK_NE) a.xor_ri64(RAX, 1);
+            return TID_I32;
+        }
+        int32_t res = alloc_stack(env->types[ctid].size, 16);
+        int32_t re = res, im = res + (int32_t)e.size;
+        if (op == TK_STAR && !(lc && rc)) {
+            emit_slot_op(op, elem, v[0], v[2], re);
+            if (lc) emit_slot_op(op, elem, v[1], v[2], im); else emit_slot_op(op, elem, v[0], v[3], im);
+        } else if (op == TK_SLASH && !rc) {
+            emit_slot_op(op, elem, v[0], v[2], re);
+            emit_slot_op(op, elem, v[1], v[2], im);
+        } else if ((op == TK_STAR || op == TK_SLASH) && ty_is_float(e)) {
+            // These handle infinities and NaN as C99 Annex G requires
+            for (uint32_t i = 0; i < 4; i++) {
+                if (e.kind == TY_F32) a.movss_xm((uint8_t)i, RBP, v[i]); else a.movsd_xm((uint8_t)i, RBP, v[i]);
+            }
+            if (e.kind == TY_F32) {
+                if (op == TK_STAR) emit_libgcc_call("__mulsc3", ctid); else emit_libgcc_call("__divsc3", ctid);
+                a.movsd_mx(RBP, res, XMM0);
+            } else {
+                if (op == TK_STAR) emit_libgcc_call("__muldc3", ctid); else emit_libgcc_call("__divdc3", ctid);
+                a.movsd_mx(RBP, re, XMM0);
+                a.movsd_mx(RBP, im, XMM1);
+            }
+        } else if (op == TK_STAR) {
+            int32_t t = alloc_stack(8, 8);
+            emit_slot_op(TK_STAR, elem, v[0], v[2], re);
+            emit_slot_op(TK_STAR, elem, v[1], v[3], t);
+            emit_slot_op(TK_MINUS, elem, re, t, re);
+            emit_slot_op(TK_STAR, elem, v[0], v[3], im);
+            emit_slot_op(TK_STAR, elem, v[1], v[2], t);
+            emit_slot_op(TK_PLUS, elem, im, t, im);
+        } else if (op == TK_SLASH) {
+            emit_complex_int_div(elem, v, re, im);
+        } else {
+            emit_slot_op(op, elem, v[0], v[2], re);
+            if (!lc && op == TK_MINUS && ty_is_float(e)) {
+                // -im, not 0 - im
+                a.mov_ri64(RAX, 0x8000000000000000ULL);
+                a.mov_mr64(RBP, v[1], RAX);
+                if (e.kind == TY_F32) { a.mov_ri32(RAX, 0x80000000u); a.mov_mr32(RBP, v[1], RAX); }
+            }
+            if (!rc)                     { emit_load(elem, RBP, v[1]); emit_store(elem, RBP, im); }
+            else if (!lc && op == TK_PLUS) { emit_load(elem, RBP, v[3]); emit_store(elem, RBP, im); }
+            else emit_slot_op(op, elem, v[1], v[3], im);
+        }
+        a.lea(RAX, RBP, res, env->types[ctid].size);
+        return ctid;
+    }
+
     // __builtin_*_overflow of operands or a result with different types: calculates in 128 bits, which is exact for
     // operands of up to 64 bits. The operands are in slot[], the address of the result in RAX. RAX = overflow?
     __device__ __noinline__ void emit_overflow_op_128(uint8_t op, const uint32_t at[2], const int32_t slot[2], uint32_t res_tid) {
@@ -2144,7 +2334,7 @@ struct FuncCompilerT {
             if (op == TK_STAR) {
                 // a != 0 && result / a != b. The division traps for INT128_MIN / -1, which also overflows.
                 a.lea(RAX, RBP, slot[0], 16);
-                emit_wide_truth();
+                emit_wide_truth(wt);
                 a.test_rr64(RAX, RAX);
                 uint32_t j_zero = a.jcc_rel32(CC_E);
                 calc(TK_SLASH, res, slot[0]);
@@ -2219,7 +2409,7 @@ struct FuncCompilerT {
                 return a.jcc_rel32(CC_NE);
             }
         }
-        if (ty_is_wide(env->types[tid])) emit_wide_truth();
+        if (ty_is_wide(env->types[tid])) emit_wide_truth(tid);
         a.test_rr64(RAX, RAX);
         return a.jcc_rel32(jump_if_zero ? CC_E : CC_NE);
     }
@@ -2910,6 +3100,14 @@ struct FuncCompilerT {
             uint32_t elem = (env->types[dt].kind == TY_PTR) ? env->types[dt].base : TID_I8;
             return {elem, true, 0, 0, env->types[elem].addr_space};
         }
+        if (k == TK_REAL || k == TK_IMAG) {
+            cur.pos++;
+            ExprVal v = gen_addr(depth + 1);
+            const TypeRec& t = env->types[v.type_id];
+            if (!ty_is_complex(t)) return v;
+            if (k == TK_IMAG) a.add_ri64(RAX, (int32_t)env->types[t.base].size);
+            return {t.base, true, 0, 0};
+        }
         if (k == TK_LPAREN) {
             // GNU statement expression `({ ...; ptr; })->field` (e.g. `&PF_NO_TAIL(page, 1)->flags`!)
             if (cur.kind(1) == TK_LBRACE) {
@@ -3105,6 +3303,35 @@ struct FuncCompilerT {
             cur.pos++;
             a.mov_ri64(RAX, val);
             return {TID_I32, false, 0, 0};
+        }
+        if (k == TK_IMAG_LIT) {
+            uint64_t val = cur.tok_val();
+            uint16_t fl = cur.tok_flags();
+            cur.pos++;
+            uint32_t elem = !(fl & TF_IMAG_FP) ? int_lit_type(val, fl) : (fl & TF_FLOAT32) ? TID_F32 : (fl & TF_LDOUBLE) ? TID_F80 : TID_F64;
+            uint32_t tid = ty_make_complex(elem), size = env->types[tid].size;
+            int32_t slot = alloc_stack(size, 16);
+            emit_zero_stack(slot, size);
+            if (fl & TF_IMAG_FP) emit_float_imm(val, elem == TID_F32); else a.mov_ri64(RAX, val);
+            emit_store(elem, RBP, slot + (int32_t)(size / 2));
+            a.lea(RAX, RBP, slot, size);
+            return {tid, false, 0, 0};
+        }
+        if (k == TK_BUILTIN_COMPLEX) {
+            cur.pos++; cur.match(TK_LPAREN);
+            uint32_t at = gen_assign(depth + 1).type_id;
+            int32_t re = emit_save_operand(at);
+            cur.match(TK_COMMA);
+            uint32_t bt = gen_assign(depth + 1).type_id;
+            cur.match(TK_RPAREN);
+            uint32_t tid = ty_make_complex(ty_usual_arith(*env, at, bt)), elem = env->types[tid].base, size = env->types[tid].size;
+            int32_t slot = alloc_stack(size, 16);
+            emit_cast(bt, elem);
+            emit_store(elem, RBP, slot + (int32_t)(size / 2));
+            emit_complex_part(at, re, 0, elem);
+            emit_store(elem, RBP, slot);
+            a.lea(RAX, RBP, slot, size);
+            return {tid, false, 0, 0};
         }
         if (k == TK_FLOAT) {
             uint64_t bits = cur.tok_val();
@@ -4098,6 +4325,18 @@ struct FuncCompilerT {
             }
             return {elem, true, 0, 0, as};
         }
+        if (k == TK_REAL || k == TK_IMAG) {
+            cur.pos++;
+            ExprVal v = gen_unary(depth + 1);
+            const TypeRec& t = env->types[v.type_id];
+            if (ty_is_complex(t)) {
+                if (k == TK_IMAG) a.add_ri64(RAX, (int32_t)env->types[t.base].size);
+                emit_load(t.base, RAX, 0);
+                return {t.base, true, 0, 0};
+            }
+            if (k == TK_IMAG) { a.mov_ri64(RAX, 0); emit_cast(TID_I32, v.type_id); }
+            return {v.type_id, false, 0, 0};
+        }
         if (k == TK_PLUS) {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
@@ -4116,6 +4355,8 @@ struct FuncCompilerT {
                 if (env->types[dt].kind == TY_F32) { a.mov_ri32(RAX, 0x80000000u); a.movd_xr(XMM1, RAX); }
                 else { a.mov_ri64(RAX, 0x8000000000000000ULL); a.movq_xr(XMM1, RAX); }
                 a.pxor_xx(XMM0, XMM1);
+            } else if (ty_is_complex(env->types[dt])) {
+                emit_neg_complex(dt, false);
             } else if (ty_is_wide(env->types[dt])) {  // ~x + 1
                 a.mov_rm64(RDX, RAX, 8);
                 a.mov_rm64(RAX, RAX, 0);
@@ -4138,6 +4379,10 @@ struct FuncCompilerT {
             ExprVal v = gen_unary(depth + 1);
             v.type_id = bitfield_promoted_type(v);
             uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
+            if (ty_is_complex(env->types[dt])) {
+                emit_neg_complex(dt, true);
+                return {dt, false, 0, 0};
+            }
             if (ty_is_wide(env->types[dt])) {
                 a.mov_rm64(RDX, RAX, 8);
                 a.mov_rm64(RAX, RAX, 0);
@@ -4162,7 +4407,7 @@ struct FuncCompilerT {
                 a.setcc(CC_NP, RCX);
                 a.and_rr64(RAX, RCX);
             } else {
-                if (ty_is_wide(env->types[dt])) emit_wide_truth();
+                if (ty_is_wide(env->types[dt])) emit_wide_truth(dt);
                 a.test_rr64(RAX, RAX);
                 a.setcc(CC_E, RAX);
             }
@@ -4236,6 +4481,7 @@ struct FuncCompilerT {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
 
+        if (ty_is_complex(lt) || ty_is_complex(rt)) return emit_binary_op_complex(op, ltid, rtid);
         if (ty_is_wide(lt) || ty_is_wide(rt)) return emit_binary_op_128(op, ltid, rtid);
 
         // Pointer arithmetic!
@@ -8629,11 +8875,13 @@ struct FuncCompilerT {
                     bool rf = ty_is_float(env->types[ret_tid]);
                     int32_t s1 = alloc_stack(8, 8);
                     int32_t s2 = alloc_stack(8, 8);
-                    if (rf) { a.movsd_mx(RBP, s1, XMM0); a.movsd_mx(RBP, s2, XMM1); }
-                    else { a.mov_mr64(RBP, s1, RAX); a.mov_mr64(RBP, s2, RDX); }
+                    bool agg = ty_is_agg(env->types[ret_tid]);  // can use both kinds of registers
+                    int32_t s3 = agg ? alloc_stack(16, 8) : 0;
+                    if (!rf) { a.mov_mr64(RBP, s1, RAX); a.mov_mr64(RBP, s2, RDX); }
+                    if (rf || agg) { a.movsd_mx(RBP, agg ? s3 : s1, XMM0); a.movsd_mx(RBP, agg ? s3 + 8 : s2, XMM1); }
                     emit_cleanups_down_to(fn_local_base);
-                    if (rf) { a.movsd_xm(XMM0, RBP, s1); a.movsd_xm(XMM1, RBP, s2); }
-                    else { a.mov_rm64(RAX, RBP, s1); a.mov_rm64(RDX, RBP, s2); }
+                    if (!rf) { a.mov_rm64(RAX, RBP, s1); a.mov_rm64(RDX, RBP, s2); }
+                    if (rf || agg) { a.movsd_xm(XMM0, RBP, agg ? s3 : s1); a.movsd_xm(XMM1, RBP, agg ? s3 + 8 : s2); }
                 } else {
                     emit_cleanups_down_to(fn_local_base);
                 }

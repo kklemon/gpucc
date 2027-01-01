@@ -90,6 +90,13 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("_Generic"):              return (len == 8)  ? TK_GENERIC : TK_IDENT;
         case lex_kw_hash("__auto_type"):           return (len == 11) ? TK_AUTO_TYPE : TK_IDENT;
         case lex_kw_hash("_Complex"):              return (len == 8)  ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__complex__"):           return (len == 11) ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__complex"):             return (len == 9)  ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__real__"):              return (len == 8)  ? TK_REAL : TK_IDENT;
+        case lex_kw_hash("__real"):                return (len == 6)  ? TK_REAL : TK_IDENT;
+        case lex_kw_hash("__imag__"):              return (len == 8)  ? TK_IMAG : TK_IDENT;
+        case lex_kw_hash("__imag"):                return (len == 6)  ? TK_IMAG : TK_IDENT;
+        case lex_kw_hash("__builtin_complex"):     return (len == 17) ? TK_BUILTIN_COMPLEX : TK_IDENT;
         case lex_kw_hash("_Alignof"):              return (len == 8)  ? TK_ALIGNOF : TK_IDENT;
         case lex_kw_hash("_Alignas"):              return (len == 8)  ? TK_ALIGNAS : TK_IDENT;
         case lex_kw_hash("_Noreturn"):             return (len == 9)  ? TK_NORETURN : TK_IDENT;
@@ -317,8 +324,13 @@ __device__ __noinline__ void parse_float_token(
 {
     uint16_t fl = 0;
     uint32_t end = len;
-    if (end > 0 && (s[end-1] == 'f' || s[end-1] == 'F')) { fl |= TF_FLOAT32; end--; }
-    else if (end > 0 && (s[end-1] == 'l' || s[end-1] == 'L')) { fl |= TF_LDOUBLE; end--; }
+    for (; end > 0; end--) {
+        char c = (char)(s[end-1] | 32);
+        if (c == 'f') fl |= TF_FLOAT32;
+        else if (c == 'l') fl |= TF_LDOUBLE;
+        else if (c == 'i' || c == 'j') fl |= TF_IMAG_FP;
+        else break;
+    }
 
     double dv = 0.0;
     if (is_hex) {
@@ -430,6 +442,7 @@ __device__ __forceinline__ void parse_number_token(
             char c = s[i++];
             if (c == 'u' || c == 'U') fl |= TF_UNSIGNED;
             else if (c == 'l' || c == 'L') lcnt++;
+            else if (c == 'i' || c == 'j' || c == 'I' || c == 'J') out_kind = TK_IMAG_LIT;
         }
         if (lcnt >= 2) fl |= TF_LLONG;
         else if (lcnt == 1) fl |= TF_LONG;
@@ -438,6 +451,7 @@ __device__ __forceinline__ void parse_number_token(
     } else {
         out_kind = TK_FLOAT;
         parse_float_token(s, len, is_hex, out_val, out_flags);
+        if (out_flags & TF_IMAG_FP) out_kind = TK_IMAG_LIT;
     }
 }
 
