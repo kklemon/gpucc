@@ -1184,6 +1184,10 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     }
 }
 
+static cudaEvent_t s_ev_opt0 = nullptr;
+static cudaEvent_t s_ev_opt1 = nullptr;
+static bool        s_ev_opt_pending = false;
+
 static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
     OptTraceRec* d_otr = S.tr ? S.P.opt_trace.ensure<OptTraceRec>(1) : nullptr;
     if (S.tr) CUDA_CHECK(cudaMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
@@ -1198,9 +1202,12 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
         CUDA_CHECK(cudaEventCreate(&oe_cmov));
         CUDA_CHECK(cudaEventCreate(&oe_ra));
         CUDA_CHECK(cudaEventCreate(&oe_post));
+    } else if (!s_ev_opt0) {
+        CUDA_CHECK(cudaEventCreate(&s_ev_opt0));
+        CUDA_CHECK(cudaEventCreate(&s_ev_opt1));
     }
 
-    CUDA_CHECK(cudaEventRecord(S.P.ev0));
+    CUDA_CHECK(cudaEventRecord(S.tr ? S.P.ev0 : s_ev_opt0));
     if (S.total_funcs > 0) {
         const uint32_t* icf_canon = S.enable_icf ? S.d_icf_canon : nullptr;
         if (cf_opt_level(S.compile_flags) >= 2u) {
@@ -1265,12 +1272,13 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
         CUDA_CHECK(cudaEventRecord(oe_ra));
         CUDA_CHECK(cudaEventRecord(oe_post));
     }
-    CUDA_CHECK(cudaEventRecord(S.P.ev1));
-    CUDA_CHECK(cudaEventSynchronize(S.P.ev1));
-    float fms = 0;
-    CUDA_CHECK(cudaEventElapsedTime(&fms, S.P.ev0, S.P.ev1));
-    prof.gpu_ir_opt_regalloc_ms = fms;
     if (S.tr) {
+        CUDA_CHECK(cudaEventRecord(S.P.ev1));
+        CUDA_CHECK(cudaEventSynchronize(S.P.ev1));
+        float fms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&fms, S.P.ev0, S.P.ev1));
+        prof.gpu_ir_opt_regalloc_ms = fms;
+        s_ev_opt_pending = false;
         float t_sroa = 0, t_ltco = 0, t_unr = 0, t_cfg = 0, t_cmov = 0, t_ra = 0, t_post = 0, t_simd = 0;
         CUDA_CHECK(cudaEventElapsedTime(&t_sroa, S.P.ev0, oe_sroa));
         CUDA_CHECK(cudaEventElapsedTime(&t_ltco, oe_sroa, oe_ltco));
@@ -1290,21 +1298,28 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
                 ot.max_kclk, ot.tu_id, ot.ir_len, ot.nc,
                 ot.s0_kclk, ot.s1_kclk, ot.s2_setjmp_kclk, ot.s2_cand_kclk, ot.s2_lea_kclk, ot.s2_rew_kclk, ot.s3_kclk);
         fflush(stderr);
+    } else {
+        CUDA_CHECK(cudaEventRecord(s_ev_opt1));
+        s_ev_opt_pending = true;
     }
 }
 
+static cudaEvent_t s_ev_low0 = nullptr;
+static cudaEvent_t s_ev_low1 = nullptr;
+static bool        s_ev_low_pending = false;
+
 static void run_d3_lower_x86(ArchDWaveState& S, CompileProfile& prof) {
-    uint32_t ir_used = 0;
-    CUDA_CHECK(cudaMemcpy(&ir_used, S.d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    if (ir_used > S.ir_arena_cap) {
-        fprintf(stderr, "gpucc WARNING: IR_ARENA_CAP overflow (%u > %u)!\n", ir_used, S.ir_arena_cap);
-        ir_used = S.ir_arena_cap;
-    }
-    uint32_t* d_ir_to_byte = ad_ensure_pooled<uint32_t>(S.P.ir_to_byte, ir_used + 16);
+    // Zero-sync dispatch: size d_ir_to_byte directly from S.ir_arena_cap and defer
+    // event/overflow checks until run_d4_emit_elf_and_d2h's existing sync!
+    uint32_t* d_ir_to_byte = ad_ensure_pooled<uint32_t>(S.P.ir_to_byte, S.ir_arena_cap + 16);
     S.d_code_arena         = ad_ensure_pooled<uint8_t>(S.P.code_arena, S.code_arena_cap);
     S.d_reloc_arena        = ad_ensure_pooled<RelocRec>(S.P.reloc_arena, S.reloc_arena_cap);
 
-    CUDA_CHECK(cudaEventRecord(S.P.ev0));
+    if (!s_ev_low0) {
+        CUDA_CHECK(cudaEventCreate(&s_ev_low0));
+        CUDA_CHECK(cudaEventCreate(&s_ev_low1));
+    }
+    CUDA_CHECK(cudaEventRecord(s_ev_low0));
     if (S.total_funcs > 0) {
         arch_d::launch_lower_x86(
             S.warp_blocks, S.d_jobs, S.d_vals_out, S.total_funcs, S.d_bumps + 5, S.d_ir_arena, S.d_meta,
@@ -1318,17 +1333,9 @@ static void run_d3_lower_x86(ArchDWaveState& S, CompileProfile& prof) {
             arch_d::launch_icf_clear_dead_canons(S.d_jobs, S.d_meta, S.total_funcs);
         }
     }
-    CUDA_CHECK(cudaEventRecord(S.P.ev1));
-    CUDA_CHECK(cudaEventSynchronize(S.P.ev1));
-    float fms = 0;
-    CUDA_CHECK(cudaEventElapsedTime(&fms, S.P.ev0, S.P.ev1));
-    prof.gpu_x86_lower_ms = fms;
-    {
-        uint32_t h_cr[2] = {0, 0};
-        CUDA_CHECK(cudaMemcpy(h_cr, S.d_bumps + 2, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
-        if (h_cr[0] > S.code_arena_cap)  fprintf(stderr, "gpucc WARNING: CODE_ARENA_CAP overflow (%u > %u)!\n", h_cr[0], S.code_arena_cap);
-        if (h_cr[1] > S.reloc_arena_cap) fprintf(stderr, "gpucc WARNING: RELOC_ARENA_CAP overflow (%u > %u)!\n", h_cr[1], S.reloc_arena_cap);
-    }
+    CUDA_CHECK(cudaEventRecord(s_ev_low1));
+    s_ev_low_pending = true;
+    (void)prof;
 }
 
 static void collect_asm_fallback_packs(
@@ -1549,7 +1556,7 @@ static void run_d4_emit_elf_and_d2h(
     }
     CUDA_CHECK(cudaEventRecord(S.P.ev0));
     if (S.tr) CUDA_CHECK(cudaEventRecord(ee_0));
-    arch_d::launch_elf_layout_tus(S.num_tus, S.d_tus, S.d_envs, S.d_jobs, S.total_funcs, S.d_reloc_arena, S.ts.d_src, d_elf_out, d_elf_szs);
+    arch_d::launch_elf_layout_tus(S.num_tus, S.d_tus, S.d_envs, S.d_jobs, S.total_funcs, S.d_reloc_arena, S.ts.d_src, d_elf_out, d_elf_szs, S.d_sym_map, S.max_syms_tu);
     if (S.tr) CUDA_CHECK(cudaEventRecord(ee_1));
     gpu_prim::exclusive_sum(S.P.cub_tmp, d_elf_szs, d_elf_offs, S.num_tus + 1);
     uint32_t total_elf_bytes = 0;
@@ -1568,6 +1575,23 @@ static void run_d4_emit_elf_and_d2h(
     float fms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&fms, S.P.ev0, S.P.ev1));
     prof.gpu_elf_build_ms = fms;
+    if (s_ev_opt_pending) {
+        float oms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&oms, s_ev_opt0, s_ev_opt1));
+        prof.gpu_ir_opt_regalloc_ms = oms;
+        s_ev_opt_pending = false;
+    }
+    if (s_ev_low_pending) {
+        float lms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&lms, s_ev_low0, s_ev_low1));
+        prof.gpu_x86_lower_ms = lms;
+        s_ev_low_pending = false;
+        uint32_t h_bumps[3] = {0, 0, 0};
+        CUDA_CHECK(cudaMemcpy(h_bumps, S.d_bumps + 1, sizeof(uint32_t) * 3, cudaMemcpyDeviceToHost));
+        if (h_bumps[0] > S.ir_arena_cap)    fprintf(stderr, "gpucc WARNING: IR_ARENA_CAP overflow (%u > %u)!\n", h_bumps[0], S.ir_arena_cap);
+        if (h_bumps[1] > S.code_arena_cap)  fprintf(stderr, "gpucc WARNING: CODE_ARENA_CAP overflow (%u > %u)!\n", h_bumps[1], S.code_arena_cap);
+        if (h_bumps[2] > S.reloc_arena_cap) fprintf(stderr, "gpucc WARNING: RELOC_ARENA_CAP overflow (%u > %u)!\n", h_bumps[2], S.reloc_arena_cap);
+    }
     if (S.tr) {
         float e1=0, e2=0, e3=0, e4=0;
         cudaEventElapsedTime(&e1, ee_0, ee_1);

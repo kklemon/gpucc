@@ -12,7 +12,6 @@ static constexpr uint32_t MAX_FULL_TRIPS    = 16u;
 static constexpr uint32_t MAX_FULL_BODY_OPS = 160u;
 static constexpr uint32_t MAX_RT4_BODY_OPS  = 64u;
 static constexpr uint32_t MAX_RT2_BODY_OPS  = 240u;
-static constexpr uint32_t NUM_WORK_WARPS    = 328u;
 static constexpr uint32_t WARPS_PER_BLOCK   = 4u;
 static constexpr uint32_t BLOCK_THREADS     = WARPS_PER_BLOCK * 32u;
 static constexpr uint32_t SLOT_HT_CAP       = 256u;
@@ -711,14 +710,16 @@ __device__ __noinline__ void compute_exact_liveness(
         if (num_bbs == 1u) {
             converged_flag = 1u;
         } else {
-            if (lane == 0u) {
-                for (uint32_t iter = 0u; iter < 32u; iter++) {
-                    bool changed = false;
-                    for (int32_t bi = (int32_t)num_bbs - 1; bi >= 0; bi--) {
-                        uint32_t b = (uint32_t)bi;
+            const int32_t b_last = (((int32_t)num_bbs - 1) & ~31);
+            for (uint32_t iter = 0u; iter < 48u; iter++) {
+                uint32_t my_chg = 0u;
+                for (int32_t base = b_last; base >= 0; base -= 32) {
+                    uint32_t b = (uint32_t)base + lane;
+                    uint16_t ig = 0u, ix = 0u; uint8_t nfb = 0u;
+                    bool chg = false;
+                    if (b < num_bbs) {
                         uint8_t efl = sm.liv.exit_fl[b];
-                        uint16_t og = 0u, ox = 0u;
-                        uint8_t  of = 0u;
+                        uint16_t og = 0u, ox = 0u; uint8_t of = 0u;
                         if (efl & 8u) {
                             og = 0xFFFFu; ox = 0xFFFFu; of = 1u;
                         } else {
@@ -736,22 +737,25 @@ __device__ __noinline__ void compute_exact_liveness(
                                 of |= (uint8_t)((sm.liv.fl_bits[s1] >> 2) & 1u);
                             }
                         }
-                        uint16_t ig = (uint16_t)(sm.liv.use_gp[b]  | (og & ~sm.liv.def_gp[b]));
-                        uint16_t ix = (uint16_t)(sm.liv.use_xmm[b] | (ox & ~sm.liv.def_xmm[b]));
-                        uint8_t  fb = sm.liv.fl_bits[b];
-                        uint8_t  if_ = (uint8_t)((fb & 1u) | ((fb & 2u) ? 0u : of));
-                        uint8_t  nfb = (uint8_t)((fb & 3u) | (if_ << 2));
+                        ig = (uint16_t)(sm.liv.use_gp[b]  | (og & ~sm.liv.def_gp[b]));
+                        ix = (uint16_t)(sm.liv.use_xmm[b] | (ox & ~sm.liv.def_xmm[b]));
+                        uint8_t fb = sm.liv.fl_bits[b];
+                        uint8_t if_ = (uint8_t)((fb & 1u) | ((fb & 2u) ? 0u : of));
+                        nfb = (uint8_t)((fb & 3u) | (if_ << 2));
                         if (ig != sm.liv.in_gp[b] || ix != sm.liv.in_xmm[b] || nfb != fb) {
-                            sm.liv.in_gp[b]   = ig;
-                            sm.liv.in_xmm[b]  = ix;
-                            sm.liv.fl_bits[b] = nfb;
-                            changed = true;
+                            chg = true; my_chg = 1u;
                         }
                     }
-                    if (!changed) { converged_flag = 1u; break; }
+                    __syncwarp();
+                    if (chg) {
+                        sm.liv.in_gp[b]   = ig;
+                        sm.liv.in_xmm[b]  = ix;
+                        sm.liv.fl_bits[b] = nfb;
+                    }
+                    __syncwarp();
                 }
+                if (!__any_sync(0xFFFFFFFFu, my_chg != 0u)) { converged_flag = 1u; break; }
             }
-            converged_flag = __shfl_sync(0xFFFFFFFFu, converged_flag, 0);
         }
 
         if (!converged_flag) {
@@ -902,11 +906,14 @@ __device__ __noinline__ void compute_exact_liveness(
         }
         __syncwarp();
         uint32_t converged_flag = 0u;
-        if (lane == 0u) {
-            for (uint32_t iter = 0u; iter < 24u; iter++) {
-                bool changed = false;
-                for (int32_t bi = (int32_t)num_bbs - 1; bi >= 0; bi--) {
-                    uint32_t b = (uint32_t)bi;
+        const int32_t b_last = (((int32_t)num_bbs - 1) & ~31);
+        for (uint32_t iter = 0u; iter < 40u; iter++) {
+            uint32_t my_chg = 0u;
+            for (int32_t base = b_last; base >= 0; base -= 32) {
+                uint32_t b = (uint32_t)base + lane;
+                uint16_t ig = 0u, ix = 0u; uint8_t nfb = 0u;
+                bool chg = false;
+                if (b < num_bbs) {
                     uint8_t efl = wsc.wliv_exit_fl[b];
                     uint16_t og = 0u, ox = 0u; uint8_t of = 0u;
                     if (efl & 8u) { og = 0xFFFFu; ox = 0xFFFFu; of = 1u; }
@@ -915,20 +922,21 @@ __device__ __noinline__ void compute_exact_liveness(
                         if (efl & 1u) { uint16_t s0 = wsc.wliv_succ0[b]; og |= wsc.wliv_in_gp[s0]; ox |= wsc.wliv_in_xmm[s0]; of |= (uint8_t)((wsc.wliv_fl_bits[s0] >> 2) & 1u); }
                         if (efl & 2u) { uint16_t s1 = wsc.wliv_succ1[b]; og |= wsc.wliv_in_gp[s1]; ox |= wsc.wliv_in_xmm[s1]; of |= (uint8_t)((wsc.wliv_fl_bits[s1] >> 2) & 1u); }
                     }
-                    uint16_t ig = (uint16_t)(wsc.wliv_use_gp[b]  | (og & ~wsc.wliv_def_gp[b]));
-                    uint16_t ix = (uint16_t)(wsc.wliv_use_xmm[b] | (ox & ~wsc.wliv_def_xmm[b]));
-                    uint8_t  fb = wsc.wliv_fl_bits[b];
-                    uint8_t  if_ = (uint8_t)((fb & 1u) | ((fb & 2u) ? 0u : of));
-                    uint8_t  nfb = (uint8_t)((fb & 3u) | (if_ << 2));
+                    ig = (uint16_t)(wsc.wliv_use_gp[b]  | (og & ~wsc.wliv_def_gp[b]));
+                    ix = (uint16_t)(wsc.wliv_use_xmm[b] | (ox & ~wsc.wliv_def_xmm[b]));
+                    uint8_t fb = wsc.wliv_fl_bits[b];
+                    uint8_t if_ = (uint8_t)((fb & 1u) | ((fb & 2u) ? 0u : of));
+                    nfb = (uint8_t)((fb & 3u) | (if_ << 2));
                     if (ig != wsc.wliv_in_gp[b] || ix != wsc.wliv_in_xmm[b] || nfb != fb) {
-                        wsc.wliv_in_gp[b] = ig; wsc.wliv_in_xmm[b] = ix; wsc.wliv_fl_bits[b] = nfb;
-                        changed = true;
+                        chg = true; my_chg = 1u;
                     }
                 }
-                if (!changed) { converged_flag = 1u; break; }
+                __syncwarp();
+                if (chg) { wsc.wliv_in_gp[b] = ig; wsc.wliv_in_xmm[b] = ix; wsc.wliv_fl_bits[b] = nfb; }
+                __syncwarp();
             }
+            if (!__any_sync(0xFFFFFFFFu, my_chg != 0u)) { converged_flag = 1u; break; }
         }
-        converged_flag = __shfl_sync(0xFFFFFFFFu, converged_flag, 0);
         if (!converged_flag) {
             for (uint32_t i = lane; i < n; i += 32u) { wsc.live_gp[i] = 0xFFFFu; wsc.live_xmm[i] = 0xFFFFu; wsc.live_fl[i] = 1u; }
             if (lane == 0u) { wsc.live_gp[n] = 0xFFFFu; wsc.live_xmm[n] = 0xFFFFu; wsc.live_fl[n] = 1u; }
@@ -3706,7 +3714,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
     uint32_t lane    = threadIdx.x & 31u;
     uint32_t wid_blk = threadIdx.x >> 5;
     uint32_t g_wid   = blockIdx.x * WARPS_PER_BLOCK + wid_blk;
-    if (g_wid >= NUM_WORK_WARPS) return;
 
     UnrollWarpSmem&      sm  = s_smem[wid_blk];
     UnrollWorkerScratch& wsc = d_wscratch[g_wid];
@@ -3818,7 +3825,10 @@ void launch_ir_opt_unroll(
         return;
     }
 
-    uint32_t active_warps = (num_jobs < NUM_WORK_WARPS) ? num_jobs : NUM_WORK_WARPS;
+    uint32_t sm_cnt = (uint32_t)gpu_dev_info().sm_count;
+    uint32_t max_work_warps = sm_cnt * WARPS_PER_BLOCK; // 1 block/SM across all SMs -> max L1 for UnrollWorkerScratch!
+    if (max_work_warps < 32u) max_work_warps = 32u;
+    uint32_t active_warps = (num_jobs < max_work_warps) ? num_jobs : max_work_warps;
     if (active_warps < 1u) active_warps = 1u;
     uint32_t work_blocks = (active_warps + WARPS_PER_BLOCK - 1u) / WARPS_PER_BLOCK;
     if (warp_blocks > 0u && work_blocks > warp_blocks) work_blocks = warp_blocks;
