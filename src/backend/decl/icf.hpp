@@ -10,7 +10,7 @@ struct IcfHtEntry {
     uint32_t canon_jid;
     uint32_t pad;
 };
-static constexpr uint32_t ICF_HT_CAP = 131072u; // power of 2 (3 MB in VRAM)
+static constexpr uint32_t ICF_HT_CAP = 262144u; // power of 2 (6 MB in VRAM)
 
 namespace arch_d {
 
@@ -18,10 +18,11 @@ void launch_icf_claim(
     TokenStreamSoA ts, TokenStreamSoA pch_ts,
     const TuEnv* d_envs, const TuEnv* d_pch_envs, const int8_t* d_tu_pch_id,
     const FuncJob* d_jobs, uint32_t total_funcs,
-    IcfHtEntry* d_ht, uint64_t* d_job_keys);
+    IcfHtEntry* d_ht, uint64_t* d_job_keys,
+    uint64_t* d_pch_type_hash = nullptr, uint32_t num_pchs = 0u, uint32_t pch_type_stride = 0u);
 
 void launch_icf_assign(
-    FuncJob* d_jobs, uint32_t total_funcs,
+    FuncJob* d_jobs, const int8_t* d_tu_pch_id, uint32_t total_funcs,
     const IcfHtEntry* d_ht, const uint64_t* d_job_keys,
     uint32_t* d_job_par_id, uint32_t* d_icf_canon,
     uint8_t* d_icf_has_dup, uint32_t* d_icf_stats);

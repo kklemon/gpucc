@@ -105,19 +105,35 @@ template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::resolve_generic_selection(
     int depth, uint32_t& out_win_s, uint32_t& out_win_e, uint32_t& out_after)
 {
+    uint64_t pt_gen0 = prof ? clock64() : 0ULL;
     uint32_t gen_tok = cur.pos;
     cur.pos++; // consume _Generic
     expect_tok(TK_LPAREN, "expected '(' after '_Generic'");
 
     // Dry-run controlling expression under diag_suppress + rewind to obtain exact type & const_mask!
+    // O(1) Fast-path for simple local identifier `_Generic(sk, ...)` (99% of Linux `container_of_const`!)
     uint32_t ctrl_s = cur.pos;
-    uint32_t save_a = a.pos, save_r = a.num_relocs;
-    bool save_ov = a.overflow;
-    diag_suppress++;
-    ExprVal ctrl = gen_assign(depth + 1);
-    diag_suppress--;
-    uint32_t ctrl_e = cur.pos;
-    a.pos = save_a; a.num_relocs = save_r; a.overflow = save_ov;
+    uint32_t ctrl_e = ctrl_s;
+    ExprVal ctrl{};
+    bool fast_ctrl = false;
+    if (cur.kind() == TK_IDENT && cur.kind(1) == TK_COMMA) {
+        int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
+        if (li >= 0 && (sc->locals[li].kind == 0 || sc->locals[li].kind == 1 || sc->locals[li].kind == 4)) {
+            ctrl = {sc->locals[li].type_id, true, 0, 0, 0, 0, sc->local_const_mask[li] & 0x3Fu, sc->local_flags[li], cur.pos};
+            cur.pos++;
+            ctrl_e = cur.pos;
+            fast_ctrl = true;
+        }
+    }
+    if (!fast_ctrl) {
+        uint32_t save_a = a.pos, save_r = a.num_relocs;
+        bool save_ov = a.overflow;
+        diag_suppress++;
+        ctrl = gen_assign(depth + 1);
+        diag_suppress--;
+        ctrl_e = cur.pos;
+        a.pos = save_a; a.num_relocs = save_r; a.overflow = save_ov;
+    }
 
     // Lvalue conversion (ISO C11 §6.5.1.1p2): decay arrays/functions, strip top-level const and _Atomic!
     uint32_t ctrl_tid = ty_decay(*env, ctrl.type_id);
@@ -348,6 +364,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     }
     out_win_s = win_s;
     out_win_e = win_e;
+    if (prof) { prof->clk_generic += (clock64() - pt_gen0); prof->cnt_generic++; }
     return true;
 }
 

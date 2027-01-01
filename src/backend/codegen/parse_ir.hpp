@@ -30,6 +30,14 @@ void launch_par_plan_splits(
     uint32_t* d_job_par_id, uint32_t* d_solo_ids, uint32_t* d_solo_toks,
     uint32_t* d_par_toks, uint32_t* d_par_ctrl);
 
+void launch_par_sort_sched(
+    uint32_t* d_skel_order, uint32_t* d_solo_ids, const uint32_t* d_solo_toks,
+    const uint32_t* d_par_ctrl);
+
+void launch_build_tu_order(
+    const FuncJob* d_jobs, const int8_t* d_tu_pch_id, const uint32_t* d_job_par_id,
+    uint32_t total_funcs, uint32_t* d_keys_in, uint32_t* d_vals_in);
+
 void launch_parse_to_ir(
     bool kern_model,
     uint32_t grid_n, uint32_t bdim,
@@ -67,10 +75,12 @@ void launch_post_ir_scan(
     const char* d_src, TuEnv* d_envs, const TuEnv* d_pch_envs,
     const int8_t* d_tu_pch_id, FuncJob* d_jobs,
     const IrOp* d_ir_arena, const IrFuncMeta* d_meta,
-    const uint32_t* d_icf_canon, const uint8_t* d_icf_ok, uint32_t total_funcs);
+    const uint32_t* d_icf_canon, const uint8_t* d_icf_ok, uint32_t total_funcs,
+    const uint32_t* d_gate = nullptr);
 
 void launch_post_ir_mark(
-    const TuEnv* d_envs, FuncJob* d_jobs, uint32_t total_funcs, uint32_t* d_changed);
+    const TuEnv* d_envs, FuncJob* d_jobs, uint32_t total_funcs, uint32_t* d_changed,
+    const uint32_t* d_gate = nullptr);
 
 void launch_post_ir_finalize(
     const TuDesc* d_tus, TuEnv* d_envs, FuncJob* d_jobs,

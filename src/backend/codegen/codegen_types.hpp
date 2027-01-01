@@ -108,6 +108,10 @@ struct FuncProf {
     uint64_t clk_decl;
     uint64_t clk_sym;
     uint64_t clk_type_probe;
+    uint64_t clk_sassert;
+    uint64_t clk_generic;
+    uint64_t clk_typeof;
+    uint64_t clk_call;
     uint32_t cnt_const;
     uint32_t cnt_inval;
     uint32_t toks_inval;
@@ -119,6 +123,10 @@ struct FuncProf {
     uint32_t cnt_decl;
     uint32_t cnt_sym;
     uint32_t cnt_type_probe;
+    uint32_t cnt_sassert;
+    uint32_t cnt_generic;
+    uint32_t cnt_typeof;
+    uint32_t cnt_call;
     uint32_t in_const_depth;
 };
 
@@ -162,6 +170,7 @@ struct FuncScratch {
     uint32_t          cache_epoch;
     FieldCacheEntry   field_cache[64];
     SymCacheEntry     sym_cache[64];
+    SymCacheEntry     tag_cache[16];
     LocalVar          locals[FC_MAX_LOCALS];
     // Cold / large-function-only arrays
     LocalTypedefEntry ltypedefs[128];
@@ -244,13 +253,17 @@ struct ExprVal {
 
 static_assert(sizeof(ExprVal) == 12, "ExprVal must remain 12 bytes (3 PTX registers)!");
 
-static constexpr uint32_t PAR_MAX_FUNCS           = 256;
+static constexpr uint32_t PAR_MAX_FUNCS           = 1024;
 static constexpr uint32_t PAR_MAX_CHUNKS_PER_FUNC = 32;
 static constexpr uint32_t PAR_MIN_FUNC_TOKS       = 1000;
-static constexpr uint32_t PAR_MIN_REGION_TOKS     = 650;
+static constexpr uint32_t PAR_MIN_REGION_TOKS     = 600;
 static constexpr uint32_t PAR_TARGET_CHUNK_TOKS   = 600;
 static constexpr uint32_t DEF_STATIC_CAP          = 256;
 static constexpr uint32_t SOLO_MAX_ITEMS          = PAR_MAX_FUNCS;
+static constexpr uint32_t PAR_SCHED_FB_OFF        = 2u;
+static constexpr uint32_t PAR_SCHED_MASK_OFF      = 4u;
+static constexpr uint32_t PAR_SCHED_MASK_WORDS    = PAR_MAX_FUNCS >> 5;
+static constexpr uint32_t PAR_SCHED_HDR           = 64u;
 
 struct DeferredLocalStaticInit {
     uint32_t tu_id;
