@@ -1,6 +1,6 @@
 # Compiling, GPU-Linking & Booting Linux 6.12.6 in `< 500 ms`
 
-`gpucc` compiles **100% of the C translation units**, performs **in-VRAM GPU ELF64 linking, `kallsyms` generation, `__ex_table` exception-table sorting, and `bzImage` packaging in a single command**, and boots both a uniprocessor (**278.4 ms** warm) and an expanded 1,473-C SMP (**488.1 ms** warm, QEMU `-smp 2`) Linux 6.12.6 `x86_64` kernel cleanly in QEMU under a strict **`< 500 ms`** wall-clock budget.
+`gpucc` compiles **100% of the C translation units**, performs **in-VRAM GPU ELF64 linking, `kallsyms` generation, `__ex_table` exception-table sorting, and `bzImage` packaging in a single command**, and boots both a uniprocessor (**295.2 ms** warm) and an expanded 1,473-C SMP (**498.2 ms** warm, QEMU `-smp 2`) Linux 6.12.6 `x86_64` kernel cleanly in QEMU under a strict **`< 500 ms`** wall-clock budget.
 
 ---
 
@@ -10,21 +10,21 @@ Measured via `scripts/bench_kernel_link.py --mode gpu-single-cmd --targets linux
 
 | Target | C Files + `.S` Objs | Cold Wall (Best / Med) | **Warm Wall (Best / Med)** | In-VRAM GPU Link | `readelf -h -l` | Live QEMU Boot | `< 500 ms` Gate |
 |---|---:|---:|---:|---:|:---:|:---:|:---:|
-| **`linux_boot_695`** (Linux 6.12.6 UP) | 680 C + 22 `.o` | 1,434.7 / 1,454.4 ms | **278.4 / 281.1 ms** | **22.8 ms** | `OK` | `OK` (`3.21 s`, UP) | **PASS** |
-| **`linux_boot_ext_1648`** (Expanded Linux 6.12.6 SMP) | 1,473 C + 23 `.o` | 1,940.0 / 2,013.6 ms | **488.1 / 490.8 ms** | **35.8 ms** | `OK` | `OK` (`20.36 s`, `-smp 2` + TCP ping) | **PASS** |
+| **`linux_boot_695`** (Linux 6.12.6 UP) | 680 C + 22 `.o` | 1,430.3 / 1,490.6 ms | **295.2 / 309.5 ms** | **23.4 ms** | `OK` | `OK` (`3.50 s`, UP) | **PASS** |
+| **`linux_boot_ext_1648`** (Expanded Linux 6.12.6 SMP) | 1,473 C + 23 `.o` | 1,956.7 / 2,010.1 ms | **498.2 / 511.4 ms** | **39.9 ms** | `OK` | `OK` (`11.08 s`, `-smp 2` + TCP ping) | **PASS** |
 
-For comparison, full parallel `gcc -O2 -j32` + 3-pass GNU `ld` Kbuild takes **~27.1 s** (UP, **~97× slower**) and **~54.5 s** (SMP, **~112× slower**).
+For comparison, full parallel `gcc -O2 -j32` + 3-pass GNU `ld` Kbuild takes **~27.1 s** (UP, **~92× slower**) and **~54.5 s** (SMP, **~109× slower**).
 
 ### Warm Per-Stage Breakdown (`linux_boot_ext_1648`, 1,473 C TUs, 102.96M Tokens, 117,918 Live Functions)
-- **Host VFS + H2D**: `6.26 ms` (Multi-PCH `K=20`: `0.00 ms` cached in VRAM)
-- **GPU Preprocessor**: `22.09 ms` (`443.54 MB` preprocessed C)
-- **9-State DFA + Lexer + Brace Indexer**: `25.37 ms` (`4.23 + 18.55 + 2.59 ms`)
-- **D0 Decl Pass + Dead-Function BFS + Sort**: `133.33 ms` (`121.44 + 11.89 ms`)
-- **D1 Work-Stealing Parse to IR**: `201.03 ms`
-- **D2 82-SM `984`-Warp RegAlloc + D3 x86-64 Lowering + D4 ELF64**: `27.79 ms` (`16.75 + 3.69 + 7.35 ms`, `19.65 MB` machine code)
-- **Selective Hybrid Inline-ASM D2H + In-Process Merge**: `2.16 ms`
-- **D5 In-VRAM GPU Link (`vmlinux.lds`) + GPU `kallsyms` + GPU `sorttable` + `bzImage`**: `35.80 ms`
-- **End-to-End Warm Wall Time**: **`488.14 ms`**
+- **Host VFS + H2D**: `5.42 ms` (Multi-PCH `K=20`: `0.00 ms` cached in VRAM)
+- **GPU Preprocessor**: `22.67 ms` (`443.61 MB` preprocessed C, including `IBC_CALL_HAS_PRED` `__has_builtin`/`__has_attribute` bytecode)
+- **9-State DFA + Lexer + Brace Indexer**: `25.44 ms` (`4.25 + 18.60 + 2.59 ms`)
+- **D0 Decl Pass + Dead-Function BFS + Sort**: `136.83 ms` (`124.64 + 12.19 ms`)
+- **D1 Work-Stealing + 32-`Solo-SM` Parse to IR + Cross-TU ICF**: `207.21 ms`
+- **D2 82-SM RegAlloc + Concurrent `s_mini_stream` Zero-Copy Pinned `MiniGasWavePack` + D3 x86-64 Lowering + D4 ELF64**: `20.07 ms` (`5.23 + 4.31 + 10.53 ms`, `19.39 MB` machine code)
+- **Selective Hybrid Inline-ASM D2H + In-Process Merge**: `4.18 ms`
+- **D5 In-VRAM GPU Link (`vmlinux.lds`) + GPU `kallsyms` + GPU `sorttable` + Fused 32-Thread `bzImage`**: `39.86 ms`
+- **End-to-End Best Warm Wall Time**: **`498.24 ms`**
 
 ---
 
