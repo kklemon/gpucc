@@ -85,7 +85,8 @@ struct ArmFlowParser {
     enum : uint32_t { control_limit = 48 };
     Control stack[control_limit];
     uint32_t level, entries;
-    struct Label { uint32_t name, addr, chain; };
+    struct Label { uint32_t name, addr, chain, region; };
+    uint32_t statement_regions[ARM_OPERATORS];
     Label labels[ARM_LABELS];
     uint64_t cases[ARM_CASES];
     uint32_t nlabels, ncases, ranges;
@@ -900,6 +901,7 @@ struct ArmFlowParser {
             if (operand && op == TK_LPAREN && p.pos+1 < p.end && p.kind[p.pos+1] == TK_LBRACE) {
                 if (p.top == ARM_OPERATORS || p.depth == 8) return false;
                 p.pos += 2;
+                statement_regions[p.top] = p.pos;
                 marks[p.top] = Mark{level,p.depth,live,stmt_start};
                 p.ops[p.top++] = stmt_op;
                 ++blocks;
@@ -2046,33 +2048,34 @@ struct ArmFlowParser {
         }
         return p.emit(branch(p.used, addr));
     }
-    __attribute__((noinline)) uint32_t label_index(uint32_t id) {
+    __attribute__((noinline)) uint32_t label_index(uint32_t id, uint32_t region = no_site) {
         uint32_t i = 0;
         while (i < nlabels && !p.same(labels[i].name,id)) ++i;
         if (i == nlabels) {
             if (nlabels == ARM_LABELS) return no_site;
-            labels[nlabels++] = Label{id,no_site,0};
-        }
+            labels[nlabels++] = Label{id,no_site,0,region};
+        } else if (labels[i].region != region) return no_site;
         return i;
     }
-    bool label(bool jump) {
+    bool label(bool jump, uint32_t region = no_site) {
         if (p.peek() != TK_IDENT) return false;
         uint32_t id = p.pos++;
         if (!p.take(jump ? TK_SEMI : TK_COLON)) return false;
         if (jump) falls = false;
-        return label_edge(id,jump);
+        return label_edge(id,jump,region);
     }
     // Direct goto and asm goto share VLA scope checks and forward chains.
     // Reserve space for a large frame offset, load, SP restore and branch
     // when a forward jump originates inside a VLA scope.
-    __attribute__((noinline)) bool label_edge(uint32_t id, bool jump) {
+    __attribute__((noinline)) bool label_edge(uint32_t id, bool jump, uint32_t region = no_site) {
 #ifdef GPUCC_METAL_SHADER
         if (arm_parallel && recording) {
+            if (region != no_site) return false; // let the owner verify the whole expression
             if (!jump) { ++entries; falls = true; }
             return block_edge(id,jump ? TK_GOTO : TK_IDENT);
         }
 #endif
-        uint32_t i = label_index(id);
+        uint32_t i = label_index(id,region);
         if (i == no_site) return false;
         uint32_t scope = array_scope();
         constexpr uint32_t extended = 0x80000000u;
@@ -2086,7 +2089,7 @@ struct ArmFlowParser {
             }
         } else {
             if (labels[i].addr != no_site) return false;
-            ++entries;
+            if (region == no_site) ++entries;
             uint32_t end = p.used, head = labels[i].chain;
             while (head) {
                 bool large = head & extended;
@@ -2112,7 +2115,7 @@ struct ArmFlowParser {
             if (ref.index != ARM_LABEL) continue;
             uint32_t n = 0;
             while (n < nlabels && !p.same(ref.token,labels[n].name)) ++n;
-            if (n == nlabels || p.out->calls >= site_capacity) return false;
+            if (n == nlabels || labels[n].region != no_site || p.out->calls >= site_capacity) return false;
             sites[p.out->calls++] = {labels[n].addr | ARM_LABEL_SITE,ref.token};
         }
         return true;

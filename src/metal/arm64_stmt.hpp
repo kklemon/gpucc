@@ -97,6 +97,16 @@ __attribute__((noinline)) bool statement_item(ARM_THREAD bool& operand) {
     if (p.take(TK_SEMI)) return statement_end(operand);
     if (p.take(TK_LBRACE)) return push(TK_LBRACE);
     uint8_t k = p.peek();
+    // A direct jump between items of this expression preserves the
+    // surrounding values, suspended spills and staged arguments. Labels
+    // retain function scope, but a jump across this boundary is unsafe.
+    bool jump = p.take(TK_GOTO);
+    if (jump || (k == TK_IDENT && p.pos+1 < p.end && p.kind[p.pos+1] == TK_COLON)) {
+        bool saved = falls;
+        if (p.depth != m.base || !label(jump,statement_regions[p.top-1])) return false;
+        falls = saved;
+        return !jump || statement_end(operand);
+    }
     if (p.take(TK_DO)) return push(k);
     if (p.take(TK_IF) || p.take(TK_WHILE) || p.take(TK_SWITCH))
         return push(k) && p.take(TK_LPAREN) && statement_test();

@@ -3367,6 +3367,24 @@ with tempfile.TemporaryDirectory() as d:
                 v;
             });
         }
+        long local_jumps(long x) {
+            return 7+x+({
+                long v=x; long n=2;
+                if (x&1) goto step;
+                v+=3;
+                step: v+=n;
+                if (--n) goto step;
+                if (0) {
+                    while (v>0) {
+                        v--;
+                        inside: v+=2;
+                        break;
+                    }
+                }
+                if (n++==0) goto inside;
+                v;
+            });
+        }
         long short_stmt(long x) {
             int i = 1;
             ({;});
@@ -3378,11 +3396,11 @@ with tempfile.TemporaryDirectory() as d:
     run("--cpu", "statements.i")
     stmt_obj = (work / "statements.o").read_bytes()
     stats = run("--check", "statements.i")
-    assert int(stats["gpu_parsed"]) == (8 if metal else 0)
+    assert int(stats["gpu_parsed"]) == (9 if metal else 0)
     assert (work / "statements.o").read_bytes() == stmt_obj
     if metal and platform.machine() == "arm64":
         refs = ["statements", "record_stmt", "fp_stmt", "short_stmt", "control_stmt",
-                "loop_stmt", "switch_stmt", "nested_stmt"]
+                "loop_stmt", "switch_stmt", "nested_stmt", "local_jumps"]
         (work / "stmt_ref.c").write_text("".join(f"#define {f} ref_{f}\n" for f in refs)+statements)
         (work / "stmt_main.c").write_text(r"""
             typedef struct { long a,b; } Pair;
@@ -3390,6 +3408,7 @@ with tempfile.TemporaryDirectory() as d:
             long control_stmt(long), ref_control_stmt(long);
             long loop_stmt(long), ref_loop_stmt(long), switch_stmt(long), ref_switch_stmt(long);
             long nested_stmt(long), ref_nested_stmt(long);
+            long local_jumps(long), ref_local_jumps(long);
             long record_stmt(Pair), ref_record_stmt(Pair), short_stmt(long), ref_short_stmt(long);
             double fp_stmt(double,double), ref_fp_stmt(double,double);
             static int calls;
@@ -3413,6 +3432,7 @@ with tempfile.TemporaryDirectory() as d:
                     if (loop_stmt(i)!=ref_loop_stmt(i)) return 7;
                     if (switch_stmt(i)!=ref_switch_stmt(i)) return 8;
                     if (nested_stmt(i)!=ref_nested_stmt(i)) return 9;
+                    if (local_jumps(i)!=ref_local_jumps(i)) return 10;
                 }
             }
         """)
@@ -3820,6 +3840,10 @@ with tempfile.TemporaryDirectory() as d:
             "int f(int n){int y[n];goto L;int z[n];L:return z[0];}",
             "int f(int n){switch(n){int y[n];case 1:return y[0];}return 0;}",
             "int f(int n,void *p){int x[n];goto *p;}",
+            "int f(int x){goto L; return x+({ L: x++; x; });}",
+            "int f(int x){return ({ goto L; x; })+({ L: x++; x; });}",
+            "int f(int x){return ({ L: x++; L: x; });}",
+            "int f(int x){return ({ goto missing; x; });}",
     ]:
         (work / "bad_jump.i").write_text(illegal)
         run("--check", "bad_jump.i", fail=True)
