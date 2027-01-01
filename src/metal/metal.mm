@@ -38,8 +38,8 @@ struct MetalBackend::Impl {
     id<MTLLibrary> library;
     Pipeline armWriter;
     Buffer machJobs, machTiles, machInput, machOutput;
-    Pipeline armLeaf, armFlow[2]{}, armDeclarations, armPack, armCopy;
-    Buffer armGaps, armJobs, armOutput, armFlowJobs, armFlowOutput, armBlocks;
+    Pipeline armLeaf, armFlow[2]{}, armDeclarations, armPack, armCopy, armTree, armTypeNames;
+    Buffer armGaps, armJobs, armOutput, armFlowJobs, armFlowOutput, armBlocks, armTrees, armTypeTiles, armNames;
     Buffer armSignatures, armRefs, armSites, armWords, armRecords, armFields;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
@@ -579,6 +579,17 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
         bool split = !batch.blocks.empty();
         if (batch.gpu_flow && !p.armFlow[split]) p.armFlow[split] = p.pipeline(split ? @"arm_block_flow" : @"arm_flow");
         size_t before = p.allocations;
+        if (!batch.type_tiles.empty()) {
+            if (!p.armTypeNames) p.armTypeNames = p.pipeline(@"arm_type_names");
+            p.reserve(p.armTypeTiles,batch.type_tiles.size()*sizeof(ArmTypeTile));
+            memcpy(p.armTypeTiles.contents,batch.type_tiles.data(),batch.type_tiles.size()*sizeof(ArmTypeTile));
+            p.reserve(p.armNames,size_t(p.batch.ts.total_tokens)*sizeof(uint32_t));
+        }
+        if (!batch.trees.empty()) {
+            if (!p.armTree) p.armTree = p.pipeline(@"arm_tree");
+            p.reserve(p.armTrees,batch.trees.size()*sizeof(uint32_t));
+            memcpy(p.armTrees.contents,batch.trees.data(),batch.trees.size()*sizeof(uint32_t));
+        }
         if (batch.pack_statements && !p.armPack) {
             p.armPack = p.pipeline(@"arm_pack_statements");
             p.armCopy = p.pipeline(@"arm_copy_statements");
@@ -594,6 +605,10 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
             p.reserve(p.armFlowOutput, batch.gpu_flow*sizeof(ArmFlowCode));
             p.reserve(p.armSites, (batch.site_count+batch.block_sites)*sizeof(ArmCall));
             p.reserve(p.armWords, (batch.word_count+batch.block_words)*sizeof(uint32_t));
+            if (!batch.type_tiles.empty())
+                p.dispatch(enc,p.armTypeNames,batch.type_tiles.size()*256,
+                           {p.src,p.kind,p.off,p.len,p.armFlowJobs,p.armRefs,p.armTypeTiles,p.armNames});
+            [enc setBuffer:(batch.type_tiles.empty() ? p.armGaps : p.armNames) offset:0 atIndex:16];
             [enc setBuffer:p.armGaps offset:0 atIndex:14];
             [enc setBuffer:p.val offset:0 atIndex:15];
             if (!split) {
@@ -612,6 +627,10 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
                                {p.src, p.kind, p.off, p.len, p.armFlowJobs, p.armFlowOutput,
                                 p.armSignatures, p.armRefs, p.armSites, p.armWords,
                                 p.armRecords, p.armFields, p.armBlocks});
+                    if (phase && !batch.trees.empty())
+                        p.dispatch(enc,p.armTree,batch.trees.size()*256,
+                                   {p.src,p.kind,p.off,p.len,p.armFlowJobs,p.armBlocks,
+                                    p.armRefs,p.armWords,p.armTrees,p.links,p.armNames});
                     if (batch.pack_statements) {
                         if (phase) p.dispatch(enc,p.armPack,batch.blocks.size(),{p.armBlocks,p.armFlowJobs});
                         else p.dispatch(enc,p.armCopy,batch.blocks.size(),{p.armBlocks,p.armFlowJobs,p.armWords});
@@ -625,10 +644,18 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
         [enc endEncoding];
         stats.allocations += p.allocations-before;
         p.submit(cmd, stats, work);
+        if (!batch.type_tiles.empty()) {
+            auto* tiles = static_cast<const ArmTypeTile*>(p.armTypeTiles.contents);
+            for (size_t i = 0; i < batch.type_tiles.size(); ++i) batch.type_candidates += tiles[i].count;
+        }
         if (!batch.blocks.empty()) {
             auto* data = static_cast<const ArmBlock*>(p.armBlocks.contents);
             for (size_t i = 0; i < batch.blocks.size(); ++i) if (data[i].consumed) {
                 ++batch.parallel_blocks;
+                if (data[i].mode == ARM_TREE) {
+                    ++batch.tree_blocks;
+                    batch.tree_operators += data[i].leaves-1;
+                }
                 batch.list_blocks += data[i].mode == ARM_LIST;
                 batch.expression_blocks += data[i].mode == ARM_EXPRESSION;
                 batch.scattered_blocks += data[i & ~size_t(31)].destination != 0;

@@ -2342,6 +2342,50 @@ void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, u
         finish();
         if (score > def.tokens()*3/4) break;
     }
+    // A binary arithmetic tree can hide an arbitrarily long chain
+    // behind a single pair of parentheses. Only screen the token class
+    // here. Metal constructs the tree and resolves the operand types.
+    if (best.empty()) for (uint32_t k = def.body+1; k < limit; ++k) {
+        if (kind[k] != TK_RETURN) continue;
+        uint32_t i = k+1, n = 0;
+        bool operand = true;
+        for (; i < end && n <= ARM_TREE_LIMIT; ++i) {
+            auto op = kind[i];
+            if (op == TK_SEMI) break;
+            if (operand && op == TK_LPAREN) {
+                auto close = ts.d_match[i];
+                if (close <= i || close >= end) break;
+                // A possible scalar cast immediately before a leaf.
+                // Only Metal can confirm its full type and token span.
+                if (close+1 < end && arm_tree_leaf(kind[close+1])) {
+                    if (close == i+1) break;
+                    if (close != i+2 || kind[i+1] != TK_IDENT) {
+                        auto spec = i+1;
+                        while (spec < close && arm_type_start(kind[spec])) ++spec;
+                        if (spec != close) break;
+                    }
+                    i = close;
+                }
+                continue;
+            }
+            if (!operand && op == TK_RPAREN) continue;
+            if (operand) {
+                if (!arm_tree_leaf(op)) break;
+                ++n;
+            } else {
+                auto r = ArmEmitter<ArmFlowCode>::precedence(op);
+                if (!r || r == 9 || (r >= 4 && r <= 6)) break;
+            }
+            operand = !operand;
+        }
+        if (i < end && kind[i] == TK_SEMI && !operand && n >= 64 && n <= ARM_TREE_LIMIT &&
+            i-k >= def.tokens()/2) {
+            blocks.push_back({def.index,k,k,i+1,0,0});
+            blocks.back().mode = ARM_TREE;
+            blocks.back().leaves = n;
+            return;
+        }
+    }
     // A long return expression can itself be the dominant statement.
     // Split immediately before operators of the lowest left-associative
     // precedence. Parenthesized subexpressions stay intact. The shader
@@ -2395,6 +2439,16 @@ void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, u
 void ArmBatch::schedule_blocks(const std::vector<ArmUnit>& units) {
     blocks.clear();
     list_blocks = expression_blocks = scattered_blocks = 0;
+    type_tiles.clear();
+    type_candidates = 0;
+    for (uint32_t i = 0; i < gpu_flow; ++i) {
+        auto range = flow[i].range;
+        if (!arm_parallel_types(range)) continue;
+        for (uint32_t j = 0; j < range.end-range.first; j += 256)
+            type_tiles.push_back({i,range.first+j,0});
+    }
+    trees.clear();
+    tree_blocks = tree_operators = 0;
     pack_statements = false;
     block_words = block_sites = parallel_blocks = parallel_tokens = 0;
     if (!gpu_flow) return;
@@ -2404,6 +2458,8 @@ void ArmBatch::schedule_blocks(const std::vector<ArmUnit>& units) {
         // Bound scratch to 64 MiB of words and 32 MiB of relocations.
         uint32_t tokens = std::max(part.anchor-job.range.first,part.end-part.first);
         uint32_t capacity = 64+tokens*6;
+        if (part.mode == ARM_TREE)
+            capacity = std::max(capacity, 1+ARM_TREE_LOCALS+ARM_TREE_WORDS*part.leaves);
         uint32_t sites = std::min(8+tokens,job.targets+job.bindings+job.extra_sites);
         part.site_capacity = sites;
         if (block_words+capacity > (1u<<24) || block_sites+sites > (1u<<22)) return;
@@ -2414,6 +2470,7 @@ void ArmBatch::schedule_blocks(const std::vector<ArmUnit>& units) {
         block_sites += sites;
         if (!job.blocks) job.first_block = blocks.size();
         ++job.blocks;
+        if (part.mode == ARM_TREE) trees.push_back(blocks.size());
         if (part.mode && job.blocks >= 32) pack_statements = true;
         blocks.push_back(part);
     }

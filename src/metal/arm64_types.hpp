@@ -378,6 +378,16 @@ inline uint32_t arm_pointer(ARM_THREAD Parser& p, uint32_t base) {
 
 template<class Parser>
 inline uint32_t arm_specifier(ARM_THREAD Parser& p) {
+#ifdef GPUCC_METAL_SHADER
+    if (p.specifiers && p.pos < p.end) {
+        uint entry = p.specifiers[p.pos];
+        uint width = entry >> 16;
+        if (width && entry != ~0u && width <= p.end-p.pos) {
+            p.pos += width;
+            return entry & 65535;
+        }
+    }
+#endif
     while (arm_qualifier(p.peek())) ++p.pos;
     bool prefix = p.take(TK_COMPLEX);
     uint32_t t = arm_base_specifier(p);

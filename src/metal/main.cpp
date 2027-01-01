@@ -241,6 +241,7 @@ struct BuildRequest {
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
         size_t gpu_macho_objects = 0, gpu_macho_bytes = 0;
         size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
+        size_t type_candidates = 0, tree_blocks = 0, tree_operators = 0;
         size_t list_blocks = 0, expression_blocks = 0, scattered_blocks = 0;
         size_t arm_record_bytes = 0, arm_fields = 0, parallel_blocks = 0, parallel_tokens = 0;
         size_t arm_declarations = 0, gpu_declarations = 0, gpu_declaration_tokens = 0;
@@ -714,6 +715,9 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 times.arm_fields += plan.fields;
                 times.parallel_blocks += arm.parallel_blocks;
                 times.parallel_tokens += arm.parallel_tokens;
+                times.type_candidates += arm.type_candidates;
+                times.tree_blocks += arm.tree_blocks;
+                times.tree_operators += arm.tree_operators;
                 times.list_blocks += arm.list_blocks;
                 times.expression_blocks += arm.expression_blocks;
                 times.scattered_blocks += arm.scattered_blocks;
@@ -1241,9 +1245,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     result.insert(result.size()-1, line);
     if (arm64 && codegen) {
         snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu gpu_parallel_blocks=%zu gpu_parallel_tokens=%zu"
-                 " gpu_statement_lists=%zu gpu_expression_parts=%zu gpu_scattered_blocks=%zu",
+                 " gpu_statement_lists=%zu gpu_expression_parts=%zu gpu_scattered_blocks=%zu gpu_expression_trees=%zu gpu_typed_operators=%zu gpu_type_candidates=%zu",
                  times.record, times.staging, times.lower_wall, times.assembly, times.arm_record_bytes, times.arm_fields, times.parallel_blocks, times.parallel_tokens,
-                 times.list_blocks, times.expression_blocks, times.scattered_blocks);
+                 times.list_blocks, times.expression_blocks, times.scattered_blocks, times.tree_blocks, times.tree_operators, times.type_candidates);
         result.insert(result.size()-1, line);
     }
     if (lower) {

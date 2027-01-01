@@ -86,6 +86,7 @@ struct ArmEmitter {
     uint32_t binding_count = 0, plain_char = ARM_CHAR;
 #ifdef GPUCC_METAL_SHADER
     thread const uint32_t* cursor = nullptr;
+    device const uint* specifiers = nullptr;
 #else
     const ArmAliases* host_aliases = nullptr;
     const ArmAliases* host_tags = nullptr;
@@ -129,6 +130,12 @@ struct ArmEmitter {
         // The GPU still parses declarators, casts and expression types.
         uint32_t lo = 0, hi = binding_count;
 #ifdef GPUCC_METAL_SHADER
+        // A cached identifier is either a plain alias or a known miss.
+        // The sentinel preserves special cases and alignment queries.
+        if (specifiers && !alignment && kind[id] == TK_IDENT) {
+            uint entry = specifiers[id];
+            if (entry != ~0u) return entry ? entry & 65535 : uint(ARM_INVALID);
+        }
         // Most type lookups are at the current statement. A lookahead
         // or a rewind can still require the complete binary search.
         if (cursor && *cursor <= hi) {
@@ -743,6 +750,10 @@ struct ArmBatch {
     ArmInput<ArmJob> leaves;
     ArmInput<ArmFlowJob> flow;
     std::vector<ArmBlock> blocks;
+    std::vector<ArmTypeTile> type_tiles;
+    size_t type_candidates = 0;
+    std::vector<uint32_t> trees;
+    size_t tree_blocks = 0, tree_operators = 0;
     bool pack_statements = false;
     void schedule_blocks(const std::vector<ArmUnit>& units);
     size_t list_blocks = 0, expression_blocks = 0, scattered_blocks = 0;

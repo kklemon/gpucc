@@ -39,6 +39,11 @@ def compare(args, work, stack):
     builds = {"before": daemon("before", args.before), "after": daemon("after", args.after)}
     builds["before"]("--cpu")
     expected = [obj.read_bytes() for obj in objects]
+    if args.trees:
+        builds["cpu"] = builds["after"]
+        # All tree functions exceed the cutoff. Hybrid mode assigns
+        # single functions to host workers, whereas --cpu groups 16.
+        builds["host"] = builds["after"]
     samples = {name: [] for name in builds}
     coverage = None
     splits = {}
@@ -46,13 +51,25 @@ def compare(args, work, stack):
     # each round. File comparisons are outside the compiler timers.
     for trial in range(args.requests + 1):
         for name in (builds if trial % 2 else reversed(builds)):
+            if name in ("cpu", "host"):
+                flags = ["--cpu"] if name == "cpu" else ["--metal", "--arm-gpu-limit", "256"]
+                stats = builds[name](*flags)
+                if int(stats["gpu_parsed"]) or stats["pp"] != "native":
+                    raise AssertionError(stats)
+                for obj, data in zip(objects, expected):
+                    if obj.read_bytes() != data:
+                        raise AssertionError((name, trial, obj.name))
+                if trial:
+                    samples[name].append({k: float(stats[k]) for k in TIMERS})
+                continue
             stats = builds[name]("--metal", *([] if trial else ["--check"]))
             now = counters(stats)
             now["arm_flow"] = int(stats["arm_flow"])
             # Versions may divide the same definitions differently. Each
             # version must reproduce its own split in every warm build.
             split = {k: int(stats[k]) for k in ("gpu_parallel_blocks", "gpu_parallel_tokens",
-                     "gpu_statement_lists", "gpu_expression_parts", "gpu_scattered_blocks") if k in stats}
+                     "gpu_statement_lists", "gpu_expression_parts", "gpu_scattered_blocks",
+                     "gpu_expression_trees", "gpu_typed_operators", "gpu_type_candidates") if k in stats}
             if split["gpu_parallel_tokens"] > now["definition_tokens"] or splits.setdefault(name, split) != split:
                 raise AssertionError((name, trial, split))
             if stats["pp"] != "native" or now["units"] != len(files) or (coverage and coverage != now):
@@ -93,27 +110,73 @@ def skew(args, work):
     return result
 
 
+def trees(args, work):
+    # Changes to parentheses alone can defeat the original chain splitter.
+    # A wide constant halfway through the sum changes only later conversions.
+    result = {}
+    args.sources = [work / f"tree{i}.c" for i in range(min(args.copies, 32))]
+    for shape in ("flat", "nested", "balanced", "wide", "double", "cast"):
+        terms = [f"(x*{i+1}u+y)" for i in range(512)]
+        result_type = arg = "unsigned"
+        if shape == "balanced":
+            while len(terms) > 1:
+                terms = [f"({a}+{b})" for a, b in zip(terms[::2], terms[1::2])]
+        if shape == "wide":
+            terms[256] = "(x+4294967309ull)"
+            result_type = "unsigned long long"
+        if shape == "cast":
+            terms[256] = "((unsigned long)x+y)"
+            result_type = "unsigned long"
+        if shape == "double":
+            result_type = arg = "double"
+        expr = "+".join(terms)
+        if shape in ("nested", "double"):
+            expr = "x+(" + expr + ")"
+        for i, source in enumerate(args.sources):
+            source.write_text("".join(f"{result_type} f{j}({arg} x,{arg} y){{return {expr};}}\n"
+                                      for j in range(i, args.copies, len(args.sources))))
+        with ExitStack() as stack:
+            row = compare(args, work, stack)
+        stats = row["splits"]["after"]
+        ops = expr.count("+")+expr.count("*")
+        if stats["gpu_expression_trees"] != args.copies or stats["gpu_typed_operators"] != args.copies*ops:
+            raise AssertionError(stats)
+        print(shape, "parse + emit ms", {k: v["arm_emit_ms"] for k, v in row["medians"].items()}, flush=True)
+        result[shape] = row
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("sources", type=Path, nargs="*")
-    parser.add_argument("--skew", action="store_true", help="generate fixed-token batches with increasingly long functions")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--trees", action="store_true", help="measure nested returns and changes in operand type")
+    mode.add_argument("--skew", action="store_true", help="generate fixed-token batches with increasingly long functions")
+    parser.add_argument("--copies", type=int, default=1, help="copies per tree shape across up to 32 C files")
     parser.add_argument("-D", action="append", default=[])
     parser.add_argument("-I", type=Path, action="append", default=[])
     parser.add_argument("-j", dest="jobs", type=int, default=32)
     parser.add_argument("--requests", type=int, default=11, help="warm samples per compiler")
     parser.add_argument("--report", type=Path, help="save coverage and all samples as JSON")
     args = parser.parse_intermixed_args()
+    if not 1 <= args.copies <= 224 or (args.copies != 1 and not args.trees):
+        parser.error("--copies requires --trees and 1 to 224 copies within the tree scratch limit")
     if min(args.requests, args.jobs) < 1:
         parser.error("requests and jobs must be positive")
-    if args.skew == bool(args.sources):
-        parser.error("provide sources or use --skew")
+    if (args.skew or args.trees) == bool(args.sources):
+        parser.error("provide sources or use --skew or --trees")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, ExitStack() as stack:
-        result = skew(args, Path(tmp)) if args.skew else compare(args, Path(tmp), stack)
+        if args.trees:
+            result = trees(args, Path(tmp))
+        elif args.skew:
+            result = skew(args, Path(tmp))
+        else:
+            result = compare(args, Path(tmp), stack)
     if args.report:
         args.report.write_text(json.dumps(result, indent=2) + "\n")
-    if args.skew:
+    if args.skew or args.trees:
         return
     print(result["coverage"], result["splits"])
     for name, times in result["medians"].items():

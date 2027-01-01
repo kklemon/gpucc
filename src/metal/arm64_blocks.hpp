@@ -40,6 +40,37 @@ __attribute__((noinline)) bool end_block() {
     return true;
 }
 
+// Publish the exact lexical environment at the return, including
+// shadowed names. The tree kernel reads it before the owner's dispatch.
+bool tree_locals() {
+    if (p.proto.result == ARM_VOID || p.proto.result >= ARM_PTR || !p.take(TK_RETURN)) return false;
+    for (uint i = 0; i < live; ++i) {
+        auto l = locals[i];
+        uint t = l.type;
+        if (l.count || t >= ARM_PTR || l.offset >= 4096) t = ARM_INVALID;
+        p.words[1+2*i] = l.name;
+        p.words[2+2*i] = (l.offset << 16) | t;
+    }
+    p.pos = p.end;
+    return true;
+}
+
+// The tree owns only the expression. The surrounding parser handles
+// the return conversion, ABI, epilogue and all later statements.
+bool finish_tree() {
+    device ArmBlock& b = *next_block;
+    if (p.used != b.offset) return false;
+    p.used += b.output.count-1;
+    p.values[0] = {8,b.output.name,0};
+    p.depth = 1;
+    if (!return_value() || !epilogue()) return false;
+    p.depth = 0;
+    falls = false;
+    p.pos = b.end;
+    b.consumed = 1;
+    return true;
+}
+
 // Carry the ordinary parser's x8 accumulator across an operator of
 // equal precedence. No reassociation is allowed, even for integer sums.
 // The declared result is only a prediction. A conversion, lvalue or
@@ -93,7 +124,7 @@ bool block_edge(uint32_t token, uint32_t kind) {
 
 bool can_merge() const {
     device const ArmBlock& b = *next_block;
-    return b.output.count && b.locals == live && falls && !has_vla &&
+    return b.output.count && (b.mode != ARM_TREE || b.offset == p.used) && b.locals == live && falls && !has_vla &&
            (stack[level-1].kind == TK_LBRACE || (!b.mode && stack[level-1].kind == TK_IF)) &&
            !p.depth && !p.top && !staged && p.used+b.output.count-1 <= p.capacity &&
            p.out->calls+b.output.calls <= site_capacity;

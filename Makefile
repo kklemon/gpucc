@@ -48,6 +48,9 @@ clean:
 metal:
 	$(MAKE) -f src/metal/Makefile
 test-metal: metal
+	$(CXX) -std=c++17 tests/metal_arm64_types.cpp -o build/metal/check-types
+	build/metal/check-types > build/metal/check-types.c
+	$(CC) -std=c99 -pedantic-errors -fsyntax-only build/metal/check-types.c
 	python3 tests/metal_backend.py build/metal/gpucc
 	python3 tests/metal_arm64.py build/metal/gpucc
 	python3 tests/metal_arm64_parallel.py build/metal/gpucc
