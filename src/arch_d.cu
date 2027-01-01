@@ -5608,7 +5608,7 @@ void gpu_run_backend_arch_d(
 
         // Monotonic flat-queue BFS (zero per-iter cudaMemset, zero-stack 128-thread/func block!)
         // Simultaneously claims ONLY live/called DeferredFuncDecls into d_live_def_idx[]!
-        for (int iter = 0; iter < 32 && q_head < q_tail; iter++) {
+        while (q_head < q_tail) {  // ends, as each function is queued once
             uint32_t front_cnt = q_tail - q_head;
             bfs_iters++;
             k_reach_expand_block<<<front_cnt, 128>>>(
@@ -6130,7 +6130,7 @@ void gpu_run_backend_arch_d(
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
         k_post_ir_seed<<<num_tus, 128>>>(ts, pch_ts, ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
-        for (int iter = 0; iter < 64; iter++) {
+        while (true) {  // every round but the last one marks at least one more function
             k_post_ir_scan<<<warp_blocks, 128>>>(
                 ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
