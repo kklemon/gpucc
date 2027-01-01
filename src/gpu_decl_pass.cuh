@@ -4803,8 +4803,20 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         TokCursor probe{cur.ts, cur.pos + 1, cur.end};
         if (is_type_start(probe, env, ltabs)) {
             cur.pos++;
-            parse_type_name(cur, env, depth + 1, ltabs);
+            uint32_t ctid = parse_type_name(cur, env, depth + 1, ltabs);
             cur.match(TK_RPAREN);
+            if (cur.kind() == TK_LBRACE && env.types[ctid].kind == TY_ARRAY) {  // (int[]){ 1, 2 }: the address of its first element
+                if (!env.types[ctid].is_complete) ctid = tu_make_array(env, env.types[ctid].base, count_init_array_len(cur, env, env.types[ctid].base, ltabs), true);
+                ensure_type_complete(env, cur.ts, ctid, cur.dscr, 0);
+                uint32_t off = tu_alloc_data(env, env.types[ctid].size ? env.types[ctid].size : 8u, env.types[ctid].align);
+                emit_global_init(cur, env, off, ctid, depth + 1, SEC_DATA, ltabs);
+                while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
+                res.has_reloc = true;
+                res.reloc_target = off;
+                res.reloc_tkind = REL_DATA;
+                if (cur.match(TK_PLUS)) res.ival = eval_const_expr_lt(cur, env, ltabs, depth + 1) * (int64_t)env.types[env.types[ctid].base].size;
+                return res;
+            }
             continue;
         }
         cur.pos++;

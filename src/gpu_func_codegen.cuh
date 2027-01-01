@@ -3593,6 +3593,7 @@ struct FuncCompilerT {
                         uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base, &lt_n);
                         tid = tu_make_array(*env, env->types[tid].base, cnt, true);
                     }
+                    if (gen_static_literal(tid, probe.pos)) return {tid, true, 0, 0};
                     int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
                     gen_local_init(tid, slot, false, depth + 1);
                     a.lea(RAX, RBP, slot, env->types[tid].size ? env->types[tid].size : 8);
@@ -3987,6 +3988,20 @@ struct FuncCompilerT {
         return last;
     }
 
+    // C23 `(static T){ ... }`, with the cursor at the brace and the type at token `type_pos`: its address in RAX
+    __device__ __noinline__ bool gen_static_literal(uint32_t tid, uint32_t type_pos) {
+        bool is_static = false;
+        for (uint32_t p = type_pos; p < cur.pos; p++) is_static |= (cur.kinds[p] == TK_STATIC);
+        if (!is_static) return false;
+        const TypeRec& t = env->types[tid];
+        uint32_t size = t.size ? t.size : 8u, off = tu_alloc_data(*env, size, t.align ? t.align : 1u);
+        for (uint32_t z = 0; z < size && off + z < env->data_cap; z++) env->data[off + z] = 0;
+        LocalTypedefTable lt = get_ltabs();
+        emit_global_init(cur, *env, off, tid, 0, SEC_DATA, &lt);
+        a.lea_rip_reloc(RAX, off, 0, REL_DATA);
+        return true;
+    }
+
     __device__ __noinline__ bool try_gen_primary_complit(int depth, ExprVal& out) {
         TokCursor probe{cur.ts, cur.pos + 1, cur.end};
         LocalTypedefTable lt_p = get_ltabs();
@@ -4000,6 +4015,11 @@ struct FuncCompilerT {
                 LocalTypedefTable lt_n = get_ltabs();
                 uint32_t cnt = count_init_array_len(cur, *env, env->types[tid].base, &lt_n);
                 tid = tu_make_array(*env, env->types[tid].base, cnt, true);
+            }
+            if (gen_static_literal(tid, probe.pos)) {
+                if (!ty_is_agg(env->types[tid]) && env->types[tid].kind != TY_ARRAY) emit_load(tid, RAX, 0);
+                out = {tid, true, 0, 0};
+                return true;
             }
             int32_t slot = alloc_stack(env->types[tid].size, env->types[tid].align);
             gen_local_init(tid, slot, false, depth + 1);
