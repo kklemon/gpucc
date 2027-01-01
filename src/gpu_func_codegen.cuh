@@ -628,6 +628,20 @@ struct FuncCompilerT {
         return false;
     }
 
+    __device__ static __noinline__ void skip_attr_tokens(TokCursor& c) {
+        while (c.kind() == TK_ATTRIBUTE || c.kind() == TK_EXTENSION) {
+            bool attr = (c.kind() == TK_ATTRIBUTE);
+            c.pos++;
+            if (attr && c.kind() == TK_LPAREN) c.skip_balanced(TK_LPAREN, TK_RPAREN);
+        }
+    }
+    __device__ __noinline__ bool is_local_or_global_type_start_at(const TokCursor& c) const {
+        if (c.kind() == TK_IDENT) {
+            int32_t li = find_local(c.tok_val(), c.tok_str(), c.tok_len());
+            if (li >= 0) return sc->locals[li].kind == 2;
+        }
+        return is_type_start(c, *env);
+    }
     __device__ inline bool is_local_or_global_type_start() const {
         uint8_t k0 = cur.kind();
         // O(1) fast-reject for statements that can NEVER start a local declaration!
@@ -635,6 +649,12 @@ struct FuncCompilerT {
             k0 == TK_CASE || k0 == TK_DEFAULT || k0 == TK_RETURN || k0 == TK_GOTO || k0 == TK_BREAK ||
             k0 == TK_CONTINUE || k0 == TK_LBRACE || k0 == TK_SEMI || k0 == TK_ASM || k0 == TK_LPAREN ||
             k0 == TK_STAR || k0 == TK_INC || k0 == TK_DEC) return false;
+        if (k0 == TK_ATTRIBUTE || k0 == TK_EXTENSION) {
+            // `[[fallthrough]];`, `[[likely]] x = 1;`
+            TokCursor c = cur;
+            skip_attr_tokens(c);
+            return c.kind() != TK_SEMI && c.kind() != TK_ATTRIBUTE && is_local_or_global_type_start_at(c);
+        }
         if (k0 == TK_IDENT) {
             uint8_t k1 = cur.kind(1);
             if (k1 == TK_ARROW || k1 == TK_DOT || k1 == TK_LBRACK || k1 == TK_COLON ||
@@ -1848,7 +1868,7 @@ struct FuncCompilerT {
         if (from_tid == to_tid) return;
         uint8_t tk = env->types[to_tid].kind;
         if (tk == TY_VOID) return;
-        if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) {
+        if ((tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) && env->types[to_tid].array_len == 0) {
             uint8_t fk = env->types[from_tid].kind;
             if ((fk >= TY_BOOL && fk <= TY_U64) || fk == TY_PTR || fk == TY_ENUM) return;
         }
@@ -2111,7 +2131,7 @@ struct FuncCompilerT {
         a.mov_rm64(R11, RAX, 8);
         a.mov_rm64(RAX, RCX, 0);
         a.mov_rm64(RDX, RCX, 8);
-        bool is_u = (ctid == TID_U128);
+        bool is_u = (env->types[ctid].kind == TY_U128);
         switch (op) {
             case TK_PLUS:
                 a.add_rr64(RAX, R10);
@@ -3003,7 +3023,7 @@ struct FuncCompilerT {
                         const LocalVar& lv = sc->locals[li];
                         if (lv.kind == 3) {
                             a.mov_ri64(RAX, (uint64_t)lv.enum_val);
-                            av = {lv.type_id ? lv.type_id : TID_I32, false, 0, 0};
+                            av = {enumerator_type(lv.type_id ? lv.type_id : TID_I32, lv.enum_val), false, 0, 0};
                             cur.pos++; arg_fast = true;
                         } else if (lv.kind == 0) {
                             const TypeRec& lt = env->types[lv.type_id];
@@ -3510,7 +3530,7 @@ struct FuncCompilerT {
                 const LocalVar& lv = sc->locals[li];
                 if (lv.kind == 3) { // local enumval
                     a.mov_ri64(RAX, (uint64_t)lv.enum_val);
-                    return {lv.type_id ? lv.type_id : TID_I32, false, 0, 0};
+                    return {enumerator_type(lv.type_id ? lv.type_id : TID_I32, lv.enum_val), false, 0, 0};
                 }
                 if (lv.kind == 4 || lv.kind == 6) { // VLA, or parameter by reference
                     a.mov_rm64(RAX, RBP, lv.rbp_off);
@@ -3540,7 +3560,7 @@ struct FuncCompilerT {
                 const SymRec& sr = env->syms[sid];
                 if (sr.kind == SYM_ENUMVAL) {
                     a.mov_ri64(RAX, (uint64_t)sr.val);
-                    return {TID_I32, false, 0, 0};
+                    return {enumerator_type(sr.type_id, sr.val), false, 0, 0};
                 }
                 if (sr.kind == SYM_FUNC) {
                     // Direct call fast-path if followed immediately by '('!
@@ -3984,13 +4004,18 @@ struct FuncCompilerT {
             // Dry-run controlling expression to get its exact decayed type with zero emitted code!
             uint32_t save_a = a.pos, save_r = a.num_relocs;
             bool save_ov = a.overflow;
-            ExprVal ctrl = gen_assign(depth + 1);
-            a.pos = save_a; a.num_relocs = save_r; a.overflow = save_ov;
-            uint32_t ctrl_tid = ty_decay(*env, ctrl.type_id);
+            LocalTypedefTable lt = get_ltabs();
+            uint32_t ctrl_tid;
+            if (is_local_or_global_type_start_at(cur)) {  // C2y: a type
+                ctrl_tid = parse_type_name(cur, *env, 0, &lt);
+            } else {
+                ExprVal ctrl = gen_assign(depth + 1);
+                a.pos = save_a; a.num_relocs = save_r; a.overflow = save_ov;
+                ctrl_tid = ty_decay(*env, ctrl.type_id);
+            }
             cur.match(TK_COMMA);
 
             uint32_t matched_pos = UINT32_MAX, default_pos = UINT32_MAX;
-            LocalTypedefTable lt = get_ltabs();
             while (cur.pos < cur.end && cur.kind() != TK_RPAREN) {
                 bool is_def = cur.match(TK_DEFAULT);
                 uint32_t cand_tid = TID_VOID;
@@ -4167,8 +4192,15 @@ struct FuncCompilerT {
             return {TID_F64, false, 0, 0};
         }
         if (k == TK_BUILTIN_NAN) {
+            const char* nm = cur.tok_str();
+            bool snan = cur.tok_len() >= 14 && nm[13] == 's', f32 = nm[cur.tok_len() - 1] == 'f';
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-            emit_float_imm(0x7FF8000000000000ULL, false);
+            if (f32) {
+                a.mov_ri32(RAX, snan ? 0x7FA00000u : 0x7FC00000u);
+                a.movd_xr(XMM0, RAX);
+                return {TID_F32, false, 0, 0};
+            }
+            emit_float_imm(snan ? 0x7FF4000000000000ULL : 0x7FF8000000000000ULL, false);
             return {TID_F64, false, 0, 0};
         }
 
@@ -6948,10 +6980,15 @@ struct FuncCompilerT {
         }
 #endif
         // GNU `__auto_type x = expr;` (used in Linux 6.12.6 min()/max()/clamp()/swap()!)
-        if (cur.kind() == TK_AUTO_TYPE || (cur.kind() == TK_CONST && cur.kind(1) == TK_AUTO_TYPE)) {
-            if (cur.kind() == TK_CONST) cur.pos++;
-            cur.pos++; // consume __auto_type
-            if (cur.kind() == TK_IDENT) {
+        // and C23 `auto x = expr;`
+        uint32_t auto_p = cur.pos;
+        bool is_auto = false;
+        while (auto_p < cur.end && (cur.kinds[auto_p] == TK_CONST || cur.kinds[auto_p] == TK_REGISTER || cur.kinds[auto_p] == TK_AUTO_TYPE)) {
+            is_auto |= (cur.kinds[auto_p++] == TK_AUTO_TYPE);
+        }
+        if (is_auto && auto_p + 1u < cur.end && cur.kinds[auto_p] == TK_IDENT && cur.kinds[auto_p + 1u] == TK_ASSIGN) {
+            cur.pos = auto_p;
+            {
                 uint32_t nt = cur.pos++;
                 cur.match(TK_ASSIGN);
                 uint32_t is = cur.pos;
@@ -8581,7 +8618,7 @@ struct FuncCompilerT {
                             } else { cur.pos++; cur.match(TK_COLON); }
                             continue;
                         }
-                        if (nk == TK_BREAK) { cur.pos++; cur.match(TK_SEMI); broke = true; break; }
+                        if (nk == TK_BREAK && cur.kind(1) == TK_SEMI) { cur.pos++; cur.match(TK_SEMI); broke = true; break; }
                         uint32_t bf = cur.pos;
                         uint32_t r_before = num_rets;
                         if (is_local_or_global_type_start()) gen_local_decl(depth + 1);

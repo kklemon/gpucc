@@ -232,7 +232,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
-        else if (a.rfind("-std=", 0) == 0) { opt.stdc_version = stdc_version_of(a.substr(5)); }
+        else if (a.rfind("-std=", 0) == 0) { opt.stdc_version = stdc_version_of(a.substr(5));
+            opt.compile_flags = (opt.stdc_version >= 202311L) ? (opt.compile_flags | CF_C23) : (opt.compile_flags & ~CF_C23); }
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
                  a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic") {

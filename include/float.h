@@ -56,6 +56,9 @@
 #define DBL_NORM_MAX DBL_MAX
 #define DBL_IS_IEC_60559 2
 #define LDBL_NORM_MAX LDBL_MAX
+#define FLT_SNAN (__builtin_nansf(""))
+#define DBL_SNAN (__builtin_nans(""))
+#define LDBL_SNAN (__builtin_nans(""))
 #define LDBL_IS_IEC_60559 1
 #undef INFINITY
 #undef NAN

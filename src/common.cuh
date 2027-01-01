@@ -87,6 +87,7 @@ enum CompileFlags : uint32_t {
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_C23           = 1u << 3, // -std=c23 and later: `auto` deduces the type, `true` and `false` are keywords
 };
 
 // ============================================================

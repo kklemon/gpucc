@@ -158,6 +158,8 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__builtin_huge_val"):    return (len == 18) ? TK_BUILTIN_INF : TK_IDENT;
         case lex_kw_hash("__builtin_nan"):         return (len == 13) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_nanf"):        return (len == 14) ? TK_BUILTIN_NAN : TK_IDENT;
+        case lex_kw_hash("__builtin_nans"):        return (len == 14) ? TK_BUILTIN_NAN : TK_IDENT;
+        case lex_kw_hash("__builtin_nansf"):       return (len == 15) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_choose_expr"): return (len == 21) ? TK_BUILTIN_CHOOSE_EXPR : TK_IDENT;
         case lex_kw_hash("__builtin_types_compatible_p"): return (len == 28) ? TK_BUILTIN_TYPES_COMPAT : TK_IDENT;
         case lex_kw_hash("__builtin_trap"):        return (len == 14) ? TK_BUILTIN_TRAP : TK_IDENT;
@@ -983,6 +985,24 @@ __global__ void k_lex_emit_chunks(
     }
 }
 
+// `[[ ... ]]` becomes `__attribute__ ( ... ) __extension__`, token by token. Brackets are not changed by any other
+// thread: attributes do not nest.
+__device__ __noinline__ void lex_std_attribute(uint8_t* d_kind, uint32_t t, uint32_t total) {
+    if (t + 3u >= total || d_kind[t + 1u] != TK_LBRACK) return;
+    int depth = 0;
+    for (uint32_t p = t + 2u; p + 1u < total; p++) {
+        uint8_t k = d_kind[p];
+        if (k == TK_EOF || k == TK_SEMI) return;
+        if (k == TK_LBRACK) depth++;
+        else if (k == TK_RBRACK && --depth < 0) {
+            if (d_kind[p + 1u] != TK_RBRACK) return;
+            d_kind[t] = TK_ATTRIBUTE; d_kind[t + 1u] = TK_LPAREN;
+            d_kind[p] = TK_RPAREN;    d_kind[p + 1u] = TK_EXTENSION;
+            return;
+        }
+    }
+}
+
 // Pass 3: 48-warp/SM parallel classifier (skips 57% non-ident/int/char BEFORE reading d_off/d_len,
 // 1-cycle single-digit int fast path, 1-cycle first-char keyword bitmask + conditional d_kind write!)
 __global__ void k_lex_classify_tokens(
@@ -993,12 +1013,13 @@ __global__ void k_lex_classify_tokens(
     uint64_t* __restrict__ d_val,
     uint16_t* __restrict__ d_flags,
     uint32_t total_tokens,
-    bool signed_char)
+    bool signed_char, bool c23)
 {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_tokens) return;
 
     uint8_t k = d_kind[tid];
+    if (k == TK_LBRACK) { lex_std_attribute(d_kind, tid, total_tokens); return; }
     if (k != TK_IDENT && k != TK_INT && k != TK_CHAR) return;
 
     uint32_t off = d_off[tid];
@@ -1084,7 +1105,7 @@ inline void lex_release_cache() { g_lex_cache.release_all(); }
 inline void run_gpu_data_parallel_lexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
-    double& out_dfa_ms, double& out_tok_ms, bool signed_char = true)
+    double& out_dfa_ms, double& out_tok_ms, bool signed_char = true, bool c23 = false)
 {
     GpuLexCache& L = g_lex_cache;
     L.init_events();
@@ -1158,7 +1179,7 @@ inline void run_gpu_data_parallel_lexer(
                                                 ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
-        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, signed_char);
+        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, signed_char, c23);
     } else if (tr_lex) {
         cudaEventRecord(el_e);
     }
