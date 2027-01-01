@@ -1391,7 +1391,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 bool is_si = !has_noinl && (((dflags & SF_STATIC) || is_gnu_ext_inl) && ((dflags & SF_INLINE) || (env.syms[sid].sym_flags & SYMF_INLINE)) && !(dflags & SF_USED));
                                 bool is_static_cand = !has_noinl && (((dflags & SF_STATIC) || is_gnu_ext_inl) && !(dflags & SF_USED));
                                 uint32_t job_cap_lim = (is_si && max_jobs_per_tu > 4096u) ? (max_jobs_per_tu - 4096u) : max_jobs_per_tu;
-                                bool is_empty_stub = (!has_noinl && !(dflags & SF_WEAK) && tlen == 2 &&
+                                bool is_empty_stub = (!(dflags & SF_WEAK) && tlen == 2 &&
                                                       __ldg(ts.d_kind + body_s) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE);
                                 if (is_empty_stub) env.syms[sid].is_inline_asm = 3;
                                 if (n_jobs < job_cap_lim) {

@@ -895,7 +895,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 bool is_si = !has_noinl && (((qf & SF_STATIC) || is_gnu_ext_inl) && ((qf & SF_INLINE) || (env.syms[s].sym_flags & SYMF_INLINE)) && !(qf & SF_USED));
                                 bool is_sc = !has_noinl && (((qf & SF_STATIC) || is_gnu_ext_inl) && !(qf & SF_USED));
                                 uint32_t jlim = (is_si && max_jobs_per_tu > 512u) ? (max_jobs_per_tu - 512u) : max_jobs_per_tu;
-                                if (!has_noinl && !(qf & SF_WEAK) && tlen == 2u && __ldg(ts.d_kind + bs) == TK_LBRACE && __ldg(ts.d_kind + be) == TK_RBRACE) {
+                                if (!(qf & SF_WEAK) && tlen == 2u && __ldg(ts.d_kind + bs) == TK_LBRACE && __ldg(ts.d_kind + be) == TK_RBRACE) {
                                     env.syms[s].is_inline_asm = 3;
                                 }
                                 uint32_t jslot = UINT32_MAX;
@@ -1046,7 +1046,7 @@ __device__ inline void warp_flush_func_batch_inline(
             }
             if (end_kind == 2) {
                 uint32_t tlen = body_e - end_tok + 1u;
-                if (!has_noinl && !(qflags & SF_WEAK) && tlen == 2u &&
+                if (!(qflags & SF_WEAK) && tlen == 2u &&
                     __ldg(ts.d_kind + end_tok) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE) {
                     dst.is_inline_asm = 3;
                 }

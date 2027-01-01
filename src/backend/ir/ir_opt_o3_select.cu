@@ -1046,12 +1046,13 @@ __device__ __noinline__ bool emit_branchless_diamond(
     if (t_fl != f_fl) {
         const IrOp* h_arm = t_fl ? arm_t : arm_f;
         uint32_t    h_cnt = t_fl ? nt : nf;
+        uint16_t    h_in  = t_fl ? t_in : f_in;
         const IrOp* p_arm = t_fl ? arm_f : arm_t;
         uint32_t    p_cnt = t_fl ? nf : nt;
         uint16_t    p_in  = t_fl ? f_in : t_in;
         uint8_t     cc_h  = t_fl ? cc_true : cc_false;
 
-        uint16_t forb_h = (uint16_t)(cmp_uses | live_other | dbit | p_in);
+        uint16_t forb_h = (uint16_t)(cmp_uses | live_other | dbit | p_in | h_in);
         int r_h = pick_scratch_gp(forb_h);
         if (r_h >= 0) {
             if (!emit_renamed_arm(h_arm, h_cnt, dst, (uint8_t)r_h, out_seq, out_cnt, out_cap)) return false;
@@ -1066,9 +1067,9 @@ __device__ __noinline__ bool emit_branchless_diamond(
 
     // Case 3: BOTH arms clobber EFLAGS (or Case 2 fallback): hoist BOTH arms BEFORE `cmp_op`!
     uint16_t forb_t = (uint16_t)(cmp_uses | live_other | f_in);
-    int r_t = ((forb_t & dbit) == 0u) ? (int)dst : pick_scratch_gp((uint16_t)(forb_t | dbit));
+    int r_t = ((forb_t & dbit) == 0u) ? (int)dst : pick_scratch_gp((uint16_t)(forb_t | t_in | dbit));
     if (r_t < 0) return false;
-    uint16_t forb_f = (uint16_t)(cmp_uses | live_other | (uint16_t)(1u << r_t));
+    uint16_t forb_f = (uint16_t)(cmp_uses | live_other | f_in | (uint16_t)(1u << r_t));
     int r_f = pick_scratch_gp((uint16_t)(forb_f | dbit));
     if (r_f < 0) return false;
 

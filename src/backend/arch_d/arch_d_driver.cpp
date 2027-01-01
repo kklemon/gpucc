@@ -1179,6 +1179,9 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
             arch_d::launch_ir_opt_inline_sroa(
                 S.warp_blocks, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+            arch_d::launch_ir_opt_loop_tco(
+                S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
+                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
             if (cf_opt_level(S.compile_flags) >= 3u &&
                 !(S.compile_flags & CF_NO_UNROLL_LOOPS) &&
                 !cf_is_opt_size(S.compile_flags)) {
@@ -1186,9 +1189,6 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
                     S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
                     S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
             }
-            arch_d::launch_ir_opt_loop_tco(
-                S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
-                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
             arch_d::launch_ir_opt_cfg(
                 S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
@@ -1791,6 +1791,10 @@ void gpu_run_backend_arch_d(
     }
 
     if (S.num_tus >= 650u) {
+        if (cf_opt_level(S.compile_flags) < 2u) {
+            ad_release_pooled(S.P.fields);
+            ad_release_pooled(S.P.params);
+        }
         ad_release_pooled(S.P.scratches);
         ad_release_pooled(S.P.raw_flat_jobs);
         ad_release_pooled(S.P.par_funcs);
@@ -1798,7 +1802,7 @@ void gpu_run_backend_arch_d(
         ad_release_pooled(S.P.icf_ht);
     }
     run_d2_opt_regalloc(S, prof);
-    if (S.num_tus >= 650u) {
+    if (S.num_tus >= 650u && cf_opt_level(S.compile_flags) >= 2u) {
         ad_release_pooled(S.P.fields);
         ad_release_pooled(S.P.params);
         S.P.opt_scratch.release();
