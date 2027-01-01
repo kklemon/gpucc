@@ -8,7 +8,6 @@ namespace {
 
 static constexpr uint32_t MAX_OPT_IR_OPS  = 8192u;
 static constexpr uint32_t MAX_CFG_BBS     = 256u;
-static constexpr uint32_t NUM_WORK_WARPS  = 328u;
 static constexpr uint32_t WARPS_PER_BLOCK = 4u;
 static constexpr uint32_t BLOCK_THREADS   = WARPS_PER_BLOCK * 32u;
 static constexpr uint32_t SLOT_HT_CAP     = 256u;
@@ -1224,15 +1223,17 @@ __device__ __noinline__ bool run_bb_liveness_and_dce(
         }
         __syncwarp();
 
-        if (lane == 0u) {
-            bool converged = false;
-            for (uint32_t iter = 0u; iter < 24u; iter++) {
-                bool changed = false;
-                for (int32_t bi = (int32_t)num_bbs - 1; bi >= 0; bi--) {
-                    uint32_t b = (uint32_t)bi;
-                    if (!wsc.reach[b]) continue;
-                    uint16_t og = 0u, ox = 0u;
-                    uint8_t  of = 0u;
+        bool converged = false;
+        const int32_t b_last = (((int32_t)num_bbs - 1) & ~31);
+        for (uint32_t iter = 0u; iter < 40u; iter++) {
+            uint32_t my_chg = 0u;
+            for (int32_t base = b_last; base >= 0; base -= 32) {
+                uint32_t b = (uint32_t)base + lane;
+                bool active = (b < num_bbs && wsc.reach[b]);
+                uint16_t og = 0u, ox = 0u, ig = 0u, ix = 0u;
+                uint8_t  of = 0u, if_ = 0u;
+                bool chg = false;
+                if (active) {
                     uint8_t ef = wsc.exit_flags[b];
                     if (ef & 2u) {
                         og = 0xFFFFu; ox = 0xFFFFu; of = 1u;
@@ -1243,27 +1244,32 @@ __device__ __noinline__ bool run_bb_liveness_and_dce(
                     int16_t s1 = wsc.succ1[b];
                     if (s0 >= 0) { og |= sm.in_gp[s0]; ox |= sm.in_xmm[s0]; of |= sm.in_fl[s0]; }
                     if (s1 >= 0) { og |= sm.in_gp[s1]; ox |= sm.in_xmm[s1]; of |= sm.in_fl[s1]; }
+                    ig = (uint16_t)(sm.use_gp[b]  | (og & ~sm.def_gp[b]));
+                    ix = (uint16_t)(sm.use_xmm[b] | (ox & ~sm.def_xmm[b]));
+                    if_ = (uint8_t)(sm.use_fl[b]  | (sm.def_fl[b] ? 0u : of));
+                    if (ig != sm.in_gp[b] || ix != sm.in_xmm[b] || if_ != sm.in_fl[b]) {
+                        chg = true; my_chg = 1u;
+                    }
+                }
+                __syncwarp();
+                if (active) {
                     sm.out_gp[b]  = og;
                     sm.out_xmm[b] = ox;
                     sm.out_fl[b]  = of;
-
-                    uint16_t ig = (uint16_t)(sm.use_gp[b]  | (og & ~sm.def_gp[b]));
-                    uint16_t ix = (uint16_t)(sm.use_xmm[b] | (ox & ~sm.def_xmm[b]));
-                    uint8_t  if_ = (uint8_t)(sm.use_fl[b]  | (sm.def_fl[b] ? 0u : of));
-                    if (ig != sm.in_gp[b] || ix != sm.in_xmm[b] || if_ != sm.in_fl[b]) {
+                    if (chg) {
                         sm.in_gp[b]  = ig;
                         sm.in_xmm[b] = ix;
                         sm.in_fl[b]  = if_;
-                        changed = true;
                     }
                 }
-                if (!changed) { converged = true; break; }
+                __syncwarp();
             }
-            if (!converged) {
-                for (uint32_t b = 0u; b < num_bbs; b++) {
-                    sm.out_gp[b] = 0xFFFFu; sm.out_xmm[b] = 0xFFFFu; sm.out_fl[b] = 1u;
-                    sm.in_gp[b]  = 0xFFFFu; sm.in_xmm[b]  = 0xFFFFu; sm.in_fl[b]  = 1u;
-                }
+            if (!__any_sync(0xFFFFFFFFu, my_chg != 0u)) { converged = true; break; }
+        }
+        if (!converged) {
+            for (uint32_t b = lane; b < num_bbs; b += 32u) {
+                sm.out_gp[b] = 0xFFFFu; sm.out_xmm[b] = 0xFFFFu; sm.out_fl[b] = 1u;
+                sm.in_gp[b]  = 0xFFFFu; sm.in_xmm[b]  = 0xFFFFu; sm.in_fl[b]  = 1u;
             }
         }
         __syncwarp();
@@ -3629,7 +3635,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
     uint32_t lane    = threadIdx.x & 31u;
     uint32_t wid_blk = threadIdx.x >> 5;
     uint32_t g_wid   = blockIdx.x * WARPS_PER_BLOCK + wid_blk;
-    if (g_wid >= NUM_WORK_WARPS) return;
 
     CfgWarpSmem& sm       = s_smem[wid_blk];
     CfgWorkerScratch& wsc = d_wscratch[g_wid];
@@ -3774,7 +3779,10 @@ void launch_ir_opt_cfg(
         return;
     }
 
-    uint32_t active_warps = (num_jobs < NUM_WORK_WARPS) ? num_jobs : NUM_WORK_WARPS;
+    uint32_t sm_cnt = (uint32_t)gpu_dev_info().sm_count;
+    uint32_t max_work_warps = sm_cnt * WARPS_PER_BLOCK; // 1 block/SM across all SMs -> max L1 for CfgWorkerScratch!
+    if (max_work_warps < 32u) max_work_warps = 32u;
+    uint32_t active_warps = (num_jobs < max_work_warps) ? num_jobs : max_work_warps;
     if (active_warps < 1u) active_warps = 1u;
     uint32_t work_blocks = (active_warps + WARPS_PER_BLOCK - 1u) / WARPS_PER_BLOCK;
     if (warp_blocks > 0u && work_blocks > warp_blocks) work_blocks = warp_blocks;

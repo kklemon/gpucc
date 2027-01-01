@@ -10,7 +10,6 @@ static constexpr uint32_t MAX_DAG_NODES    = 256u;
 static constexpr uint32_t MAX_PTR_GROUPS   = 12u;
 static constexpr uint32_t MAX_VEC_STORES   = 8u;
 static constexpr uint32_t MAX_VEC_LOOPS    = 4u;
-static constexpr uint32_t NUM_WORK_WARPS   = 328u;
 static constexpr uint32_t WARPS_PER_BLOCK  = 4u;
 static constexpr uint32_t BLOCK_THREADS    = WARPS_PER_BLOCK * 32u;
 
@@ -3717,8 +3716,26 @@ __global__ void k_ir_opt_simd(
                 op == IR_JTABLE_JMP || op == IR_JTABLE_TARGET) {
                 my_haz = 1u;
             }
-            if ((op == IR_JMP || op == IR_JCC) && (uint32_t)ops[i].imm < i) {
-                my_back = 1u;
+            if (op == IR_JMP && i >= 6u && i + 1u < n) {
+                uint32_t H = (uint32_t)ops[i].imm;
+                if (H < i && (i - H) >= 6u && (i - H) <= 360u) {
+                    // Lossless 32-lane SIMD loop pre-filter matching match_1x_counted_loop preconditions!
+                    uint32_t jcc_k = UINT32_MAX;
+                    bool bad = false;
+                    for (uint32_t k = H; k < i && k <= H + 5u; k++) {
+                        if (ops[k].op == IR_JCC) {
+                            if ((uint32_t)ops[k].imm == i + 1u) { jcc_k = k; break; }
+                            bad = true; break;
+                        }
+                        if (op_forbidden_in_vec_body(ops[k])) { bad = true; break; }
+                    }
+                    if (!bad && jcc_k != UINT32_MAX && jcc_k > H) {
+                        for (uint32_t k = jcc_k + 1u; k < i; k++) {
+                            if (op_forbidden_in_vec_body(ops[k])) { bad = true; break; }
+                        }
+                        if (!bad) my_back = 1u;
+                    }
+                }
             }
             if (op >= IR_MOVSD_RR && op <= IR_CVTTSS2SI64) {
                 my_sse = 1u;
@@ -4233,7 +4250,10 @@ void launch_ir_opt_simd(
     if (num_jobs == 0u) return;
     if (wave_compile_flags != 0u && !env_wants_simd(wave_compile_flags) && !env_wants_jtable(wave_compile_flags)) return;
 
-    uint32_t active_warps = (num_jobs < NUM_WORK_WARPS) ? num_jobs : NUM_WORK_WARPS;
+    uint32_t sm_cnt = (uint32_t)gpu_dev_info().sm_count;
+    uint32_t max_work_warps = sm_cnt * WARPS_PER_BLOCK; // 1 block/SM across all SMs -> max 128 KB L1/SM for SimdWorkerScratch!
+    if (max_work_warps < 32u) max_work_warps = 32u;
+    uint32_t active_warps = (num_jobs < max_work_warps) ? num_jobs : max_work_warps;
     if (active_warps < 1u) active_warps = 1u;
     uint32_t work_blocks = (active_warps + WARPS_PER_BLOCK - 1u) / WARPS_PER_BLOCK;
     if (warp_blocks > 0u && work_blocks > warp_blocks) work_blocks = warp_blocks;
