@@ -1127,6 +1127,48 @@ __device__ __forceinline__ bool fast_may_be_const_range(
     return fast_atom_may_be_const(f_kind, f_off, f_len, f_val, f_src, wave_src, env, s, e, false);
 }
 
+// Is the body `{ return E; }` or `{ *E = E; }`, with vectors in the signature or an SSE instruction in E, and has E no names
+// but the parameters, types, members, and functions that are such leaves themselves? Then gen_leaf_inline can expand the calls.
+__device__ __noinline__ static bool is_vector_leaf(const TokenStreamSoA& fts, const char* sym_src, const TuEnv& env,
+                                                   uint32_t body_s, uint32_t body_e, uint32_t ftid)
+{
+    if (ftid >= env.max_types || body_e < body_s + 4u || body_e - body_s > 128u) return false;
+    const TypeRec& ft = env.types[ftid];
+    if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > 16u || ft.members_start + ft.members_count > env.max_params) return false;
+    auto has_vector = [&](uint32_t t) {
+        if (env.types[t].kind == TY_PTR) t = env.types[t].base;
+        return ty_is_vector(env.types[t]);
+    };
+    bool wanted = has_vector(ft.base);
+    for (uint32_t i = 0; i < ft.members_count; i++) wanted = wanted || has_vector(env.params[ft.members_start + i].type_id);
+
+    bool ret = (__ldg(fts.d_kind + body_s + 1u) == TK_RETURN);
+    if (!ret && (env.types[ft.base].kind != TY_VOID || __ldg(fts.d_kind + body_s + 1u) != TK_STAR)) return false;
+    if (__ldg(fts.d_kind + body_e - 1u) != TK_SEMI) return false;
+    uint8_t prev = TK_LPAREN;
+    for (uint32_t p = body_s + (ret ? 2u : 1u); p < body_e - 1u; p++) {
+        uint8_t k = __ldg(fts.d_kind + p);
+        if (k == TK_BUILTIN_SSE) wanted = true;
+        if (k == TK_SEMI || k == TK_ASM || k == TK_STR || k == TK_TYPEOF || k == TK_INC || k == TK_DEC) return false;
+        if (k >= TK_BUILTIN_VA_LIST && k <= TK_BUILTIN_ALLOCA) return false;
+        if (k == TK_LBRACE && prev != TK_RPAREN) return false;
+        if (ret && k >= TK_ASSIGN && k <= TK_OR_ASSIGN) return false;
+        if (k == TK_IDENT && prev != TK_DOT && prev != TK_ARROW) {
+            uint64_t h = __ldg(fts.d_val + p);
+            bool is_param = false;
+            for (uint32_t i = 0; i < ft.members_count && !is_param; i++) is_param = (env.params[ft.members_start + i].name_hash == h);
+            if (!is_param) {
+                int32_t s = tu_find_sym_ro(env, sym_src, env.sym_hash, h, fts.d_src + __ldg(fts.d_off + p), __ldg(fts.d_len + p));
+                if (s < 0) return false;
+                bool leaf_call = (env.syms[s].kind == SYM_FUNC && env.syms[s].is_inline_asm == 5 && __ldg(fts.d_kind + p + 1u) == TK_LPAREN);
+                if (env.syms[s].kind != SYM_TYPEDEF && !leaf_call) return false;
+            }
+        }
+        prev = k;
+    }
+    return wanted;
+}
+
 // Stage A1 (ZERO STACK): detects `is_inline_asm == 1` (TK_ASM) and trivial `is_inline_asm == 2`
 // ONLY on functions that are ACTUALLY directly called somewhere in their TU (`d_job_alive[jid] & 4u`)!
 __global__ void k_classify_trivial(
@@ -1136,7 +1178,9 @@ __global__ void k_classify_trivial(
     const uint32_t* __restrict__ d_bfs_queue,
     const uint32_t* __restrict__ d_job_alive,
     uint32_t bfs_alive,
-    TuEnv* __restrict__ d_envs)
+    TuEnv* __restrict__ d_envs,
+    uint32_t* __restrict__ d_leaf_cnt,  // number of functions found to be vector leaves
+    bool leaves_only)
 {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= bfs_alive) return;
@@ -1162,6 +1206,16 @@ __global__ void k_classify_trivial(
     uint32_t tlen   = fj.tok_len;
     uint32_t decl_tid = fj.type_id;
     bool is_si = (fj.func_flags & 1u) != 0;
+
+    if (is_si && is_vector_leaf(in_pch ? pch_ts : ts, ts.d_src, env, body_s, body_e, decl_tid)) {
+        env.syms[sid].is_inline_asm = 5;
+        env.syms[sid].body_start = body_s | pch_body_bit;
+        env.syms[sid].body_end   = body_e;
+        fj.func_flags |= 2u;  // every call is expanded
+        atomicAdd(d_leaf_cnt, 1u);
+        return;
+    }
+    if (leaves_only) return;
 
     // 1. Detect `is_inline_asm == 1` (small `static inline` containing `TK_ASM` that ACTUALLY needs inlining!)
     // Simple register/memory-only asm helpers (e.g. `readl`, `writel`, `__ffs`, `fls`) work 100% out-of-line
@@ -2412,7 +2466,7 @@ __device__ inline bool icf_compute_key(
                         } else if (sr.kind == SYM_TYPEDEF) {
                             if (!icf_hash_type_deep(env, sr.type_id, 0, h0, h1)) return false;
                         } else if (sr.kind == SYM_FUNC) {
-                            if (sr.is_inline_asm == 1 || sr.is_inline_asm == 4) return false;
+                            if (sr.is_inline_asm == 1 || sr.is_inline_asm == 4 || sr.is_inline_asm == 5) return false;
                             uint64_t fmeta = ((uint64_t)sr.is_inline_asm << 16) | ((uint64_t)sr.linkage << 8) |
                                              ((sr.is_defined && sr.section != SEC_UNDEF) ? 1ULL : 0ULL) | 0xF1000000ULL;
                             icf_mix(h0, h1, fmeta);
@@ -2771,7 +2825,7 @@ __global__ void k_match_func_parens(
                 // Lean already compiled this job! Only match parens if it may be inlined into a full-compiler caller!
                 uint8_t ia = (d_envs && fj.sym_id < d_envs[fj.tu_id].max_syms)
                              ? d_envs[fj.tu_id].syms[fj.sym_id].is_inline_asm : 0u;
-                if (ia != 1u && ia != 4u) continue;
+                if (ia != 1u && ia != 4u && ia != 5u) continue;
             }
         }
         const uint8_t* kinds = in_pch ? pch_ts.d_kind : ts.d_kind;
@@ -5355,7 +5409,7 @@ void gpu_run_backend_arch_d(
     uint32_t     max_def_inits    = num_tus * 64u + 16384u;
     if (max_def_inits > 262144u) max_def_inits = 262144u;
     DeferredGlobalInit* d_def_inits = P.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
-    uint32_t*    d_bumps          = P.bumps.ensure<uint32_t>(48); // [8..23]=counters, [24..31]=3A trace, [32..39]=3Bi trace
+    uint32_t*    d_bumps          = P.bumps.ensure<uint32_t>(49); // [8..23]=counters, [24..31]=3A trace, [32..39]=3Bi trace
     uint32_t*    d_slow_structs   = P.slow_structs.ensure<uint32_t>(max_def_structs);
     uint32_t*    d_pend_a         = P.pend_a.ensure<uint32_t>(max_def_structs);
     uint32_t*    d_pend_b         = P.pend_b.ensure<uint32_t>(max_def_structs);
@@ -5671,7 +5725,9 @@ void gpu_run_backend_arch_d(
             uint32_t* d_pch_dup_slots = d_vals_in;
 
             uint32_t bg = (bfs_alive + 127u) / 128u;
-            k_classify_trivial<<<bg, 128>>>(ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs);
+            uint32_t* d_leaf_cnt = d_bumps + 48;
+            CUDA_CHECK(cudaMemsetAsync(d_leaf_cnt, 0, sizeof(uint32_t)));
+            k_classify_trivial<<<bg, 128>>>(ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, d_leaf_cnt, false);
             k_classify_filter<<<bg, 128>>>(
                 ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs,
                 d_const_cands, d_cand_slots, d_bumps + 7,
@@ -5680,6 +5736,15 @@ void gpu_run_backend_arch_d(
             CUDA_CHECK(cudaMemcpy(h_cd, d_bumps + 7, sizeof(uint32_t) * 4, cudaMemcpyDeviceToHost));
             n_const_cands = h_cd[0];
             n_dups0       = h_cd[3];
+            if (!(compile_flags & CF_KERNEL_MODEL)) {  // vector leaves that call vector leaves
+                uint32_t leaves = 0u, before = 0u;
+                CUDA_CHECK(cudaMemcpy(&leaves, d_leaf_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                for (int pass = 0; pass < 4 && leaves > before; pass++) {
+                    before = leaves;
+                    k_classify_trivial<<<bg, 128>>>(ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, d_leaf_cnt, true);
+                    CUDA_CHECK(cudaMemcpy(&leaves, d_leaf_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                }
+            }
             if (tr) CUDA_CHECK(cudaEventRecord(se_c1));
             if (n_const_cands > 0u) {
                 k_match_cand_parens<<<(n_const_cands + 63u) / 64u, 64>>>(

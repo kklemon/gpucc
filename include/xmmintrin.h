@@ -40,27 +40,27 @@ enum _mm_hint { _MM_HINT_NTA = 0, _MM_HINT_T2 = 1, _MM_HINT_T1 = 2, _MM_HINT_T0 
 __GPUCC_SSE __m128 _mm_set_ps(float __d, float __c, float __b, float __a) { return (__m128){ __a, __b, __c, __d }; }
 __GPUCC_SSE __m128 _mm_setr_ps(float __a, float __b, float __c, float __d) { return (__m128){ __a, __b, __c, __d }; }
 __GPUCC_SSE __m128 _mm_set1_ps(float __a) { return (__m128){ __a, __a, __a, __a }; }
-__GPUCC_SSE __m128 _mm_set_ps1(float __a) { return _mm_set1_ps(__a); }
+__GPUCC_SSE __m128 _mm_set_ps1(float __a) { return (__m128){ __a, __a, __a, __a }; }
 __GPUCC_SSE __m128 _mm_setzero_ps(void) { return (__m128){ 0 }; }
 __GPUCC_SSE __m128 _mm_undefined_ps(void) { return (__m128){ 0 }; }
 __GPUCC_SSE __m128 _mm_set_ss(float __a) { return (__m128){ __a }; }
 __GPUCC_SSE __m128 _mm_load_ps(const float *__p) { return *(const __m128 *)__p; }
 __GPUCC_SSE __m128 _mm_loadu_ps(const float *__p) { return *(const __m128_u *)__p; }
-__GPUCC_SSE __m128 _mm_load1_ps(const float *__p) { return _mm_set1_ps(*__p); }
-__GPUCC_SSE __m128 _mm_load_ps1(const float *__p) { return _mm_set1_ps(*__p); }
-__GPUCC_SSE __m128 _mm_load_ss(const float *__p) { return _mm_set_ss(*__p); }
+__GPUCC_SSE __m128 _mm_load1_ps(const float *__p) { return (__m128){ *__p, *__p, *__p, *__p }; }
+__GPUCC_SSE __m128 _mm_load_ps1(const float *__p) { return (__m128){ *__p, *__p, *__p, *__p }; }
+__GPUCC_SSE __m128 _mm_load_ss(const float *__p) { return (__m128){ *__p }; }
 __GPUCC_SSE __m128 _mm_loadr_ps(const float *__p) { return (__m128){ __p[3], __p[2], __p[1], __p[0] }; }
 __GPUCC_SSE void _mm_store_ps(float *__p, __m128 __a) { *(__m128 *)__p = __a; }
 __GPUCC_SSE void _mm_storeu_ps(float *__p, __m128 __a) { *(__m128_u *)__p = __a; }
 __GPUCC_SSE void _mm_stream_ps(float *__p, __m128 __a) { *(__m128 *)__p = __a; }
 __GPUCC_SSE void _mm_store_ss(float *__p, __m128 __a) { *__p = __a[0]; }
-__GPUCC_SSE void _mm_store1_ps(float *__p, __m128 __a) { *(__m128 *)__p = _mm_set1_ps(__a[0]); }
-__GPUCC_SSE void _mm_store_ps1(float *__p, __m128 __a) { _mm_store1_ps(__p, __a); }
+__GPUCC_SSE void _mm_store1_ps(float *__p, __m128 __a) { *(__m128 *)__p = (__m128){ __a[0], __a[0], __a[0], __a[0] }; }
+__GPUCC_SSE void _mm_store_ps1(float *__p, __m128 __a) { *(__m128 *)__p = (__m128){ __a[0], __a[0], __a[0], __a[0] }; }
 __GPUCC_SSE void _mm_storer_ps(float *__p, __m128 __a) { *(__m128 *)__p = (__m128){ __a[3], __a[2], __a[1], __a[0] }; }
 __GPUCC_SSE __m128 _mm_loadl_pi(__m128 __a, const __m64 *__p) { return (__m128){ ((const float *)__p)[0], ((const float *)__p)[1], __a[2], __a[3] }; }
 __GPUCC_SSE __m128 _mm_loadh_pi(__m128 __a, const __m64 *__p) { return (__m128){ __a[0], __a[1], ((const float *)__p)[0], ((const float *)__p)[1] }; }
-__GPUCC_SSE void _mm_storel_pi(__m64 *__p, __m128 __a) { ((float *)__p)[0] = __a[0]; ((float *)__p)[1] = __a[1]; }
-__GPUCC_SSE void _mm_storeh_pi(__m64 *__p, __m128 __a) { ((float *)__p)[0] = __a[2]; ((float *)__p)[1] = __a[3]; }
+__GPUCC_SSE void _mm_storel_pi(__m64 *__p, __m128 __a) { *__p = (__m64){ ((__v4si)__a)[0], ((__v4si)__a)[1] }; }
+__GPUCC_SSE void _mm_storeh_pi(__m64 *__p, __m128 __a) { *__p = (__m64){ ((__v4si)__a)[2], ((__v4si)__a)[3] }; }
 __GPUCC_SSE float _mm_cvtss_f32(__m128 __a) { return __a[0]; }
 
 __GPUCC_SSE __m128 _mm_add_ps(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0x000058, __a, __b); }
@@ -106,13 +106,13 @@ __GPUCC_SSE __m128 _mm_cmpord_ss(__m128 __a, __m128 __b) { return __builtin_gpuc
 __GPUCC_SSE __m128 _mm_cmpunord_ps(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0x0000c2, __a, __b, 3); }
 __GPUCC_SSE __m128 _mm_cmpunord_ss(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0xf300c2, __a, __b, 3); }
 __GPUCC_SSE __m128 _mm_cmpgt_ps(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0x0000c2, __b, __a, 1); }
-__GPUCC_SSE __m128 _mm_cmpgt_ss(__m128 __a, __m128 __b) { __b = __builtin_gpucc_sse(0xf300c2, __b, __a, 1); return (__m128){ __b[0], __a[1], __a[2], __a[3] }; }
+__GPUCC_SSE __m128 _mm_cmpgt_ss(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0xf30010, __a, __builtin_gpucc_sse(0xf300c2, __b, __a, 1)); }
 __GPUCC_SSE __m128 _mm_cmpge_ps(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0x0000c2, __b, __a, 2); }
-__GPUCC_SSE __m128 _mm_cmpge_ss(__m128 __a, __m128 __b) { __b = __builtin_gpucc_sse(0xf300c2, __b, __a, 2); return (__m128){ __b[0], __a[1], __a[2], __a[3] }; }
+__GPUCC_SSE __m128 _mm_cmpge_ss(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0xf30010, __a, __builtin_gpucc_sse(0xf300c2, __b, __a, 2)); }
 __GPUCC_SSE __m128 _mm_cmpngt_ps(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0x0000c2, __b, __a, 5); }
-__GPUCC_SSE __m128 _mm_cmpngt_ss(__m128 __a, __m128 __b) { __b = __builtin_gpucc_sse(0xf300c2, __b, __a, 5); return (__m128){ __b[0], __a[1], __a[2], __a[3] }; }
+__GPUCC_SSE __m128 _mm_cmpngt_ss(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0xf30010, __a, __builtin_gpucc_sse(0xf300c2, __b, __a, 5)); }
 __GPUCC_SSE __m128 _mm_cmpnge_ps(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0x0000c2, __b, __a, 6); }
-__GPUCC_SSE __m128 _mm_cmpnge_ss(__m128 __a, __m128 __b) { __b = __builtin_gpucc_sse(0xf300c2, __b, __a, 6); return (__m128){ __b[0], __a[1], __a[2], __a[3] }; }
+__GPUCC_SSE __m128 _mm_cmpnge_ss(__m128 __a, __m128 __b) { return __builtin_gpucc_sse(0xf30010, __a, __builtin_gpucc_sse(0xf300c2, __b, __a, 6)); }
 __GPUCC_SSE int _mm_comieq_ss(__m128 __a, __m128 __b) { return __a[0] == __b[0]; }
 __GPUCC_SSE int _mm_ucomieq_ss(__m128 __a, __m128 __b) { return __a[0] == __b[0]; }
 __GPUCC_SSE int _mm_comilt_ss(__m128 __a, __m128 __b) { return __a[0] < __b[0]; }

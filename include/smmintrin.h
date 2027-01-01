@@ -44,9 +44,9 @@ __GPUCC_SSE __m128i _mm_cvtepu16_epi64(__m128i __a) { return __builtin_gpucc_sse
 __GPUCC_SSE __m128i _mm_cvtepi32_epi64(__m128i __a) { return __builtin_gpucc_sse(0x666125, __a); }
 __GPUCC_SSE __m128i _mm_cvtepu32_epi64(__m128i __a) { return __builtin_gpucc_sse(0x666135, __a); }
 __GPUCC_SSE __m128i _mm_stream_load_si128(__m128i *__p) { return *__p; }
-__GPUCC_SSE __m128i _mm_blendv_epi8(__m128i __a, __m128i __b, __m128i __m) { __m = (__m128i)((__v16qs)__m < 0); return (__b & __m) | (__a & ~__m); }
-__GPUCC_SSE __m128 _mm_blendv_ps(__m128 __a, __m128 __b, __m128 __m) { __v4si __s = (__v4si)__m < 0; return (__m128)(((__v4si)__b & __s) | ((__v4si)__a & ~__s)); }
-__GPUCC_SSE __m128d _mm_blendv_pd(__m128d __a, __m128d __b, __m128d __m) { __v2di __s = (__v2di)__m < 0; return (__m128d)(((__v2di)__b & __s) | ((__v2di)__a & ~__s)); }
+__GPUCC_SSE __m128i _mm_blendv_epi8(__m128i __a, __m128i __b, __m128i __m) { return (__b & (__m128i)((__v16qs)__m < 0)) | (__a & ~(__m128i)((__v16qs)__m < 0)); }
+__GPUCC_SSE __m128 _mm_blendv_ps(__m128 __a, __m128 __b, __m128 __m) { return (__m128)(((__v4si)__b & ((__v4si)__m < 0)) | ((__v4si)__a & ~((__v4si)__m < 0))); }
+__GPUCC_SSE __m128d _mm_blendv_pd(__m128d __a, __m128d __b, __m128d __m) { return (__m128d)(((__v2di)__b & ((__v2di)__m < 0)) | ((__v2di)__a & ~((__v2di)__m < 0))); }
 #define _mm_blend_epi16(a, b, n) __builtin_gpucc_sse(0x66020e, (__m128i)(a), (__m128i)(b), (n) & 255)
 #define _mm_blend_ps(a, b, n) __builtin_gpucc_sse(0x66020c, (__m128)(a), (__m128)(b), (n) & 255)
 #define _mm_blend_pd(a, b, n) __builtin_gpucc_sse(0x66020d, (__m128d)(a), (__m128d)(b), (n) & 255)
@@ -71,7 +71,7 @@ __GPUCC_SSE int _mm_testc_si128(__m128i __a, __m128i __b) { return __builtin_gpu
 __GPUCC_SSE int _mm_testnzc_si128(__m128i __a, __m128i __b) { return __builtin_gpucc_sse(0x663117, __a, __b, 7); }
 #define _mm_test_all_zeros(a, m) _mm_testz_si128(a, m)
 #define _mm_test_mix_ones_zeros(a, m) _mm_testnzc_si128(a, m)
-__GPUCC_SSE int _mm_test_all_ones(__m128i __a) { return _mm_testc_si128(__a, (__m128i){ -1, -1 }); }
+__GPUCC_SSE int _mm_test_all_ones(__m128i __a) { return __builtin_gpucc_sse(0x663117, __a, (__m128i){ -1, -1 }, 2); }
 #define _mm_extract_epi8(a, n) ((int)((__v16qu)(__m128i)(a))[(n) & 15])
 #define _mm_extract_epi32(a, n) (((__v4si)(__m128i)(a))[(n) & 3] + 0)
 #define _mm_extract_epi64(a, n) (((__v2di)(__m128i)(a))[(n) & 1] + 0)

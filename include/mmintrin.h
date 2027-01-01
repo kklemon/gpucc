@@ -64,13 +64,13 @@ __GPUCC_SSE __m64 _mm_srl_pi32(__m64 __a, __m64 __b) { return __builtin_gpucc_ss
 __GPUCC_SSE __m64 _mm_srl_si64(__m64 __a, __m64 __b) { return __builtin_gpucc_sse(0x6600d3, __a, __b); }
 __GPUCC_SSE __m64 _mm_sra_pi16(__m64 __a, __m64 __b) { return __builtin_gpucc_sse(0x6600e1, __a, __b); }
 __GPUCC_SSE __m64 _mm_sra_pi32(__m64 __a, __m64 __b) { return __builtin_gpucc_sse(0x6600e2, __a, __b); }
-__GPUCC_SSE __m64 _mm_slli_pi16(__m64 __a, int __n) { return _mm_sll_pi16(__a, (__m64){ __n, 0 }); }
-__GPUCC_SSE __m64 _mm_slli_pi32(__m64 __a, int __n) { return _mm_sll_pi32(__a, (__m64){ __n, 0 }); }
-__GPUCC_SSE __m64 _mm_slli_si64(__m64 __a, int __n) { return _mm_sll_si64(__a, (__m64){ __n, 0 }); }
-__GPUCC_SSE __m64 _mm_srli_pi16(__m64 __a, int __n) { return _mm_srl_pi16(__a, (__m64){ __n, 0 }); }
-__GPUCC_SSE __m64 _mm_srli_pi32(__m64 __a, int __n) { return _mm_srl_pi32(__a, (__m64){ __n, 0 }); }
-__GPUCC_SSE __m64 _mm_srli_si64(__m64 __a, int __n) { return _mm_srl_si64(__a, (__m64){ __n, 0 }); }
-__GPUCC_SSE __m64 _mm_srai_pi16(__m64 __a, int __n) { return _mm_sra_pi16(__a, (__m64){ __n, 0 }); }
-__GPUCC_SSE __m64 _mm_srai_pi32(__m64 __a, int __n) { return _mm_sra_pi32(__a, (__m64){ __n, 0 }); }
+__GPUCC_SSE __m64 _mm_slli_pi16(__m64 __a, int __n) { return __builtin_gpucc_sse(0x6600f1, __a, (__m64){ __n, 0 }); }
+__GPUCC_SSE __m64 _mm_slli_pi32(__m64 __a, int __n) { return __builtin_gpucc_sse(0x6600f2, __a, (__m64){ __n, 0 }); }
+__GPUCC_SSE __m64 _mm_slli_si64(__m64 __a, int __n) { return __builtin_gpucc_sse(0x6600f3, __a, (__m64){ __n, 0 }); }
+__GPUCC_SSE __m64 _mm_srli_pi16(__m64 __a, int __n) { return __builtin_gpucc_sse(0x6600d1, __a, (__m64){ __n, 0 }); }
+__GPUCC_SSE __m64 _mm_srli_pi32(__m64 __a, int __n) { return __builtin_gpucc_sse(0x6600d2, __a, (__m64){ __n, 0 }); }
+__GPUCC_SSE __m64 _mm_srli_si64(__m64 __a, int __n) { return __builtin_gpucc_sse(0x6600d3, __a, (__m64){ __n, 0 }); }
+__GPUCC_SSE __m64 _mm_srai_pi16(__m64 __a, int __n) { return __builtin_gpucc_sse(0x6600e1, __a, (__m64){ __n, 0 }); }
+__GPUCC_SSE __m64 _mm_srai_pi32(__m64 __a, int __n) { return __builtin_gpucc_sse(0x6600e2, __a, (__m64){ __n, 0 }); }
 
 #endif

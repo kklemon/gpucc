@@ -331,6 +331,7 @@ struct FuncCompilerT {
     uint32_t     static_seq;
     uint32_t     asm_seq;
     uint32_t     inline_depth;
+    int32_t      local_floor;    // find_local ignores the locals below: the caller's in gen_leaf_inline
     uint32_t     inline_seq;     // monotonic unique ID per inlined helper call (disambiguates C labels in asm goto!)
     uint32_t     cur_inline_id;  // 0 = top-level function, >0 = active inlined helper instance
     uint32_t     fn_local_base;  // local base of current function / inlined helper (for return cleanups)
@@ -596,7 +597,7 @@ struct FuncCompilerT {
 
     __device__ inline int32_t find_local(uint64_t h, const char* /*nm*/, uint32_t len) const {
         int32_t i = (int32_t)local_hash_ptr[(uint32_t)(h & 255u)];
-        while (i >= 0) {
+        while (i >= local_floor) {
             const LocalVar& lv = sc->locals[i];
             if (lv.name_hash == h && lv.name_len == len) {
                 return i;
@@ -1720,7 +1721,14 @@ struct FuncCompilerT {
                 a.mov_rm64(R11, RAX, 0); a.mov_mr64(base_reg, disp, R11);
                 a.mov_rm64(R11, RAX, 8); a.mov_mr64(base_reg, disp + 8, R11);
                 break;
-            case TY_COMPLEX: case TY_VECTOR:
+            case TY_VECTOR:
+                if (t.size == 16) {
+                    emit_xmm_load(XMM7, RAX, 0, 16);
+                    emit_xmm_store(base_reg, disp, XMM7, 16);
+                    break;
+                }
+                [[fallthrough]];
+            case TY_COMPLEX:
                 for (uint32_t off = 0; off < t.size;) {
                     uint32_t left = t.size - off;
                     if (left >= 8)      { a.mov_rm64(R11, RAX, (int32_t)off);   a.mov_mr64(base_reg, disp + (int32_t)off, R11); off += 8; }
@@ -2828,6 +2836,63 @@ struct FuncCompilerT {
         return false;
     }
 
+    // Call of a function that k_classify_trivial marked as `is_inline_asm == 5`: its body is one expression without side
+    // effects on the parameters, so vectors need no copies. They are passed by reference, and so is the result.
+    __device__ __noinline__ ExprVal gen_leaf_inline(const SymRec& fs, int depth) {
+        if (too_deep()) return {TID_I32, false, 0, 0};
+        const TypeRec& ft = env->types[fs.type_id];
+        uint32_t ret_t = ft.base, np = ft.members_count;
+        push_scope();
+        int32_t slots = alloc_stack(8u * (np ? np : 1u), 8);
+        cur.pos++;  // (
+        for (uint32_t i = 0; cur.pos < cur.end && cur.kind() != TK_RPAREN; i++) {
+            uint32_t before = cur.pos;
+            uint32_t at = ty_decay(*env, gen_assign(depth + 1).type_id);
+            if (i < np) {
+                uint32_t pt = env->params[ft.members_start + i].type_id;
+                const TypeRec& p = env->types[pt];
+                int32_t slot = slots + (int32_t)(8u * i);
+                if (!ty_is_agg(p) || ty_is_wide(p) || !ty_is_agg(env->types[at])) emit_cast(at, pt);
+                if (!ty_is_agg(p)) {
+                    emit_store(pt, RBP, slot);
+                } else {
+                    if (!ty_is_vector(p) || p.size > 16) {
+                        int32_t copy = alloc_stack(p.size, p.align);
+                        emit_store(pt, RBP, copy);
+                        a.lea(RAX, RBP, copy, p.size);
+                    }
+                    a.mov_mr64(RBP, slot, RAX);
+                }
+            }
+            if (!cur.match(TK_COMMA) || cur.pos == before) break;
+        }
+        cur.match(TK_RPAREN);
+        TokCursor caller = cur;
+        int32_t caller_floor = local_floor;
+        local_floor = (int32_t)num_locals;
+        for (uint32_t i = 0; i < np; i++) {
+            const FuncParamRec& pr = env->params[ft.members_start + i];
+            if (pr.name_len > 0) add_local(pr.name_hash, pr.name_off, pr.name_len, pr.type_id, slots + (int32_t)(8u * i), ty_is_agg(env->types[pr.type_id]) ? 6 : 0);
+        }
+        uint32_t body = fs.body_start & 0x7FFFFFFFu;
+        const TokenStreamSoA* ts = (fs.body_start & 0x80000000u) ? pch_ts : wave_ts ? wave_ts : cur.ts;
+        cur = TokCursor{ts, body + 1u, fs.body_end, cur.dscr};
+        const_memo_epoch++;
+        const_local_gen++;
+        inline_depth++;
+        cur.match(TK_RETURN);
+        uint32_t vt = ty_decay(*env, gen_expr(depth + 1).type_id);
+        const TypeRec& r = env->types[ret_t];
+        if (!ty_is_agg(r) || ty_is_wide(r) || !ty_is_agg(env->types[vt])) emit_cast(vt, ret_t);
+        inline_depth--;
+        const_memo_epoch++;
+        const_local_gen++;
+        pop_scope(false, !ty_is_agg(r));
+        local_floor = caller_floor;
+        cur = caller;
+        return {ret_t, false, 0, 0};
+    }
+
     // ---- Expression Parser & Codegen (Precedence Climbing!) ----
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
     // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
@@ -2866,6 +2931,9 @@ struct FuncCompilerT {
                     return {TID_VOID, false, 0, 0};
                 }
             }
+        }
+        if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms && env->syms[direct_sym].is_inline_asm == 5 && cur.kind() == TK_LPAREN) {
+            return gen_leaf_inline(env->syms[direct_sym], depth);
         }
         // Outlined GPU-side constant/symbol-propagating inlining for `is_inline_asm == 1` & `is_inline_asm == 4`!
         if constexpr (ENABLE_INLINE_ASM) {
@@ -3220,7 +3288,7 @@ struct FuncCompilerT {
                     uint32_t lsz = env->types[lv.type_id].size ? env->types[lv.type_id].size : 8;
                     a.lea(RAX, RBP, lv.rbp_off, lsz);
                     return {lv.type_id, true, 0, 0};
-                } else if (lv.kind == 4) {
+                } else if (lv.kind == 4 || lv.kind == 6) {
                     // VLA: stack slot holds base pointer to VLA buffer (already a value, not ptr-to-ptr!)
                     a.mov_rm64(RAX, RBP, lv.rbp_off);
                     return {lv.type_id, false, 0, 0};
@@ -3444,7 +3512,7 @@ struct FuncCompilerT {
                     a.mov_ri64(RAX, (uint64_t)lv.enum_val);
                     return {lv.type_id ? lv.type_id : TID_I32, false, 0, 0};
                 }
-                if (lv.kind == 4) { // VLA
+                if (lv.kind == 4 || lv.kind == 6) { // VLA, or parameter by reference
                     a.mov_rm64(RAX, RBP, lv.rbp_off);
                     return {lv.type_id, true, 0, 0};
                 }
@@ -4693,9 +4761,19 @@ struct FuncCompilerT {
         cur.pos++; cur.match(TK_LPAREN);
         uint32_t code = (uint32_t)const_expr(cur), form = (code >> 12) & 15u;
         cur.match(TK_COMMA);
-        uint32_t at = gen_assign(depth + 1).type_id, bytes = env->types[at].size;
-        int32_t pa = alloc_stack(8, 8);
-        a.mov_mr64(RBP, pa, RAX);
+        uint32_t at = TID_I32;
+        int32_t pa = 0;
+        int32_t li = (cur.kind() == TK_IDENT && cur.kind(1) == TK_COMMA) ? find_local(cur.tok_val(), cur.tok_str(), cur.tok_len()) : -1;
+        if (li >= 0 && sc->locals[li].kind == 6) {  // a parameter: its address is in memory already
+            at = sc->locals[li].type_id;
+            pa = sc->locals[li].rbp_off;
+            cur.pos++;
+        } else {
+            at = gen_assign(depth + 1).type_id;
+            pa = alloc_stack(8, 8);
+            a.mov_mr64(RBP, pa, RAX);
+        }
+        uint32_t bytes = env->types[at].size;
         bool has_b = (form == 0 || form == 2 || form == 3 || form == 7);
         uint32_t bt = at;
         if (has_b) { cur.match(TK_COMMA); bt = gen_assign(depth + 1).type_id; }
@@ -9324,6 +9402,7 @@ struct FuncCompilerT {
         static_seq = 0;
         asm_seq = 0;
         inline_depth = 0;
+        local_floor = 0;
         inline_seq = 0;
         cur_inline_id = 0;
         fn_local_base = 0;
@@ -9596,6 +9675,7 @@ struct FuncCompilerT {
         asm_seq               = (res.chunk_idx + 1u) * 10000u;
         inline_seq            = (res.chunk_idx + 1u) * 10000u;
         inline_depth          = 0;
+        local_floor           = 0;
         cur_inline_id         = 0;
         fn_local_base         = 0;
         branch_depth          = pd.snap_branch_depth;

@@ -156,7 +156,7 @@ struct SymRec {
     uint8_t  is_referenced; // set if referenced in global initializer (keeps static inline alive!)
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
-    uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
+    uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!), 5: vector leaf
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)

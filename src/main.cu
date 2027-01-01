@@ -174,7 +174,8 @@ static bool write_preprocessed(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t
 }
 
 // Predefined macros of an -m option for an instruction set, separated by spaces; nullptr if `a` is no such option.
-// __SSE2__ is not predefined without an option: the intrinsics are calls, so the scalar variant of a program is faster.
+// __SSE2__ is not predefined without an option: programs include the headers only for the compilers they know by __GNUC__
+// and so on, which gpucc does not define, but use the intrinsics whenever there is __SSE2__.
 static const char* isa_macros(const std::string& a) {
 #define GPUCC_SSE2   "__MMX__ __SSE__ __SSE2__"
 #define GPUCC_SSE3   GPUCC_SSE2 " __SSE3__"

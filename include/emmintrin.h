@@ -35,9 +35,9 @@ __GPUCC_SSE __m128d _mm_undefined_pd(void) { return (__m128d){ 0 }; }
 __GPUCC_SSE __m128d _mm_set_sd(double __a) { return (__m128d){ __a }; }
 __GPUCC_SSE __m128d _mm_load_pd(const double *__p) { return *(const __m128d *)__p; }
 __GPUCC_SSE __m128d _mm_loadu_pd(const double *__p) { return *(const __m128d_u *)__p; }
-__GPUCC_SSE __m128d _mm_load1_pd(const double *__p) { return _mm_set1_pd(*__p); }
-__GPUCC_SSE __m128d _mm_load_pd1(const double *__p) { return _mm_set1_pd(*__p); }
-__GPUCC_SSE __m128d _mm_load_sd(const double *__p) { return _mm_set_sd(*__p); }
+__GPUCC_SSE __m128d _mm_load1_pd(const double *__p) { return (__m128d){ *__p, *__p }; }
+__GPUCC_SSE __m128d _mm_load_pd1(const double *__p) { return (__m128d){ *__p, *__p }; }
+__GPUCC_SSE __m128d _mm_load_sd(const double *__p) { return (__m128d){ *__p }; }
 __GPUCC_SSE __m128d _mm_loadr_pd(const double *__p) { return (__m128d){ __p[1], __p[0] }; }
 __GPUCC_SSE __m128d _mm_loadl_pd(__m128d __a, const double *__p) { return (__m128d){ *__p, __a[1] }; }
 __GPUCC_SSE __m128d _mm_loadh_pd(__m128d __a, const double *__p) { return (__m128d){ __a[0], *__p }; }
@@ -47,8 +47,8 @@ __GPUCC_SSE void _mm_stream_pd(double *__p, __m128d __a) { *(__m128d *)__p = __a
 __GPUCC_SSE void _mm_store_sd(double *__p, __m128d __a) { *__p = __a[0]; }
 __GPUCC_SSE void _mm_storel_pd(double *__p, __m128d __a) { *__p = __a[0]; }
 __GPUCC_SSE void _mm_storeh_pd(double *__p, __m128d __a) { *__p = __a[1]; }
-__GPUCC_SSE void _mm_store1_pd(double *__p, __m128d __a) { *(__m128d *)__p = _mm_set1_pd(__a[0]); }
-__GPUCC_SSE void _mm_store_pd1(double *__p, __m128d __a) { _mm_store1_pd(__p, __a); }
+__GPUCC_SSE void _mm_store1_pd(double *__p, __m128d __a) { *(__m128d *)__p = (__m128d){ __a[0], __a[0] }; }
+__GPUCC_SSE void _mm_store_pd1(double *__p, __m128d __a) { *(__m128d *)__p = (__m128d){ __a[0], __a[0] }; }
 __GPUCC_SSE void _mm_storer_pd(double *__p, __m128d __a) { *(__m128d *)__p = (__m128d){ __a[1], __a[0] }; }
 __GPUCC_SSE double _mm_cvtsd_f64(__m128d __a) { return __a[0]; }
 
@@ -89,13 +89,13 @@ __GPUCC_SSE __m128d _mm_cmpord_sd(__m128d __a, __m128d __b) { return __builtin_g
 __GPUCC_SSE __m128d _mm_cmpunord_pd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0x6600c2, __a, __b, 3); }
 __GPUCC_SSE __m128d _mm_cmpunord_sd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0xf200c2, __a, __b, 3); }
 __GPUCC_SSE __m128d _mm_cmpgt_pd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0x6600c2, __b, __a, 1); }
-__GPUCC_SSE __m128d _mm_cmpgt_sd(__m128d __a, __m128d __b) { __b = __builtin_gpucc_sse(0xf200c2, __b, __a, 1); return (__m128d){ __b[0], __a[1] }; }
+__GPUCC_SSE __m128d _mm_cmpgt_sd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0xf20010, __a, __builtin_gpucc_sse(0xf200c2, __b, __a, 1)); }
 __GPUCC_SSE __m128d _mm_cmpge_pd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0x6600c2, __b, __a, 2); }
-__GPUCC_SSE __m128d _mm_cmpge_sd(__m128d __a, __m128d __b) { __b = __builtin_gpucc_sse(0xf200c2, __b, __a, 2); return (__m128d){ __b[0], __a[1] }; }
+__GPUCC_SSE __m128d _mm_cmpge_sd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0xf20010, __a, __builtin_gpucc_sse(0xf200c2, __b, __a, 2)); }
 __GPUCC_SSE __m128d _mm_cmpngt_pd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0x6600c2, __b, __a, 5); }
-__GPUCC_SSE __m128d _mm_cmpngt_sd(__m128d __a, __m128d __b) { __b = __builtin_gpucc_sse(0xf200c2, __b, __a, 5); return (__m128d){ __b[0], __a[1] }; }
+__GPUCC_SSE __m128d _mm_cmpngt_sd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0xf20010, __a, __builtin_gpucc_sse(0xf200c2, __b, __a, 5)); }
 __GPUCC_SSE __m128d _mm_cmpnge_pd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0x6600c2, __b, __a, 6); }
-__GPUCC_SSE __m128d _mm_cmpnge_sd(__m128d __a, __m128d __b) { __b = __builtin_gpucc_sse(0xf200c2, __b, __a, 6); return (__m128d){ __b[0], __a[1] }; }
+__GPUCC_SSE __m128d _mm_cmpnge_sd(__m128d __a, __m128d __b) { return __builtin_gpucc_sse(0xf20010, __a, __builtin_gpucc_sse(0xf200c2, __b, __a, 6)); }
 __GPUCC_SSE int _mm_comieq_sd(__m128d __a, __m128d __b) { return __a[0] == __b[0]; }
 __GPUCC_SSE int _mm_ucomieq_sd(__m128d __a, __m128d __b) { return __a[0] == __b[0]; }
 __GPUCC_SSE int _mm_comilt_sd(__m128d __a, __m128d __b) { return __a[0] < __b[0]; }
@@ -130,7 +130,7 @@ __GPUCC_SSE __m128 _mm_cvtsd_ss(__m128 __a, __m128d __b) { return __builtin_gpuc
 __GPUCC_SSE __m128d _mm_cvtss_sd(__m128d __a, __m128 __b) { return __builtin_gpucc_sse(0xf3005a, __a, __b); }
 __GPUCC_SSE __m128d _mm_cvtsi32_sd(__m128d __a, int __b) { return __builtin_gpucc_sse(0xf2202a, __a, __b); }
 __GPUCC_SSE __m128d _mm_cvtsi64_sd(__m128d __a, long long __b) { return __builtin_gpucc_sse(0xf2242a, __a, __b); }
-__GPUCC_SSE __m128d _mm_cvtsi64x_sd(__m128d __a, long long __b) { return _mm_cvtsi64_sd(__a, __b); }
+__GPUCC_SSE __m128d _mm_cvtsi64x_sd(__m128d __a, long long __b) { return __builtin_gpucc_sse(0xf2242a, __a, __b); }
 
 __GPUCC_SSE __m128i _mm_setzero_si128(void) { return (__m128i){ 0 }; }
 __GPUCC_SSE __m128i _mm_undefined_si128(void) { return (__m128i){ 0 }; }
@@ -138,7 +138,7 @@ __GPUCC_SSE __m128i _mm_set_epi64x(long long __b, long long __a) { return (__m12
 __GPUCC_SSE __m128i _mm_set_epi64(__m64 __b, __m64 __a) { return (__m128i){ (long long)__a, (long long)__b }; }
 __GPUCC_SSE __m128i _mm_set1_epi64x(long long __a) { return (__m128i){ __a, __a }; }
 __GPUCC_SSE __m128i _mm_set1_epi64(__m64 __a) { return (__m128i){ (long long)__a, (long long)__a }; }
-__GPUCC_SSE __m128i _mm_setr_epi64(__m64 __a, __m64 __b) { return _mm_set_epi64(__b, __a); }
+__GPUCC_SSE __m128i _mm_setr_epi64(__m64 __a, __m64 __b) { return (__m128i){ (long long)__a, (long long)__b }; }
 __GPUCC_SSE __m128i _mm_set_epi32(int __e3, int __e2, int __e1, int __e0) { return (__m128i)(__v4si){ __e0, __e1, __e2, __e3 }; }
 __GPUCC_SSE __m128i _mm_setr_epi32(int __e0, int __e1, int __e2, int __e3) { return (__m128i)(__v4si){ __e0, __e1, __e2, __e3 }; }
 __GPUCC_SSE __m128i _mm_set1_epi32(int __a) { return (__m128i)(__v4si){ __a, __a, __a, __a }; }
@@ -234,14 +234,14 @@ __GPUCC_SSE __m128i _mm_sra_epi32(__m128i __a, __m128i __b) { return __builtin_g
 __GPUCC_SSE __m128i _mm_cmplt_epi8(__m128i __a, __m128i __b) { return __builtin_gpucc_sse(0x660064, __b, __a); }
 __GPUCC_SSE __m128i _mm_cmplt_epi16(__m128i __a, __m128i __b) { return __builtin_gpucc_sse(0x660065, __b, __a); }
 __GPUCC_SSE __m128i _mm_cmplt_epi32(__m128i __a, __m128i __b) { return __builtin_gpucc_sse(0x660066, __b, __a); }
-__GPUCC_SSE __m128i _mm_slli_epi16(__m128i __a, int __n) { return _mm_sll_epi16(__a, _mm_cvtsi32_si128(__n)); }
-__GPUCC_SSE __m128i _mm_slli_epi32(__m128i __a, int __n) { return _mm_sll_epi32(__a, _mm_cvtsi32_si128(__n)); }
-__GPUCC_SSE __m128i _mm_slli_epi64(__m128i __a, int __n) { return _mm_sll_epi64(__a, _mm_cvtsi32_si128(__n)); }
-__GPUCC_SSE __m128i _mm_srli_epi16(__m128i __a, int __n) { return _mm_srl_epi16(__a, _mm_cvtsi32_si128(__n)); }
-__GPUCC_SSE __m128i _mm_srli_epi32(__m128i __a, int __n) { return _mm_srl_epi32(__a, _mm_cvtsi32_si128(__n)); }
-__GPUCC_SSE __m128i _mm_srli_epi64(__m128i __a, int __n) { return _mm_srl_epi64(__a, _mm_cvtsi32_si128(__n)); }
-__GPUCC_SSE __m128i _mm_srai_epi16(__m128i __a, int __n) { return _mm_sra_epi16(__a, _mm_cvtsi32_si128(__n)); }
-__GPUCC_SSE __m128i _mm_srai_epi32(__m128i __a, int __n) { return _mm_sra_epi32(__a, _mm_cvtsi32_si128(__n)); }
+__GPUCC_SSE __m128i _mm_slli_epi16(__m128i __a, int __n) { return __builtin_gpucc_sse(0x6600f1, __a, (__m128i)(__v4si){ __n }); }
+__GPUCC_SSE __m128i _mm_slli_epi32(__m128i __a, int __n) { return __builtin_gpucc_sse(0x6600f2, __a, (__m128i)(__v4si){ __n }); }
+__GPUCC_SSE __m128i _mm_slli_epi64(__m128i __a, int __n) { return __builtin_gpucc_sse(0x6600f3, __a, (__m128i)(__v4si){ __n }); }
+__GPUCC_SSE __m128i _mm_srli_epi16(__m128i __a, int __n) { return __builtin_gpucc_sse(0x6600d1, __a, (__m128i)(__v4si){ __n }); }
+__GPUCC_SSE __m128i _mm_srli_epi32(__m128i __a, int __n) { return __builtin_gpucc_sse(0x6600d2, __a, (__m128i)(__v4si){ __n }); }
+__GPUCC_SSE __m128i _mm_srli_epi64(__m128i __a, int __n) { return __builtin_gpucc_sse(0x6600d3, __a, (__m128i)(__v4si){ __n }); }
+__GPUCC_SSE __m128i _mm_srai_epi16(__m128i __a, int __n) { return __builtin_gpucc_sse(0x6600e1, __a, (__m128i)(__v4si){ __n }); }
+__GPUCC_SSE __m128i _mm_srai_epi32(__m128i __a, int __n) { return __builtin_gpucc_sse(0x6600e2, __a, (__m128i)(__v4si){ __n }); }
 #define _mm_slli_si128(a, n) __builtin_gpucc_sse(0x07664073, (__m128i)(a), (n) & 255)
 #define _mm_bslli_si128(a, n) __builtin_gpucc_sse(0x07664073, (__m128i)(a), (n) & 255)
 #define _mm_srli_si128(a, n) __builtin_gpucc_sse(0x03664073, (__m128i)(a), (n) & 255)
