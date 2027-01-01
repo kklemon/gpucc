@@ -10,8 +10,10 @@
 #include "backend/codegen/parse_ir.hpp"
 #include "backend/codegen/mini_gas_pack.hpp"
 #include "backend/ir/ir_opt_inline_sroa.hpp"
+#include "backend/ir/ir_opt_unroll.hpp"
 #include "backend/ir/ir_opt_loop_tco.hpp"
 #include "backend/ir/ir_opt_cfg.hpp"
+#include "backend/ir/ir_opt_o3_select.hpp"
 #include "backend/ir/ir_passes.hpp"
 #include "backend/elf/elf_emit.hpp"
 #include "host/verify/ir_elf_verify.hpp"
@@ -1177,16 +1179,31 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
             arch_d::launch_ir_opt_inline_sroa(
                 S.warp_blocks, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+            if (cf_opt_level(S.compile_flags) >= 3u &&
+                !(S.compile_flags & CF_NO_UNROLL_LOOPS) &&
+                !cf_is_opt_size(S.compile_flags)) {
+                arch_d::launch_ir_opt_unroll(
+                    S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
+                    S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+            }
             arch_d::launch_ir_opt_loop_tco(
                 S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
             arch_d::launch_ir_opt_cfg(
                 S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+            arch_d::launch_ir_opt_cmov_select(
+                S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
+                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
         }
         arch_d::launch_opt_regalloc(
             S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs, S.ts.d_src, S.total_funcs,
             S.d_bumps + 4, S.d_ir_arena, S.d_meta, d_otr);
+        if (cf_opt_level(S.compile_flags) >= 2u) {
+            arch_d::launch_ir_opt_post_ra_finish(
+                S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
+                S.total_funcs, S.d_ir_arena, S.d_meta);
+        }
     }
     CUDA_CHECK(cudaEventRecord(S.P.ev1));
     CUDA_CHECK(cudaEventSynchronize(S.P.ev1));

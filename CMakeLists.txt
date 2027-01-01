@@ -96,8 +96,10 @@ set(GPUCC_BACKEND_CUDA_SOURCES
     src/backend/codegen/parse_ir.cu
     src/backend/codegen/mini_gas_pack.cu
     src/backend/ir/ir_opt_inline_sroa.cu
+    src/backend/ir/ir_opt_unroll.cu
     src/backend/ir/ir_opt_loop_tco.cu
     src/backend/ir/ir_opt_cfg.cu
+    src/backend/ir/ir_opt_o3_select.cu
     src/backend/ir/ir_opt_regalloc.cu
     src/backend/ir/ir_lower_x86.cu
     src/backend/elf/elf_emit.cu
