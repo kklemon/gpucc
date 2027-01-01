@@ -2445,7 +2445,7 @@ __device__ inline bool icf_compute_key(
         }
         uint64_t tv = (k == TK_INT || k == TK_CHAR || k == TK_IDENT) ? __ldg(ts.d_val + p) : 0ULL;
         icf_mix(h0, h1, ((uint64_t)k << 56) ^ tv);
-        if (k == TK_FLOAT || k == TK_IMAG_LIT) {
+        if (k == TK_FLOAT || k == TK_IMAG_LIT || k == TK_SOFT_LIT) {
             uint32_t off = __ldg(ts.d_off + p), len = __ldg(ts.d_len + p);
             icf_mix(h0, h1, fnv1a_hash(ts.d_src + off, len));
         } else if (k == TK_IDENT && prev_k != TK_DOT && prev_k != TK_ARROW) {
@@ -2948,7 +2948,7 @@ __device__ __forceinline__ bool par_is_possible_decl_start(
         case TK_UNSIGNED: case TK_VOID: case TK_VOLATILE:
         case TK_ATTRIBUTE: case TK_EXTENSION: case TK_TYPEOF:
         case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
-        case TK_BUILTIN_VA_LIST: case TK_AUTO_TYPE:
+        case TK_BUILTIN_VA_LIST: case TK_AUTO_TYPE: case TK_BITINT: case TK_SOFT_TYPE:
             return true;
         case TK_IDENT:
             if (p + 1u < be) {

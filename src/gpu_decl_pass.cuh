@@ -774,8 +774,8 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
         case TK_STRUCT: case TK_UNION: case TK_ENUM: case TK_CONST: case TK_VOLATILE:
         case TK_RESTRICT: case TK_STATIC: case TK_EXTERN: case TK_TYPEDEF: case TK_AUTO:
         case TK_REGISTER: case TK_INLINE: case TK_ATTRIBUTE: case TK_EXTENSION:
-        case TK_TYPEOF: case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
-        case TK_BUILTIN_VA_LIST: case TK_INT128: case TK_FLOAT32: case TK_FLOAT64:
+        case TK_TYPEOF: case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD: case TK_AUTO_TYPE:
+        case TK_BUILTIN_VA_LIST: case TK_INT128: case TK_BITINT: case TK_SOFT_TYPE: case TK_FLOAT32: case TK_FLOAT64:
         case TK_FLOAT32X: case TK_FLOAT64X: case TK_COMPLEX:
             return true;
         case TK_IDENT: {
@@ -945,6 +945,63 @@ static __device__ __noinline__ TokCursor generic_selection(TokCursor& tc, TuEnv&
 }
 
 // Resolve the type of a C expression inside typeof(expr) or sizeof(expr) / alignof(expr)
+// The binary operator that `tc` applies last, at the top level of the expression, or UINT32_MAX. `?:` is not looked for.
+static __device__ __noinline__ uint32_t find_last_binary_op(const TokCursor& tc, const TuEnv& env, const LocalTypedefTable* ltabs) {
+    uint32_t best = UINT32_MAX;
+    int best_prec = 100;
+    bool operand = false;  // the token before is the end of an operand
+    for (uint32_t p = tc.pos; p < tc.end; p++) {
+        uint8_t k = __ldg(tc.kinds + p);
+        if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) {
+            TokCursor c{tc.ts, p, tc.end, tc.dscr};
+            TokCursor in{tc.ts, p + 1u, tc.end, tc.dscr};
+            bool cast = (k == TK_LPAREN && !operand && is_type_start(in, env, ltabs));
+            c.skip_balanced(k, k == TK_LPAREN ? TK_RPAREN : k == TK_LBRACK ? TK_RBRACK : TK_RBRACE);
+            if (c.pos <= p) return best;
+            p = c.pos - 1u;
+            operand = !cast;
+            continue;
+        }
+        if (k == TK_SIZEOF || k == TK_ALIGNOF) {  // of a type: an operand, unless a compound literal follows
+            TokCursor in{tc.ts, p + 2u, tc.end, tc.dscr};
+            if (p + 2u < tc.end && __ldg(tc.kinds + p + 1u) == TK_LPAREN && is_type_start(in, env, ltabs)) {
+                TokCursor c{tc.ts, p + 1u, tc.end, tc.dscr};
+                c.skip_balanced(TK_LPAREN, TK_RPAREN);
+                p = c.pos - 1u;
+                operand = true;
+            }
+            continue;
+        }
+        if (k == TK_INC || k == TK_DEC) continue;
+        int prec = 0;
+        if (operand) {
+            if (k >= TK_ASSIGN && k <= TK_OR_ASSIGN) prec = 2;
+            else switch (k) {
+                case TK_COMMA: prec = 1; break;
+                case TK_LOR: prec = 3; break;
+                case TK_LAND: prec = 4; break;
+                case TK_PIPE: prec = 5; break;
+                case TK_CARET: prec = 6; break;
+                case TK_AMP: prec = 7; break;
+                case TK_EQ: case TK_NE: prec = 8; break;
+                case TK_LT: case TK_LE: case TK_GT: case TK_GE: prec = 9; break;
+                case TK_SHL: case TK_SHR: prec = 10; break;
+                case TK_PLUS: case TK_MINUS: prec = 11; break;
+                case TK_STAR: case TK_SLASH: case TK_PERCENT: prec = 12; break;
+                default: break;
+            }
+        }
+        if (prec) {
+            if (prec < best_prec || (prec == best_prec && prec != 2)) { best = p; best_prec = prec; }
+            operand = false;
+        } else {
+            operand = (k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_CHAR || k == TK_STR || k == TK_IMAG_LIT || k == TK_SOFT_LIT);
+            if (k == TK_DOT || k == TK_ARROW) { p++; operand = true; }  // and the name of the member
+        }
+    }
+    return best;
+}
+
 static __device__ __noinline__ uint32_t resolve_expr_type_id(
     TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth)
 {
@@ -1096,8 +1153,21 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
         }
         if (tc.kind() == TK_STAR) { if (uop_sp < 16) uop_stk[uop_sp++] = 0; tc.pos++; continue; }
         if (tc.kind() == TK_AMP)  { if (uop_sp < 16) uop_stk[uop_sp++] = 1; tc.pos++; continue; }
-        if (tc.kind() == TK_EXTENSION || tc.kind() == TK_PLUS || tc.kind() == TK_MINUS || tc.kind() == TK_TILDE) {
+        if (tc.kind() == TK_EXTENSION || tc.kind() == TK_PLUS || tc.kind() == TK_MINUS || tc.kind() == TK_TILDE ||
+            tc.kind() == TK_INC || tc.kind() == TK_DEC) {
+            if (tc.kind() != TK_EXTENSION && tc.kind() != TK_INC && tc.kind() != TK_DEC && uop_sp == 0) promote = true;
             tc.pos++; continue;
+        }
+        if (tc.kind() == TK_SOFT_LIT) { res_tid = TID_SOFT + (uint32_t)tc.tok_val(); tc.pos++; break; }
+        if (tc.kind() == TK_FLOAT) {
+            uint16_t fl = tc.tok_flags();
+            res_tid = (fl & TF_FLOAT32) ? TID_F32 : (fl & TF_LDOUBLE) ? TID_F80 : TID_F64;
+            tc.pos++;
+            break;
+        }
+        if (tc.kind() == TK_BUILTIN_INF || tc.kind() == TK_BUILTIN_NAN) {
+            res_tid = (tc.tok_str()[tc.tok_len() - 1u] == 'f' && !(tc.kind() == TK_BUILTIN_INF && tc.tok_len() == 13)) ? TID_F32 : TID_F64;
+            break;
         }
         if (tc.kind() == TK_IDENT) {
             uint64_t h = tc.tok_val();
@@ -1207,6 +1277,7 @@ __device__ __noinline__ static bool const_operand_has_float(const TokCursor& cur
 struct FpConst {
     double d; __int128 i; uint8_t rank; uint8_t size; bool is_u;
     bool cplx = false; double im_d = 0.0; __int128 im_i = 0;  // _Complex: the imaginary part
+    bool soft = false; uint8_t soft_kind = 0; u128_t soft_bits = 0;  // _Float16 and the others: only literals and conversions
 };
 static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth, bool& failed);
 static __device__ __noinline__ int64_t label_address_value(const TokenStreamSoA& ts, uint32_t pos);
@@ -2502,6 +2573,7 @@ static __device__ __noinline__ FpConst apply_complex_const_op(uint8_t op, const 
 
 // Arithmetic operators and comparisons
 static __device__ __noinline__ FpConst apply_const_op(uint8_t op, const FpConst& a, const FpConst& r, bool& failed) {
+    if (a.soft || r.soft) { failed = true; return a; }
     if (a.cplx || r.cplx) return apply_complex_const_op(op, a, r, failed);
     uint8_t rank = (a.rank > r.rank) ? a.rank : r.rank;
     if (op == TK_SHL || op == TK_SHR) {
@@ -2593,6 +2665,23 @@ static __device__ __noinline__ FpConst eval_fp_const(TokCursor& cur, TuEnv& env,
 }
 
 static __device__ __noinline__ FpConst cast_const(const FpConst& v, const TuEnv& env, const TypeRec& t, bool& failed) {
+    if (ty_is_soft(t)) {
+        uint8_t kind = (uint8_t)(t.kind - TY_SOFT);
+        FpConst r{};
+        r.soft = true; r.soft_kind = kind;
+        if (v.cplx || (v.soft && v.soft_kind != kind) || (v.rank && soft_is_decimal(kind))) failed = true;
+        else if (v.soft) r.soft_bits = v.soft_bits;
+        else if (v.rank) r.soft_bits = soft_from_double(kind, v.d);
+        else {
+            bool neg = (!v.is_u && v.i < 0);
+            r.soft_bits = soft_from_u128(kind, neg ? -(u128_t)v.i : (u128_t)v.i) | ((u128_t)(neg ? 1u : 0u) << (8u * soft_size(kind) - 1u));
+        }
+        return r;
+    }
+    if (v.soft) {
+        if (soft_is_decimal(v.soft_kind)) { failed = true; return v; }
+        return cast_const(fp_const_of(soft_to_double(v.soft_kind, v.soft_bits), 2), env, t, failed);
+    }
     if (t.kind == TY_BOOL) return int_const_of(const_is_true(v));
     if (ty_is_complex(t)) {
         const TypeRec& e = env.types[t.base];
@@ -2612,6 +2701,14 @@ static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv
         TokCursor sel = generic_selection(cur, env, ltabs, depth);
         if (sel.pos >= sel.end) { failed = true; return v; }
         return eval_fp_const(sel, env, ltabs, 1, depth + 1, failed);
+    }
+    if (k == TK_SOFT_LIT) {
+        uint32_t n = cur.tok_len();
+        v.soft = true;
+        v.soft_kind = soft_literal_kind(cur.tok_str(), n);
+        v.soft_bits = soft_parse_literal(v.soft_kind, cur.tok_str(), n);
+        cur.pos++;
+        return v;
     }
     if (k == TK_FLOAT) {
         uint64_t bits = cur.tok_val();
@@ -2659,6 +2756,11 @@ static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv
     if (k == TK_MINUS || k == TK_PLUS || k == TK_BANG || k == TK_TILDE) {
         cur.pos++;
         v = eval_fp_const_unary(cur, env, ltabs, depth + 1, failed);
+        if (v.soft) {
+            if (k == TK_MINUS) v.soft_bits ^= (u128_t)1 << (8u * soft_size(v.soft_kind) - 1u);
+            else if (k != TK_PLUS) failed = true;
+            return v;
+        }
         if (k == TK_BANG) return int_const_of(!const_is_true(v));
         if (v.cplx && k != TK_PLUS) {
             FpConst zero = v.rank ? fp_const_of(-0.0, v.rank) : int_const_of(0);
@@ -2709,6 +2811,31 @@ static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv
     }
     failed = true;
     return v;
+}
+
+static __device__ __noinline__ bool const_object_value(const TokCursor& cur, TuEnv& env, uint32_t off, uint32_t tid,
+                                                       const LocalTypedefTable* ltabs, int depth, int64_t& v, uint8_t& ct) {
+    TokCursor ic{cur.ts, 0, 0, cur.dscr};
+    if (depth > 30 || !find_const_init(cur, env, off, tid, ic) || ty_is_float(env.types[tid]) || env.types[tid].size > 8) return false;
+    bool has_float = false, failed = false;
+    for (uint32_t p = ic.pos; p < ic.end; p++) has_float |= (ic.kinds[p] == TK_FLOAT || ic.kinds[p] == TK_SOFT_LIT);
+    if (has_float) {
+        v = (int64_t)eval_fp_const(ic, env, ltabs, 1, depth + 1, failed).i;
+    } else {
+        ConstEval ev{ic, env, depth + 1, ltabs};
+        v = ev.eval_cond();
+        failed = ev.failed || ev.unknown;
+    }
+    if (failed || ic.pos != ic.end) return false;
+    const TypeRec& t = env.types[tid];
+    uint32_t bits = ty_is_bitint(t) ? t.array_len : 8u * t.size;
+    if (t.kind == TY_BOOL) v = (v != 0);
+    else if (bits < 64u) {
+        uint32_t sh = 64u - bits;
+        v = t.is_unsigned ? (int64_t)(((uint64_t)v << sh) >> sh) : ((int64_t)((uint64_t)v << sh) >> sh);
+    }
+    ct = (t.size == 8) ? (t.is_unsigned ? 3 : 2) : (t.size == 4 && t.is_unsigned) ? 1 : 0;
+    return true;
 }
 
 // ============================================================
@@ -4152,6 +4279,18 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_SIGNED:   has_signed = true; pos++; continue;
             case TK_UNSIGNED: has_unsigned = true; pos++; continue;
             case TK_INT128:   has_int128 = true; has_unsigned |= is_uint128_t(__ldg(cur.lens + pos)); pos++; continue;
+            case TK_BITINT: {
+                uint32_t start = pos;
+                cur.pos = pos + 1u;
+                int64_t n = 0;
+                if (cur.match(TK_LPAREN)) { n = eval_const_expr_lt(cur, env, ltabs, depth + 1); cur.match(TK_RPAREN); }
+                pos = cur.pos;
+                if (n >= 1 && n <= (int64_t)BITINT_MAX) bit_n = (uint32_t)n;
+                else set_bad_type(env, cur, start, pos);
+                has_int = true;
+                continue;
+            }
+            case TK_SOFT_TYPE: custom_tid = TID_SOFT + (uint32_t)__ldg(cur.vals + pos); pos++; continue;
             case TK_BUILTIN_VA_LIST: custom_tid = TID_VA_LIST; pos++; continue;
             case TK_STRUCT:
             case TK_UNION: {
@@ -4873,12 +5012,13 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         if (k == TK_LPAREN) bd++;
         else if (k == TK_RPAREN) { if (bd == 0) break; bd--; }
         else if (k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE || (k == TK_COMMA && bd == 0)) break;
-        has_fp = (k == TK_FLOAT || k == TK_BUILTIN_INF || k == TK_BUILTIN_NAN || k == TK_INT128 || k == TK_IMAG_LIT || k == TK_REAL || k == TK_IMAG);
+        has_fp = (k == TK_FLOAT || k == TK_SOFT_LIT || k == TK_SOFT_TYPE || k == TK_BUILTIN_INF || k == TK_BUILTIN_NAN || k == TK_INT128 || k == TK_IMAG_LIT || k == TK_REAL || k == TK_IMAG);
     }
     if (has_fp) {
         bool failed = false;
         FpConst v = eval_fp_const(cur, env, ltabs, 1, depth + 1, failed);
         uint8_t ak = cur.kind();
+        if (v.soft) v = cast_const(v, env, env.types[TID_F64], failed);
         if (!failed && (ak == TK_COMMA || ak == TK_RBRACE || ak == TK_SEMI || ak == TK_EOF)) {
             res.is_float = (v.rank > 0);
             res.fval = v.d;
@@ -4962,6 +5102,8 @@ static __device__ __noinline__ void emit_global_wide(TokCursor& cur, TuEnv& env,
                 memcpy(env.data + off + p * e.size, !v.rank ? (const void*)&part.i : e.kind == TY_F32 ? (const void*)&f : (const void*)&part.d,
                        e.size < 8 ? e.size : 8);
             }
+        } else if (ty_is_soft(t)) {
+            memcpy(env.data + off, &v.soft_bits, t.size);
         } else {
             memcpy(env.data + off, &v.i, 16);
         }
@@ -9276,7 +9418,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                              k0 == TK_SHORT || k0 == TK_INT_KW || k0 == TK_LONG || k0 == TK_FLOAT_KW ||
                              k0 == TK_DOUBLE || k0 == TK_FLOAT32 || k0 == TK_FLOAT64 || k0 == TK_FLOAT32X ||
                              k0 == TK_FLOAT64X || k0 == TK_SIGNED || k0 == TK_UNSIGNED || k0 == TK_STRUCT ||
-                             k0 == TK_UNION || k0 == TK_ENUM || k0 == TK_TYPEOF || k0 == TK_INT128 ||
+                             k0 == TK_UNION || k0 == TK_ENUM || k0 == TK_TYPEOF || k0 == TK_INT128 || k0 == TK_BITINT || k0 == TK_SOFT_TYPE ||
                              k0 == TK_BUILTIN_VA_LIST || (k0 == TK_IDENT && fn_name_tok != UINT32_MAX && pos < fn_name_tok));
                 if (__ballot_sync(0xFFFFFFFFu, is_t) != 0u) has_type_bn = true;
             }
@@ -10360,7 +10502,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                                  k0 == TK_SHORT || k0 == TK_INT_KW || k0 == TK_LONG || k0 == TK_FLOAT_KW ||
                                  k0 == TK_DOUBLE || k0 == TK_FLOAT32 || k0 == TK_FLOAT64 || k0 == TK_FLOAT32X ||
                                  k0 == TK_FLOAT64X || k0 == TK_SIGNED || k0 == TK_UNSIGNED || k0 == TK_STRUCT ||
-                                 k0 == TK_UNION || k0 == TK_ENUM || k0 == TK_TYPEOF || k0 == TK_INT128 ||
+                                 k0 == TK_UNION || k0 == TK_ENUM || k0 == TK_TYPEOF || k0 == TK_INT128 || k0 == TK_BITINT || k0 == TK_SOFT_TYPE ||
                                  k0 == TK_BUILTIN_VA_LIST || (k0 == TK_IDENT && fn_name_tok != UINT32_MAX && pos < fn_name_tok));
                     if (__ballot_sync(0xFFFFFFFFu, is_t) != 0u) has_type_bn = true;
                 }

@@ -698,7 +698,7 @@ struct FuncCompilerT {
         }
         uint64_t pt0 = prof ? clock64() : 0ULL;
         bool res;
-        if (k0 == TK_AUTO_TYPE) res = true;
+        if (k0 == TK_AUTO_TYPE || k0 == TK_BITINT || k0 == TK_SOFT_TYPE) res = true;
         else if (k0 == TK_IDENT) {
             int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
             if (li >= 0) res = (sc->locals[li].kind == 2); // local typedef (shadows global!)
@@ -866,7 +866,7 @@ struct FuncCompilerT {
                             return 0;  // runtime global / func / unknown!
                         }
                     }
-                } else if (k == TK_STR || k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
+                } else if (k == TK_STR || k == TK_FLOAT || k == TK_SOFT_LIT || k == TK_INC || k == TK_DEC ||
                            k == TK_LBRACE || k == TK_ASM || k == TK_GENERIC || k == TK_STAR || k == TK_AMP) {
                     return 0;
                 } else {
@@ -1124,7 +1124,7 @@ struct FuncCompilerT {
         // Quick purity scan across [s, e) (fallback for sizeof / casts / __builtin_* / const-return helpers)
         for (uint32_t p = s; p < e; p++) {
             uint8_t k = __ldg(cur.kinds + p);
-            if (k == TK_STR || k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
+            if (k == TK_STR || k == TK_FLOAT || k == TK_SOFT_LIT || k == TK_INC || k == TK_DEC ||
                 (k >= TK_ASSIGN && k <= TK_OR_ASSIGN) || k == TK_COMMA ||
                 k == TK_LBRACE || k == TK_RBRACE || k == TK_ARROW || k == TK_DOT ||
                 k == TK_LBRACK || k == TK_RBRACK || k == TK_GENERIC || k == TK_ASM) {
@@ -1808,6 +1808,7 @@ struct FuncCompilerT {
                 }
                 [[fallthrough]];
             case TY_COMPLEX:
+            case TY_SOFT + SOFT_F16: case TY_SOFT + SOFT_F128: case TY_SOFT + SOFT_D32: case TY_SOFT + SOFT_D64: case TY_SOFT + SOFT_D128:
                 for (uint32_t off = 0; off < t.size;) {
                     uint32_t left = t.size - off;
                     if (left >= 8)      { a.mov_rm64(R11, RAX, (int32_t)off);   a.mov_mr64(base_reg, disp + (int32_t)off, R11); off += 8; }
@@ -1952,6 +1953,7 @@ struct FuncCompilerT {
         }
         if (ty_is_wide(f) || ty_is_wide(t)) {
             if (ty_is_complex(f) || ty_is_complex(t)) emit_cast_complex(from_tid, to_tid);
+            else if (ty_is_soft(f) || ty_is_soft(t)) emit_cast_soft(from_tid, to_tid);
             else if (!(ty_is_wide(f) && ty_is_wide(t))) emit_cast_128(from_tid, to_tid);
             return;
         }
@@ -2081,6 +2083,7 @@ struct FuncCompilerT {
     // RAX = is the number at [RAX] not 0?, as a value to test
     __device__ __noinline__ void emit_wide_truth(uint32_t tid) {
         if (ty_is_complex(env->types[tid])) { emit_cast_complex(tid, TID_BOOL); return; }
+        if (ty_is_soft(env->types[tid])) { emit_cast_soft(tid, TID_BOOL); return; }
         a.mov_rm64(RCX, RAX, 8);
         a.mov_rm64(RAX, RAX, 0);
         a.or_rr64(RAX, RCX);
@@ -2241,6 +2244,179 @@ struct FuncCompilerT {
         }
         emit_new_128();
         return ctid;
+    }
+    // ---- _Float16, _Float128 and _Decimal: values are addresses, too. libgcc calculates. ----
+    // Call of the libgcc function `pre` `a` `b` `post`, where a and b are names of modes
+    __device__ __noinline__ void emit_soft_call(const char* pre, const char* ma, const char* mb, const char* post, uint32_t ret_t) {
+        char name[32];
+        uint32_t n = 0;
+        const char* parts[4] = { pre, ma, mb, post };
+        for (int i = 0; i < 4; i++) for (const char* p = parts[i]; *p && n < 31u; p++) name[n++] = *p;
+        emit_aligned_call(find_or_add_extern_func(name, n, ret_t));
+    }
+    __device__ static __noinline__ const char* soft_mode(uint32_t tid) {
+        switch (tid) {
+            case TID_F32: return "sf";
+            case TID_F64: case TID_F80: return "df";  // long double has the format of double here
+            case TID_SOFT + SOFT_F16:  return "hf";
+            case TID_SOFT + SOFT_F128: return "tf";
+            case TID_SOFT + SOFT_D32:  return "sd";
+            case TID_SOFT + SOFT_D64:  return "dd";
+            default:                   return "td";
+        }
+    }
+    // [base + disp] -> XMM register
+    __device__ __noinline__ void emit_soft_load(uint8_t x, uint8_t base, int32_t disp, uint32_t size) {
+        if (size == 2u) { a.movzx_rm16(R11, base, disp); a.movd_xr(x, R11); }
+        else if (size == 4u) a.movss_xm(x, base, disp);
+        else if (size == 8u) a.movsd_xm(x, base, disp);
+        else emit_xmm_load(x, base, disp, 16);
+    }
+    // XMM0 -> temporary, its address in RAX
+    __device__ __noinline__ void emit_new_soft(uint32_t tid) {
+        uint32_t size = env->types[tid].size;
+        int32_t slot = alloc_stack(16, 16);
+        if (size == 2u) { emit_xmm_store(RBP, slot, XMM0, 4); }
+        else if (size == 4u) a.movss_mx(RBP, slot, XMM0);
+        else if (size == 8u) a.movsd_mx(RBP, slot, XMM0);
+        else emit_xmm_store(RBP, slot, XMM0, 16);
+        a.lea(RAX, RBP, slot, 16);
+    }
+    __device__ __noinline__ void emit_cast_soft(uint32_t from_tid, uint32_t to_tid) {
+        const TypeRec& f = env->types[from_tid];
+        const TypeRec& t = env->types[to_tid];
+        bool fs = ty_is_soft(f), ts = ty_is_soft(t);
+        uint8_t fk = fs ? (uint8_t)(f.kind - TY_SOFT) : (uint8_t)SOFT_NONE, tk = ts ? (uint8_t)(t.kind - TY_SOFT) : (uint8_t)SOFT_NONE;
+        if (fs && ts && fk == tk) return;
+        if (t.kind == TY_BOOL) {
+            if (fk == SOFT_F16) {
+                a.movzx_rm16(RAX, RAX, 0);
+                a.and_ri64(RAX, 0x7FFF);
+            } else if (fk == SOFT_F128) {
+                a.mov_rm64(RCX, RAX, 8);
+                a.mov_rm64(RAX, RAX, 0);
+                a.add_rr64(RCX, RCX);  // without the sign
+                a.or_rr64(RAX, RCX);
+            } else {  // 0 has many encodings
+                int32_t v = alloc_stack(8, 8);
+                a.mov_mr64(RBP, v, RAX);
+                a.xor_rr32(RAX, RAX);
+                emit_cast_soft(TID_I32, from_tid);
+                emit_soft_load(XMM1, RAX, 0, f.size);
+                a.mov_rm64(RAX, RBP, v);
+                emit_soft_load(XMM0, RAX, 0, f.size);
+                emit_soft_call("__bid_ne", soft_mode(from_tid), "2", "", TID_I32);
+                a.movsxd_rr(RAX, RAX);
+            }
+            a.test_rr64(RAX, RAX);
+            a.setcc(CC_NE, RAX);
+            return;
+        }
+        if (fk == SOFT_F16) {
+            emit_soft_load(XMM0, RAX, 0, 2);
+            emit_soft_call("__extendhfsf2", "", "", "", TID_F32);
+            emit_cast(TID_F32, to_tid);
+            return;
+        }
+        bool dec = (fs && soft_is_decimal(fk)) || (ts && soft_is_decimal(tk));
+        const char* pre = dec ? "__bid_" : "__";
+        bool f_int = !fs && !ty_is_float(f), t_int = !ts && !ty_is_float(t);
+        if (f_int) {
+            if (tk == SOFT_F16) {
+                emit_cast(from_tid, TID_F64);
+                emit_cast_soft(TID_F64, to_tid);
+                return;
+            }
+            bool wide = ty_is_128(f), is_u = f.is_unsigned || f.kind == TY_BOOL || f.kind == TY_PTR;
+            if (wide) { a.mov_rm64(RDI, RAX, 0); a.mov_rm64(RSI, RAX, 8); }
+            else a.mov_rr64(RDI, RAX);
+            char op[20];
+            uint32_t n = 0;
+            for (const char* p = pre; *p; p++) op[n++] = *p;
+            for (const char* p = is_u ? (dec ? "floatuns" : "floatun") : "float"; *p; p++) op[n++] = *p;
+            op[n] = 0;
+            emit_soft_call(op, wide ? "ti" : "di", soft_mode(to_tid), "", to_tid);
+            emit_new_soft(to_tid);
+            return;
+        }
+        if (fs) emit_soft_load(XMM0, RAX, 0, f.size);
+        if (t_int) {
+            bool wide = ty_is_128(t), is_u = t.is_unsigned != 0;
+            char op[20];
+            uint32_t n = 0;
+            for (const char* p = pre; *p; p++) op[n++] = *p;
+            for (const char* p = is_u ? "fixuns" : "fix"; *p; p++) op[n++] = *p;
+            op[n] = 0;
+            emit_soft_call(op, soft_mode(from_tid), wide ? "ti" : "di", "", wide ? TID_I128 : TID_I64);
+            if (wide) emit_new_128(); else emit_cast(is_u ? TID_U64 : TID_I64, to_tid);
+            return;
+        }
+        if (tk == SOFT_F16 && dec) {  // over double
+            emit_soft_call("__bid_", "", "", fk == SOFT_D32 ? "extendsddf" : fk == SOFT_D64 ? "truncdddf" : "trunctddf", TID_F64);
+            emit_cast_soft(TID_F64, to_tid);
+            return;
+        }
+        // Between floating types: to one of a higher rank it is called `extend`
+        auto rank = [](uint32_t tid, const TypeRec& ty) -> uint32_t {  // size, and a decimal type after the binary one
+            uint32_t k = ty_is_soft(ty) ? (uint32_t)(ty.kind - TY_SOFT) : 9u;
+            return 2u * ((k == SOFT_F16) ? 2u : (tid == TID_F32 || k == SOFT_D32) ? 4u : (k == SOFT_F128 || k == SOFT_D128) ? 16u : 8u);
+        };
+        uint32_t rf = rank(from_tid, f), rt = rank(to_tid, t);
+        bool extend = (rt > rf) || (rt == rf && ts && soft_is_decimal(tk) && !(fs && soft_is_decimal(fk)));
+        bool same_radix = !dec || (fs && ts && soft_is_decimal(fk) && soft_is_decimal(tk));
+        char op[20];
+        uint32_t n = 0;
+        for (const char* p = pre; *p; p++) op[n++] = *p;
+        for (const char* p = extend ? "extend" : "trunc"; *p; p++) op[n++] = *p;
+        op[n] = 0;
+        emit_soft_call(op, soft_mode(from_tid), soft_mode(to_tid), same_radix ? "2" : "", to_tid);
+        if (ts) emit_new_soft(to_tid);
+    }
+    // LHS in RCX/XMM1, RHS in RAX/XMM0
+    __device__ __noinline__ uint32_t emit_binary_op_soft(uint8_t op, uint32_t ltid, uint32_t rtid) {
+        uint32_t ctid = ty_usual_arith(*env, ltid, rtid);
+        const TypeRec& c = env->types[ctid];
+        uint32_t calc = (ctid == TID_SOFT + SOFT_F16) ? (uint32_t)TID_F32 : ctid;  // _Float16 calculates as float
+        int32_t r = alloc_stack(8, 8), l = alloc_stack(8, 8);
+        if (ty_is_float(env->types[rtid])) a.movsd_mx(RBP, r, XMM0); else a.mov_mr64(RBP, r, RAX);
+        if (ty_is_float(env->types[ltid])) a.movsd_rr(XMM0, XMM1); else a.mov_rr64(RAX, RCX);
+        emit_cast(ltid, calc);
+        if (ty_is_float(env->types[calc])) a.movsd_mx(RBP, l, XMM0); else a.mov_mr64(RBP, l, RAX);
+        if (ty_is_float(env->types[rtid])) a.movsd_xm(XMM0, RBP, r); else a.mov_rm64(RAX, RBP, r);
+        emit_cast(rtid, calc);
+        if (ty_is_float(env->types[calc])) {
+            a.movsd_xm(XMM1, RBP, l);
+            uint32_t res = emit_binary_op_std(op, calc, calc);
+            if (res == TID_I32 || !ty_is_soft(c)) return res;
+            emit_cast(res, ctid);
+            return ctid;
+        }
+        if (!ty_is_soft(c)) return ctid;
+        emit_soft_load(XMM1, RAX, 0, c.size);
+        a.mov_rm64(RAX, RBP, l);
+        emit_soft_load(XMM0, RAX, 0, c.size);
+        const char* fn = (op == TK_PLUS) ? "add" : (op == TK_MINUS) ? "sub" : (op == TK_STAR) ? "mul" : (op == TK_SLASH) ? "div" :
+                         (op == TK_EQ) ? "eq" : (op == TK_NE) ? "ne" : (op == TK_LT) ? "lt" : (op == TK_LE) ? "le" : (op == TK_GT) ? "gt" : "ge";
+        bool cmp = (op >= TK_LT && op <= TK_NE);
+        emit_soft_call(soft_is_decimal((uint8_t)(c.kind - TY_SOFT)) ? "__bid_" : "__", fn, soft_mode(ctid), cmp ? "2" : "3", cmp ? (uint32_t)TID_I32 : ctid);
+        if (cmp) {  // the result compares with 0 like the operands
+            a.movsxd_rr(RAX, RAX);
+            a.test_rr64(RAX, RAX);
+            a.setcc(op == TK_EQ ? CC_E : op == TK_NE ? CC_NE : op == TK_LT ? CC_L : op == TK_LE ? CC_LE : op == TK_GT ? CC_G : CC_GE, RAX);
+            return TID_I32;
+        }
+        emit_new_soft(ctid);
+        return ctid;
+    }
+    // Flips the sign of the number at [RAX]
+    __device__ __noinline__ void emit_neg_soft(uint32_t tid) {
+        uint32_t size = env->types[tid].size;
+        int32_t slot = alloc_stack(16, 16);
+        emit_store(tid, RBP, slot);
+        a.movzx_rm8(RAX, RBP, slot + (int32_t)size - 1);
+        a.xor_ri64(RAX, 0x80);
+        a.mov_mr8(RBP, slot + (int32_t)size - 1, RAX);
+        a.lea(RAX, RBP, slot, 16);
     }
     // ---- _Complex: values are addresses, too ----
     // Save the operand in RAX/XMM0 (its address, if it has several words) for emit_complex_part
@@ -3552,6 +3728,21 @@ struct FuncCompilerT {
             a.lea(RAX, RBP, slot, size);
             return {tid, false, 0, 0};
         }
+        if (k == TK_SOFT_LIT) {
+            uint32_t n = cur.tok_len();
+            uint8_t kind = soft_literal_kind(cur.tok_str(), n);
+            u128_t bits = soft_parse_literal(kind, cur.tok_str(), n);
+            cur.pos++;
+            int32_t slot = alloc_stack(16, 16);
+            a.mov_ri64(RAX, (uint64_t)bits);
+            a.mov_mr64(RBP, slot, RAX);
+            if (kind == SOFT_F128 || kind == SOFT_D128) {
+                a.mov_ri64(RAX, (uint64_t)(bits >> 64));
+                a.mov_mr64(RBP, slot + 8, RAX);
+            }
+            a.lea(RAX, RBP, slot, 16);
+            return {TID_SOFT + (uint32_t)kind, false, 0, 0};
+        }
         if (k == TK_FLOAT) {
             uint64_t bits = cur.tok_val();
             uint16_t fl   = cur.tok_flags();
@@ -4594,6 +4785,8 @@ struct FuncCompilerT {
                 a.pxor_xx(XMM0, XMM1);
             } else if (ty_is_complex(env->types[dt])) {
                 emit_neg_complex(dt, false);
+            } else if (ty_is_soft(env->types[dt])) {
+                emit_neg_soft(dt);
             } else if (ty_is_wide(env->types[dt])) {  // ~x + 1
                 a.mov_rm64(RDX, RAX, 8);
                 a.mov_rm64(RAX, RAX, 0);
@@ -4990,6 +5183,7 @@ struct FuncCompilerT {
 
         if (ty_is_vector(lt) || ty_is_vector(rt)) return emit_binary_op_vector(op, ltid, rtid);
         if (ty_is_complex(lt) || ty_is_complex(rt)) return emit_binary_op_complex(op, ltid, rtid);
+        if (ty_is_soft(lt) || ty_is_soft(rt)) return emit_binary_op_soft(op, ltid, rtid);
         if (ty_is_wide(lt) || ty_is_wide(rt)) return emit_binary_op_128(op, ltid, rtid);
 
         // Pointer arithmetic!

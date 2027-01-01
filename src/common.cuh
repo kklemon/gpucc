@@ -299,6 +299,9 @@ enum TokKind : uint8_t {
     TK_BUILTIN_MUL_OVF,     // __builtin_mul_overflow
     TK_BUILTIN_ALLOCA,      // __builtin_alloca / __builtin_alloca_uninitialized
     TK_INT128,         // __int128
+    TK_BITINT,         // _BitInt
+    TK_SOFT_TYPE,      // _Float16, _Float128, _Decimal32, 64, 128: the SoftKind is in d_val
+    TK_SOFT_LIT,       // 1.5f128, 1.5dd: the SoftKind is in d_val
     TK_IMAG_LIT,       // GNU imaginary constant 1i, 2.0fi (TF_IMAG_FP: d_val is a double)
     TK_REAL,           // __real__
     TK_IMAG,           // __imag__

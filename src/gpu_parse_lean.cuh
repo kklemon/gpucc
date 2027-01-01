@@ -1620,7 +1620,7 @@ struct LeanCompiler {
 __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
     return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC ||
             k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE ||
-            k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 || k == TK_COMPLEX || k == TK_IMAG_LIT ||
+            k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 || k == TK_BITINT || k == TK_SOFT_TYPE || k == TK_SOFT_LIT || k == TK_COMPLEX || k == TK_IMAG_LIT ||
             k == TK_REAL || k == TK_IMAG || k == TK_BUILTIN_COMPLEX || (k >= TK_BUILTIN_SSE && k <= TK_BUILTIN_CONVERTVECTOR) ||
             k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_CONSTANT_P ||
             k == TK_BUILTIN_CHOOSE_EXPR || k == TK_BUILTIN_OFFSETOF || k == TK_BUILTIN_VA_START ||

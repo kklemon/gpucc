@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "gpu_soft_float.cuh"
 
 // ============================================================
 // C99 Type System, Struct/Union/Bitfield & SysV AMD64 ABI Layout
@@ -29,7 +30,9 @@ enum TypeKind : uint8_t {
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
     TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
     TY_COMPLEX, // _Complex: two numbers of type `base`
-    TY_VECTOR   // GNU vector_size: `array_len` numbers of type `base`
+    TY_VECTOR,  // GNU vector_size: `array_len` numbers of type `base`
+    TY_SOFT,    // _Float16 and the others in the order of SoftKind
+    TY_SOFT_LAST = TY_SOFT + SOFT_D128
 };
 
 // Builtin fixed type IDs (always present at indices 0..28 of every TU's type pool!)
@@ -53,7 +56,8 @@ enum BuiltinTypeId : uint32_t {
     TID_I128    = 16,
     TID_U128    = 17,
     TID_COMPLEX = 18,   // _Complex of TID_I8..TID_F80 (GNU has complex integers)
-    TID_FIRST_CUSTOM = TID_COMPLEX + (TID_F80 - TID_I8) + 1
+    TID_SOFT    = TID_COMPLEX + (TID_F80 - TID_I8) + 1,  // _Float16 and the others in the order of SoftKind
+    TID_FIRST_CUSTOM = TID_SOFT + SOFT_D128 + 1
 };
 
 struct TypeRec {
@@ -295,6 +299,7 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_U128,    TY_U128,    1, 16, 16);
     for (uint32_t e = TID_I8; e <= TID_F80; e++)
         set(TID_COMPLEX + (e - TID_I8), TY_COMPLEX, 0, 2u * env.types[e].size, env.types[e].align, e);
+    for (uint32_t k = 0; k <= SOFT_D128; k++) set(TID_SOFT + k, (uint8_t)(TY_SOFT + k), 0, soft_size((uint8_t)k), (uint16_t)soft_size((uint8_t)k));
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
     env.types[TID_I8].ptr_tid   = TID_CHARPTR;
     env.num_types = TID_FIRST_CUSTOM;
@@ -405,7 +410,9 @@ __device__ __forceinline__ bool ty_is_128(const TypeRec& t) {
     return t.kind == TY_I128 || t.kind == TY_U128;
 }
 __device__ __forceinline__ bool ty_is_complex(const TypeRec& t) { return t.kind == TY_COMPLEX; }
-__device__ __forceinline__ bool ty_is_wide(const TypeRec& t) { return ty_is_128(t) || ty_is_complex(t); }
+// Without hardware support. Handled as the other numbers of several words, also the small ones.
+__device__ __forceinline__ bool ty_is_soft(const TypeRec& t) { return t.kind >= TY_SOFT && t.kind <= TY_SOFT_LAST; }
+__device__ __forceinline__ bool ty_is_wide(const TypeRec& t) { return ty_is_128(t) || ty_is_complex(t) || ty_is_soft(t); }
 __device__ __forceinline__ uint32_t ty_make_complex(uint32_t elem) {
     return (elem >= TID_I8 && elem <= TID_F80) ? TID_COMPLEX + (elem - TID_I8) : TID_COMPLEX + (TID_F64 - TID_I8);
 }
@@ -433,9 +440,24 @@ __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t ti
 // C99 Usual Arithmetic Conversions
 __device__ __forceinline__ uint32_t ty_usual_arith_real(const TuEnv& env, uint32_t t1, uint32_t t2) {
     uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
+    if (k1 > TY_SOFT || k2 > TY_SOFT) {  // _Float128 and the decimal types, in this order
+        bool first = (k1 > TY_SOFT && k1 <= TY_SOFT_LAST && (k1 >= k2 || k2 > TY_SOFT_LAST));
+        if (first || (k2 > TY_SOFT && k2 <= TY_SOFT_LAST)) return first ? t1 : t2;
+    }
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
     if (k1 == TY_F32 || k2 == TY_F32) return TID_F32;
+    if (k1 == TY_SOFT || k2 == TY_SOFT) return TID_SOFT;
+    if (ty_is_bitint(env.types[t1]) || ty_is_bitint(env.types[t2])) {  // the wider one, or else the standard one, or else the unsigned one
+        t1 = ty_int_promote(env, t1);
+        t2 = ty_int_promote(env, t2);
+        const TypeRec& a = env.types[t1];
+        const TypeRec& b = env.types[t2];
+        uint32_t w1 = ty_is_bitint(a) ? a.array_len : a.size * 8u, w2 = ty_is_bitint(b) ? b.array_len : b.size * 8u;
+        if (w1 != w2) return (w1 > w2) ? t1 : t2;
+        if (ty_is_bitint(a) != ty_is_bitint(b)) return ty_is_bitint(a) ? t2 : t1;
+        return b.is_unsigned ? t2 : t1;
+    }
     if (k1 == TY_U128 || k2 == TY_U128) return TID_U128;
     if (k1 == TY_I128 || k2 == TY_I128) return TID_I128;
     t1 = ty_int_promote(env, t1);
@@ -507,12 +529,12 @@ __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t
         for (uint32_t i = 0; i < 2; i++) sysv_merge_field(env, t.base, base_off + i * env.types[t.base].size, cls, depth + 1);
         return;
     }
-    if (t.kind == TY_VECTOR && t.size == 16 && base_off == 0) {
+    if ((t.kind == TY_VECTOR || ty_is_soft(t)) && t.size == 16 && base_off == 0) {
         if (cls[0] == SYSV_NO_CLASS) cls[0] = SYSV_SSE;
         if (cls[1] == SYSV_NO_CLASS) cls[1] = SYSV_SSEUP;
         return;
     }
-    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64 || (t.kind == TY_VECTOR && t.size == 8)) ? SYSV_SSE : SYSV_INT;
+    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64 || ty_is_soft(t) || (t.kind == TY_VECTOR && t.size == 8)) ? SYSV_SSE : SYSV_INT;
     if (t.kind == TY_F80 || (t.kind == TY_VECTOR && t.size == 8 && env.types[t.base].kind == TY_F64)) c = SYSV_MEM;
     uint32_t eb = base_off / 8;
     if (eb < 2) {

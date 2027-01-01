@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "gpu_cub.cuh"
+#include "gpu_soft_float.cuh"
 
 // ============================================================
 // Data-Parallel 9-State Lexical DFA Monoid Prefix Scan
@@ -108,6 +109,12 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("_Float64"):              return (len == 8)  ? TK_FLOAT64 : TK_IDENT;
         case lex_kw_hash("_Float32x"):             return (len == 9)  ? TK_FLOAT32X : TK_IDENT;
         case lex_kw_hash("_Float64x"):             return (len == 9)  ? TK_FLOAT64X : TK_IDENT;
+        case lex_kw_hash("_Float16"):              return (len == 8)  ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("_Float128"):             return (len == 9)  ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("__float128"):            return (len == 10) ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("_Decimal32"):            return (len == 10) ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("_Decimal64"):            return (len == 10) ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("_Decimal128"):           return (len == 11) ? TK_SOFT_TYPE : TK_IDENT;
         case lex_kw_hash("_Static_assert"):        return (len == 14) ? TK_STATIC_ASSERT : TK_IDENT;
         case lex_kw_hash("_Thread_local"):         return (len == 13) ? TK_THREAD : TK_IDENT;
         case lex_kw_hash("__attribute__"):         return (len == 13) ? TK_ATTRIBUTE : TK_IDENT;
@@ -457,8 +464,16 @@ __device__ __forceinline__ void parse_number_token(
         out_val = v;
         out_flags = fl;
     } else {
+        uint32_t body = len;
+        uint8_t soft = soft_literal_kind(s, body);
+        if (soft != SOFT_NONE) { out_kind = TK_SOFT_LIT; out_val = soft; out_flags = 0; return; }
         out_kind = TK_FLOAT;
+        if (len > 3u && (s[len - 1u] | 32) == 'x' && (s[len - 4u] | 32) == 'f') len--;  // f32x and f64x
+        uint16_t sized = 0;
+        bool is_sized = (len > 3u && (s[len - 3u] | 32) == 'f' && ((s[len - 2u] == '3' && s[len - 1u] == '2') || (s[len - 2u] == '6' && s[len - 1u] == '4')));
+        if (is_sized) { if (body == len && s[len - 1u] == '2') sized = TF_FLOAT32; if (body != len && s[len - 1u] == '4') sized = TF_LDOUBLE; len -= 3u; }
         parse_float_token(s, len, is_hex, out_val, out_flags);
+        out_flags |= sized;
         if (out_flags & TF_IMAG_FP) out_kind = TK_IMAG_LIT;
     }
 }
@@ -1037,8 +1052,17 @@ __global__ void k_lex_classify_tokens(
         }
         if (h == 0ULL) h = 1ULL;
         TokKind kw = classify_keyword_hash_fast(c0, h, len);
+        if (c23 && kw == TK_AUTO) kw = TK_AUTO_TYPE;
         if (kw != TK_IDENT) {
             d_kind[tid] = (uint8_t)kw;
+            if (kw == TK_SOFT_TYPE) {
+                d_val[tid] = (h == lex_kw_hash("_Float16")) ? SOFT_F16 : (h == lex_kw_hash("_Decimal32")) ? SOFT_D32 :
+                             (h == lex_kw_hash("_Decimal64")) ? SOFT_D64 : (h == lex_kw_hash("_Decimal128")) ? SOFT_D128 : SOFT_F128;
+            }
+        } else if (c23 && (h == lex_kw_hash("true") || h == lex_kw_hash("false"))) {
+            d_kind[tid]  = TK_INT;
+            d_val[tid]   = (len == 4u) ? 1ULL : 0ULL;
+            d_flags[tid] = TF_BOOL;
         } else {
             d_val[tid] = h;
         }
