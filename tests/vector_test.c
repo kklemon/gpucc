@@ -127,12 +127,43 @@ static void intrinsics(void) {
     CHECK((unsigned char)buf[1] == 255 && buf[16] == 0);
 }
 
+// Small helpers are expanded at the call
+static inline __m128i twice(__m128i x) { return x + x; }
+static inline __m128i mixed(__m128i a, int n, __m128i b) { return (a + n) * (b - a); }
+static inline __m128i add32(__m128i a, __m128i b) { return _mm_add_epi32(a, b); }
+static inline __m128i twice_add(__m128i b, __m128i a) { return twice(add32(a, b)); }
+static inline void put(v4si *p, v4si a) { *p = a; }
+static inline int lane(v4si v, int i) { return v[i]; }
+static __m128i (*const table[])(__m128i, __m128i) = { add32, twice_add };
+static int count;
+static v4si next(void) { count++; return (v4si){ count, count + 1, count + 2, count + 3 }; }
+static void inlining(void) {
+    __m128i x = _mm_set1_epi64x(5), a = twice(x), b = _mm_set1_epi64x(3);
+    int n = 2, i = 3;
+    { __m128i twice = b; CHECK(twice_add(twice, a)[1] == 26); }
+    CHECK(a[0] == 10 && x[1] == 5 && mixed(b, n + 1, a)[1] == 42 && mixed(a, n, b)[0] == -84);
+    __m128i (*volatile f)(__m128i, __m128i) = add32;
+    CHECK(f(a, b)[0] == 13 && table[1](a, b)[0] == 26 && ((v4si)table[0](a, b))[0] == 13);
+    v4si m[3] = { { 0 } }, *p = m;
+    put(p++, next());
+    put(&p[1], next());
+    CHECK(count == 2 && p == m + 1 && EQ4(m[0], 1, 2, 3, 4) && EQ4(m[2], 2, 3, 4, 5) && lane(next(), i--) == 6 && i == 2 && count == 3);
+    put(m, m[2] + m[0]);
+    for (int k = 0; k < 3; k++) a = _mm_add_epi32(_mm_slli_epi32(a, k), _mm_srli_si128(a, 8));
+    CHECK(EQ4(m[0], 3, 5, 7, 9) && a[0] == 220 && a[1] == 80);
+#define X4(e) _mm_xor_si128(b, _mm_add_epi32(b, _mm_xor_si128(b, _mm_add_epi32(b, e))))
+    __m128i t = a;
+    for (int k = 0; k < 8; k++) { t = _mm_add_epi32(b, t); t = _mm_xor_si128(b, t); }
+    CHECK(X4(X4(X4(X4(a))))[1] == t[1]);
+}
+
 int main(void) {
     operators();
     initializers();
     calls();
     builtins();
     intrinsics();
+    inlining();
     printf("VECTOR TEST: %s\n", failures ? "FAILED" : "ALL PASSED");
     return failures != 0;
 }
