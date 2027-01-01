@@ -49,6 +49,16 @@ __device__ __forceinline__ bool env_wants_unroll(uint32_t cfl) {
            (cfl & CF_SYNTAX_ONLY) == 0u;
 }
 
+struct UnrollSimpleIvLoop {
+    uint32_t hdr, body_start, latch;
+    int32_t  iv_disp;
+    uint8_t  has_const_bound;
+    int32_t  const_bound;
+    uint8_t  is_le;
+    uint8_t  is_unrolled_main;
+    uint16_t store_cnt;
+};
+
 // ============================================================
 // Per-Warp Global Scratch Buffer (~135 KB/warp, L1-cached)
 // ============================================================
@@ -88,6 +98,7 @@ struct alignas(16) UnrollWorkerScratch {
     uint32_t jmp_ovf;
     uint8_t  slot_nonneg[SLOT_HT_CAP];
     uint16_t slot_copy_src[SLOT_HT_CAP];
+    UnrollSimpleIvLoop iv_loops[32];
 };
 
 struct UnrollLivBbSmem {
@@ -104,9 +115,11 @@ struct UnrollLivBbSmem {
     uint8_t  fl_bits[MAX_LIV_BBS];
 };
 
-// Compact Per-Warp SMEM (~9.0 KB/warp -> 36 KB/block at 4 warps/block)
+// Compact Per-Warp SMEM (~11.0 KB/warp -> 44 KB/block at 4 warps/block)
 struct UnrollWarpSmem {
     int32_t  ht_disp[SLOT_HT_CAP];
+    uint32_t ht_ls[SLOT_HT_CAP];    // low 16b=loads, high 16b=stores (32-lane atomicAdd)
+    uint32_t ht_meta[SLOT_HT_CAP];  // bits[7:0]=flags, bits[15:8]=width_mask (32-lane atomicOr)
     uint8_t  ht_width[SLOT_HT_CAP];
     uint8_t  ht_flags[SLOT_HT_CAP]; // bit0=escaped/overlap/mixed, bit1=has_load, bit2=has_store
     uint8_t  ht_used[MAX_CLEAN_SLOTS];
@@ -999,30 +1012,13 @@ __device__ __forceinline__ int slot_ht_find(const UnrollWarpSmem& sm, int32_t d)
     return -1;
 }
 
-__device__ inline int slot_ht_find_or_add_lane0(UnrollWarpSmem& sm, int32_t d) {
-    if (d >= 0) return -1;
-    uint32_t h = (((uint32_t)(-d) >> 2) * 2654435761u) & (SLOT_HT_CAP - 1u);
-    for (uint32_t step = 0u; step < 32u; step++) {
-        uint32_t p = (h + step) & (SLOT_HT_CAP - 1u);
-        int32_t cur = sm.ht_disp[p];
-        if (cur == d) return (int)p;
-        if (cur == 0) {
-            if (sm.ht_count >= MAX_CLEAN_SLOTS) { sm.ht_ovf = 1u; return -1; }
-            sm.ht_disp[p] = d;
-            sm.ht_used[sm.ht_count] = (uint8_t)p;
-            sm.ht_count++;
-            return (int)p;
-        }
-    }
-    sm.ht_ovf = 1u;
-    return -1;
-}
-
 __device__ __noinline__ void classify_rbp_slots(
     const IrOp* ops, uint32_t n, uint32_t lane, UnrollWarpSmem& sm)
 {
     for (uint32_t s = lane; s < SLOT_HT_CAP; s += 32u) {
         sm.ht_disp[s]   = 0;
+        sm.ht_ls[s]     = 0u;
+        sm.ht_meta[s]   = 0u;
         sm.ht_width[s]  = 0u;
         sm.ht_flags[s]  = 0u;
         sm.ht_loads[s]  = 0u;
@@ -1038,75 +1034,94 @@ __device__ __noinline__ void classify_rbp_slots(
 
     for (uint32_t base = 0u; base < n; base += 32u) {
         uint32_t i = base + lane;
-        bool cand = false;
+        bool is_lea = false;
+        bool is_slot_op = false;
+        int32_t d = 0;
+        uint32_t meta_bits = 0u;
+        uint32_t ls_inc = 0u;
         if (i < n) {
             const IrOp o = ops[i];
-            if (o.op != IR_NOP && (o.flags & 0x30u) == 0u &&
+            uint8_t op = o.op;
+            if (op != IR_NOP && (o.flags & 0x30u) == 0u &&
                 (o.r1 == RBP || o.r2 == RBP) && (int32_t)(int64_t)o.imm < 0) {
-                cand = true;
+                d = (int32_t)(int64_t)o.imm;
+                if (op == IR_LEA && o.r2 == RBP) {
+                    is_lea = true;
+                } else if ((op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) && o.r2 == RBP) {
+                    is_slot_op = true;
+                    meta_bits = (1u | 2u | 4u) | (16u << 8);
+                    ls_inc = 0x00010001u;
+                } else {
+                    uint8_t w = 0u;
+                    bool is_xmm = false;
+                    if (is_mem_load_op(op, w, is_xmm)) {
+                        if (o.r2 == RBP) {
+                            is_slot_op = true;
+                            uint32_t wm = (w == 1u) ? 1u : (w == 2u) ? 2u : (w == 4u) ? 4u : (w == 8u) ? 8u : 16u;
+                            meta_bits = 2u | (wm << 8);
+                            ls_inc = 1u;
+                        }
+                    } else if (is_mem_store_op(op, w, is_xmm)) {
+                        if (o.r1 == RBP) {
+                            is_slot_op = true;
+                            uint32_t wm = (w == 1u) ? 1u : (w == 2u) ? 2u : (w == 4u) ? 4u : (w == 8u) ? 8u : 16u;
+                            meta_bits = 4u | (wm << 8);
+                            ls_inc = (1u << 16);
+                        }
+                    }
+                }
             }
         }
-        uint32_t m = __ballot_sync(0xFFFFFFFFu, cand);
-        if (m == 0u) continue;
-        if (lane == 0u) {
-            while (m) {
-                int b = __ffs(m) - 1;
-                m &= (m - 1u);
+        if (is_slot_op) {
+            int s = -1;
+            uint32_t h = (((uint32_t)(-d) >> 2) * 2654435761u) & (SLOT_HT_CAP - 1u);
+            for (uint32_t step = 0u; step < 32u; step++) {
+                uint32_t p = (h + step) & (SLOT_HT_CAP - 1u);
+                int32_t cur = sm.ht_disp[p];
+                if (cur == d) { s = (int)p; break; }
+                if (cur == 0) {
+                    int32_t prev = atomicCAS(&sm.ht_disp[p], 0, d);
+                    if (prev == d) { s = (int)p; break; }
+                    if (prev == 0) {
+                        uint32_t idx_u = atomicAdd(&sm.ht_count, 1u);
+                        if (idx_u < MAX_CLEAN_SLOTS) sm.ht_used[idx_u] = (uint8_t)p;
+                        else atomicOr(&sm.ht_ovf, 1u);
+                        s = (int)p;
+                        break;
+                    }
+                }
+            }
+            if (s >= 0) {
+                atomicOr(&sm.ht_meta[s], meta_bits);
+                atomicAdd(&sm.ht_ls[s], ls_inc);
+            } else {
+                atomicOr(&sm.ht_ovf, 1u);
+            }
+        }
+        uint32_t m_lea = __ballot_sync(0xFFFFFFFFu, is_lea);
+        if (m_lea != 0u && lane == 0u) {
+            while (m_lea) {
+                int b = __ffs(m_lea) - 1;
+                m_lea &= (m_lea - 1u);
                 const IrOp o = ops[base + (uint32_t)b];
-                uint8_t op = o.op;
-                int32_t d = (int32_t)(int64_t)o.imm;
-
-                if (op == IR_LEA && o.r2 == RBP) {
-                    int32_t sp = (o.aux > 0u && o.aux <= 0x40000000u) ? (int32_t)o.aux : 4096;
-                    if (sm.n_leas < 128u) {
-                        bool merged = false;
-                        for (uint32_t l = 0u; l < sm.n_leas; l++) {
-                            if (sm.lea_disp[l] == d) {
-                                if (sp > sm.lea_span[l]) sm.lea_span[l] = sp;
-                                merged = true;
-                                break;
-                            }
+                int32_t ld = (int32_t)(int64_t)o.imm;
+                int32_t sp = (o.aux > 0u && o.aux <= 0x40000000u) ? (int32_t)o.aux : 4096;
+                if (sm.n_leas < 128u) {
+                    bool merged = false;
+                    for (uint32_t l = 0u; l < sm.n_leas; l++) {
+                        if (sm.lea_disp[l] == ld) {
+                            if (sp > sm.lea_span[l]) sm.lea_span[l] = sp;
+                            merged = true;
+                            break;
                         }
-                        if (!merged) {
-                            sm.lea_disp[sm.n_leas] = d;
-                            sm.lea_span[sm.n_leas] = sp;
-                            sm.n_leas++;
-                        }
-                    } else {
-                        sm.lea_ovf = 1u;
                     }
-                    continue;
-                }
-
-                if ((op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) && o.r2 == RBP) {
-                    int s = slot_ht_find_or_add_lane0(sm, d);
-                    if (s >= 0) {
-                        sm.ht_width[s]  = 255u;
-                        sm.ht_flags[s] |= 1u | 2u | 4u;
-                        sm.ht_loads[s]  = 65535u;
-                        sm.ht_stores[s] = 65535u;
+                    if (!merged) {
+                        sm.lea_disp[sm.n_leas] = ld;
+                        sm.lea_span[sm.n_leas] = sp;
+                        sm.n_leas++;
                     }
-                    continue;
-                }
-
-                uint8_t w = 0u;
-                bool is_xmm = false;
-                if (is_mem_load_op(op, w, is_xmm)) {
-                    if (o.r2 != RBP) continue;
-                    int s = slot_ht_find_or_add_lane0(sm, d);
-                    if (s < 0) continue;
-                    if (sm.ht_width[s] == 0u) sm.ht_width[s] = w;
-                    else if (sm.ht_width[s] != w) { sm.ht_width[s] = 255u; sm.ht_flags[s] |= 1u; }
-                    sm.ht_flags[s] |= 2u;
-                    if (sm.ht_loads[s] < 65534u) sm.ht_loads[s]++;
-                } else if (is_mem_store_op(op, w, is_xmm)) {
-                    if (o.r1 != RBP) continue;
-                    int s = slot_ht_find_or_add_lane0(sm, d);
-                    if (s < 0) continue;
-                    if (sm.ht_width[s] == 0u) sm.ht_width[s] = w;
-                    else if (sm.ht_width[s] != w) { sm.ht_width[s] = 255u; sm.ht_flags[s] |= 1u; }
-                    sm.ht_flags[s] |= 4u;
-                    if (sm.ht_stores[s] < 65534u) sm.ht_stores[s]++;
+                } else {
+                    sm.lea_ovf = 1u;
                 }
             }
         }
@@ -1114,6 +1129,25 @@ __device__ __noinline__ void classify_rbp_slots(
     __syncwarp();
 
     uint32_t hc = sm.ht_count;
+    if (hc > MAX_CLEAN_SLOTS) {
+        hc = MAX_CLEAN_SLOTS;
+        if (lane == 0u) { sm.ht_count = hc; sm.ht_ovf = 1u; }
+    }
+    for (uint32_t idx = lane; idx < hc; idx += 32u) {
+        uint32_t s = (uint32_t)sm.ht_used[idx];
+        uint32_t mt = sm.ht_meta[s];
+        uint32_t wm = (mt >> 8) & 0xFFu;
+        uint8_t fl = (uint8_t)(mt & 0xFFu);
+        uint8_t w = (wm == 1u) ? 1u : (wm == 2u) ? 2u : (wm == 4u) ? 4u : (wm == 8u) ? 8u : 255u;
+        if (w == 255u) fl |= 1u;
+        uint32_t ls = sm.ht_ls[s];
+        sm.ht_width[s]  = w;
+        sm.ht_flags[s]  = fl;
+        sm.ht_loads[s]  = (uint16_t)(ls & 0xFFFFu);
+        sm.ht_stores[s] = (uint16_t)(ls >> 16);
+    }
+    __syncwarp();
+
     for (uint32_t idx = lane; idx < hc; idx += 32u) {
         uint32_t s = (uint32_t)sm.ht_used[idx];
         int32_t cd = sm.ht_disp[s];
@@ -1791,7 +1825,8 @@ __device__ __noinline__ void collect_jumps_warp(
 __device__ __noinline__ bool try_full_unroll_one_loop(
     IrOp*& io_ops, uint32_t& io_n, uint32_t lane,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
-    IrFuncMeta& fm, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc)
+    IrFuncMeta& fm, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc,
+    bool& io_slots_valid)
 {
     IrOp* ops = io_ops;
     uint32_t n = io_n;
@@ -1834,7 +1869,10 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
     }
     if (!__any_sync(0xFFFFFFFFu, my_cand != 0u)) return false;
 
-    classify_rbp_slots(ops, n, lane, sm);
+    if (!io_slots_valid) {
+        classify_rbp_slots(ops, n, lane, sm);
+        io_slots_valid = true;
+    }
     if (sm.ht_ovf != 0u) return false;
 
     // Lazy liveness check: verify at least ONE loop passes `parse_loop_header_and_step` BEFORE running `compute_exact_liveness`!
@@ -2573,7 +2611,8 @@ __device__ __forceinline__ IrOp make_iv_load_ext64(uint8_t dst, int32_t disp, ui
 __device__ __noinline__ bool try_runtime_unroll_one_loop(
     IrOp*& io_ops, uint32_t& io_n, uint32_t lane, uint32_t compile_flags,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
-    IrFuncMeta& fm, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc)
+    IrFuncMeta& fm, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc,
+    bool& io_slots_valid)
 {
     IrOp* ops = io_ops;
     uint32_t n = io_n;
@@ -2616,7 +2655,10 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
     }
     if (!__any_sync(0xFFFFFFFFu, my_cand != 0u)) return false;
 
-    classify_rbp_slots(ops, n, lane, sm);
+    if (!io_slots_valid) {
+        classify_rbp_slots(ops, n, lane, sm);
+        io_slots_valid = true;
+    }
     if (sm.ht_ovf != 0u) return false;
 
     // Lazy liveness check: verify at least ONE unvisited loop passes `parse_loop_header_and_step` BEFORE `compute_exact_liveness`!
@@ -3414,16 +3456,7 @@ __device__ __noinline__ bool run_nonneg_iv_widening_unroll(
             wsc.slot_copy_src[s] = 0xFFFFu;
         }
 
-        struct SimpleIvLoop {
-            uint32_t hdr, body_start, latch;
-            int32_t  iv_disp;
-            uint8_t  has_const_bound;
-            int32_t  const_bound;
-            uint8_t  is_le;
-            uint8_t  is_unrolled_main;
-            uint16_t store_cnt;
-        };
-        SimpleIvLoop loops[32];
+        UnrollSimpleIvLoop* loops = wsc.iv_loops;
         uint32_t n_loops = 0u;
 
         for (uint32_t m = 0u; m < wsc.n_jmps && n_loops < 32u; m++) {
@@ -3601,45 +3634,50 @@ __device__ __noinline__ bool run_nonneg_iv_widening_unroll(
                 if (s >= 0) wsc.slot_nonneg[s] |= 2u;
             }
         }
+        uint32_t n_proven = 0u;
         for (uint32_t idx = 0u; idx < sm.ht_count; idx++) {
             uint32_t s = (uint32_t)sm.ht_used[idx];
             uint8_t fl = wsc.slot_nonneg[s];
             if ((fl & 2u) == 0u && (fl & 1u) != 0u && (fl & 4u) == 0u) {
                 wsc.slot_nonneg[s] |= 128u;
+                n_proven++;
             }
         }
-        for (int pass = 0; pass < 2; pass++) {
-            for (uint32_t idx = 0u; idx < sm.ht_count; idx++) {
-                uint32_t s = (uint32_t)sm.ht_used[idx];
-                uint8_t fl = wsc.slot_nonneg[s];
-                if ((fl & (2u | 128u)) == 0u && (fl & 4u) != 0u) {
-                    uint16_t src_s = wsc.slot_copy_src[s];
-                    if (src_s < SLOT_HT_CAP && (wsc.slot_nonneg[src_s] & 128u) != 0u) {
-                        wsc.slot_nonneg[s] |= 128u;
+        if (n_proven > 0u) {
+            for (int pass = 0; pass < 2; pass++) {
+                for (uint32_t idx = 0u; idx < sm.ht_count; idx++) {
+                    uint32_t s = (uint32_t)sm.ht_used[idx];
+                    uint8_t fl = wsc.slot_nonneg[s];
+                    if ((fl & (2u | 128u)) == 0u && (fl & 4u) != 0u) {
+                        uint16_t src_s = wsc.slot_copy_src[s];
+                        if (src_s < SLOT_HT_CAP && (wsc.slot_nonneg[src_s] & 128u) != 0u) {
+                            wsc.slot_nonneg[s] |= 128u;
+                            n_proven++;
+                        }
                     }
                 }
             }
-        }
 
-        for (uint32_t i = 3u; i < n; i++) {
-            IrOp& o = ops[i];
-            if (o.op == IR_MOVSXD_RM && o.r2 == RBP && (o.flags & 0x30u) == 0u && (int32_t)(int64_t)o.imm < 0) {
-                int s = slot_ht_find(sm, (int32_t)(int64_t)o.imm);
-                if (s >= 0 && (wsc.slot_nonneg[s] & 128u) != 0u) {
-                    o.op = IR_MOV_RM32;
-                    changed = 1u;
-                    if (i + 1u < n && !(ops[i + 1u].flags & 1u) &&
-                        ops[i + 1u].op == IR_MOVSXD_RR && ops[i + 1u].r1 == o.r1 && ops[i + 1u].r2 == o.r1) {
-                        ops[i + 1u] = {IR_NOP, 0, 0, 0u, 0u, 0ULL};
+            for (uint32_t i = 3u; i < n; i++) {
+                IrOp& o = ops[i];
+                if (o.op == IR_MOVSXD_RM && o.r2 == RBP && (o.flags & 0x30u) == 0u && (int32_t)(int64_t)o.imm < 0) {
+                    int s = slot_ht_find(sm, (int32_t)(int64_t)o.imm);
+                    if (s >= 0 && (wsc.slot_nonneg[s] & 128u) != 0u) {
+                        o.op = IR_MOV_RM32;
+                        changed = 1u;
+                        if (i + 1u < n && !(ops[i + 1u].flags & 1u) &&
+                            ops[i + 1u].op == IR_MOVSXD_RR && ops[i + 1u].r1 == o.r1 && ops[i + 1u].r2 == o.r1) {
+                            ops[i + 1u] = {IR_NOP, 0, 0, 0u, 0u, 0ULL};
+                        }
                     }
-                }
-            } else if (o.op == IR_MOV_MR32 && o.r1 == RBP && (o.flags & 0x30u) == 0u && (int32_t)(int64_t)o.imm < 0) {
-                int s = slot_ht_find(sm, (int32_t)(int64_t)o.imm);
-                if (s >= 0 && (wsc.slot_nonneg[s] & 128u) != 0u && i >= 5u && !(o.flags & 1u) && !(ops[i - 1u].flags & 1u) &&
-                    ops[i - 1u].op == IR_MOVSXD_RR && ops[i - 1u].r1 == o.r2 && ops[i - 1u].r2 == o.r2 &&
-                    (ops[i - 2u].op == IR_ADD_RI32 || ops[i - 2u].op == IR_ADD_RI64) && ops[i - 2u].r1 == o.r2) {
-                    ops[i - 1u] = {IR_NOP, 0, 0, 0u, 0u, 0ULL};
-                    changed = 1u;
+                } else if (o.op == IR_MOV_MR32 && o.r1 == RBP && (o.flags & 0x30u) == 0u && (int32_t)(int64_t)o.imm < 0) {
+                    int s = slot_ht_find(sm, (int32_t)(int64_t)o.imm);
+                    if (s >= 0 && (wsc.slot_nonneg[s] & 128u) != 0u && i >= 5u && !(o.flags & 1u) && !(ops[i - 1u].flags & 1u) &&
+                        ops[i - 1u].op == IR_MOVSXD_RR && ops[i - 1u].r1 == o.r2 && ops[i - 1u].r2 == o.r2 &&
+                        (ops[i - 2u].op == IR_ADD_RI32 || ops[i - 2u].op == IR_ADD_RI64) && ops[i - 2u].r1 == o.r2) {
+                        ops[i - 1u] = {IR_NOP, 0, 0, 0u, 0u, 0ULL};
+                        changed = 1u;
+                    }
                 }
             }
         }
@@ -3712,7 +3750,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
         // Part 1: Full Small Constant-Trip Inner-Loop Unrolling (up to 4 loops) + Post-Unroll Stack-Array Scalarization
         bool still_has_back = true;
         for (int pass = 0; pass < 4; pass++) {
-            if (!try_full_unroll_one_loop(ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc)) {
+            if (!try_full_unroll_one_loop(ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc, slots_valid)) {
                 break;
             }
             any_changed = true;
@@ -3732,7 +3770,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
         // Part 2: Overflow-Proof `4x`/`2x` Runtime-Counted & Large-Const Single-BB Innermost Loop Unrolling
         if (still_has_back) {
             for (int pass = 0; pass < 4; pass++) {
-                if (!try_runtime_unroll_one_loop(ops, n, lane, env.compile_flags, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc)) {
+                if (!try_runtime_unroll_one_loop(ops, n, lane, env.compile_flags, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc, slots_valid)) {
                     break;
                 }
                 any_changed = true;
