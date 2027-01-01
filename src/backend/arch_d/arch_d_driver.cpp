@@ -73,8 +73,31 @@ static void ad_release_pooled(DevBuf& b) {
 }
 } // namespace
 
+size_t gpu_arch_d_reusable_vram_bytes() {
+    size_t sum = arch_d::g_arch_d_pool.total_cap_bytes();
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
+        uint64_t reserved = 0, used = 0;
+        if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) == cudaSuccess &&
+            cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess &&
+            reserved > used) {
+            sum += (size_t)(reserved - used);
+        }
+    }
+    return sum;
+}
+
 void gpu_arch_d_release_pool() {
     arch_d::g_arch_d_pool.release_all();
+    CUDA_CHECK(cudaStreamSynchronize(0));
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
+        cudaMemPoolTrimTo(pool, 0);
+    }
     for (int i = 0; i < 2; i++) {
         if (s_wide_pinned[i]) { cudaFreeHost(s_wide_pinned[i]); s_wide_pinned[i] = nullptr; s_wide_pinned_cap[i] = 0; }
     }

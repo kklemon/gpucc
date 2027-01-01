@@ -1270,24 +1270,25 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     };
     static ParsedMetaShard s_parse_shards[32];
 
-    auto spot_hash_elf = [](const uint8_t* p, size_t sz, uint64_t& lo, uint64_t& hi) {
+    auto full_hash_elf_128 = [](const uint8_t* p, size_t sz, uint64_t& lo, uint64_t& hi) {
         uint64_t h0 = 14695981039346656037ULL ^ sz;
         uint64_t h1 = 0x9e3779b97f4a7c15ULL ^ (sz << 1);
-        auto mix_span = [&](size_t off, size_t n) {
-            for (size_t k = 0; k < n; k += 8) {
-                uint64_t v = 0;
-                size_t rem = std::min<size_t>(8u, n - k);
-                std::memcpy(&v, p + off + k, rem);
-                h0 = (h0 ^ v) * 1099511628211ULL;
-                h1 = (h1 ^ (v + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
-            }
-        };
-        if (sz <= 128u) {
-            mix_span(0, sz);
-        } else {
-            mix_span(0, 48u);
-            mix_span((sz >> 1) - 16u, 32u);
-            mix_span(sz - 48u, 48u);
+        size_t k = 0;
+        for (; k + 16u <= sz; k += 16u) {
+            uint64_t v0 = 0, v1 = 0;
+            std::memcpy(&v0, p + k, 8u);
+            std::memcpy(&v1, p + k + 8u, 8u);
+            h0 = (h0 ^ v0) * 1099511628211ULL;
+            h1 = (h1 ^ (v1 + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
+            h0 ^= (h1 >> 29);
+            h1 ^= (h0 >> 31);
+        }
+        for (; k < sz; k += 8u) {
+            uint64_t v = 0;
+            size_t rem = std::min<size_t>(8u, sz - k);
+            std::memcpy(&v, p + k, rem);
+            h0 = (h0 ^ v) * 1099511628211ULL;
+            h1 = (h1 ^ (v + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
         }
         lo = h0;
         hi = h1;
@@ -1302,9 +1303,9 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             uint64_t key = 0, slo = 0, shi = 0;
             size_t shard_idx = 0;
             if (can_cache) {
-                spot_hash_elf(o.data, o.size, slo, shi);
+                full_hash_elf_128(o.data, o.size, slo, shi);
                 uintptr_t addr = reinterpret_cast<uintptr_t>(o.data);
-                key = (uint64_t)addr ^ ((uint64_t)o.size * 0x9e3779b97f4a7c15ULL) ^ (opts.enable_kallsyms ? 0xA5A5A5A5ULL : 0ULL);
+                key = slo ^ (uint64_t)addr ^ (opts.enable_kallsyms ? 0xA5A5A5A5ULL : 0ULL);
                 shard_idx = (size_t)((key >> 4) & 31u);
                 std::shared_ptr<const CachedParsedMeta> hit;
                 {

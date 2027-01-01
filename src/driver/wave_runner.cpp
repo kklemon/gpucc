@@ -27,6 +27,8 @@
 #include <unordered_map>
 #include <vector>
 
+extern size_t gpu_arch_d_reusable_vram_bytes();
+
 namespace {
 
 using Clock = std::chrono::high_resolution_clock;
@@ -894,12 +896,17 @@ int run_compile_impl(
     if (!likely_tu_cache_hit && total_tus >= 650u && eff_batch_size > 256u && getenv("GPUCC_NO_ELASTIC_BATCH") == nullptr) {
         size_t mfree = 0, mtotal = 0;
         if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess) {
-            // Post-PCH free VRAM check: single-wave 1,473-TU backend needs ~10.8 GiB free after VFS + Multi-PCH!
-            if (mfree < (4500ULL << 20) && eff_batch_size > 256u) {
+            size_t own_reusable = gpu_arch_d_reusable_vram_bytes();
+            if (daemon) {
+                own_reusable += (size_t)daemon->ts.src_cap + (size_t)daemon->ts.cap_tokens * 31ULL;
+            }
+            size_t eff_avail = mfree + own_reusable;
+            // Post-PCH available VRAM check (counting our own reusable ArchDPool + async mempool + TokenStream slabs!)
+            if (eff_avail < (4500ULL << 20) && eff_batch_size > 256u) {
                 eff_batch_size = 256u;
-            } else if (mfree < (7500ULL << 20) && eff_batch_size > 440u) {
+            } else if (eff_avail < (7500ULL << 20) && eff_batch_size > 440u) {
                 eff_batch_size = 440u;
-            } else if (mfree < (11200ULL << 20) && eff_batch_size > 768u) {
+            } else if (eff_avail < (11200ULL << 20) && eff_batch_size > 768u) {
                 eff_batch_size = 768u;
             }
         }

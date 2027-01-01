@@ -147,7 +147,7 @@ void DaemonState::release_big_gpu_pools_if_low_vram(size_t num_tus, uint64_t req
             }
             cudaMemGetInfo(&free_b, &total_b);
         }
-        bool switching_giant = (last_big_tus >= 256 && num_tus != last_big_tus && free_b < (12ULL << 30));
+        bool switching_giant = (last_big_tus >= 256 && num_tus != last_big_tus && free_b < (16ULL << 30));
         bool critical_low    = (free_b < (6ULL << 30));
         if (switching_giant || critical_low) {
             // Release big transient wave pools while preserving matching VFS & PCH LRU slots if possible!
