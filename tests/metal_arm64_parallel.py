@@ -1,0 +1,149 @@
+"""Exercise parallel statement, switch and expression boundaries against Clang."""
+from pathlib import Path
+import platform
+import random
+import subprocess
+import sys
+import tempfile
+
+cc = Path(sys.argv[1]).resolve()
+metal = sys.platform == "darwin"
+target = "--target=arm64-darwin"
+helper = "unsigned mix(unsigned);\n"
+cases = {}
+
+
+def case(name, body, result="unsigned", args="unsigned", expected="list"):
+    proto = f"{result} {name}({args} x, {args} y)"
+    cases[name] = (proto, helper + proto + "{\n" + body + "\n}\n", expected)
+
+
+case("serial_order", "\n".join(f"x=x*{i*2+3}u+y;" for i in range(2048)) + "\nreturn x;",
+     expected="scatter")
+case("control", "for(unsigned k=0;k<3;k++){\n" + "\n".join(
+    f"""if ((x & 255u) == {i}) continue;
+        if (y & 1u) {{ unsigned v = x + {i}u; x = mix(v); }}
+        else if (x & 2u) x ^= y; else x += {i}u;
+        if (x == {i}u) break;
+        if ((x & 1023u) == {i}u) goto done;"""
+    for i in range(56)) + "\n} x+=17; done: return x;")
+case("dispatch", "switch(y&63u){\n" + "\n".join(
+    f"case {i}: x ^= mix(x + {i}u); " + ("break;" if i%3 else "")
+    for i in range(64)) + "\ndefault: x+=31; } return x;")
+case("nested", "\n".join(
+    f"""{{ unsigned t=x+{i}u;
+           switch (t&3u) {{ case 0: x+=t; break; case 1: x-=y; break; default: x^=t; }}
+           do {{ x+=y; }} while(0); }}""" for i in range(40)) + "\nreturn x;")
+case("labels", "goto enter;\nenter: x+=y;\n" + "\n".join(
+    f"x^={i}u; if ((x & 2047u) == {i}u) goto out;" for i in range(64))
+    + "\nout: return x+1;")
+case("vla_scope", "unsigned a[(y&15u)+1u]; a[0]=x;\n" +
+     "a[0]=a[0]*3u+y;\n"*70 + "return a[0];", expected="fallback")
+case("sum", "return " + " + ".join(f"(x*{i}u-y)" for i in range(192)) + ";", expected="expr")
+case("calls", "return " + " ^ ".join(f"mix(x+{i}u)" for i in range(192)) + ";", expected="expr")
+case("subtract", "return " + " - ".join(f"(x*{i}.0+y)" for i in range(192)) + ";",
+     result="double", args="double", expected="expr")
+case("widen", "return " + " + ".join(f"(x*{i}u+y)" for i in range(192)) + ";",
+     result="unsigned long", expected="fallback")
+# The first fragments agree on unsigned. A later conversion must
+# invalidate the whole expression, including its already parsed prefix.
+case("late_widen", "return " + "x+"*96 + "(unsigned long)y" + "+x"*96 + ";",
+     expected="fallback")
+case("short_circuit", "return " + " || ".join(f"(x++ == {i}u)" for i in range(128)) + ";",
+     expected="fallback")
+
+
+def run(*flags, bad=False):
+    p = subprocess.run([cc, target, "-std=c99", *flags], cwd=work, text=True,
+                       capture_output=True, timeout=120)
+    if p.returncode != int(bad):
+        raise AssertionError((flags, p.returncode, p.stdout[-1200:], p.stderr[-1200:]))
+    return dict(t.split("=", 1) for t in p.stdout.split() if "=" in t)
+
+
+with tempfile.TemporaryDirectory() as d:
+    work = Path(d)
+    driver = ["unsigned mix(unsigned x){return (x ^ (x>>17))*13u+5u;}"]
+    checks = []
+    for name, (proto, source, mode) in cases.items():
+        path = work / (name + ".c")
+        path.write_text(source)
+        obj = path.with_suffix(".o")
+        run("--cpu", path)
+        oracle = obj.read_bytes()
+        for flags in ([], ["--native-pp"]):
+            report = run("--check", *flags, path)
+            assert oracle == obj.read_bytes(), name
+            parts = int(report["gpu_expression_parts"])
+            lists = int(report["gpu_statement_lists"])
+            scattered = int(report["gpu_scattered_blocks"])
+            blocks = int(report["gpu_parallel_blocks"])
+            assert scattered <= blocks and parts + lists == blocks, (name, report)
+            assert int(report["gpu_parallel_tokens"]) <= int(report["gpu_parse_tokens"])
+            if metal:
+                assert report["gpu_parsed"] == report["functions"] == "1"
+                assert report["definition_tokens"] == report["gpu_parse_tokens"]
+            if not metal or mode == "fallback":
+                assert not blocks, (name, report)
+            elif mode == "expr":
+                assert parts >= 4, (name, report)
+            else:
+                assert lists >= 4, (name, report)
+                if mode == "scatter":
+                    assert scattered >= 128 and scattered % 32 == 0, report
+        driver.extend([proto+";", "#define "+name+" ref_"+name, source, "#undef "+name])
+        args = "x*0.1,y*0.003" if name == "subtract" else "x,y"
+        checks.append(f"if ({name}({args})!=ref_{name}({args})) return {len(checks)+1};")
+
+    # Vary the positions and kinds of operators around the cuts. All
+    # input-dependent arithmetic wraps as unsigned and shift counts
+    # are in range. The Clang reference evaluates the original text.
+    rng = random.Random(73659)
+    functions = []
+    for index in range(64):
+        terms = []
+        for j in range(65):
+            n = rng.randrange(1, 32)
+            atom = rng.choice(["x", "y", f"mix(x+{n}u)", f"(x >> {n}u)",
+                               f"(x<{n}u ? y : x)", f"(unsigned)(unsigned char)(y+{n}u)",
+                               f"(unsigned)((x&{n}u) && y)", f"(y | {n}u)", f"(x*{n}u)"])
+            terms.append(atom)
+        ops = rng.choice([("+", "-"), ("*",), ("^",), ("|",), ("&",), ("+", "-", "*")])
+        expr = terms[0] + "".join(" " + rng.choice(ops) + " " + t for t in terms[1:])
+        name = f"fold{index}"
+        proto = "unsigned " + name + "(unsigned x, unsigned y)"
+        source = proto + "{ return " + expr + "; }\n"
+        functions.append(source)
+        driver.extend([proto+";", "#define "+name+" ref_"+name, source, "#undef "+name])
+        checks.append(f"if ({name}(x,y)!=ref_{name}(x,y)) return {len(checks)+1};")
+    (work / "folds.c").write_text(helper + "".join(functions))
+    run("--cpu", "folds.c")
+    expected = (work / "folds.o").read_bytes()
+    for flags in ([], ["--native-pp"]):
+        stats = run("--check", *flags, "folds.c")
+        assert (work / "folds.o").read_bytes() == expected
+        if metal:
+            assert int(stats["gpu_expression_parts"]) >= 512, stats
+            assert int(stats["gpu_parsed"]) == len(functions)
+
+    # Unknown names, missing operands and duplicate labels must survive
+    # speculative parsing as errors, even deep in a long prefix.
+    for bad in ("x+=unknown;", "x=1+;", "if(x) x++; else else x--;",
+                "switch(x){case 1: x++; case 1: x--;}", "continue;"):
+        (work / "bad.i").write_text("int f(unsigned x){" + "x=x*3u+1u;"*192 + bad + "return x;}")
+        run("bad.i", bad=True)
+        assert not (work / "bad.o").exists()
+    if metal and platform.machine() == "arm64":
+        driver.append("""int main(void) {
+            for (unsigned i=0; i<1024; ++i) {
+                unsigned x=i*314159u, y=i*7381u+1u;
+                """ + "\n".join(checks) + """
+            }
+            return 0;
+        }""")
+        (work / "ref.c").write_text("\n".join(driver))
+        subprocess.run(["clang", "-std=c99", "-pedantic-errors", "-O0", "-ffp-contract=off",
+                        "ref.c", "folds.o", *(name+".o" for name in cases), "-o", "compare"], cwd=work,
+                       check=True, timeout=90)
+        subprocess.run([work/"compare"], check=True, timeout=30)
+    print("ARM64 parallel parser tests passed", len(cases)+len(functions), "cases per preprocessor")

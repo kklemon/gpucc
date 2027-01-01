@@ -2268,24 +2268,145 @@ void ArmUnit::find_blocks(const TokenStreamSoA& ts, const Definition& def, uint3
     }
 }
 
-// A second dispatch is useful when one long function sets the cost
-// of the batch. Avoid paying for it if another long, indivisible job
-// will still dominate that dispatch. Only count blocks actually consumed.
+// Select candidate cuts using delimiter links. The shader must parse
+// the complete interval, leave no pending control and restore the live
+// locals before its owner can use the result. Never split an else from
+// its if. The owner handles any ambiguous or unsupported boundaries.
+void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, uint32_t first_call) {
+    const auto* kind = ts.d_kind;
+    uint32_t end = def.range.end-1;
+    uint32_t limit = def.range.first+std::min(1024u,def.tokens()/4);
+    uint32_t budget = std::max(16u,def.tokens()/512);
+    struct Range { uint32_t begin, end; };
+    uint32_t mode = ARM_LIST;
+    std::vector<Range> best, cuts;
+    uint32_t score = 0;
+    // A single oversized statement would still determine the runtime.
+    auto finish = [&] {
+        if (cuts.size() >= 4) {
+            uint32_t total = 0, largest = 0;
+            for (auto part : cuts) {
+                total += part.end-part.begin;
+                largest = std::max(largest,part.end-part.begin);
+            }
+            if (total-largest >= def.tokens()/2 && total-largest > score) {
+                score = total-largest;
+                best.swap(cuts);
+            }
+        }
+        cuts.clear();
+    };
+    for (uint32_t open = def.body; open < limit; ++open) {
+        if (kind[open] != TK_LBRACE || kind[open-1] == TK_ASSIGN || ts.d_match[open] > end ||
+            ts.d_match[open] < open+def.tokens()/2) continue;
+        auto close = ts.d_match[open];
+        uint32_t chunk = open+1, start = chunk;
+        bool cases = false;
+        for (uint32_t i = start; i < close; ++i) {
+            if (kind[i] == TK_LPAREN || kind[i] == TK_LBRACK || kind[i] == TK_LBRACE) {
+                uint32_t past = ts.d_match[i];
+                if (past <= i || past >= close) break;
+                i = past;
+            }
+            if (!cases && (kind[i] == TK_CASE || kind[i] == TK_DEFAULT)) {
+                finish();
+                cases = true;
+                chunk = i;
+            }
+            if (cases) {
+                // The owner checks duplicate/range labels and emits the
+                // selector comparisons. Keep fallthrough in source order.
+                if (kind[i] != TK_CASE && kind[i] != TK_DEFAULT) continue;
+                if (i > chunk) cuts.push_back({chunk,i});
+                while (i < close && kind[i] != TK_COLON && kind[i] != TK_QUEST) ++i;
+                if (i >= close || kind[i] != TK_COLON) { chunk = close; break; }
+                chunk = i+1;
+                continue;
+            }
+            if ((kind[i] != TK_SEMI && kind[i] != TK_RBRACE) || kind[i+1] == TK_ELSE) continue;
+            uint8_t k = kind[start];
+            bool declaration = arm_type_start(k) || k == TK_REGISTER || k == TK_STATIC ||
+                k == TK_EXTERN || k == TK_TYPEDEF || k == TK_AUTO || k == TK_ATTRIBUTE ||
+                (k == TK_IDENT && start < i && (kind[start+1] == TK_IDENT || kind[start+1] == TK_STAR));
+            if (declaration || i+1-start > def.tokens()/3) {
+                finish();
+                chunk = i+1;
+                if (chunk >= limit) break;
+            } else if (i+1-chunk >= budget || i+1 == close) {
+                cuts.push_back({chunk,i+1});
+                chunk = i+1;
+            }
+            start = i+1;
+        }
+        if (cases && chunk < close) cuts.push_back({chunk,close});
+        finish();
+        if (score > def.tokens()*3/4) break;
+    }
+    // A long return expression can itself be the dominant statement.
+    // Split immediately before operators of the lowest left-associative
+    // precedence. Parenthesized subexpressions stay intact. The shader
+    // checks the actual accumulator type at every cut before committing.
+    if (best.empty()) for (uint32_t k = def.body+1; k < limit; ++k) {
+        if (kind[k] != TK_RETURN) continue;
+        uint32_t rank = 9, at = k, i = k+1;
+        for (; i < end && kind[i] != TK_SEMI; ++i) {
+            auto op = kind[i];
+            if (op == TK_LPAREN || op == TK_LBRACK) {
+                auto past = ts.d_match[i];
+                if (past <= i || past >= end) break;
+                i = past;
+                continue;
+            }
+            if (op == TK_LBRACE || op == TK_RBRACE || op == TK_LAND || op == TK_LOR ||
+                op == TK_QUEST || op == TK_COLON || op == TK_COMMA ||
+                (op >= TK_ASSIGN && op <= TK_OR_ASSIGN)) break;
+            uint32_t r = ArmEmitter<ArmFlowCode>::precedence(op);
+            if (!r || r > rank || r == 9) continue;
+            if (r < rank) {
+                cuts.clear();
+                rank = r;
+                at = k;
+            }
+            if (i-at >= budget) {
+                cuts.push_back({at,i});
+                at = i;
+            }
+        }
+        if (i < end && kind[i] == TK_SEMI && at > k) {
+            cuts.push_back({at,i+1});
+            finish();
+            if (!best.empty()) { mode = ARM_EXPRESSION; break; }
+        }
+        cuts.clear();
+        k = i;
+    }
+    uint32_t call = 0, binding = 0;
+    for (auto part : best) {
+        while (call < def.calls && call_tokens[first_call+call] < part.begin) ++call;
+        while (binding < def.bindings && refs[def.refs+binding].token < part.begin) ++binding;
+        blocks.push_back({def.index,best.front().begin,part.begin,part.end,call,binding});
+        blocks.back().mode = mode;
+    }
+}
+
+// Schedule long functions alongside ordinary jobs. Shorter bodies run
+// directly in the worker pass, leaving only the owners for the merge.
+// Scratch exhaustion must leave a prefix, never a hole in an expression.
 void ArmBatch::schedule_blocks(const std::vector<ArmUnit>& units) {
     blocks.clear();
+    list_blocks = expression_blocks = scattered_blocks = 0;
+    pack_statements = false;
     block_words = block_sites = parallel_blocks = parallel_tokens = 0;
-    if (!gpu_flow || word_count < 8192) return;
-    uint32_t longest = 0;
-    for (const auto& unit : units) longest = std::max(longest,unit.unsplit);
+    if (!gpu_flow) return;
     for (const auto& unit : units) for (auto part : unit.blocks) {
         auto& job = flow[part.owner];
-        if (job.range.end-job.range.first < 2*longest) continue;
         // A failed speculative parse leaves the block for its owner.
         // Bound scratch to 64 MiB of words and 32 MiB of relocations.
         uint32_t tokens = std::max(part.anchor-job.range.first,part.end-part.first);
         uint32_t capacity = 64+tokens*6;
-        uint32_t sites = job.targets+job.bindings+job.extra_sites;
-        if (block_words+capacity > (1u<<24) || block_sites+sites > (1u<<22)) continue;
+        uint32_t sites = std::min(8+tokens,job.targets+job.bindings+job.extra_sites);
+        part.site_capacity = sites;
+        if (block_words+capacity > (1u<<24) || block_sites+sites > (1u<<22)) return;
         part.word = word_count+block_words-job.first_word;
         part.site = site_count+block_sites-job.first_target-job.first_ref;
         part.capacity = capacity;
@@ -2293,6 +2414,7 @@ void ArmBatch::schedule_blocks(const std::vector<ArmUnit>& units) {
         block_sites += sites;
         if (!job.blocks) job.first_block = blocks.size();
         ++job.blocks;
+        if (part.mode && job.blocks >= 32) pack_statements = true;
         blocks.push_back(part);
     }
 }
@@ -2332,10 +2454,10 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
                uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity(),
                uint32_t(base.targets), uint32_t(callbacks.size()), uint32_t(base.records), uint32_t(records.size()), plain_char, def.extra_sites()};
-        if (def.index < batch.gpu_flow) {
+        if (def.index < batch.gpu_flow && def.tokens() >= batch.split_min) {
             auto prior = blocks.size();
             if (def.tokens() >= 8192) find_blocks(ts,def,first_call);
-            if (blocks.size() == prior) unsplit = std::max(unsplit,def.tokens());
+            if (blocks.size() == prior) find_statements(ts,def,first_call);
         }
         cursor.append({def.calls, def.bindings+def.extra_sites(), def.capacity()});
         for (uint32_t i = 0; i < def.bindings; ++i) {

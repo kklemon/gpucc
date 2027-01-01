@@ -19,7 +19,8 @@ struct ArmFlowCode {
     uint32_t name, count, calls;
 };
 
-// A speculative lane parses one closed compound statement. Its owner
+enum : uint32_t { ARM_BRACED, ARM_LIST, ARM_EXPRESSION };
+// Each lane parses a block, statement list or expression fragment. Its owner
 // still parses the labels, verifies the entire source and owns every
 // cross-block branch. The output is private until the next dispatch.
 struct ArmBlock {
@@ -27,6 +28,8 @@ struct ArmBlock {
     uint32_t word, site, capacity;
     ArmFlowCode output;
     uint32_t frame, alignment, flags, events, consumed, locals;
+    uint32_t mode = ARM_BRACED, site_capacity = 0;
+    uint32_t offset = 0, span = 0, destination = 0, entries = 0;
 };
 
 #ifdef GPUCC_METAL_SHADER
@@ -50,7 +53,7 @@ struct ArmFlowParser {
     struct Argument { uint32_t end, type; };
     Argument pending[128];
     uint32_t live, high, frame_align, target, staged, binding, join;
-    uint32_t vector_end;
+    uint32_t vector_end, site_capacity;
     // Call and short-circuit operators use the corresponding slot in
     // p.ops. No recursion is needed for nested calls or parentheses.
     struct Mark { uint32_t site, base, signature, first; };
@@ -94,6 +97,7 @@ struct ArmFlowParser {
         p.binding_count = input->bindings;
         p.words = code+input->first_word;
         p.capacity = input->capacity;
+        site_capacity = input->targets+input->bindings+input->extra_sites;
     }
 
     uint32_t lookup(uint32_t id) const {
@@ -209,7 +213,7 @@ struct ArmFlowParser {
             }
             if (ref.index == ARM_ALIAS) return false;
             if (ref.index == ARM_ENUM) return p.immediate(ref.upper,ref.type);
-            if (p.out->calls >= job->targets+job->bindings+job->extra_sites || p.depth == 8) return false;
+            if (p.out->calls >= site_capacity || p.depth == 8) return false;
             uint32_t r = 8+p.depth;
             p.values[p.depth++] = {r, ref.type & ~ARM_TLS, ref.upper};
             return global_address(ref,r);
@@ -415,7 +419,7 @@ struct ArmFlowParser {
         if (indirect_call) {
             if (!p.emit(0xd63f0000u | (callee << 5))) return false; // blr xN
         } else {
-            if (p.out->calls >= job->targets+job->bindings+job->extra_sites) return false;
+            if (p.out->calls >= site_capacity) return false;
             sites[p.out->calls++] = ArmCall{p.used, mark.site};
             if (!p.emit(0x94000000u)) return false;
         }
@@ -832,9 +836,10 @@ struct ArmFlowParser {
     // Repeated inlining at every statement site made Metal pipeline
     // compilation take seconds even for the smallest native program.
     __attribute__((noinline)) bool expression(bool discard = false, uint32_t initializer = no_site,
-                                              uint32_t delta = 0, bool unevaluated = false) {
-        uint32_t base = p.depth, floor = p.top;
-        bool operand = true;
+                                              uint32_t delta = 0, bool unevaluated = false,
+                                              bool continuation = false) {
+        uint32_t base = continuation ? 0 : p.depth, floor = p.top;
+        bool operand = !continuation;
         if (initializer != no_site && !start_record(locals[initializer].type, initializer, delta)) return false;
         uint32_t blocks = 0;
         while (p.pos < p.end && (blocks || p.peek() != TK_SEMI)) {
@@ -2072,7 +2077,7 @@ struct ArmFlowParser {
             if (ref.index != ARM_LABEL) continue;
             uint32_t n = 0;
             while (n < nlabels && !p.same(ref.token,labels[n].name)) ++n;
-            if (n == nlabels || p.out->calls >= job->targets+job->bindings+job->extra_sites) return false;
+            if (n == nlabels || p.out->calls >= site_capacity) return false;
             sites[p.out->calls++] = {labels[n].addr | ARM_LABEL_SITE,ref.token};
         }
         return true;
@@ -2419,11 +2424,33 @@ struct ArmFlowParser {
         stack[0].scope = 0; // parameters share the outermost scope
         while (level && p.pos < p.end) {
 #ifdef GPUCC_METAL_SHADER
-            if (arm_parallel && block_job && p.pos == block_job->anchor) {
-                if (!begin_block()) return false;
+            if (arm_parallel && block_job && !recording && p.pos >= block_job->anchor) {
+                if (p.pos != block_job->anchor || !begin_block()) return false;
+                if (block_job->mode == ARM_EXPRESSION) return expression_block() && end_block();
             } else if (arm_parallel && remaining && p.pos >= next_block->first) {
+                if (next_block->mode == ARM_EXPRESSION && next_block->first == next_block->anchor &&
+                    !expression_ready()) {
+                    remaining = 0;
+                    continue;
+                }
                 bool used = p.pos == next_block->first && can_merge();
-                if (used && !merge_block()) return false;
+                if (used) {
+                    if (next_block->span && next_block->span <= p.capacity-p.used) {
+                        // This group needs no external fixups. Reserve
+                        // space now and let the final dispatch copy it.
+                        device ArmBlock& last = next_block[31];
+                        next_block->destination = p.used;
+                        p.used += next_block->span;
+                        p.pos = last.end;
+                        target = last.target;
+                        binding = last.binding;
+                        if (high < next_block->frame) high = next_block->frame;
+                        if (frame_align < next_block->alignment) frame_align = next_block->alignment;
+                        if (last.flags & 4) join = p.used;
+                        next_block += 31;
+                        remaining -= 31;
+                    } else if (!merge_block()) return false;
+                }
                 ++next_block;
                 --remaining;
                 if (used) {
@@ -2573,6 +2600,45 @@ struct ArmFlowParser {
 };
 
 #ifdef GPUCC_METAL_SHADER
+// Adjacent closed lists with no outgoing edges, data or call fixups
+// have additive lengths. One SIMD group computes their disjoint output
+// ranges. Unaligned tails and failed speculation use ordinary merging.
+kernel void arm_pack_statements(device ArmBlock* blocks [[buffer(0)]],
+                               device const ArmFlowJob* jobs [[buffer(1)]],
+                               uint i [[thread_position_in_grid]]) {
+    uint first = i & ~31u;
+    device ArmBlock& b = blocks[i];
+    device const ArmFlowJob& job = jobs[b.owner];
+    bool ok = b.mode && b.output.count > 1 && !b.output.calls &&
+              !b.events && !b.entries && (b.flags & 3) == 1 && b.locals == blocks[first].locals &&
+              b.owner == blocks[first].owner && first >= job.first_block &&
+              first+32 <= job.first_block+job.blocks &&
+              (i == first || b.first == blocks[i-1].end);
+    if (!simd_all(ok)) return;
+    uint length = b.output.count-1;
+    b.offset = simd_prefix_exclusive_sum(length);
+    uint size = simd_sum(length);
+    uint frame = simd_max(b.frame);
+    uint align = simd_max(b.alignment);
+    if (i == first) {
+        b.span = size;
+        b.frame = frame;
+        b.alignment = align;
+    }
+}
+
+kernel void arm_copy_statements(device ArmBlock* blocks [[buffer(0)]],
+                               device const ArmFlowJob* jobs [[buffer(1)]],
+                               device uint* words [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+    uint dest = blocks[i & ~31u].destination;
+    if (!dest) return;
+    device ArmBlock& b = blocks[i];
+    device uint* out = words+jobs[b.owner].first_word;
+    for (uint k = 0; k < b.output.count-1; ++k) out[dest+b.offset+k] = out[b.word+1+k];
+    b.consumed = 1;
+}
+
 kernel void arm_flow(device const char* src [[buffer(0)]],
                      device const uchar* kind [[buffer(1)]],
                      device const uint* off [[buffer(2)]],
@@ -2611,17 +2677,19 @@ kernel void arm_block_flow(device const char* src [[buffer(0)]],
                      device const uint* gaps [[buffer(14)]],
                      device const ulong* hashes [[buffer(15)]],
                      uint i [[thread_position_in_grid]]) {
-    bool worker = phase;
+    bool worker = i < phase;
     device ArmBlock* part = worker ? blocks+i : nullptr;
-    uint owner = worker ? part->owner : i;
+    uint owner = worker ? part->owner : i-phase;
+    if (!worker && bool(jobs[owner].blocks) == bool(phase)) return;
     device const ArmFlowJob* job = jobs+owner;
-    device ArmFlowCode* dest = worker ? &part->output : output+i;
+    device ArmFlowCode* dest = worker ? &part->output : output+owner;
     ArmFlowParser<true> parser{src, kind, off, len, job, dest, signatures, refs, sites, words, records, fields};
     if (worker) {
         parser.block_job = part;
         parser.p.words += part->word;
         parser.p.capacity = part->capacity;
         parser.sites += part->site;
+        parser.site_capacity = part->site_capacity;
     } else if (job->blocks) {
         parser.next_block = blocks+job->first_block;
         parser.remaining = job->blocks;

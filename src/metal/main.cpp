@@ -241,6 +241,7 @@ struct BuildRequest {
         size_t lex_hits = 0, lex_tokens = 0, arm_flow = 0;
         size_t gpu_macho_objects = 0, gpu_macho_bytes = 0;
         size_t gpu_parsed = 0, gpu_parse_tokens = 0, definition_tokens = 0;
+        size_t list_blocks = 0, expression_blocks = 0, scattered_blocks = 0;
         size_t arm_record_bytes = 0, arm_fields = 0, parallel_blocks = 0, parallel_tokens = 0;
         size_t arm_declarations = 0, gpu_declarations = 0, gpu_declaration_tokens = 0;
         bool has_raw = false;
@@ -596,13 +597,17 @@ void BuildRequest::build(Input& in, bool prefetched) {
                     if (def.flow && def.tokens() > arm.gpu_limit) {
                         ++u.host_statements;
                         u.host_tokens += def.tokens();
-                    }
+                    } else if (def.flow) u.longest_gpu = std::max(u.longest_gpu,def.tokens());
                 }
             });
             size_t simple = 0, wide = 0, host = 0;
             ArmPlan plan;
+            // Avoid scheduling a split for a small function that already
+            // finishes in the shadow of a much longer job.
+            arm.split_min = 257;
             for (size_t i = 0; i < n; ++i) {
                 auto& u = units[i];
+                arm.split_min = std::max(arm.split_min,u.longest_gpu/4);
                 u.base = plan;
                 plan.append(u.plan);
                 u.first = simple;
@@ -709,6 +714,9 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 times.arm_fields += plan.fields;
                 times.parallel_blocks += arm.parallel_blocks;
                 times.parallel_tokens += arm.parallel_tokens;
+                times.list_blocks += arm.list_blocks;
+                times.expression_blocks += arm.expression_blocks;
+                times.scattered_blocks += arm.scattered_blocks;
             }
         } else if (codegen) workers.run(n, [&](size_t k){
             auto i = schedule ? order[k] : k;
@@ -1232,8 +1240,10 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
              times.submissions, times.wait, times.fused, batches.size());
     result.insert(result.size()-1, line);
     if (arm64 && codegen) {
-        snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu gpu_parallel_blocks=%zu gpu_parallel_tokens=%zu",
-                 times.record, times.staging, times.lower_wall, times.assembly, times.arm_record_bytes, times.arm_fields, times.parallel_blocks, times.parallel_tokens);
+        snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu gpu_parallel_blocks=%zu gpu_parallel_tokens=%zu"
+                 " gpu_statement_lists=%zu gpu_expression_parts=%zu gpu_scattered_blocks=%zu",
+                 times.record, times.staging, times.lower_wall, times.assembly, times.arm_record_bytes, times.arm_fields, times.parallel_blocks, times.parallel_tokens,
+                 times.list_blocks, times.expression_blocks, times.scattered_blocks);
         result.insert(result.size()-1, line);
     }
     if (lower) {

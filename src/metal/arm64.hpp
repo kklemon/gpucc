@@ -224,7 +224,7 @@ struct ArmEmitter {
         return true;
     }
 
-    uint32_t precedence(uint8_t op) const {
+    static uint32_t precedence(uint8_t op) {
         switch (op) {
             case TK_PIPE: return 1;
             case TK_CARET: return 2;
@@ -743,7 +743,9 @@ struct ArmBatch {
     ArmInput<ArmJob> leaves;
     ArmInput<ArmFlowJob> flow;
     std::vector<ArmBlock> blocks;
+    bool pack_statements = false;
     void schedule_blocks(const std::vector<ArmUnit>& units);
+    size_t list_blocks = 0, expression_blocks = 0, scattered_blocks = 0;
     size_t block_words = 0, block_sites = 0, parallel_blocks = 0, parallel_tokens = 0;
     ArmInput<ArmPrototype> signatures;
     ArmInput<ArmRecord> records;
@@ -756,7 +758,7 @@ struct ArmBatch {
     // The first gpu_flow jobs run on Metal. Remaining jobs have disjoint
     // host output buffers. Offsets into both are in source order.
     size_t gpu_flow = 0;
-    uint32_t gpu_limit = UINT32_MAX;
+    uint32_t gpu_limit = UINT32_MAX, split_min = 0;
     size_t word_count = 0, site_count = 0;
     const ArmCall* sites = nullptr;
     const uint32_t* words = nullptr;
@@ -813,9 +815,10 @@ struct ArmUnit {
         std::vector<Address> addresses;
         bool block_import = false;
     };
+    uint32_t longest_gpu = 0;
     std::vector<Definition> definitions;
     std::vector<ArmBlock> blocks;
-    uint32_t unsplit = 0;
+    void find_statements(const TokenStreamSoA&, const Definition&, uint32_t first_call);
     void find_blocks(const TokenStreamSoA&, const Definition&, uint32_t first_call);
     std::string assembly;
     std::vector<ArmAttributes> attributes;

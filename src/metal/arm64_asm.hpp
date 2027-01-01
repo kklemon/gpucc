@@ -112,7 +112,7 @@ __attribute__((noinline)) bool asm_constraint(ARM_THREAD AsmText& s, bool output
             if (binding == job->bindings || refs[binding].token != token) return false;
             auto ref = refs[binding++];
             if (!(ref.type & ARM_ARRAY) || ref.index == ARM_ALIAS || ref.index == ARM_EVAL ||
-                p.out->calls >= job->targets+job->bindings+job->extra_sites ||
+                p.out->calls >= site_capacity ||
                 !global_address(ref,reg)) return false;
             type = arm_pointer_to(ref.type & ARM_TYPE_MASK);
             s.operands[s.count++] = AsmOperand{name,slot,reg,type,no_site,false,true,false,false};
