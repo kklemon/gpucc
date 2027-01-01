@@ -2284,7 +2284,7 @@ __device__ inline bool icf_hash_type_deep(
     if (t.kind == TY_PTR) {
         return icf_hash_type_deep(env, t.base, depth + 1, h0, h1);
     }
-    if (t.kind == TY_ARRAY) {
+    if (ty_is_indexed(t)) {
         icf_mix(h0, h1, (uint64_t)t.array_len ^ 0xA11AULL);
         return icf_hash_type_deep(env, t.base, depth + 1, h0, h1);
     }

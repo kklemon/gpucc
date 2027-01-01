@@ -1829,9 +1829,10 @@ struct HostVfsBuilder {
             "bswap32", "bswap64", "clz", "clzl", "clzll", "ctz", "ctzl", "ctzll", "popcount", "popcountl", "popcountll",
             "ffs", "ffsl", "ffsll", "inf", "inff", "huge_val", "nan", "nanf", "complex", "choose_expr", "types_compatible_p", "trap",
             "prefetch", "object_size", "dynamic_object_size", "return_address", "frame_address", "memcpy", "memset",
-            "memmove", "memcmp", "strlen", "add_overflow", "sub_overflow", "mul_overflow", "alloca" };
+            "memmove", "memcmp", "strlen", "add_overflow", "sub_overflow", "mul_overflow", "alloca",
+            "shuffle", "shufflevector", "convertvector" };
         static constexpr const char* attributes[] = {
-            "packed", "aligned", "section", "weak", "alias", "used", "unused", "constructor", "destructor" };
+            "packed", "aligned", "section", "weak", "alias", "used", "unused", "constructor", "destructor", "vector_size", "mode" };
         static constexpr const char* c_attributes[] = {
             "nodiscard", "maybe_unused", "deprecated", "fallthrough", "noreturn", "unsequenced", "reproducible" };
         pd += "#define __has_builtin(x) __gpucc_has_builtin(x)\n#define __gpucc_has_builtin(x) __gpucc_hb_##x\n"

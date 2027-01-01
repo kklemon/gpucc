@@ -28,7 +28,8 @@ enum TypeKind : uint8_t {
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
     TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
-    TY_COMPLEX  // _Complex: two numbers of type `base`
+    TY_COMPLEX, // _Complex: two numbers of type `base`
+    TY_VECTOR   // GNU vector_size: `array_len` numbers of type `base`
 };
 
 // Builtin fixed type IDs (always present at indices 0..28 of every TU's type pool!)
@@ -348,6 +349,16 @@ __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uin
     return tu_alloc_type(env, t);
 }
 
+__device__ __forceinline__ uint32_t tu_make_vector(TuEnv& env, uint32_t elem, uint32_t bytes) {
+    TypeRec t{};
+    t.kind = TY_VECTOR; t.is_complete = 1;
+    t.align = (uint16_t)bytes;
+    t.size  = bytes;
+    t.base  = elem;
+    t.array_len = bytes / env.types[elem].size;
+    return tu_alloc_type(env, t);
+}
+
 __device__ __forceinline__ bool ty_is_int(const TypeRec& t) {
     return (t.kind >= TY_BOOL && t.kind <= TY_U64) || t.kind == TY_ENUM;
 }
@@ -372,9 +383,13 @@ __device__ __forceinline__ bool ty_is_wide(const TypeRec& t) { return ty_is_128(
 __device__ __forceinline__ uint32_t ty_make_complex(uint32_t elem) {
     return (elem >= TID_I8 && elem <= TID_F80) ? TID_COMPLEX + (elem - TID_I8) : TID_COMPLEX + (TID_F64 - TID_I8);
 }
+// A vector is handled as a struct, but it calculates
+__device__ __forceinline__ bool ty_is_vector(const TypeRec& t) { return t.kind == TY_VECTOR; }
 __device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
-    return t.kind == TY_STRUCT || t.kind == TY_UNION || ty_is_wide(t);
+    return t.kind == TY_STRUCT || t.kind == TY_UNION || ty_is_wide(t) || ty_is_vector(t);
 }
+// Has elements and no members: its initializer list goes by index
+__device__ __forceinline__ bool ty_is_indexed(const TypeRec& t) { return t.kind == TY_ARRAY || t.kind == TY_VECTOR; }
 
 // C99 Integer Promotion
 __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t tid) {
@@ -430,7 +445,8 @@ enum SysvEightbyte : uint8_t {
     SYSV_NO_CLASS = 0,
     SYSV_INT      = 1,
     SYSV_SSE      = 2,
-    SYSV_MEM      = 3
+    SYSV_MEM      = 3,
+    SYSV_SSEUP    = 4   // the upper half of the vector register of the eightbyte before
 };
 
 struct SysvClass {
@@ -460,11 +476,17 @@ __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t
         for (uint32_t i = 0; i < 2; i++) sysv_merge_field(env, t.base, base_off + i * env.types[t.base].size, cls, depth + 1);
         return;
     }
-    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64) ? SYSV_SSE : SYSV_INT;
-    if (t.kind == TY_F80) c = SYSV_MEM;
+    if (t.kind == TY_VECTOR && t.size == 16 && base_off == 0) {
+        if (cls[0] == SYSV_NO_CLASS) cls[0] = SYSV_SSE;
+        if (cls[1] == SYSV_NO_CLASS) cls[1] = SYSV_SSEUP;
+        return;
+    }
+    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64 || (t.kind == TY_VECTOR && t.size == 8)) ? SYSV_SSE : SYSV_INT;
+    if (t.kind == TY_F80 || (t.kind == TY_VECTOR && t.size == 8 && env.types[t.base].kind == TY_F64)) c = SYSV_MEM;
     uint32_t eb = base_off / 8;
     if (eb < 2) {
         if (cls[eb] == SYSV_NO_CLASS) cls[eb] = c;
+        else if (cls[eb] == SYSV_SSEUP && c == SYSV_SSE) cls[eb] = c;
         else if (cls[eb] != c) {
             if (cls[eb] == SYSV_MEM || c == SYSV_MEM) cls[eb] = SYSV_MEM;
             else cls[eb] = SYSV_INT;
@@ -482,6 +504,7 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
     if (cls[0] == SYSV_NO_CLASS) cls[0] = SYSV_INT;
     uint8_t n = (t.size > 8) ? 2 : 1;
     if (n == 2 && cls[1] == SYSV_NO_CLASS) cls[1] = SYSV_INT;
+    if (cls[1] == SYSV_SSEUP && cls[0] != SYSV_SSE) cls[1] = SYSV_SSE;
     return {cls[0], cls[1], n};
 }
 
@@ -841,6 +864,7 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
         if (a.is_complete && b.is_complete && a.array_len != b.array_len) return false;
         return ty_are_compatible(env, a.base, b.base, depth + 1);
     }
+    if (a.kind == TY_VECTOR) return a.size == b.size && ty_are_compatible(env, a.base, b.base, depth + 1);
     if (a.kind == TY_STRUCT || a.kind == TY_UNION) return t1 == t2;
     if (a.kind == TY_FUNC) return ty_are_compatible(env, a.base, b.base, depth + 1) && a.members_count == b.members_count;
     return a.size == b.size && a.is_unsigned == b.is_unsigned;

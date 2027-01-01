@@ -156,7 +156,7 @@ struct LeanCompiler {
             tid = env->types[tid].base;
             p++;
         }
-        if (tid >= env->max_types || env->types[tid].addr_space != 0 || (p == 0u && ty_is_wide(env->types[tid]))) { fail(3u); return {TID_I32, 0}; }
+        if (tid >= env->max_types || env->types[tid].addr_space != 0 || (p == 0u && (ty_is_wide(env->types[tid]) || ty_is_vector(env->types[tid])))) { fail(3u); return {TID_I32, 0}; }
         return {tid, p};
     }
 
@@ -1621,7 +1621,7 @@ __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
     return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC ||
             k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE ||
             k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 || k == TK_COMPLEX || k == TK_IMAG_LIT ||
-            k == TK_REAL || k == TK_IMAG || k == TK_BUILTIN_COMPLEX ||
+            k == TK_REAL || k == TK_IMAG || k == TK_BUILTIN_COMPLEX || (k >= TK_BUILTIN_SSE && k <= TK_BUILTIN_CONVERTVECTOR) ||
             k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_CONSTANT_P ||
             k == TK_BUILTIN_CHOOSE_EXPR || k == TK_BUILTIN_OFFSETOF || k == TK_BUILTIN_VA_START ||
             k == TK_BUILTIN_VA_ARG || k == TK_BUILTIN_VA_LIST || k == TK_BUILTIN_TYPES_COMPAT ||

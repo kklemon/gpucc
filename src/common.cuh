@@ -302,6 +302,10 @@ enum TokKind : uint8_t {
     TK_REAL,           // __real__
     TK_IMAG,           // __imag__
     TK_BUILTIN_COMPLEX,// __builtin_complex
+    TK_BUILTIN_SSE,    // __builtin_gpucc_sse: one SSE instruction, for the intrinsic headers
+    TK_BUILTIN_SHUFFLE,       // __builtin_shuffle
+    TK_BUILTIN_SHUFFLEVECTOR, // __builtin_shufflevector
+    TK_BUILTIN_CONVERTVECTOR, // __builtin_convertvector
     TK_FLOAT32,        // _Float32
     TK_FLOAT64,        // _Float64
     TK_FLOAT32X,       // _Float32x

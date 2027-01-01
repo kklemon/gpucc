@@ -336,6 +336,18 @@ static inline void emit_ir_func_body(
             case IR_BSF64:   app_rr("bsfq", reg64(o.r2), reg64(o.r1)); break;
             case IR_POPCNT32:app_rr("popcntl", reg32(o.r2), reg32(o.r1)); break;
             case IR_POPCNT64:app_rr("popcntq", reg64(o.r2), reg64(o.r1)); break;
+            case IR_SSE: {  // as bytes: GAS need not know all of them by name
+                std::vector<uint8_t> bytes;
+                std::vector<host_mini_asm::MiniElfSec::PendingReloc> no_relocs;
+                host_mini_asm::HostX64Enc{bytes, no_relocs}.sse_op(o.aux, o.r1, o.r2, d32);
+                out.append("\t.byte ", 7);
+                for (size_t k = 0; k < bytes.size(); k++) {
+                    if (k > 0) out.push_back(',');
+                    app_hex2(out, bytes[k]);
+                }
+                out.push_back('\n');
+                break;
+            }
             case IR_MOVSD_RR: out.append("\tmovsd ", 7); app_xmm(o.r2); out.append(", ", 2); app_xmm(o.r1); out.push_back('\n'); break;
             case IR_MOVSS_RR: out.append("\tmovss ", 7); app_xmm(o.r2); out.append(", ", 2); app_xmm(o.r1); out.push_back('\n'); break;
             case IR_MOVSD_XM: out.append("\tmovsd ", 7); app_i64(out, d32); out.push_back('('); out.append(reg64(o.r2)); out.append("), ", 3); app_xmm(o.r1); out.push_back('\n'); break;
@@ -1047,6 +1059,7 @@ static inline bool assemble_mini_funcs_inproc(
                 case IR_BSF64:    enc.bsf64(o.r1, o.r2); break;
                 case IR_POPCNT32: enc.popcnt32(o.r1, o.r2); break;
                 case IR_POPCNT64: enc.popcnt64(o.r1, o.r2); break;
+                case IR_SSE:      enc.sse_op(o.aux, o.r1, o.r2, d32); break;
                 case IR_MOVSD_RR: enc.sse_rr(0xF2, 0x10, o.r1, o.r2); break;
                 case IR_MOVSS_RR: enc.sse_rr(0xF3, 0x10, o.r1, o.r2); break;
                 case IR_MOVSD_XM: enc.sse_xm(0xF2, o.r1, o.r2, d32); break;

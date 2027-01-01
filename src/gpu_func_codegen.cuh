@@ -1720,7 +1720,7 @@ struct FuncCompilerT {
                 a.mov_rm64(R11, RAX, 0); a.mov_mr64(base_reg, disp, R11);
                 a.mov_rm64(R11, RAX, 8); a.mov_mr64(base_reg, disp + 8, R11);
                 break;
-            case TY_COMPLEX:
+            case TY_COMPLEX: case TY_VECTOR:
                 for (uint32_t off = 0; off < t.size;) {
                     uint32_t left = t.size - off;
                     if (left >= 8)      { a.mov_rm64(R11, RAX, (int32_t)off);   a.mov_mr64(base_reg, disp + (int32_t)off, R11); off += 8; }
@@ -1851,6 +1851,14 @@ struct FuncCompilerT {
         const TypeRec& f = env->types[from_tid];
         const TypeRec& t = env->types[to_tid];
         if (t.kind == TY_VOID) return;
+        if (ty_is_vector(f) || ty_is_vector(t)) {  // keeps the bits
+            if (ty_is_agg(f) && ty_is_agg(t)) return;
+            if (ty_is_vector(f)) { emit_load(to_tid, RAX, 0); return; }
+            int32_t slot = alloc_stack(t.size > 8 ? t.size : 8, 16);
+            emit_store(from_tid, RBP, slot);
+            a.lea(RAX, RBP, slot, t.size);
+            return;
+        }
         if (ty_is_wide(f) || ty_is_wide(t)) {
             if (ty_is_complex(f) || ty_is_complex(t)) emit_cast_complex(from_tid, to_tid);
             else if (!(ty_is_wide(f) && ty_is_wide(t))) emit_cast_128(from_tid, to_tid);
@@ -2796,7 +2804,7 @@ struct FuncCompilerT {
                     if (inl_rc.n_eightbytes > 0) {
                         int gp_r = 0, fp_r = 0;
                         if (inl_rc.lo == SYSV_INT) { a.mov_mr64(RBP, inl_ret_slot, gp_r == 0 ? RAX : RDX); gp_r++; }
-                        else if (inl_rc.lo == SYSV_SSE) { a.movsd_mx(RBP, inl_ret_slot, (uint8_t)fp_r++); }
+                        else if (inl_rc.lo == SYSV_SSE) { emit_sse_class_store(inl_rc, RBP, inl_ret_slot, (uint8_t)fp_r++); }
                         if (inl_rc.n_eightbytes == 2) {
                             if (inl_rc.hi == SYSV_INT) { a.mov_mr64(RBP, inl_ret_slot + 8, gp_r == 0 ? RAX : RDX); gp_r++; }
                             else if (inl_rc.hi == SYSV_SSE) { a.movsd_mx(RBP, inl_ret_slot + 8, (uint8_t)fp_r++); }
@@ -3079,7 +3087,7 @@ struct FuncCompilerT {
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
                 if (args[i].cls_lo == SYSV_INT) a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off);
-                else if (args[i].cls_lo == SYSV_SSE) a.movsd_xm((uint8_t)fp_idx++, RBP, args[i].rbp_off);
+                else if (args[i].cls_lo == SYSV_SSE) emit_sse_class_load({args[i].cls_lo, args[i].cls_hi, args[i].n_eb}, (uint8_t)fp_idx++, RBP, args[i].rbp_off);
                 if (args[i].n_eb == 2) {
                     if (args[i].cls_hi == SYSV_INT) a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off + 8);
                     else if (args[i].cls_hi == SYSV_SSE) a.movsd_xm((uint8_t)fp_idx++, RBP, args[i].rbp_off + 8);
@@ -3116,7 +3124,7 @@ struct FuncCompilerT {
                 SysvClass rc = classify_sysv_agg(*env, rtid);
                 int gp_r = 0, fp_r = 0;
                 if (rc.lo == SYSV_INT) { a.mov_mr64(RBP, ret_slot, gp_r == 0 ? RAX : RDX); gp_r++; }
-                else if (rc.lo == SYSV_SSE) { a.movsd_mx(RBP, ret_slot, (uint8_t)fp_r++); }
+                else if (rc.lo == SYSV_SSE) { emit_sse_class_store(rc, RBP, ret_slot, (uint8_t)fp_r++); }
                 if (rc.n_eightbytes == 2) {
                     if (rc.hi == SYSV_INT) { a.mov_mr64(RBP, ret_slot + 8, gp_r == 0 ? RAX : RDX); gp_r++; }
                     else if (rc.hi == SYSV_SSE) { a.movsd_mx(RBP, ret_slot + 8, (uint8_t)fp_r++); }
@@ -3286,7 +3294,7 @@ struct FuncCompilerT {
                     a.mov_rm64(RAX, RAX, 0);
                 }
                 uint32_t ptid = ty_decay(*env, v.type_id);
-                uint32_t elem_tid = (env->types[ptid].kind == TY_PTR) ? env->types[ptid].base : TID_I8;
+                uint32_t elem_tid = (env->types[ptid].kind == TY_PTR || ty_is_vector(env->types[ptid])) ? env->types[ptid].base : TID_I8;
                 uint8_t new_as = was_ptr ? env->types[elem_tid].addr_space : (v.addr_space ? v.addr_space : env->types[elem_tid].addr_space);
                 a.push(RAX);
                 ExprVal iv = gen_expr(depth + 1);
@@ -3371,6 +3379,8 @@ struct FuncCompilerT {
             a.lea(RAX, RBP, slot, size);
             return {tid, false, 0, 0};
         }
+        if (k == TK_BUILTIN_SSE) return gen_sse_builtin(depth);
+        if (k >= TK_BUILTIN_SHUFFLE && k <= TK_BUILTIN_CONVERTVECTOR) return gen_shuffle_builtin(k, depth);
         if (k == TK_BUILTIN_COMPLEX) {
             cur.pos++; cur.match(TK_LPAREN);
             uint32_t at = gen_assign(depth + 1).type_id;
@@ -3746,7 +3756,8 @@ struct FuncCompilerT {
                 // Aggregate of up to two registers: from the register save area if both fit, copied to a temp
                 SysvClass vc = classify_sysv_agg(*env, vtid);
                 int need_gp = 0, need_fp = 0;
-                for (int e = 0; e < vc.n_eightbytes; e++) ((e == 0 ? vc.lo : vc.hi) == SYSV_SSE ? need_fp : need_gp)++;
+                int nregs = (vc.hi == SYSV_SSEUP) ? 1 : vc.n_eightbytes;
+                for (int e = 0; e < nregs; e++) ((e == 0 ? vc.lo : vc.hi) == SYSV_SSE ? need_fp : need_gp)++;
                 uint32_t j_ovf_gp = UINT32_MAX, j_ovf_fp = UINT32_MAX, j_done = UINT32_MAX;
                 if (vc.n_eightbytes > 0) {
                     int32_t tmp = alloc_stack(16, 8);
@@ -3760,7 +3771,7 @@ struct FuncCompilerT {
                         a.cmp_ri32(RCX, 176 - 16 * need_fp);
                         j_ovf_fp = a.jcc_rel32(CC_A);
                     }
-                    for (int e = 0; e < vc.n_eightbytes; e++) {
+                    for (int e = 0; e < nregs; e++) {
                         bool sse = (e == 0 ? vc.lo : vc.hi) == SYSV_SSE;
                         a.mov_rm32(RCX, R10, sse ? 4 : 0);
                         a.mov_rm64(RDX, R10, 16); // reg_save_area
@@ -3769,6 +3780,7 @@ struct FuncCompilerT {
                         a.mov_mr32(R10, sse ? 4 : 0, RCX);
                         a.mov_rm64(RAX, RDX, 0);
                         a.mov_mr64(RBP, tmp + e * 8, RAX);
+                        if (vc.hi == SYSV_SSEUP) { a.mov_rm64(RAX, RDX, 8); a.mov_mr64(RBP, tmp + 8, RAX); }
                     }
                     a.lea(RAX, RBP, tmp, 16u);
                     j_done = a.jmp_rel32();
@@ -4127,7 +4139,7 @@ struct FuncCompilerT {
                             cur.pos++;
                             bool was_ptr = (env->types[v.type_id].kind == TY_PTR);
                             uint32_t ptid = ty_decay(*env, v.type_id);
-                            uint32_t elem_tid = (env->types[ptid].kind == TY_PTR) ? env->types[ptid].base : TID_I8;
+                            uint32_t elem_tid = (env->types[ptid].kind == TY_PTR || ty_is_vector(env->types[ptid])) ? env->types[ptid].base : TID_I8;
                             uint8_t new_as = was_ptr ? env->types[elem_tid].addr_space : (v.addr_space ? v.addr_space : env->types[elem_tid].addr_space);
                             a.push(RAX);
                             ExprVal iv = gen_expr(depth + 1);
@@ -4176,7 +4188,7 @@ struct FuncCompilerT {
                 cur.pos++;
                 bool was_ptr = (env->types[v.type_id].kind == TY_PTR);
                 uint32_t ptid = ty_decay(*env, v.type_id);
-                uint32_t elem_tid = (env->types[ptid].kind == TY_PTR) ? env->types[ptid].base : TID_I8;
+                uint32_t elem_tid = (env->types[ptid].kind == TY_PTR || ty_is_vector(env->types[ptid])) ? env->types[ptid].base : TID_I8;
                 uint8_t new_as = was_ptr ? env->types[elem_tid].addr_space : (v.addr_space ? v.addr_space : env->types[elem_tid].addr_space);
                 a.push(RAX);
                 ExprVal iv = gen_expr(depth + 1);
@@ -4247,7 +4259,7 @@ struct FuncCompilerT {
                 }
                 cur.pos++; // consume ++/--
                 a.push(RAX); // save lvalue address
-                if (ty_is_wide(env->types[lv.type_id])) {
+                if (ty_is_wide(env->types[lv.type_id]) || ty_is_vector(env->types[lv.type_id])) {
                     emit_wide_incdec(lv.type_id, is_inc, true);
                 } else if (ty_is_float(env->types[lv.type_id])) {
                     emit_load(lv.type_id, RAX, 0);
@@ -4405,6 +4417,7 @@ struct FuncCompilerT {
             ExprVal v = gen_unary(depth + 1);
             v.type_id = bitfield_promoted_type(v);
             uint32_t dt = ty_decay(*env, v.type_id);
+            if (ty_is_vector(env->types[dt])) return {emit_unary_vector(k, dt), false, 0, 0};
             if (ty_is_float(env->types[dt])) {
                 // Negation flips the sign bit: 0 - x turns -0.0 into +0.0 (#4).
                 if (env->types[dt].kind == TY_F32) { a.mov_ri32(RAX, 0x80000000u); a.movd_xr(XMM1, RAX); }
@@ -4434,6 +4447,7 @@ struct FuncCompilerT {
             ExprVal v = gen_unary(depth + 1);
             v.type_id = bitfield_promoted_type(v);
             uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
+            if (ty_is_vector(env->types[dt])) return {emit_unary_vector(k, dt), false, 0, 0};
             if (ty_is_complex(env->types[dt])) {
                 emit_neg_complex(dt, true);
                 return {dt, false, 0, 0};
@@ -4498,7 +4512,7 @@ struct FuncCompilerT {
             cur.pos++;
             ExprVal lv = gen_addr(depth + 1);
             a.push(RAX);
-            if (ty_is_wide(env->types[lv.type_id])) {
+            if (ty_is_wide(env->types[lv.type_id]) || ty_is_vector(env->types[lv.type_id])) {
                 emit_wide_incdec(lv.type_id, is_inc, false);
                 return {lv.type_id, false, 0, 0};
             }
@@ -4531,11 +4545,263 @@ struct FuncCompilerT {
         return gen_postfix(depth + 1);
     }
 
+    // ---- Vectors: values are addresses, results are new temporaries ----
+    static constexpr uint32_t SSE_MEM = X64Asm::SSE_MEM, SSE_IMM = X64Asm::SSE_IMM;
+    // Load / store 16, 8 or 4 bytes of an XMM register
+    __device__ __noinline__ void emit_xmm_load(uint8_t x, uint8_t base, int32_t disp, uint32_t bytes) {
+        a.sse_op(SSE_MEM | (bytes >= 16 ? 0x0010u : bytes >= 8 ? 0xF37Eu : 0x666Eu), x, base, disp);
+    }
+    __device__ __noinline__ void emit_xmm_store(uint8_t base, int32_t disp, uint8_t x, uint32_t bytes) {
+        a.sse_op(SSE_MEM | (bytes >= 16 ? 0x0011u : bytes >= 8 ? 0x66D6u : 0x667Eu), x, base, disp);
+    }
+    // First eightbyte of a struct or vector of class SSE, or all 16 bytes of a vector
+    __device__ __forceinline__ void emit_sse_class_load(const SysvClass& c, uint8_t x, uint8_t base, int32_t disp) {
+        if (c.hi == SYSV_SSEUP) emit_xmm_load(x, base, disp, 16); else a.movsd_xm(x, base, disp);
+    }
+    __device__ __forceinline__ void emit_sse_class_store(const SysvClass& c, uint8_t base, int32_t disp, uint8_t x) {
+        if (c.hi == SYSV_SSEUP) emit_xmm_store(base, disp, x, 16); else a.movsd_mx(base, disp, x);
+    }
+
+    // Vector of signed integers with as many elements of the same size as `vt`: the type of its comparisons
+    __device__ __noinline__ uint32_t int_vector_type(uint32_t vt) {
+        const TypeRec& v = env->types[vt];
+        const TypeRec& e = env->types[v.base];
+        if (e.kind >= TY_I8 && e.kind <= TY_I64 && !e.is_unsigned) return vt;
+        uint32_t et = e.size == 1 ? TID_I8 : e.size == 2 ? TID_I16 : e.size == 4 ? TID_I32 : e.size == 8 ? TID_I64 : TID_I128;
+        return tu_make_vector(*env, et, v.size);
+    }
+
+    // The scalar in RAX / XMM0 in all elements of a new vector, its address in RAX
+    __device__ __noinline__ void emit_splat(uint32_t from_tid, uint32_t vt) {
+        const TypeRec& v = env->types[vt];
+        uint32_t esz = env->types[v.base].size;
+        emit_cast(from_tid, v.base);
+        int32_t slot = alloc_stack(v.size, 16);
+        for (uint32_t off = 0; off < v.size; off += esz) emit_store(v.base, RBP, slot + (int32_t)off);
+        a.lea(RAX, RBP, slot, v.size);
+    }
+
+    // SSE2 instruction for `a op b`, 0 if there is none. swap: operands exchanged, inv: result inverted
+    __device__ __noinline__ uint32_t vector_op_enc(uint8_t op, const TypeRec& e, bool& swap, bool& inv, int32_t& imm) const {
+        uint32_t lg = e.size == 1 ? 0u : e.size == 2 ? 1u : e.size == 4 ? 2u : 3u;
+        if (e.kind == TY_F32 || e.kind == TY_F64) {
+            uint32_t p = (e.kind == TY_F64) ? 0x6600u : 0u;
+            switch (op) {
+                case TK_PLUS:  return p | 0x58u;
+                case TK_MINUS: return p | 0x5Cu;
+                case TK_STAR:  return p | 0x59u;
+                case TK_SLASH: return p | 0x5Eu;
+                case TK_EQ: imm = 0; break;
+                case TK_LT: imm = 1; break;
+                case TK_LE: imm = 2; break;
+                case TK_NE: imm = 4; break;
+                case TK_GT: imm = 1; swap = true; break;
+                case TK_GE: imm = 2; swap = true; break;
+                default: return 0;
+            }
+            return SSE_IMM | p | 0xC2u;
+        }
+        if (!ty_is_int(e)) return 0;
+        static const uint8_t ADD[4] = {0xFC, 0xFD, 0xFE, 0xD4}, SUB[4] = {0xF8, 0xF9, 0xFA, 0xFB};
+        switch (op) {
+            case TK_PLUS:  return 0x6600u | ADD[lg];
+            case TK_MINUS: return 0x6600u | SUB[lg];
+            case TK_STAR:  return lg == 1u ? 0x66D5u : 0u;
+            case TK_AMP:   return 0x66DBu;
+            case TK_PIPE:  return 0x66EBu;
+            case TK_CARET: return 0x66EFu;
+            default: break;
+        }
+        if (lg == 3u) return 0;
+        if (op == TK_EQ || op == TK_NE) { inv = (op == TK_NE); return 0x6674u + lg; }
+        if (e.is_unsigned) return 0;
+        if (op == TK_LT || op == TK_GE) swap = true;
+        if (op == TK_LE || op == TK_GE) inv = true;
+        return (op >= TK_LT && op <= TK_GE) ? 0x6664u + lg : 0u;
+    }
+
+    // LHS in RCX / XMM1, RHS in RAX / XMM0; a scalar operand counts for all elements
+    __device__ __noinline__ uint32_t emit_binary_op_vector(uint8_t op, uint32_t ltid, uint32_t rtid) {
+        bool lv = ty_is_vector(env->types[ltid]), rv = ty_is_vector(env->types[rtid]);
+        uint32_t vt = lv ? ltid : rtid;
+        int32_t pl = alloc_stack(8, 8), pr = alloc_stack(8, 8);
+        if (lv) a.mov_mr64(RBP, pl, RCX);
+        if (!rv) { emit_splat(rtid, vt); rtid = vt; }
+        a.mov_mr64(RBP, pr, RAX);
+        if (!lv) {
+            a.mov_rr64(RAX, RCX);
+            a.movsd_rr(XMM0, XMM1);
+            emit_splat(ltid, vt);
+            a.mov_mr64(RBP, pl, RAX);
+        }
+        const TypeRec& v = env->types[vt];
+        uint32_t le = v.base, re = env->types[rtid].base, esz = env->types[le].size;
+        bool is_cmp = (op >= TK_LT && op <= TK_NE);
+        uint32_t res_tid = is_cmp ? int_vector_type(vt) : vt;
+        uint32_t out = env->types[res_tid].base;
+        int32_t dst = alloc_stack(v.size, 16), imm = 0;
+        bool swap = false, inv = false;
+        uint32_t enc = (v.size >= 8) ? vector_op_enc(op, env->types[le], swap, inv, imm) : 0u;
+        if (enc) {
+            a.mov_rm64(RCX, RBP, swap ? pr : pl);
+            a.mov_rm64(RAX, RBP, swap ? pl : pr);
+            for (uint32_t off = 0; off < v.size; off += 16) {
+                emit_xmm_load(XMM0, RCX, (int32_t)off, v.size);
+                emit_xmm_load(XMM1, RAX, (int32_t)off, v.size);
+                a.sse_op(enc, XMM0, XMM1, imm);
+                if (inv) { a.sse_op(0x6676u, XMM1, XMM1, 0); a.sse_op(0x66EFu, XMM0, XMM1, 0); }
+                emit_xmm_store(RBP, dst + (int32_t)off, XMM0, v.size);
+            }
+        } else {
+            bool is_f = ty_is_float(env->types[le]);
+            for (uint32_t off = 0; off < v.size; off += esz) {
+                a.mov_rm64(RAX, RBP, pl);
+                emit_load(le, RAX, (int32_t)off);
+                if (is_f) a.movsd_rr(XMM1, XMM0); else a.mov_rr64(RCX, RAX);
+                a.mov_rm64(RAX, RBP, pr);
+                if (is_f || env->types[re].size < 16) emit_load(re, RAX, (int32_t)off);
+                else a.add_ri64(RAX, (int32_t)off);
+                uint32_t rt = emit_binary_op(op, le, re);
+                if (is_cmp) a.neg64(RAX);
+                emit_cast(rt, out);
+                emit_store(out, RBP, dst + (int32_t)off);
+            }
+        }
+        a.lea(RAX, RBP, dst, v.size);
+        return res_tid;
+    }
+
+    // - or ~ of the vector at [RAX]
+    __device__ __noinline__ uint32_t emit_unary_vector(uint8_t op, uint32_t vt) {
+        const TypeRec& e = env->types[env->types[vt].base];
+        if (op == TK_MINUS && ty_is_float(e)) {  // flips the sign bits, also of zeros
+            a.mov_ri64(RCX, e.kind == TY_F32 ? 0x80000000ULL : 0x8000000000000000ULL);
+            emit_binary_op_vector(TK_CARET, TID_U64, int_vector_type(vt));
+            return vt;
+        }
+        a.mov_ri64(RCX, op == TK_TILDE ? ~0ULL : 0ULL);
+        return emit_binary_op_vector(op == TK_TILDE ? TK_CARET : TK_MINUS, TID_I64, vt);
+    }
+
+    // __builtin_gpucc_sse(code, a [, b] [, imm]): one instruction. code = prefix << 16 | form << 12 | map << 8 | opcode, map
+    // as in X64Asm::sse_op, or 4 for REX.W. Forms: 0: a = a op b, 1: int = op a, 2: a = a op (int)b, 3: int = flags of a op b
+    // (imm: condition code), 4: a = a op imm with the opcode extension in bits 24-26, 5: int = op a with exchanged registers,
+    // 6: a = op a, 7: int = (int)a op (int)b
+    __device__ __noinline__ ExprVal gen_sse_builtin(int depth) {
+        cur.pos++; cur.match(TK_LPAREN);
+        uint32_t code = (uint32_t)const_expr(cur), form = (code >> 12) & 15u;
+        cur.match(TK_COMMA);
+        uint32_t at = gen_assign(depth + 1).type_id, bytes = env->types[at].size;
+        int32_t pa = alloc_stack(8, 8);
+        a.mov_mr64(RBP, pa, RAX);
+        bool has_b = (form == 0 || form == 2 || form == 3 || form == 7);
+        uint32_t bt = at;
+        if (has_b) { cur.match(TK_COMMA); bt = gen_assign(depth + 1).type_id; }
+        int32_t imm = 0;
+        bool has_imm = cur.match(TK_COMMA);
+        if (has_imm) imm = (int32_t)const_expr(cur);
+        cur.match(TK_RPAREN);
+        uint32_t enc = (code & 0xFFu) | ((code >> 8) & 0xFF00u) | ((code & 0x300u) << 8);
+        if (code & 0x400u) enc |= X64Asm::SSE_W;
+        if (has_imm && form != 3) enc |= SSE_IMM;
+        if (form == 7) {
+            a.mov_rr64(RCX, RAX);
+            a.mov_rm64(RAX, RBP, pa);
+            a.sse_op(enc, RAX, RCX, 0);
+            return {at, false, 0, 0};
+        }
+        if (has_b && form != 2) emit_xmm_load(XMM1, RAX, 0, env->types[bt].size);
+        a.mov_rm64(RCX, RBP, pa);
+        emit_xmm_load(XMM0, RCX, 0, bytes);
+        if (form == 1 || form == 3 || form == 5) {
+            if (form == 3) { a.sse_op(enc, XMM0, XMM1, 0); a.setcc((uint8_t)imm, RAX); }
+            else if (form == 1) a.sse_op(enc, RAX, XMM0, imm);
+            else a.sse_op(enc, XMM0, RAX, imm);
+            if (code & 0x400u) return {TID_I64, false, 0, 0};
+            a.movsxd_rr(RAX, RAX);
+            return {TID_I32, false, 0, 0};
+        }
+        if (form == 4) a.sse_op(enc, (uint8_t)((code >> 24) & 7u), XMM0, imm);
+        else a.sse_op(enc, XMM0, form == 2 ? (uint8_t)RAX : form == 6 ? (uint8_t)XMM0 : (uint8_t)XMM1, imm);
+        int32_t dst = alloc_stack(bytes, 16);
+        emit_xmm_store(RBP, dst, XMM0, bytes);
+        a.lea(RAX, RBP, dst, bytes);
+        return {at, false, 0, 0};
+    }
+
+    // __builtin_shuffle(a, [b,] mask), __builtin_shufflevector(a, b, indices...), __builtin_convertvector(a, type)
+    __device__ __noinline__ ExprVal gen_shuffle_builtin(uint8_t k, int depth) {
+        cur.pos++; cur.match(TK_LPAREN);
+        uint32_t at = gen_assign(depth + 1).type_id;
+        const TypeRec& v = env->types[at];
+        uint32_t et = ty_is_vector(v) ? v.base : TID_I32, esz = env->types[et].size;
+        int32_t src = alloc_stack(2u * v.size, 16);  // both operands
+        emit_store(at, RBP, src);
+        cur.match(TK_COMMA);
+        if (k == TK_BUILTIN_CONVERTVECTOR) {
+            LocalTypedefTable lt = get_ltabs();
+            uint32_t to = parse_type_name(cur, *env, depth + 1, &lt);
+            cur.match(TK_RPAREN);
+            const TypeRec& r = env->types[to];
+            uint32_t rt = ty_is_vector(r) ? r.base : et;
+            int32_t dst = alloc_stack(r.size, 16);
+            for (uint32_t i = 0; i < v.array_len && i < r.array_len; i++) {
+                emit_load(et, RBP, src + (int32_t)(i * esz));
+                emit_cast(et, rt);
+                emit_store(rt, RBP, dst + (int32_t)(i * env->types[rt].size));
+            }
+            a.lea(RAX, RBP, dst, r.size);
+            return {to, false, 0, 0};
+        }
+        uint32_t bt = gen_assign(depth + 1).type_id;
+        if (k == TK_BUILTIN_SHUFFLEVECTOR) {
+            emit_store(bt, RBP, src + (int32_t)v.size);
+            int32_t idx[64];
+            uint32_t n = 0;
+            while (cur.match(TK_COMMA)) {
+                int32_t x = (int32_t)const_expr(cur);
+                if (n < 64) idx[n++] = x; else err_code = FERR_LIMIT;
+            }
+            cur.match(TK_RPAREN);
+            uint32_t rt = (n == v.array_len) ? at : tu_make_vector(*env, et, n * esz);
+            int32_t dst = alloc_stack(n * esz, 16);
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t x = (idx[i] < 0) ? 0u : (uint32_t)idx[i] % (2u * v.array_len);
+                emit_load(et, RBP, src + (int32_t)(x * esz));
+                emit_store(et, RBP, dst + (int32_t)(i * esz));
+            }
+            a.lea(RAX, RBP, dst, n * esz);
+            return {rt, false, 0, 0};
+        }
+        uint32_t mt = bt, count = v.array_len;
+        if (cur.match(TK_COMMA)) {
+            emit_store(bt, RBP, src + (int32_t)v.size);
+            mt = gen_assign(depth + 1).type_id;
+            count *= 2u;
+        }
+        cur.match(TK_RPAREN);
+        uint32_t me = ty_is_vector(env->types[mt]) ? env->types[mt].base : TID_I32, msz = env->types[me].size;
+        int32_t mask = alloc_stack(env->types[mt].size, 16), dst = alloc_stack(v.size, 16);
+        emit_store(mt, RBP, mask);
+        for (uint32_t i = 0; i < v.array_len; i++) {
+            emit_load(msz > 8u ? TID_I64 : me, RBP, mask + (int32_t)(i * msz));
+            a.and_ri64(RAX, (int32_t)(count - 1u));
+            if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
+            a.lea(RCX, RBP, src, 2u * v.size);
+            a.add_rr64(RAX, RCX);
+            emit_load(et, RAX, 0);
+            emit_store(et, RBP, dst + (int32_t)(i * esz));
+        }
+        a.lea(RAX, RBP, dst, v.size);
+        return {at, false, 0, 0};
+    }
+
     // Binary operator helper (LHS in RCX/XMM1, RHS in RAX/XMM0 -> result in RAX/XMM0)
     __device__ __noinline__ uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid) {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
 
+        if (ty_is_vector(lt) || ty_is_vector(rt)) return emit_binary_op_vector(op, ltid, rtid);
         if (ty_is_complex(lt) || ty_is_complex(rt)) return emit_binary_op_complex(op, ltid, rtid);
         if (ty_is_wide(lt) || ty_is_wide(rt)) return emit_binary_op_128(op, ltid, rtid);
 
@@ -6084,7 +6350,7 @@ struct FuncCompilerT {
     __device__ __noinline__ void gen_elided_init(uint32_t tid, int32_t rbp_off, uint32_t have_tid, int depth) {
         if (too_deep()) return;
         const TypeRec& t = env->types[tid];
-        bool is_arr = (t.kind == TY_ARRAY);
+        bool is_arr = ty_is_indexed(t);
         for (uint32_t i = 0, seen = 0; i < init_member_count(t); i++) {
             if (!is_arr && is_unnamed_bitfield(env->fields[t.members_start + i])) continue;
             bool first = (seen++ == 0);
@@ -6099,7 +6365,7 @@ struct FuncCompilerT {
             }
             uint8_t mk = env->types[mt].kind;
             bool have = (first && have_tid != TID_VOID);
-            if (have && (mk == TY_ARRAY || mk == TY_STRUCT || mk == TY_UNION)) {
+            if (have && (mk == TY_ARRAY || mk == TY_VECTOR || mk == TY_STRUCT || mk == TY_UNION)) {
                 gen_elided_init(mt, moff, have_tid, depth + 1);
             } else if (have || bw > 0) {
                 uint32_t vt = have_tid;
@@ -6123,7 +6389,7 @@ struct FuncCompilerT {
         // ONLY when initializing an aggregate/array AND the compound literal is the ENTIRE initializer (no trailing `.field` or binary ops!).
         const TypeRec& t = env->types[tid];
         int clit_parens = 0;
-        if (cur.kind() == TK_LPAREN && (ty_is_agg(t) || t.kind == TY_ARRAY)) {
+        if (cur.kind() == TK_LPAREN && (ty_is_agg(t) || t.kind == TY_ARRAY) && !ty_is_vector(t)) {
             TokCursor probe{cur.ts, cur.pos, cur.end, cur.dscr};
             LocalTypedefTable lt_c = get_ltabs();
             int np = 0;
@@ -6176,7 +6442,7 @@ struct FuncCompilerT {
         if (cur.kind() == TK_LBRACE) {
             if (!zero_done && t.size > 0) emit_zero_stack(base_rbp_off, t.size);
             cur.pos++;
-            if (t.kind == TY_ARRAY) {
+            if (ty_is_indexed(t)) {
                 uint32_t esz = env->types[t.base].size;
                 uint32_t idx = 0;
                 while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
@@ -6199,7 +6465,7 @@ struct FuncCompilerT {
                                 } else if (cur.match(TK_LBRACK)) {
                                     uint32_t si = (uint32_t)const_expr(cur);
                                     cur.match(TK_RBRACK);
-                                    if (env->types[cur_tid].kind == TY_ARRAY) {
+                                    if (ty_is_indexed(env->types[cur_tid])) {
                                         cur_tid = env->types[cur_tid].base;
                                         cur_off += (int32_t)(si * env->types[cur_tid].size);
                                     }
@@ -6273,7 +6539,7 @@ struct FuncCompilerT {
                                 } else if (cur.match(TK_LBRACK)) {
                                     uint32_t si = (uint32_t)const_expr(cur);
                                     cur.match(TK_RBRACK);
-                                    if (env->types[cur_tid].kind == TY_ARRAY) {
+                                    if (ty_is_indexed(env->types[cur_tid])) {
                                         cur_tid = env->types[cur_tid].base;
                                         cur_off += (int32_t)(si * env->types[cur_tid].size);
                                         bw = 0; bo = 0;
@@ -6339,7 +6605,7 @@ struct FuncCompilerT {
         // Scalar or struct copy initialization
         ExprVal ev = gen_assign(depth + 1);
         uint32_t etid = ty_decay(*env, ev.type_id);
-        if (zero_done && (t.kind == TY_STRUCT || t.kind == TY_UNION) && !ty_is_agg(env->types[etid])) {
+        if (zero_done && (t.kind == TY_STRUCT || t.kind == TY_UNION || ty_is_vector(t)) && !ty_is_agg(env->types[etid])) {
             gen_elided_init(tid, base_rbp_off, etid, depth + 1);
             return;
         }
@@ -6758,7 +7024,7 @@ struct FuncCompilerT {
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags, dalign = align_ov;
             skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr, &lt);
-            decl_tid = apply_int_mode(*env, decl_tid, dattr);
+            decl_tid = apply_type_attrs(*env, decl_tid, dattr);
 
             if (name_tok != UINT32_MAX) {
                 uint64_t nh = cur.ts->d_val[name_tok];
@@ -8927,7 +9193,7 @@ struct FuncCompilerT {
                             a.mov_rr64(R10, RAX);
                             int gp_r = 0, fp_r = 0;
                             if (rc.lo == SYSV_INT) { a.mov_rm64(gp_r == 0 ? RAX : RDX, R10, 0); gp_r++; }
-                            else if (rc.lo == SYSV_SSE) { a.movsd_xm((uint8_t)fp_r++, R10, 0); }
+                            else if (rc.lo == SYSV_SSE) { emit_sse_class_load(rc, (uint8_t)fp_r++, R10, 0); }
                             if (rc.n_eightbytes == 2) {
                                 if (rc.hi == SYSV_INT) { a.mov_rm64(gp_r == 0 ? RAX : RDX, R10, 8); gp_r++; }
                                 else if (rc.hi == SYSV_SSE) { a.movsd_xm((uint8_t)fp_r++, R10, 8); }
@@ -9087,7 +9353,7 @@ struct FuncCompilerT {
             a.mov_mr64(RBP, rsa_rbp_off + 32, R8);
             a.mov_mr64(RBP, rsa_rbp_off + 40, R9);
             if (!(env->compile_flags & CF_NO_SSE)) {
-                for (int x = 0; x < 8; x++) a.movsd_mx(RBP, rsa_rbp_off + 48 + x * 16, (uint8_t)x);
+                for (int x = 0; x < 8; x++) emit_xmm_store(RBP, rsa_rbp_off + 48 + x * 16, (uint8_t)x, 16);
             }
         }
 
@@ -9114,7 +9380,7 @@ struct FuncCompilerT {
                 int need_fp = (pc.lo == SYSV_SSE ? 1 : 0) + (pc.n_eightbytes == 2 && pc.hi == SYSV_SSE ? 1 : 0);
                 if (pc.n_eightbytes > 0 && gp_idx + need_gp <= 6 && fp_idx + need_fp <= 8) {
                     if (pc.lo == SYSV_INT) a.mov_mr64(RBP, slot, GP_REGS[gp_idx++]);
-                    else if (pc.lo == SYSV_SSE) a.movsd_mx(RBP, slot, (uint8_t)fp_idx++);
+                    else if (pc.lo == SYSV_SSE) emit_sse_class_store(pc, RBP, slot, (uint8_t)fp_idx++);
                     if (pc.n_eightbytes == 2) {
                         if (pc.hi == SYSV_INT) a.mov_mr64(RBP, slot + 8, GP_REGS[gp_idx++]);
                         else if (pc.hi == SYSV_SSE) a.movsd_mx(RBP, slot + 8, (uint8_t)fp_idx++);
