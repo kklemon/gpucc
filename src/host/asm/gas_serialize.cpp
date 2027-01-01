@@ -495,6 +495,71 @@ void emit_ir_func_body(
             case IR_VCVTTPD2DQ:
                 out.append("\tvcvttpd2dq ", 12); app_vreg(o.r2, (o.aux & 0x100u) == 0u); out.append(", ", 2);
                 app_xmm(o.r1); out.push_back('\n'); break;
+            // Post-RA AVX2 Widening / Clamping / Packing / Byte-Word / Pure-VEX Scalar
+            case IR_VMOVD_XR:
+                out.append("\tvmovd ", 7); out.append(reg32(o.r2)); out.append(", ", 2);
+                app_xmm(o.r1); out.push_back('\n'); break;
+            case IR_VMOVQ_XR:
+                out.append("\tvmovq ", 7); out.append(reg64(o.r2)); out.append(", ", 2);
+                app_xmm(o.r1); out.push_back('\n'); break;
+            case IR_VMOVD_RX:
+                out.append("\tvmovd ", 7); app_xmm(o.r2); out.append(", ", 2);
+                out.append(reg32(o.r1)); out.push_back('\n'); break;
+            case IR_VMOVQ_RX:
+                out.append("\tvmovq ", 7); app_xmm(o.r2); out.append(", ", 2);
+                out.append(reg64(o.r1)); out.push_back('\n'); break;
+            case IR_VMOVQ_MX:
+                out.append("\tvmovq ", 7); app_xmm(o.r2); out.append(", ", 2);
+                app_vmem(o.r1, d32, o.aux); out.push_back('\n'); break;
+            case IR_VMOVD_MX:
+                out.append("\tvmovd ", 7); app_xmm(o.r2); out.append(", ", 2);
+                app_vmem(o.r1, d32, o.aux); out.push_back('\n'); break;
+            case IR_VPMOVZXBD_YM:
+                out.append("\tvpmovzxbd ", 11); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VPMOVSXBD_YM:
+                out.append("\tvpmovsxbd ", 11); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VPMOVZXWD_YM:
+                out.append("\tvpmovzxwd ", 11); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VPMOVSXWD_YM:
+                out.append("\tvpmovsxwd ", 11); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VPMOVZXBW_YM:
+                out.append("\tvpmovzxbw ", 11); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VPMOVSXBW_YM:
+                out.append("\tvpmovsxbw ", 11); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VPACKUSDW:    app_v3("vpackusdw",    o.r1, o.r2, o.aux); break;
+            case IR_VPACKSSDW:    app_v3("vpackssdw",    o.r1, o.r2, o.aux); break;
+            case IR_VPACKUSWB:    app_v3("vpackuswb",    o.r1, o.r2, o.aux); break;
+            case IR_VPMAXSD:      app_v3("vpmaxsd",      o.r1, o.r2, o.aux); break;
+            case IR_VPMINSD:      app_v3("vpminsd",      o.r1, o.r2, o.aux); break;
+            case IR_VPMAXUD:      app_v3("vpmaxud",      o.r1, o.r2, o.aux); break;
+            case IR_VPMINUD:      app_v3("vpminud",      o.r1, o.r2, o.aux); break;
+            case IR_VPABSD:
+                out.append("\tvpabsd ", 8); app_vreg(o.r2, (o.aux & 0x100u) == 0u); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VPSUBB:       app_v3("vpsubb",       o.r1, o.r2, o.aux); break;
+            case IR_VPSUBW:       app_v3("vpsubw",       o.r1, o.r2, o.aux); break;
+            case IR_VPSUBUSW:     app_v3("vpsubusw",     o.r1, o.r2, o.aux); break;
+            case IR_VPANDN:       app_v3("vpandn",       o.r1, o.r2, o.aux); break;
+            case IR_VPMADDWD:     app_v3("vpmaddwd",     o.r1, o.r2, o.aux); break;
+            case IR_VPBROADCASTB_YR:
+                out.append("\tvpbroadcastb ", 14); app_xmm(o.r2); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VPBROADCASTW_YR:
+                out.append("\tvpbroadcastw ", 14); app_xmm(o.r2); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VPSHUFB:      app_v3("vpshufb",      o.r1, o.r2, o.aux); break;
+            case IR_VPSHUFD_I:    app_vsh("vpshufd",     o.r1, o.r2, (uint8_t)o.imm, o.aux); break;
+            case IR_VPERMQ_I:
+                out.append("\tvpermq $", 9); app_u64(out, (uint8_t)o.imm); out.append(", ", 2);
+                app_vreg(o.r2, true); out.append(", ", 2); app_vreg(o.r1, true); out.push_back('\n'); break;
+            case IR_VADDSD:       app_v3("vaddsd",       o.r1, o.r2, (o.aux & 0xFu) | 0x100u); break;
+            case IR_VMULSD:       app_v3("vmulsd",       o.r1, o.r2, (o.aux & 0xFu) | 0x100u); break;
             // In-.text PIC-safe Jump-Table ISA
             case IR_JTABLE_JMP: {
                 uint32_t tbl = (uint32_t)o.imm;

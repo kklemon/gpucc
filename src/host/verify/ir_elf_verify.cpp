@@ -214,6 +214,38 @@ const char* ir_opcode_name(uint8_t op) {
         case IR_VPUNPCKHQDQ:       return "IR_VPUNPCKHQDQ";
         case IR_VCVTDQ2PD:         return "IR_VCVTDQ2PD";
         case IR_VCVTTPD2DQ:        return "IR_VCVTTPD2DQ";
+        case IR_VMOVD_XR:          return "IR_VMOVD_XR";
+        case IR_VMOVQ_XR:          return "IR_VMOVQ_XR";
+        case IR_VMOVD_RX:          return "IR_VMOVD_RX";
+        case IR_VMOVQ_RX:          return "IR_VMOVQ_RX";
+        case IR_VMOVQ_MX:          return "IR_VMOVQ_MX";
+        case IR_VMOVD_MX:          return "IR_VMOVD_MX";
+        case IR_VPMOVZXBD_YM:      return "IR_VPMOVZXBD_YM";
+        case IR_VPMOVSXBD_YM:      return "IR_VPMOVSXBD_YM";
+        case IR_VPMOVZXWD_YM:      return "IR_VPMOVZXWD_YM";
+        case IR_VPMOVSXWD_YM:      return "IR_VPMOVSXWD_YM";
+        case IR_VPMOVZXBW_YM:      return "IR_VPMOVZXBW_YM";
+        case IR_VPMOVSXBW_YM:      return "IR_VPMOVSXBW_YM";
+        case IR_VPACKUSDW:         return "IR_VPACKUSDW";
+        case IR_VPACKSSDW:         return "IR_VPACKSSDW";
+        case IR_VPACKUSWB:         return "IR_VPACKUSWB";
+        case IR_VPMAXSD:           return "IR_VPMAXSD";
+        case IR_VPMINSD:           return "IR_VPMINSD";
+        case IR_VPMAXUD:           return "IR_VPMAXUD";
+        case IR_VPMINUD:           return "IR_VPMINUD";
+        case IR_VPABSD:            return "IR_VPABSD";
+        case IR_VPSUBB:            return "IR_VPSUBB";
+        case IR_VPSUBW:            return "IR_VPSUBW";
+        case IR_VPSUBUSW:          return "IR_VPSUBUSW";
+        case IR_VPANDN:            return "IR_VPANDN";
+        case IR_VPMADDWD:          return "IR_VPMADDWD";
+        case IR_VPBROADCASTB_YR:   return "IR_VPBROADCASTB_YR";
+        case IR_VPBROADCASTW_YR:   return "IR_VPBROADCASTW_YR";
+        case IR_VPSHUFB:           return "IR_VPSHUFB";
+        case IR_VPSHUFD_I:         return "IR_VPSHUFD_I";
+        case IR_VPERMQ_I:          return "IR_VPERMQ_I";
+        case IR_VADDSD:            return "IR_VADDSD";
+        case IR_VMULSD:            return "IR_VMULSD";
         case IR_JTABLE_JMP:        return "IR_JTABLE_JMP";
         case IR_JTABLE_TARGET:     return "IR_JTABLE_TARGET";
         default:                   return "IR_UNKNOWN";
@@ -671,6 +703,8 @@ bool verify_ir_function(
             case IR_MOVSS_XM:
             case IR_MOVQ_XR:
             case IR_MOVD_XR:
+            case IR_VMOVQ_XR:
+            case IR_VMOVD_XR:
             case IR_CVTSI2SD64:
             case IR_CVTSI2SS64:
                 if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
@@ -687,6 +721,8 @@ bool verify_ir_function(
             // SSE2 GP dst (written), XMM src
             case IR_MOVQ_RX:
             case IR_MOVD_RX:
+            case IR_VMOVQ_RX:
+            case IR_VMOVD_RX:
             case IR_CVTTSD2SI64:
             case IR_CVTTSS2SI64:
                 if (!check_gp_write(op.r1, "r1")) return false;
@@ -704,7 +740,13 @@ bool verify_ir_function(
             case IR_VBROADCASTSD_YM:
             case IR_VBROADCASTSS_YM:
             case IR_VPBROADCASTD_YM:
-            case IR_VPBROADCASTQ_YM: {
+            case IR_VPBROADCASTQ_YM:
+            case IR_VPMOVZXBD_YM:
+            case IR_VPMOVSXBD_YM:
+            case IR_VPMOVZXWD_YM:
+            case IR_VPMOVSXWD_YM:
+            case IR_VPMOVZXBW_YM:
+            case IR_VPMOVSXBW_YM: {
                 if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
                 bool forbid_128 = (op.op == IR_VMOVSD_XM || op.op == IR_VBROADCASTSD_YM);
                 uint32_t valid_mask = forbid_128 ? 0x83FFu : 0x183FFu;
@@ -742,9 +784,11 @@ bool verify_ir_function(
             case IR_VMOVUPD_MY:
             case IR_VMOVUPS_MY:
             case IR_VMOVDQU_MY:
-            case IR_VMOVSD_MX: {
+            case IR_VMOVSD_MX:
+            case IR_VMOVQ_MX:
+            case IR_VMOVD_MX: {
                 if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
-                bool forbid_128 = (op.op == IR_VMOVSD_MX);
+                bool forbid_128 = (op.op == IR_VMOVSD_MX || op.op == IR_VMOVQ_MX || op.op == IR_VMOVD_MX);
                 uint32_t valid_mask = forbid_128 ? 0x83FFu : 0x183FFu;
                 if ((op.aux & ~valid_mask) != 0u) {
                     snprintf(buf, sizeof(buf),
@@ -784,6 +828,9 @@ bool verify_ir_function(
             case IR_VBROADCASTSS_YR:
             case IR_VPBROADCASTD_YR:
             case IR_VPBROADCASTQ_YR:
+            case IR_VPBROADCASTB_YR:
+            case IR_VPBROADCASTW_YR:
+            case IR_VPABSD:
             case IR_VCVTDQ2PD:
             case IR_VCVTTPD2DQ:
                 if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
@@ -808,9 +855,14 @@ bool verify_ir_function(
             case IR_VPAND: case IR_VPOR: case IR_VPXOR:
             case IR_VHADDPD: case IR_VPHADDD:
             case IR_VPUNPCKLQDQ: case IR_VPUNPCKHQDQ:
+            case IR_VPACKUSDW: case IR_VPACKSSDW: case IR_VPACKUSWB:
+            case IR_VPMAXSD: case IR_VPMINSD: case IR_VPMAXUD: case IR_VPMINUD:
+            case IR_VPSUBB: case IR_VPSUBW: case IR_VPSUBUSW: case IR_VPANDN: case IR_VPMADDWD:
+            case IR_VPSHUFB:
+            case IR_VADDSD: case IR_VMULSD:
                 if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
                 if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
-                if ((op.aux & ~((op.op == IR_VFMADD231SD || op.op == IR_VFMADD231SS) ? 0xFu : 0x10Fu)) != 0u) {
+                if ((op.aux & ~((op.op == IR_VFMADD231SD || op.op == IR_VFMADD231SS || op.op == IR_VADDSD || op.op == IR_VMULSD) ? 0xFu : 0x10Fu)) != 0u) {
                     snprintf(buf, sizeof(buf),
                              "IR func '%s' op[%u]: %s invalid aux=0x%x",
                              fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
@@ -821,6 +873,7 @@ bool verify_ir_function(
 
             case IR_VPSLLD_I: case IR_VPSRLD_I: case IR_VPSRAD_I:
             case IR_VPSLLQ_I: case IR_VPSRLQ_I: case IR_VPSRLDQ_I:
+            case IR_VPSHUFD_I:
                 if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
                 if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
                 if ((op.aux & ~0x100u) != 0u || op.imm > 255ULL) {
@@ -846,12 +899,13 @@ bool verify_ir_function(
                 break;
 
             case IR_VPERMPD_I:
+            case IR_VPERMQ_I:
                 if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
                 if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
                 if (op.imm > 255ULL) {
                     snprintf(buf, sizeof(buf),
-                             "IR func '%s' op[%u]: IR_VPERMPD_I invalid imm8=%llu",
-                             fn, k, (unsigned long long)op.imm);
+                             "IR func '%s' op[%u]: %s invalid imm8=%llu",
+                             fn, k, ir_opcode_name(op.op), (unsigned long long)op.imm);
                     err_out = buf;
                     return false;
                 }

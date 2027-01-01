@@ -39,6 +39,7 @@ __device__ __forceinline__ bool job_is_dead_or_dup(const FuncJob& fj) {
 struct RowBaseEntry {
     int32_t ptr_disp;
     int32_t row_disp;
+    int32_t row_disp2; // 0 if single inv slot, <0 if (row_disp * row_disp2)
     int32_t new_disp;
     uint8_t sc;
 };
@@ -110,6 +111,7 @@ struct alignas(16) LoopTcoScratch {
         struct {
             uint8_t        r_kind[16];
             int32_t        r_disp[16];
+            int32_t        r_disp2[16];
             uint32_t       r_pc0[16];
             uint32_t       r_pc1[16];
             uint32_t       r_pc2[16];
@@ -4192,9 +4194,10 @@ __device__ __noinline__ bool run_row_base_hoist(
             if (!loop_ok || !has_lea_sib) continue;
 
             // Track intra-BB symbolic register provenance across `[body_start .. latch)` (in `wscr.rb` — ZERO local stack!)
-            uint8_t*  r_kind = wscr.rb.r_kind;
-            int32_t*  r_disp = wscr.rb.r_disp;
-            uint32_t* r_pc0  = wscr.rb.r_pc0;
+            uint8_t*  r_kind  = wscr.rb.r_kind;
+            int32_t*  r_disp  = wscr.rb.r_disp;
+            int32_t*  r_disp2 = wscr.rb.r_disp2;
+            uint32_t* r_pc0   = wscr.rb.r_pc0;
             uint32_t* r_pc1  = wscr.rb.r_pc1;
             uint32_t* r_pc2  = wscr.rb.r_pc2;
             uint32_t* r_pc3  = wscr.rb.r_pc3;
@@ -4252,17 +4255,19 @@ __device__ __noinline__ bool run_row_base_hoist(
                                 if (rews[q].ptr_def_pc == ptr_def || rews[q].add_pc == add_pc) { ptr_dup = true; break; }
                             }
                             if (!ptr_dup) {
-                                int32_t p_disp = r_disp[r_base];
-                                int32_t rw_disp = r_disp[r_idx];
+                                int32_t p_disp   = r_disp[r_base];
+                                int32_t rw_disp  = r_disp[r_idx];
+                                int32_t rw_disp2 = r_disp2[r_idx];
                                 int found_e = -1;
                                 for (uint32_t e = 0u; e < n_entries; e++) {
-                                    if (entries[e].ptr_disp == p_disp && entries[e].row_disp == rw_disp && entries[e].sc == sc) {
+                                    if (entries[e].ptr_disp == p_disp && entries[e].row_disp == rw_disp &&
+                                        entries[e].row_disp2 == rw_disp2 && entries[e].sc == sc) {
                                         found_e = (int)e; break;
                                     }
                                 }
                                 if (found_e < 0 && n_entries < 8u) {
                                     found_e = (int)n_entries;
-                                    entries[n_entries++] = {p_disp, rw_disp, 0, sc};
+                                    entries[n_entries++] = {p_disp, rw_disp, rw_disp2, 0, sc};
                                 }
                                 if (found_e >= 0) {
                                     rews[n_rews++] = {k, ptr_def, add_pc, sext_pc, sub_pc, ssext,
@@ -4308,8 +4313,9 @@ __device__ __noinline__ bool run_row_base_hoist(
                     int32_t d = (int32_t)(int64_t)ko.imm;
                     int s = slot_ht_find(sm, d);
                     if (s >= 0 && (sm.ht_flags[s] & (1u | 32u)) == 0u && sm.ht_width[s] == 4u) {
-                        r_kind[ko.r1] = 2u;
-                        r_disp[ko.r1] = d;
+                        r_kind[ko.r1]  = 2u;
+                        r_disp[ko.r1]  = d;
+                        r_disp2[ko.r1] = 0;
                     } else {
                         r_kind[ko.r1] = 3u;
                         r_off[ko.r1]  = 0;
@@ -4318,10 +4324,20 @@ __device__ __noinline__ bool run_row_base_hoist(
                     }
                     continue;
                 }
-                if (kop == IR_MOV_RR64 && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
+                if ((kop == IR_MOV_RR64 || kop == IR_MOV_RR32) && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
                     if (r_kind[ko.r2] == 2u) {
-                        r_kind[ko.r1] = 2u;
-                        r_disp[ko.r1] = r_disp[ko.r2];
+                        r_kind[ko.r1]  = 2u;
+                        r_disp[ko.r1]  = r_disp[ko.r2];
+                        r_disp2[ko.r1] = r_disp2[ko.r2];
+                    } else {
+                        r_kind[ko.r1] = 0u;
+                    }
+                    continue;
+                }
+                if (kop == IR_IMUL_RR32 && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
+                    if (r_kind[ko.r1] == 2u && r_kind[ko.r2] == 2u &&
+                        r_disp2[ko.r1] == 0 && r_disp2[ko.r2] == 0) {
+                        r_disp2[ko.r1] = r_disp[ko.r2];
                     } else {
                         r_kind[ko.r1] = 0u;
                     }
@@ -4341,6 +4357,9 @@ __device__ __noinline__ bool run_row_base_hoist(
                 }
                 if (kop == IR_MOVSXD_RR && ko.r1 == ko.r2 && ko.r1 < 16u) {
                     uint8_t r = ko.r1;
+                    if (r_kind[r] == 2u) {
+                        continue;
+                    }
                     if (r_kind[r] == 3u && r_pc2[r] != UINT32_MAX && r_pc3[r] == UINT32_MAX) {
                         r_pc3[r] = k;
                         continue;
@@ -4356,32 +4375,36 @@ __device__ __noinline__ bool run_row_base_hoist(
                     uint8_t r1 = ko.r1, r2 = ko.r2;
                     if (r_kind[r1] == 3u && r_kind[r2] == 2u) {
                         int32_t rwd = r_disp[r2];
+                        int32_t rwd2 = r_disp2[r2];
                         int32_t voff = r_off[r1];
                         uint32_t spc = r_pc2[r1], ssext = r_pc3[r1];
-                        r_kind[r1] = 4u;
-                        r_disp[r1] = rwd;
-                        r_pc0[r1]  = k;
-                        r_pc1[r1]  = UINT32_MAX; // awaits IR_MOVSXD_RR!
-                        r_pc2[r1]  = spc;
-                        r_pc3[r1]  = ssext;
-                        r_off[r1]  = voff;
-                        r_aux0[r1] = 1u; // var_is_r1
-                        r_aux1[r1] = r1;
+                        r_kind[r1]  = 4u;
+                        r_disp[r1]  = rwd;
+                        r_disp2[r1] = rwd2;
+                        r_pc0[r1]   = k;
+                        r_pc1[r1]   = UINT32_MAX; // awaits IR_MOVSXD_RR!
+                        r_pc2[r1]   = spc;
+                        r_pc3[r1]   = ssext;
+                        r_off[r1]   = voff;
+                        r_aux0[r1]  = 1u; // var_is_r1
+                        r_aux1[r1]  = r1;
                         continue;
                     }
                     if (r_kind[r1] == 2u && r_kind[r2] == 3u) {
                         int32_t rwd = r_disp[r1];
+                        int32_t rwd2 = r_disp2[r1];
                         int32_t voff = r_off[r2];
                         uint32_t spc = r_pc2[r2], ssext = r_pc3[r2];
-                        r_kind[r1] = 4u;
-                        r_disp[r1] = rwd;
-                        r_pc0[r1]  = k;
-                        r_pc1[r1]  = UINT32_MAX; // awaits IR_MOVSXD_RR!
-                        r_pc2[r1]  = spc;
-                        r_pc3[r1]  = ssext;
-                        r_off[r1]  = voff;
-                        r_aux0[r1] = 0u; // var is r2!
-                        r_aux1[r1] = r2;
+                        r_kind[r1]  = 4u;
+                        r_disp[r1]  = rwd;
+                        r_disp2[r1] = rwd2;
+                        r_pc0[r1]   = k;
+                        r_pc1[r1]   = UINT32_MAX; // awaits IR_MOVSXD_RR!
+                        r_pc2[r1]   = spc;
+                        r_pc3[r1]   = ssext;
+                        r_off[r1]   = voff;
+                        r_aux0[r1]  = 0u; // var is r2!
+                        r_aux1[r1]  = r2;
                         continue;
                     }
                 }
@@ -4396,10 +4419,10 @@ __device__ __noinline__ bool run_row_base_hoist(
             }
 
             if (n_rews == 0u || n_entries == 0u) continue;
-            uint32_t pre_ops = n_entries * 4u;
+            uint32_t pre_ops = n_entries * 7u;
             if (n + pre_ops + 4u >= MAX_OPT_IR_OPS) continue;
 
-            // Allocate one 8-byte stack slot per unique `(ptr_disp, row_disp, sc)`
+            // Allocate one 8-byte stack slot per unique `(ptr_disp, row_disp, row_disp2, sc)`
             uint32_t cur_frame = (uint32_t)ops[2].imm;
             for (uint32_t e = 0u; e < n_entries; e++) {
                 cur_frame += 8u;
@@ -4417,8 +4440,16 @@ __device__ __noinline__ bool run_row_base_hoist(
 
             uint32_t preheader_entry = out_p;
             for (uint32_t e = 0u; e < n_entries; e++) {
-                wscr.buf[out_p++] = {IR_MOV_RM64,  RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].ptr_disp};
-                wscr.buf[out_p++] = {IR_MOVSXD_RM, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
+                if (entries[e].row_disp2 < 0) {
+                    wscr.buf[out_p++] = {IR_MOVSXD_RM, RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
+                    wscr.buf[out_p++] = {IR_MOVSXD_RM, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp2};
+                    wscr.buf[out_p++] = {IR_IMUL_RR32, RAX, RCX, 0u, 0u, 0ULL};
+                    wscr.buf[out_p++] = {IR_MOVSXD_RR, RCX, RAX, 0u, 0u, 0ULL};
+                    wscr.buf[out_p++] = {IR_MOV_RM64,  RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].ptr_disp};
+                } else {
+                    wscr.buf[out_p++] = {IR_MOV_RM64,  RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].ptr_disp};
+                    wscr.buf[out_p++] = {IR_MOVSXD_RM, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
+                }
                 wscr.buf[out_p++] = {IR_LEA_SIB,   RAX, RAX, 0u, ((uint32_t)entries[e].sc << 8) | (uint32_t)RCX, 0ULL};
                 wscr.buf[out_p++] = {IR_MOV_MR64,  RBP, RAX, 0u, 0u, (uint64_t)(int64_t)entries[e].new_disp};
             }

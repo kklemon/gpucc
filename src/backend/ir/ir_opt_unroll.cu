@@ -9,7 +9,7 @@ static constexpr uint32_t MAX_LIV_BBS       = 256u;
 static constexpr uint32_t MAX_WSC_LIV_BBS   = 1024u;
 static constexpr uint32_t UNROLL_MAX_IR_OPS = 3600u;
 static constexpr uint32_t MAX_FULL_TRIPS    = 16u;
-static constexpr uint32_t MAX_FULL_BODY_OPS = 160u;
+static constexpr uint32_t MAX_FULL_BODY_OPS = 256u;
 static constexpr uint32_t MAX_RT4_BODY_OPS  = 64u;
 static constexpr uint32_t MAX_RT2_BODY_OPS  = 240u;
 static constexpr uint32_t NUM_WORK_WARPS    = 328u;
@@ -1049,7 +1049,7 @@ __device__ __noinline__ void classify_rbp_slots(
                     is_lea = true;
                 } else if ((op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) && o.r2 == RBP) {
                     is_slot_op = true;
-                    meta_bits = (1u | 2u | 4u) | (16u << 8);
+                    meta_bits = (1u | 2u | 4u | 8u) | (16u << 8);
                     ls_inc = 0x00010001u;
                 } else {
                     uint8_t w = 0u;
@@ -1153,24 +1153,24 @@ __device__ __noinline__ void classify_rbp_slots(
         int32_t cd = sm.ht_disp[s];
         if (cd >= 0) continue;
         int32_t cw = (sm.ht_width[s] >= 1u && sm.ht_width[s] <= 8u) ? (int32_t)sm.ht_width[s] : 8;
-        bool esc = ((sm.ht_flags[s] & 1u) != 0u) || (sm.lea_ovf != 0u);
-        if (!esc) {
+        bool hard_esc = ((sm.ht_flags[s] & 8u) != 0u) || (sm.lea_ovf != 0u);
+        if (!hard_esc) {
             for (uint32_t l = 0u; l < sm.n_leas; l++) {
                 int32_t ld = sm.lea_disp[l];
                 int32_t ls = sm.lea_span[l];
-                if (cd < ld + ls && ld < cd + cw) { esc = true; break; }
+                if (cd < ld + ls && ld < cd + cw) { hard_esc = true; break; }
             }
         }
-        if (!esc) {
+        if (!hard_esc) {
             for (uint32_t j = 0u; j < hc; j++) {
                 if (j == idx) continue;
                 uint32_t t = (uint32_t)sm.ht_used[j];
                 int32_t od = sm.ht_disp[t];
                 int32_t ow = (sm.ht_width[t] >= 1u && sm.ht_width[t] <= 8u) ? (int32_t)sm.ht_width[t] : 8;
-                if (cd < od + ow && od < cd + cw) { esc = true; break; }
+                if (cd < od + ow && od < cd + cw) { hard_esc = true; break; }
             }
         }
-        if (esc) sm.ht_flags[s] |= 1u;
+        if (hard_esc) sm.ht_flags[s] |= (1u | 8u);
     }
     __syncwarp();
 }
@@ -1432,7 +1432,11 @@ __device__ __noinline__ bool parse_loop_header_and_step(
     if (iv_reg >= 16u || iv_reg == RSP || iv_reg == RBP) return false;
 
     int iv_slot = slot_ht_find(sm, iv_disp);
-    if (iv_slot < 0 || (sm.ht_flags[iv_slot] & 1u) != 0u || sm.ht_width[iv_slot] != iv_w) return false;
+    if (iv_slot < 0) return false;
+    bool iv_strict_clean = ((sm.ht_flags[iv_slot] & 1u) == 0u && sm.ht_width[iv_slot] == iv_w);
+    // Allow sibling-scope slot reuse (mixed widths elsewhere in the function) if slot is NOT
+    // address-taken/atomic/overlapping (bit 3 == 0) — we verify uniform width inside [hdr..latch] below!
+    if (!iv_strict_clean && (sm.ht_flags[iv_slot] & 8u) != 0u) return false;
 
     // 2. Match header guard (BK_CONST, BK_SLOT, or BK_EXPR)
     uint32_t p = hdr + 1u;
@@ -1486,7 +1490,8 @@ __device__ __noinline__ bool parse_loop_header_and_step(
                 bd != iv_disp && bw == iv_w && bsload == iv_sload)
             {
                 int bslot = slot_ht_find(sm, bd);
-                if (bslot >= 0 && (sm.ht_flags[bslot] & 1u) == 0u && sm.ht_width[bslot] == bw) {
+                if (bslot >= 0 && ((sm.ht_flags[bslot] & 8u) == 0u) &&
+                    (((sm.ht_flags[bslot] & 1u) == 0u && sm.ht_width[bslot] == bw) || (sm.ht_flags[bslot] & 8u) == 0u)) {
                     uint32_t r = q + 1u;
                     while (r < latch && ops[r].op == IR_NOP && !(ops[r].flags & 1u)) r++;
                     if (r < latch && !(ops[r].flags & 1u) &&
@@ -1528,7 +1533,8 @@ __device__ __noinline__ bool parse_loop_header_and_step(
                 bd != iv_disp && bw == iv_w && bsload == iv_sload)
             {
                 int bslot = slot_ht_find(sm, bd);
-                if (bslot >= 0 && (sm.ht_flags[bslot] & 1u) == 0u && sm.ht_width[bslot] == bw) {
+                if (bslot >= 0 && ((sm.ht_flags[bslot] & 8u) == 0u) &&
+                    (((sm.ht_flags[bslot] & 1u) == 0u && sm.ht_width[bslot] == bw) || (sm.ht_flags[bslot] & 8u) == 0u)) {
                     uint32_t e1 = es + 1u;
                     if (e1 < latch && !(ops[e1].flags & 1u) && ops[e1].r1 == RAX &&
                         (ops[e1].op == IR_ADD_RI32 || ops[e1].op == IR_SUB_RI32 ||
@@ -1654,6 +1660,7 @@ __device__ __noinline__ bool parse_loop_header_and_step(
     if (step_start <= body_start) return false;
 
     // 4. Verify ZERO forbidden ops in `[hdr .. latch]`, ZERO other writes to `iv_disp` in `[hdr .. step_start - 1]`,
+    //    uniform width for `iv_disp` / `bound_disp` inside `[hdr .. latch]` (for sibling-scope slot reuse),
     //    and (for BK_SLOT / BK_EXPR) ZERO writes to `bound_disp` anywhere in `[hdr .. latch]`!
     for (uint32_t k = hdr; k <= latch; k++) {
         const IrOp o = ops[k];
@@ -1661,8 +1668,14 @@ __device__ __noinline__ bool parse_loop_header_and_step(
         uint8_t sw = 0u; bool sxmm = false;
         if (is_mem_store_op(o.op, sw, sxmm) && (o.flags & 0x30u) == 0u && o.r1 == RBP) {
             int32_t sd = (int32_t)(int64_t)o.imm;
-            if (k < step_start && sd == iv_disp) return false;
+            if (sd == iv_disp && (k < step_start || sxmm || sw != iv_w)) return false;
             if ((bk == BK_SLOT || bk == BK_EXPR) && sd == bound_disp) return false;
+        }
+        uint8_t lw = 0u; bool lxmm = false;
+        if (is_mem_load_op(o.op, lw, lxmm) && (o.flags & 0x30u) == 0u && o.r2 == RBP) {
+            int32_t ld_d = (int32_t)(int64_t)o.imm;
+            if (ld_d == iv_disp && (lxmm || lw != iv_w)) return false;
+            if ((bk == BK_SLOT || bk == BK_EXPR) && ld_d == bound_disp && (lxmm || lw != iv_w)) return false;
         }
     }
 
@@ -1966,7 +1979,6 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
                 }
             }
             if (!body_jumps_ok) continue;
-            if (cur_bbs + body_internal_j * 2u * MAX_FULL_TRIPS > 200u) continue;
 
             // Verify RSP balance inside body
             if (!verify_body_internal_cfg_and_sp(ops, ld.body_start, ld.step_start, true, wsc)) continue;
@@ -2064,6 +2076,9 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
                 cur = nxt;
             }
             if (!cc_ok || !exact_fit) continue;
+            if (cur_bbs + body_internal_j * 2u * trips > 200u) continue;
+            uint32_t max_unr_body = (trips <= 4u) ? 1024u : 512u;
+            if (trips * body_len > max_unr_body) continue;
 
             uint64_t final_iv = cur;
             uint32_t loop_span = latch - hdr + 1u;

@@ -579,6 +579,66 @@ struct X64EncoderBase {
     GPUCC_HD void vcvtdq2pd(uint8_t d, uint8_t s, bool L = true)               { emit_vex_rr(1u, 2u, L, false, 0xE6u, d, 0u, s); }
     GPUCC_HD void vcvttpd2dq(uint8_t d, uint8_t s, bool L = true)              { emit_vex_rr(1u, 1u, L, false, 0xE6u, d, 0u, s); }
 
+    // ---- Post-RA AVX2 Widening / Clamping / Packing / Byte-Word / Pure-VEX Scalar ----
+    GPUCC_HD void vmovd_xr(uint8_t xd, uint8_t rs) { emit_vex_rr(1u, 1u, false, false, 0x6Eu, xd, 0u, rs); }
+    GPUCC_HD void vmovq_xr(uint8_t xd, uint8_t rs) { emit_vex_rr(1u, 1u, false, true,  0x6Eu, xd, 0u, rs); }
+    GPUCC_HD void vmovd_rx(uint8_t rd, uint8_t xs) { emit_vex_rr(1u, 1u, false, false, 0x7Eu, xs, 0u, rd); }
+    GPUCC_HD void vmovq_rx(uint8_t rd, uint8_t xs) { emit_vex_rr(1u, 1u, false, true,  0x7Eu, xs, 0u, rd); }
+    GPUCC_HD void vmovq_mx(uint8_t b, int32_t disp, uint8_t s, uint32_t aux = 0u) {
+        emit_vex_mem(1u, 1u, false, false, 0xD6u, s, b, aux, disp);
+    }
+    GPUCC_HD void vmovd_mx(uint8_t b, int32_t disp, uint8_t s, uint32_t aux = 0u) {
+        emit_vex_mem(1u, 1u, false, false, 0x7Eu, s, b, aux, disp);
+    }
+    GPUCC_HD void vpmovzxbd_ym(uint8_t d, uint8_t b, int32_t disp, uint32_t aux = 0u) {
+        emit_vex_mem(2u, 1u, (aux & 0x10000u) == 0u, false, 0x31u, d, b, aux, disp);
+    }
+    GPUCC_HD void vpmovsxbd_ym(uint8_t d, uint8_t b, int32_t disp, uint32_t aux = 0u) {
+        emit_vex_mem(2u, 1u, (aux & 0x10000u) == 0u, false, 0x21u, d, b, aux, disp);
+    }
+    GPUCC_HD void vpmovzxwd_ym(uint8_t d, uint8_t b, int32_t disp, uint32_t aux = 0u) {
+        emit_vex_mem(2u, 1u, (aux & 0x10000u) == 0u, false, 0x33u, d, b, aux, disp);
+    }
+    GPUCC_HD void vpmovsxwd_ym(uint8_t d, uint8_t b, int32_t disp, uint32_t aux = 0u) {
+        emit_vex_mem(2u, 1u, (aux & 0x10000u) == 0u, false, 0x23u, d, b, aux, disp);
+    }
+    GPUCC_HD void vpmovzxbw_ym(uint8_t d, uint8_t b, int32_t disp, uint32_t aux = 0u) {
+        emit_vex_mem(2u, 1u, (aux & 0x10000u) == 0u, false, 0x30u, d, b, aux, disp);
+    }
+    GPUCC_HD void vpmovsxbw_ym(uint8_t d, uint8_t b, int32_t disp, uint32_t aux = 0u) {
+        emit_vex_mem(2u, 1u, (aux & 0x10000u) == 0u, false, 0x20u, d, b, aux, disp);
+    }
+    GPUCC_HD void vpackusdw(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)  { emit_vex_rr(2u, 1u, L, false, 0x2Bu, d, s1, s2); }
+    GPUCC_HD void vpackssdw(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)  { emit_vex_rr(1u, 1u, L, false, 0x6Bu, d, s1, s2); }
+    GPUCC_HD void vpackuswb(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)  { emit_vex_rr(1u, 1u, L, false, 0x67u, d, s1, s2); }
+    GPUCC_HD void vpmaxsd(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)    { emit_vex_rr(2u, 1u, L, false, 0x3Du, d, s1, s2); }
+    GPUCC_HD void vpminsd(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)    { emit_vex_rr(2u, 1u, L, false, 0x39u, d, s1, s2); }
+    GPUCC_HD void vpmaxud(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)    { emit_vex_rr(2u, 1u, L, false, 0x3Fu, d, s1, s2); }
+    GPUCC_HD void vpminud(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)    { emit_vex_rr(2u, 1u, L, false, 0x3Bu, d, s1, s2); }
+    GPUCC_HD void vpabsd(uint8_t d, uint8_t s, bool L = true)                  { emit_vex_rr(2u, 1u, L, false, 0x1Eu, d, 0u, s); }
+    GPUCC_HD void vpsubb(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)     { emit_vex_rr(1u, 1u, L, false, 0xF8u, d, s1, s2); }
+    GPUCC_HD void vpsubw(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)     { emit_vex_rr(1u, 1u, L, false, 0xF9u, d, s1, s2); }
+    GPUCC_HD void vpsubusw(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)   { emit_vex_rr(1u, 1u, L, false, 0xD9u, d, s1, s2); }
+    GPUCC_HD void vpandn(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)     { emit_vex_rr(1u, 1u, L, false, 0xDFu, d, s1, s2); }
+    GPUCC_HD void vpmaddwd(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)   { emit_vex_rr(1u, 1u, L, false, 0xF5u, d, s1, s2); }
+    GPUCC_HD void vpbroadcastb_yr(uint8_t d, uint8_t s, bool L = true)         { emit_vex_rr(2u, 1u, L, false, 0x78u, d, 0u, s); }
+    GPUCC_HD void vpbroadcastw_yr(uint8_t d, uint8_t s, bool L = true)         { emit_vex_rr(2u, 1u, L, false, 0x79u, d, 0u, s); }
+    GPUCC_HD void vpshufb(uint8_t d, uint8_t s1, uint8_t s2, bool L = true)    { emit_vex_rr(2u, 1u, L, false, 0x00u, d, s1, s2); }
+    GPUCC_HD void vpshufd_i(uint8_t d, uint8_t s, uint8_t imm8, bool L = true) {
+        vex(1u, 1u, L, false, 0u, d, 0u, s);
+        self().emit8(0x70u);
+        modrm(3, d, s);
+        self().emit8(imm8);
+    }
+    GPUCC_HD void vpermq_i(uint8_t d, uint8_t s, uint8_t imm8) {
+        vex(3u, 1u, true, true, 0u, d, 0u, s);
+        self().emit8(0x00u);
+        modrm(3, d, s);
+        self().emit8(imm8);
+    }
+    GPUCC_HD void vaddsd(uint8_t d, uint8_t s1, uint8_t s2) { emit_vex_rr(1u, 3u, false, false, 0x58u, d, s1, s2); }
+    GPUCC_HD void vmulsd(uint8_t d, uint8_t s1, uint8_t s2) { emit_vex_rr(1u, 3u, false, false, 0x59u, d, s1, s2); }
+
     // ---- In-.text PIC-safe Jump-Table Dispatch (zero relocations) ----
     // Emits: lea base, [rip + disp32(0)]; movsxd idx, [base + idx*4]; add base, idx; jmp *base
     GPUCC_HD void jtable_jmp(uint8_t base, uint8_t idx) {

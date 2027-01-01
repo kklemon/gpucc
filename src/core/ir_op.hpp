@@ -128,6 +128,32 @@ enum IrOpcode : uint8_t {
     IR_VPUNPCKLQDQ, IR_VPUNPCKHQDQ,
     IR_VCVTDQ2PD,       // r1 = dst_vreg, r2 = src_xmm, aux = is_128<<8
     IR_VCVTTPD2DQ,      // r1 = dst_xmm, r2 = src_vreg, aux = is_128<<8
+    // Post-RA AVX2 Widening / Clamping / Packing / Byte-Word / Pure-VEX Scalar ISA
+    IR_VMOVD_XR,        // r1 = dst_xmm, r2 = src_gp32 (VEX 128b, zero AVX-SSE stall)
+    IR_VMOVQ_XR,        // r1 = dst_xmm, r2 = src_gp64 (VEX 128b)
+    IR_VMOVD_RX,        // r1 = dst_gp32, r2 = src_xmm (VEX 128b)
+    IR_VMOVQ_RX,        // r1 = dst_gp64, r2 = src_xmm (VEX 128b)
+    IR_VMOVQ_MX,        // r1 = base (or 255), r2 = src_xmm, aux = mem_aux (bit16=0), imm = disp32 (8-byte store)
+    IR_VMOVD_MX,        // r1 = base (or 255), r2 = src_xmm, aux = mem_aux (bit16=0), imm = disp32 (4-byte store)
+    IR_VPMOVZXBD_YM,    // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32 (8x u8 -> 8x i32 / 4x for 128b)
+    IR_VPMOVSXBD_YM,    // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32 (8x i8 -> 8x i32 / 4x for 128b)
+    IR_VPMOVZXWD_YM,    // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32 (8x u16 -> 8x i32 / 4x for 128b)
+    IR_VPMOVSXWD_YM,    // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32 (8x i16 -> 8x i32 / 4x for 128b)
+    IR_VPMOVZXBW_YM,    // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32 (16x u8 -> 16x u16 / 8x for 128b)
+    IR_VPMOVSXBW_YM,    // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32 (16x i8 -> 16x i16 / 8x for 128b)
+    IR_VPACKUSDW,       // r1 = dst, r2 = src1, aux = (src2&15)|(is_128<<8)
+    IR_VPACKSSDW,       // r1 = dst, r2 = src1, aux = (src2&15)|(is_128<<8)
+    IR_VPACKUSWB,       // r1 = dst, r2 = src1, aux = (src2&15)|(is_128<<8)
+    IR_VPMAXSD, IR_VPMINSD, IR_VPMAXUD, IR_VPMINUD,
+    IR_VPABSD,          // r1 = dst_vreg, r2 = src_vreg, aux = is_128<<8
+    IR_VPSUBB, IR_VPSUBW, IR_VPSUBUSW, IR_VPANDN, IR_VPMADDWD,
+    IR_VPBROADCASTB_YR, // r1 = dst_vreg, r2 = src_xmm, aux = is_128<<8
+    IR_VPBROADCASTW_YR, // r1 = dst_vreg, r2 = src_xmm, aux = is_128<<8
+    IR_VPSHUFB,         // r1 = dst, r2 = src1, aux = (src2&15)|(is_128<<8)
+    IR_VPSHUFD_I,       // r1 = dst_vreg, r2 = src_vreg, aux = is_128<<8, imm = imm8
+    IR_VPERMQ_I,        // r1 = dst_ymm, r2 = src_ymm, imm = imm8
+    IR_VADDSD,          // r1 = dst_xmm, r2 = src1_xmm, aux = src2_xmm (VEX scalar fp64)
+    IR_VMULSD,          // r1 = dst_xmm, r2 = src1_xmm, aux = src2_xmm (VEX scalar fp64)
     // In-.text PIC-safe O(1) Jump-Table ISA (zero ELF relocations!)
     IR_JTABLE_JMP,      // r1 = base_reg (<16), r2 = idx_reg (<16, !=RSP, !=r1), aux = num_entries (>=1), imm = table_ir_idx
     IR_JTABLE_TARGET    // aux = table_ir_idx, imm = target_ir_idx (emits int32_t rel = tgt_byte - table_byte)
