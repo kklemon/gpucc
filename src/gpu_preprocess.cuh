@@ -1493,6 +1493,11 @@ __device__ __noinline__ void pp_substitute_and_expand(
                         while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                         while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
                         sub.puts(a, al);
+#ifdef GPUCC_HOST_BACKEND
+                        // A right-hand placemarker disappears. Preserve the
+                        // token boundary with the next body token (e.g. + +).
+                        if (!al && !np && j < blen && !is_space_ch(body[j])) sub.putc(' ');
+#endif
                     } else if (pidx < memo_slots && arg_memo_st[pidx]) {
                         uint32_t ms = sub.len;
                         sub.puts(sub_buf + arg_memo_off[pidx], arg_memo_len[pidx]);

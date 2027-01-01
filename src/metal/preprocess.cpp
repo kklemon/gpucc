@@ -47,11 +47,11 @@ struct Identifier {
 // that reaches the header, including repeated guarded includes.
 enum class Op : uint8_t {
     Text, Define, Undef, If, Ifdef, Ifndef, Elif, Else, Endif,
-    Include, IncludeNext, Pragma, Warning, Error, Unknown
+    Include, IncludeNext, Pragma, Warning, Error, Line, Unknown
 };
 constexpr string_view directives[] = {
     "", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif",
-    "include", "include_next", "pragma", "warning", "error"
+    "include", "include_next", "pragma", "warning", "error", "line"
 };
 Op directive(string_view name) {
     for (size_t i = 1; i < std::size(directives); ++i)
@@ -238,6 +238,7 @@ struct Parsed {
                     if (!dir.empty()) {
                         auto op = directive(dir);
                         chunks.push_back({start, false, op, string(op == Op::Unknown ? dir : arg)});
+                        if (op == Op::Line) chunks.back().link = physical;
                     }
                     parens = 0;
                     join = false;
@@ -605,6 +606,7 @@ struct Unit {
     bool reusable = true;
     std::unordered_set<const Parsed*> once{};
     std::unordered_set<string> oncePaths{};
+    std::unordered_map<string,vector<uint32_t>> saved_macros{};
     vector<Identifier> pending{};
     vector<string> dirs;
     HeaderCache::Impl::Search& search = cache.search();
@@ -868,6 +870,35 @@ struct Unit {
         return expr;
     }
 
+    // Save immutable definition IDs, including absence. Reinstallation
+    // creates a new epoch so earlier GPU pieces still see their own version.
+    bool macro_pragma(string_view arg) {
+        auto op = word(arg);
+        if (op != "push_macro" && op != "pop_macro") return false;
+        if (arg.empty() || arg.front() != '(' || arg.back() != ')')
+            throw runtime_error("invalid macro pragma");
+        arg = trim(arg.substr(1,arg.size()-2));
+        if (arg.size() < 3 || arg.front() != '"' || arg.back() != '"')
+            throw runtime_error("expected quoted macro name");
+        auto key = arg.substr(1,arg.size()-2);
+        auto rest = key;
+        if (!is_ident_start_ch(key.front()) || word(rest) != key)
+            throw runtime_error("invalid pragma macro name");
+        auto hash = fnv1a_hash(key.data(),key.size());
+        auto& stack = saved_macros[string(key)];
+        if (op == "push_macro") {
+            auto id = pp_find_macro_epoch(st,sh,key.data(),key.size(),hash,st.epoch);
+            stack.push_back(id < 0 ? UINT32_MAX : w.versions[id].def_id);
+        } else if (!stack.empty()) {
+            auto id = stack.back();
+            stack.pop_back();
+            if (id == UINT32_MAX) pp_undef_macro(st,sh,key.data(),key.size(),hash);
+            else pp_install_macro_def(st,sh,id);
+            if (st.err_code) throw runtime_error("macro table exhausted");
+        }
+        return true;
+    }
+
     void process(const Parsed& src, const string& path, int dir, unsigned depth) {
         if (depth > 128) throw runtime_error("include nesting exceeds 128");
         Chunk joined{};
@@ -880,10 +911,14 @@ struct Unit {
         vfs.num_files = 1;
         vfs.d_files = &file;
         uint32_t line = 1;
+        int64_t delta = 0;
+        string mapped;
+        bool remapped = false;
+        auto location = [&](uint32_t physical) { return uint32_t(int64_t(physical)+delta); };
         try {
             for (size_t i = 0; i < src.chunks.size();) {
                 const auto& c = src.chunks[i++];
-                line = c.line;
+                line = location(c.line);
                 auto d = c.op;
                 string_view arg = c.text;
                 auto test = [&](const Chunk& arm) {
@@ -916,7 +951,7 @@ struct Unit {
                     while (!test(*arm)) {
                         i = arm->link + 1;
                         arm = &src.chunks[i-1];
-                        line = arm->line;
+                        line = location(arm->line);
                         if (arm->op != Op::Elif) break;
                     }
                 } else if (d == Op::Elif || d == Op::Else) {
@@ -933,13 +968,13 @@ struct Unit {
                     // A directive can split the argument list of a macro.
                     // Join only active lines, retaining physical locations.
                     if (!joined.balance && c.balance <= 0) {
-                        emit(c, line, vfs, depth && cache.profile && src.slots ? &src.slots[i-1] : nullptr);
+                        emit(c, line, vfs, !remapped && depth && cache.profile && src.slots ? &src.slots[i-1] : nullptr);
                     } else if (!joined.balance) {
                         joined = c;
                     } else {
                         joined.append(c);
                         if (joined.balance <= 0) {
-                            emit(joined, joined.line, vfs);
+                            emit(joined, location(joined.line), vfs);
                             joined = {};
                         }
                     }
@@ -953,7 +988,36 @@ struct Unit {
                     if (!arg.empty() && arg.front() != '"' && arg.front() != '<')
                         arg = trim(expand(c.text, line, vfs));
                     include(arg, path, dir, d == Op::IncludeNext, depth);
+                } else if (d == Op::Line) {
+                    // The next physical line takes this logical number. Keep
+                    // quoted includes relative to the actual including file.
+                    if (joined.balance) throw runtime_error("#line in split macro invocation");
+                    arg = trim(expand(c.text,line,vfs));
+                    auto number = word(arg);
+                    uint64_t value = 0;
+                    for (char ch : number) {
+                        if (ch < '0' || ch > '9') throw runtime_error("invalid #line number");
+                        value = value*10 + (ch-'0');
+                        if (value > 2147483647u) throw runtime_error("invalid #line number");
+                    }
+                    if (!value) throw runtime_error("invalid #line number");
+                    if (!arg.empty()) {
+                        if (arg.size() < 2 || arg.front() != '"' || arg.back() != '"')
+                            throw runtime_error("invalid #line filename");
+                        arg = arg.substr(1,arg.size()-2);
+                        for (size_t k = 0; k < arg.size(); ++k) {
+                            if (arg[k] == '"' || (arg[k] == '\\' && ++k == arg.size()))
+                                throw runtime_error("invalid #line filename");
+                        }
+                        mapped = arg;
+                        vfs.d_paths = mapped.data();
+                        file.path_off = 0;
+                        file.path_len = mapped.size();
+                    }
+                    delta = int64_t(value)-c.link;
+                    remapped = true;
                 } else if (d == Op::Pragma) {
+                    if (macro_pragma(arg)) continue;
                     if (arg == "once") {
                         reusable = false;
                         once.insert(&src);
@@ -964,9 +1028,9 @@ struct Unit {
                 else if (d == Op::Error) throw runtime_error("#error " + c.text);
                 else throw runtime_error("unsupported #" + c.text + " (use the default Clang preprocessor)");
             }
-            if (joined.balance) emit(joined, joined.line, vfs);
+            if (joined.balance) emit(joined, location(joined.line), vfs);
         } catch (const runtime_error& e) {
-            throw runtime_error(path + ":" + std::to_string(line) + ": " + e.what());
+            throw runtime_error(string(vfs.d_paths) + ":" + std::to_string(line) + ": " + e.what());
         }
     }
 

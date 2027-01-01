@@ -204,6 +204,44 @@ with tempfile.TemporaryDirectory() as tmp:
     stats = driver(BACKEND, "--native-pp", "--check", "zero.c", "data.c")
     if BACKEND == "--metal":
         assert "pp_fused=1" in stats and "metal_submits=1 " in stats
+    # Restored names must be new versions. Earlier GPU pieces retain the
+    # definition visible at their use, even if a header pops the macro.
+    (work / "restore.h").write_text('#pragma pop_macro("A")\n')
+    (work / "directives.c").write_text(r"""
+        #define A 17
+        #pragma push_macro("A")
+        #pragma push_macro("ABSENT")
+        #define ABSENT 123
+        #undef A
+        #define A 29
+        int before_pop = A;
+        #pragma push_macro ("A")
+        #undef A
+        #define A(x) ((x)+1)
+        int call(int n) { return A(n); }
+        #pragma pop_macro("A")
+        int inner_pop = A;
+        #pragma pop_macro("ABSENT")
+        #ifdef ABSENT
+        #error expected an undefined macro
+        #endif
+        #define LOCATION 777
+        #line LOCATION "source with spaces.c"
+        #if __LINE__ != 777
+        #error incorrect logical line
+        #endif
+        #include "restore.h"
+        int outer_pop = A;
+        const char *filename = __FILE__;
+        #line 19
+        #define PLUS(a,b) a ## b+
+        int location(void) { return __LINE__ PLUS(+,) 3; }
+    """)
+    driver("--cpu", "directives.c")
+    reference = (work / "directives.o").read_bytes()
+    for backend in {"--cpu", BACKEND}:
+        driver(backend, "--native-pp", "--check", "directives.c")
+        assert (work / "directives.o").read_bytes() == reference
     # Drive the variable-length expansion scan through three levels.
     (work / "scan.c").write_text("#define X 12345\n#define Y\n" + "Y X + " * 40000 + "0\n")
     stats = driver(BACKEND, "--native-pp", "--lex-only", "--check", "zero.c", "scan.c", "zero.c")
