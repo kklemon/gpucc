@@ -222,6 +222,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
 
     invalidate_mutated_locals(cur.pos, cur.end);
     if (par_desc && par_desc->mode == PAR_SWITCH && !par_desc->skel_ok &&
+        (cf_opt_level(env->compile_flags) < 2u || is_kernel_model()) &&
         max_frame_align <= 16u && !inline_depth && cur.pos == par_desc->split_lbrace &&
         !has_any_cleanup && num_locals < FC_MAX_LOCALS && switch_depth > 0 && loop_depth > 0) {
         push_scope();
@@ -282,31 +283,163 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     a.patch_branch(j_disp, a.pos);
     if (switch_depth > 0) {
         SwitchFrame sf = sc->switches[--switch_depth];
-        bool is_sf128 = (env->types[sf.expr_tid].kind == TY_I128 || env->types[sf.expr_tid].kind == TY_U128);
+        const TypeRec& sw_et = env->types[sf.expr_tid];
+        bool is_sf128 = (sw_et.kind == TY_I128 || sw_et.kind == TY_U128);
         a.mov_rm64(RAX, RBP, sf.expr_slot);
         if (is_sf128) a.mov_rm64(RDX, RBP, sf.expr_slot + 8);
-        for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
-            const SwitchCaseRec& cr = sc->cases[i];
-            uint32_t j_skip_hi = UINT32_MAX;
-            if (is_sf128) {
-                uint64_t exp_hi = (cr.val < 0) ? ~0ULL : 0ULL;
-                if (exp_hi == 0ULL) a.cmp_ri64(RDX, 0);
-                else a.cmp_ri64(RDX, -1);
-                j_skip_hi = a.jcc_rel32(CC_NE);
+
+        if (cf_opt_level(env->compile_flags) >= 2u && !is_sf128 && sf.case_count >= 4u) {
+            // O(log2 K) Balanced Binary-Search Decision Tree + Contiguous Range Merging!
+            SwitchCaseRec* cs = sc->cases + sf.case_start;
+            uint32_t kcnt = sf.case_count;
+            bool is_u = (sw_et.is_unsigned != 0);
+            bool is_32 = (sw_et.size == 4u);
+
+            auto val_lt = [&](int64_t a_v, int64_t b_v) -> bool {
+                return is_u ? ((uint64_t)a_v < (uint64_t)b_v) : (a_v < b_v);
+            };
+            // In-place Shell sort (Ciura gaps, O(K log K), zero recursion, zero extra memory)
+            static const uint16_t GAPS[8] = {701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u};
+            for (int gi = 0; gi < 8; gi++) {
+                uint32_t g = GAPS[gi];
+                if (g >= kcnt) continue;
+                for (uint32_t i = g; i < kcnt; i++) {
+                    SwitchCaseRec tmp = cs[i];
+                    uint32_t j = i;
+                    while (j >= g && val_lt(tmp.val, cs[j - g].val)) {
+                        cs[j] = cs[j - g];
+                        j -= g;
+                    }
+                    cs[j] = tmp;
+                }
             }
-            if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
-                a.cmp_ri64(RAX, (int32_t)cr.val);
-            } else {
-                a.mov_ri64(RCX, (uint64_t)cr.val);
-                a.cmp_rr64(RAX, RCX);
+
+            // Contiguous range merging in-place (store span = hi - lo in `is_default`, max 255)
+            // Only merges consecutive values that share the EXACT SAME `target_pos`!
+            uint32_t nr = 0u;
+            for (uint32_t i = 0; i < kcnt; ) {
+                int64_t lo_v = cs[i].val;
+                uint32_t tgt = cs[i].target_pos;
+                uint32_t span = 0u;
+                uint32_t j = i + 1u;
+                while (j < kcnt && span < 255u && cs[j].target_pos == tgt) {
+                    int64_t cur_hi = (int64_t)((uint64_t)lo_v + (uint64_t)span);
+                    bool next_ok = is_u
+                        ? ((uint64_t)cur_hi < ~0ULL && (uint64_t)cs[j].val == (uint64_t)cur_hi + 1ULL)
+                        : (cur_hi < 0x7FFFFFFFFFFFFFFFLL && cs[j].val == cur_hi + 1LL);
+                    if (!next_ok) break;
+                    span++;
+                    j++;
+                }
+                cs[nr].val = lo_v;
+                cs[nr].target_pos = tgt;
+                cs[nr].is_default = (uint8_t)span;
+                nr++;
+                i = j;
             }
-            uint32_t jm = a.jcc_rel32(CC_E);
-            a.patch_branch(jm, cr.target_pos);
-            if (j_skip_hi != UINT32_MAX) a.patch_branch(j_skip_hi, a.pos);
-        }
-        if (sf.default_pos >= 0) {
-            uint32_t jd = a.jmp_rel32();
-            a.patch_branch(jd, (uint32_t)sf.default_pos);
+
+            uint8_t cc_lt = is_u ? CC_B  : CC_L;
+            uint8_t cc_le = is_u ? CC_BE : CC_LE;
+            uint8_t cc_gt = is_u ? CC_A  : CC_G;
+            // Miss target: jump to default_pos if present, else jump to j_after_body (JMP exit_pos; threaded by CFG opt!)
+            uint32_t miss_target = (sf.default_pos >= 0) ? (uint32_t)sf.default_pos : j_after_body;
+
+            auto emit_cmp_rax = [&](int64_t v) {
+                if (is_32) {
+                    a.cmp_ri32(RAX, (int32_t)(uint32_t)v);
+                } else if (v >= -2147483648LL && v <= 2147483647LL) {
+                    a.cmp_ri64(RAX, (int32_t)v);
+                } else {
+                    a.mov_ri64(RCX, (uint64_t)v);
+                    a.cmp_rr64(RAX, RCX);
+                }
+            };
+            auto emit_range_test = [&](const SwitchCaseRec& r) {
+                if (r.is_default == 0u) {
+                    emit_cmp_rax(r.val);
+                    uint32_t jm = a.jcc_rel32(CC_E);
+                    a.patch_branch(jm, r.target_pos);
+                } else {
+                    if (is_32) {
+                        a.mov_rr32(RCX, RAX);
+                        if (r.val != 0) a.sub_ri32(RCX, (int32_t)(uint32_t)r.val);
+                        a.cmp_ri32(RCX, (int32_t)r.is_default);
+                    } else {
+                        a.mov_rr64(RCX, RAX);
+                        if (r.val != 0) {
+                            if (r.val >= -2147483648LL && r.val <= 2147483647LL) a.sub_ri64(RCX, (int32_t)r.val);
+                            else { a.mov_ri64(RDX, (uint64_t)r.val); a.sub_rr64(RCX, RDX); }
+                        }
+                        a.cmp_ri64(RCX, (int32_t)r.is_default);
+                    }
+                    uint32_t jm = a.jcc_rel32(CC_BE);
+                    a.patch_branch(jm, r.target_pos);
+                }
+            };
+
+            // Iterative balanced binary search tree (depth <= 10 for <= 1024 cases!)
+            struct SwNode { uint16_t lo, hi; uint32_t inc_br; };
+            SwNode work[32];
+            int wsp = 0;
+            work[wsp++] = {0u, (uint16_t)(nr - 1u), UINT32_MAX};
+            while (wsp > 0) {
+                SwNode nd = work[--wsp];
+                if (nd.inc_br != UINT32_MAX) a.patch_branch(nd.inc_br, a.pos);
+                uint32_t cnt = (uint32_t)nd.hi - (uint32_t)nd.lo + 1u;
+                if (cnt <= 3u || wsp >= 29) {
+                    for (uint32_t idx = nd.lo; idx <= nd.hi; idx++) emit_range_test(cs[idx]);
+                    if (wsp > 0 || sf.default_pos >= 0) {
+                        uint32_t jd = a.jmp_rel32();
+                        a.patch_branch(jd, miss_target);
+                    }
+                } else {
+                    uint16_t mid = (uint16_t)(nd.lo + (cnt >> 1));
+                    const SwitchCaseRec& pv = cs[mid];
+                    if (pv.is_default == 0u) {
+                        emit_cmp_rax(pv.val);
+                        uint32_t j_eq = a.jcc_rel32(CC_E);
+                        a.patch_branch(j_eq, pv.target_pos);
+                        uint32_t j_gt = a.jcc_rel32(cc_gt);
+                        // Push right subtree (taken), then left subtree (fall-through immediately next!)
+                        work[wsp++] = {(uint16_t)(mid + 1u), nd.hi, j_gt};
+                        work[wsp++] = {nd.lo, (uint16_t)(mid - 1u), UINT32_MAX};
+                    } else {
+                        int64_t hi_v = (int64_t)((uint64_t)pv.val + (uint64_t)pv.is_default);
+                        emit_cmp_rax(pv.val);
+                        uint32_t j_lt = a.jcc_rel32(cc_lt);
+                        emit_cmp_rax(hi_v);
+                        uint32_t j_le = a.jcc_rel32(cc_le);
+                        a.patch_branch(j_le, pv.target_pos);
+                        // Push left subtree (taken), then right subtree (fall-through immediately next!)
+                        work[wsp++] = {nd.lo, (uint16_t)(mid - 1u), j_lt};
+                        work[wsp++] = {(uint16_t)(mid + 1u), nd.hi, UINT32_MAX};
+                    }
+                }
+            }
+        } else {
+            for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
+                const SwitchCaseRec& cr = sc->cases[i];
+                uint32_t j_skip_hi = UINT32_MAX;
+                if (is_sf128) {
+                    uint64_t exp_hi = (cr.val < 0) ? ~0ULL : 0ULL;
+                    if (exp_hi == 0ULL) a.cmp_ri64(RDX, 0);
+                    else a.cmp_ri64(RDX, -1);
+                    j_skip_hi = a.jcc_rel32(CC_NE);
+                }
+                if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
+                    a.cmp_ri64(RAX, (int32_t)cr.val);
+                } else {
+                    a.mov_ri64(RCX, (uint64_t)cr.val);
+                    a.cmp_rr64(RAX, RCX);
+                }
+                uint32_t jm = a.jcc_rel32(CC_E);
+                a.patch_branch(jm, cr.target_pos);
+                if (j_skip_hi != UINT32_MAX) a.patch_branch(j_skip_hi, a.pos);
+            }
+            if (sf.default_pos >= 0) {
+                uint32_t jd = a.jmp_rel32();
+                a.patch_branch(jd, (uint32_t)sf.default_pos);
+            }
         }
         num_cases = sf.case_start;
     }
@@ -1166,8 +1299,17 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         }
     }
 
-    // Expression statement
+    // Expression statement (mark standalone `fn(...);` return value as discarded for zero-LEA memcpy(&local, ...))
+    uint32_t prev_disc = discard_call_tok;
+    if ((k == TK_IDENT || k == TK_BUILTIN_MEMCPY || k == TK_BUILTIN_MEMSET) &&
+        cur.kind(1) == TK_LPAREN && cur.ts->d_match) {
+        uint32_t mrp = __ldg(cur.ts->d_match + cur.pos + 1u);
+        if (mrp != UINT32_MAX && mrp + 1u < cur.end && __ldg(cur.kinds + mrp + 1u) == TK_SEMI) {
+            discard_call_tok = cur.pos;
+        }
+    }
     gen_expr(depth + 1);
+    discard_call_tok = prev_disc;
     expect_tok(TK_SEMI, "expected ';' before token");
     stmt_terminated = false;
 }
@@ -1205,6 +1347,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     err_code = 0;
     diag_suppress = 0;
     last_member_tok = UINT32_MAX;
+    discard_call_tok = UINT32_MAX;
     if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
     if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
     if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
@@ -1631,6 +1774,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     par_root_scope_depth  = scope_depth;
     par_in_chunk          = true;
     par_chunk_abort       = false;
+    discard_call_tok      = UINT32_MAX;
     par_ifchain_top       = (pd.mode == PAR_IFCHAIN) && (cur.kind() == TK_IF);
     par_ifchain_has_more  = (pd.mode == PAR_IFCHAIN) && (res.chunk_idx + 1u < pd.num_chunks);
 

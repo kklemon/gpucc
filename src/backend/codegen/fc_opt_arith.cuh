@@ -231,6 +231,7 @@ __device__ __noinline__ bool emit_opt_const_mul(
     // Exact positive power of 2: `2^k`
     if ((uval & (uval - 1ULL)) == 0ULL) {
         int k = __ffsll((long long)uval) - 1;
+        if (!is64 && is_u) { a.shl_i32(RAX, (uint8_t)k); return true; }
         a.shl_i64(RAX, (uint8_t)k);
         finish_width();
         return true;
@@ -291,9 +292,13 @@ __device__ __noinline__ bool emit_opt_const_mul(
         }
     }
     // General constant multiply without stack push/pop
-    if (!is64 || (sval >= -2147483648LL && sval <= 2147483647LL)) {
+    if (!is64) {
+        if (is_u) a.imul_rri32(RAX, RAX, (int32_t)sval);
+        else { a.imul_rri32(RAX, RAX, (int32_t)sval); a.movsxd_rr(RAX, RAX); }
+        return true;
+    }
+    if (sval >= -2147483648LL && sval <= 2147483647LL) {
         a.imul_rri64(RAX, RAX, (int32_t)sval);
-        finish_width();
         return true;
     }
     a.mov_ri64(RDX, uval);
@@ -327,7 +332,7 @@ __device__ __noinline__ bool emit_opt_const_divmod(
         }
         if ((d & (d - 1u)) == 0u) {
             int k = __ffs((int)d) - 1;
-            if (!is_mod) a.shr_i64(RAX, (uint8_t)k);
+            if (!is_mod) a.shr_i32(RAX, (uint8_t)k);
             else a.and_ri32(RAX, (int32_t)(d - 1u));
             return true;
         }
@@ -520,13 +525,11 @@ __device__ __noinline__ bool emit_opt_const_divmod(
             return true;
         }
         MagS64 m = compute_mags64_pos(ad);
-        if (is_mod) a.mov_rr64(R8, RAX);
-        a.mov_rr64(RCX, RAX);
-        a.sar_i64(RCX, 63);
+        bool m_neg = (m.uM >= 0x8000000000000000ULL);
+        if (m_neg || is_mod) a.mov_rr64(RCX, RAX);
         a.mov_ri64(RDX, m.uM);
-        a.and_rr64(RCX, RDX);
-        a.mul64(RDX);         // RDX = mulhu64(u_x, uM)
-        a.sub_rr64(RDX, RCX); // RDX = floor((x * uM) / 2^64) in two's complement!
+        a.imul64(RDX);         // RDX = mulhs64(x, (int64_t)m.uM) in 1 instruction!
+        if (m_neg) a.add_rr64(RDX, RCX); // RDX = floor((x * uM) / 2^64) in two's complement!
         a.mov_rr64(RAX, RDX);
         if (m.s > 0) a.sar_i64(RAX, (uint8_t)m.s);
         a.shr_i64(RDX, 63);
@@ -536,8 +539,8 @@ __device__ __noinline__ bool emit_opt_const_divmod(
         } else {
             if (ad <= 0x7FFFFFFFULL) a.imul_rri64(RAX, RAX, (int32_t)ad);
             else { a.mov_ri64(RDX, ad); a.imul_rr64(RAX, RDX); }
-            a.sub_rr64(R8, RAX);
-            a.mov_rr64(RAX, R8);
+            a.sub_rr64(RCX, RAX);
+            a.mov_rr64(RAX, RCX);
         }
         return true;
     }

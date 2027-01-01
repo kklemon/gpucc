@@ -80,8 +80,8 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     uint8_t pk0 = probe.kind();
     if (pk0 != TK_ATOMIC && pk0 != TK_TYPEOF_UNQUAL && !is_type_start(probe, *env, &lt_p)) return false;
     uint32_t save_p = cur.pos;
-    cur.pos++;
-    uint32_t tid = parse_local_type_name(cur, 0, &lt_p);
+    uint32_t tid = parse_local_type_name(probe, 0, &lt_p);
+    cur.pos = probe.pos;
     if (cur.kind() == TK_RPAREN && cur.kind(1) == TK_LBRACE) {
         cur.pos++; // consume ')'
         if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
@@ -293,7 +293,9 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             has_default = true;
         } else {
             uint32_t ts = cur.pos;
-            cand_tid = parse_local_type_name(cur, 0, &lt, &cand_cm);
+            TokCursor tc = cur;
+            cand_tid = parse_local_type_name(tc, 0, &lt, &cand_cm);
+            cur.pos = tc.pos;
             uint32_t te = cur.pos;
             uint8_t scanned_cm = 0u;
             scan_type_quals(ts, te, scanned_cm, cand_vm, cand_ck);
@@ -611,9 +613,25 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         cur.pos++; cur.match(TK_LPAREN);
         ExprVal v = gen_assign(depth + 1);
         if (cur.match(TK_COMMA)) {
-            a.push(RAX);
-            gen_assign(depth + 1);
-            a.pop(RAX);
+            uint32_t e2_s = cur.pos;
+            uint32_t e2_e = e2_s;
+            {
+                int pd = 0;
+                while (e2_e < cur.end) {
+                    uint8_t tk = __ldg(cur.kinds + e2_e);
+                    if (tk == TK_LPAREN) pd++;
+                    else if (tk == TK_RPAREN) { if (pd == 0) break; pd--; }
+                    e2_e++;
+                }
+            }
+            int64_t dummy_exp = 0;
+            if (e2_s < e2_e && is_range_pure_const(e2_s, e2_e, dummy_exp)) {
+                cur.pos = e2_e;
+            } else {
+                a.push(RAX);
+                gen_assign(depth + 1);
+                a.pop(RAX);
+            }
         }
         cur.match(TK_RPAREN);
         return v;
@@ -750,16 +768,23 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     }
     if (k == TK_BUILTIN_MEMCPY || k == TK_BUILTIN_MEMSET || k == TK_BUILTIN_MEMMOVE ||
         k == TK_BUILTIN_MEMCMP || k == TK_BUILTIN_STRLEN) {
+        uint32_t bi_tok = cur.pos;
         cur.pos++;
+        uint32_t rt = (k == TK_BUILTIN_MEMCMP) ? TID_I32 :
+                      (k == TK_BUILTIN_STRLEN) ? TID_U64 : TID_VOIDPTR;
+        if (cf_opt_level(env->compile_flags) >= 2u && cur.kind() == TK_LPAREN &&
+            (k == TK_BUILTIN_MEMCPY || k == TK_BUILTIN_MEMSET || k == TK_BUILTIN_MEMCMP)) {
+            uint8_t mop = (k == TK_BUILTIN_MEMCPY) ? 1u : ((k == TK_BUILTIN_MEMSET) ? 2u : 3u);
+            ExprVal mv{};
+            if (try_inline_mem_builtin(mop, rt, bi_tok, depth, mv)) return mv;
+        }
         const char* fn = (k == TK_BUILTIN_MEMCPY) ? "memcpy" :
                          (k == TK_BUILTIN_MEMSET) ? "memset" :
                          (k == TK_BUILTIN_MEMMOVE) ? "memmove" :
                          (k == TK_BUILTIN_MEMCMP) ? "memcmp" : "strlen";
         uint32_t flen = (k == TK_BUILTIN_MEMMOVE) ? 7u : 6u;
-        uint32_t rt = (k == TK_BUILTIN_MEMCMP) ? TID_I32 :
-                      (k == TK_BUILTIN_STRLEN) ? TID_U64 : TID_VOIDPTR;
         int32_t sid = find_or_add_extern_func(fn, flen, rt);
-        if (sid >= 0) return gen_call(env->syms[sid].type_id, sid, depth + 1);
+        if (sid >= 0) return gen_call(env->syms[sid].type_id, sid, depth + 1, bi_tok);
         cur.skip_balanced(TK_LPAREN, TK_RPAREN);
         return {rt, false, 0, 0};
     }
@@ -853,8 +878,9 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         gen_assign(depth + 1);
         cur.match(TK_RPAREN);
         if (k == TK_BUILTIN_BSWAP16) {
-            a.mov_rr32(RCX, RAX); a.shr_i64(RAX, 8); a.and_ri64(RAX, 0xFF);
-            a.shl_i64(RCX, 8); a.and_ri64(RCX, 0xFF00); a.or_rr64(RAX, RCX);
+            a.movzx_rr16(RAX, RAX);
+            a.bswap32(RAX);
+            a.shr_i32(RAX, 16);
             return {TID_U16, false, 0, 0};
         } else if (k == TK_BUILTIN_BSWAP32) {
             a.bswap32(RAX); return {TID_U32, false, 0, 0};
@@ -1905,5 +1931,578 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     cur.skip_balanced(TK_LPAREN, TK_RPAREN);
     out_val = {ret_t, false, 0, 0};
     return true;
+}
+
+
+// Detect trivial static 3-parameter forwarding wrappers around memcpy/memset/memcmp (e.g. XXH_memcpy in xxHash!)
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ uint8_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::detect_mem_wrapper_func(
+    int32_t sym_id, uint32_t& out_ret_tid) const
+{
+    if (sym_id < 0 || (uint32_t)sym_id >= env->num_syms) return 0u;
+    const SymRec& sr = env->syms[sym_id];
+    if (sr.kind != SYM_FUNC || !sr.is_defined || sr.linkage != LINK_STATIC) return 0u;
+    if (sr.type_id >= env->max_types) return 0u;
+    const TypeRec& ft = env->types[sr.type_id];
+    if (ft.kind != TY_FUNC || ft.members_count != 3u || ft.is_variadic) return 0u;
+    if (ft.members_start + 3u > env->max_params) return 0u;
+
+    const FuncParamRec& pr2 = env->params[ft.members_start + 2u];
+    if (pr2.name_len == 0u || (pr2.name_off & 0x80000000u) != 0u) return 0u;
+    bool in_pch = (pr2.name_off & 0x40000000u) != 0u;
+    const TokenStreamSoA* hts = in_pch ? pch_ts : (wave_ts ? wave_ts : cur.ts);
+    if (!hts || !hts->d_src) return 0u;
+    uint32_t pos = (pr2.name_off & 0x3FFFFFFFu) + pr2.name_len;
+    uint32_t lim = hts->src_size;
+    if (pos >= lim) return 0u;
+    uint32_t scan_lim = (pos + 256u < lim) ? (pos + 256u) : lim;
+    const char* s = hts->d_src;
+
+    auto is_id_c = [](char c) -> bool {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    auto skip_ws = [&]() {
+        while (pos < scan_lim) {
+            char c = s[pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+                pos++;
+            } else if (c == '#') {
+                while (pos < scan_lim && s[pos] != '\n') pos++;
+            } else {
+                break;
+            }
+        }
+    };
+    auto read_ident = [&](uint32_t& id_s, uint32_t& id_len) -> bool {
+        skip_ws();
+        if (pos >= scan_lim || !is_id_c(s[pos]) || (s[pos] >= '0' && s[pos] <= '9')) return false;
+        id_s = pos;
+        while (pos < scan_lim && is_id_c(s[pos])) pos++;
+        id_len = pos - id_s;
+        return id_len > 0u;
+    };
+
+    // Match: `) { [return] <callee> ( <p0> , <p1> , <p2> ) ; }`
+    skip_ws();
+    if (pos >= scan_lim || s[pos] != ')') return 0u;
+    pos++;
+    skip_ws();
+    if (pos >= scan_lim || s[pos] != '{') return 0u;
+    pos++;
+
+    uint32_t id_s = 0u, id_len = 0u;
+    if (!read_ident(id_s, id_len)) return 0u;
+    if (id_len == 6u && dev_streq_cstr(s + id_s, 6u, "return")) {
+        if (!read_ident(id_s, id_len)) return 0u;
+    }
+
+    uint8_t mop = 0u;
+    bool is_bi = false;
+    if (id_len == 16u) {
+        if (dev_streq_cstr(s + id_s, 16u, "__builtin_memcpy")) { mop = 1u; is_bi = true; }
+        else if (dev_streq_cstr(s + id_s, 16u, "__builtin_memset")) { mop = 2u; is_bi = true; }
+        else if (dev_streq_cstr(s + id_s, 16u, "__builtin_memcmp")) { mop = 3u; is_bi = true; }
+    } else if (id_len == 6u) {
+        if (dev_streq_cstr(s + id_s, 6u, "memcpy")) mop = 1u;
+        else if (dev_streq_cstr(s + id_s, 6u, "memset")) mop = 2u;
+        else if (dev_streq_cstr(s + id_s, 6u, "memcmp")) mop = 3u;
+    }
+    if (mop == 0u) return 0u;
+    if (!is_bi) {
+        uint64_t ch = fnv1a_hash(s + id_s, 6u);
+        int32_t csid = tu_find_sym(*env, s, env->sym_hash, ch, s + id_s, 6u);
+        if (csid < 0 || env->syms[csid].kind != SYM_FUNC || env->syms[csid].is_defined) return 0u;
+    }
+
+    skip_ws();
+    if (pos >= scan_lim || s[pos] != '(') return 0u;
+    pos++;
+    for (uint32_t pi = 0; pi < 3u; pi++) {
+        uint32_t as_p = 0u, al_p = 0u;
+        if (!read_ident(as_p, al_p)) return 0u;
+        const FuncParamRec& pr = env->params[ft.members_start + pi];
+        if (pr.name_len == 0u || al_p != pr.name_len) return 0u;
+        if (!dev_streq(s + as_p, al_p, tu_str_ptr(*env, s, pr.name_off), pr.name_len)) return 0u;
+        skip_ws();
+        if (pi < 2u) {
+            if (pos >= scan_lim || s[pos] != ',') return 0u;
+            pos++;
+        } else {
+            if (pos >= scan_lim || s[pos] != ')') return 0u;
+            pos++;
+        }
+    }
+    skip_ws();
+    if (pos >= scan_lim || s[pos] != ';') return 0u;
+    pos++;
+    skip_ws();
+    if (pos >= scan_lim || s[pos] != '}') return 0u;
+
+    uint32_t rtid = (ft.base < env->max_types) ? ft.base : TID_VOID;
+    const TypeRec& rt = env->types[rtid];
+    if (rt.kind == TY_VOID) { out_ret_tid = TID_VOID; return mop; }
+    if (mop == 3u && rt.kind == TY_I32) { out_ret_tid = TID_I32; return mop; }
+    if ((mop == 1u || mop == 2u) && rt.kind == TY_PTR) { out_ret_tid = rtid; return mop; }
+    return 0u;
+}
+
+
+// Inline constant-size memcpy(<=32B), memset(<=32B), and memcmp(0,1,2,4,8B) at -O2+!
+// Preserves exact side effects (each arg evaluated once) and avoids IR_LEA on `&local_var` so RegAlloc/SROA promotes locals!
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::try_inline_mem_builtin(
+    uint8_t mem_op, uint32_t ret_tid_override, uint32_t call_tok, int depth, ExprVal& out_val)
+{
+    if (a.overflow || cur.kind() != TK_LPAREN) return false;
+    uint32_t lp = cur.pos;
+    uint32_t rp = UINT32_MAX;
+    if (cur.ts->d_match) {
+        uint32_t m = __ldg(cur.ts->d_match + lp);
+        if (m != UINT32_MAX && m < cur.end) rp = m;
+    }
+    if (rp == UINT32_MAX) {
+        int pd = 1;
+        uint32_t q = lp + 1u;
+        while (q < cur.end && pd > 0) {
+            uint8_t tk = __ldg(cur.kinds + q);
+            if (tk == TK_LPAREN) pd++;
+            else if (tk == TK_RPAREN) { pd--; if (pd == 0) { rp = q; break; } }
+            q++;
+        }
+    }
+    if (rp == UINT32_MAX || rp <= lp + 4u) return false;
+
+    // Split top-level 3 arguments inside `(a0, a1, a2)`
+    uint32_t as[3], ae[3];
+    int nargs = 0;
+    uint32_t seg = lp + 1u;
+    {
+        int pd = 0, bd = 0, sd = 0;
+        for (uint32_t q = lp + 1u; q < rp; q++) {
+            uint8_t tk = __ldg(cur.kinds + q);
+            if (tk == TK_LPAREN) pd++;
+            else if (tk == TK_RPAREN) pd--;
+            else if (tk == TK_LBRACE) bd++;
+            else if (tk == TK_RBRACE) bd--;
+            else if (tk == TK_LBRACK) sd++;
+            else if (tk == TK_RBRACK) sd--;
+            else if (tk == TK_COMMA && pd == 0 && bd == 0 && sd == 0) {
+                if (nargs >= 2 || q <= seg) return false;
+                as[nargs] = seg; ae[nargs] = q; nargs++;
+                seg = q + 1u;
+            }
+        }
+        if (nargs != 2 || rp <= seg) return false;
+        as[2] = seg; ae[2] = rp;
+        nargs = 3;
+    }
+
+    // Evaluate constant size `N` (`arg2`)
+    int64_t n_val = -1;
+    bool got_n = is_range_pure_const(as[2], ae[2], n_val);
+    if (!got_n) {
+        // Also support `sizeof var` (no parens)
+        uint32_t s2 = as[2], e2 = ae[2];
+        peel_outer_parens(s2, e2);
+        if (e2 == s2 + 2u && __ldg(cur.kinds + s2) == TK_SIZEOF && __ldg(cur.kinds + s2 + 1u) == TK_IDENT) {
+            int32_t li = find_local(__ldg(cur.vals + s2 + 1u), cur.src + __ldg(cur.offs + s2 + 1u), __ldg(cur.lens + s2 + 1u));
+            if (li >= 0 && sc->locals[li].kind == 0 && sc->locals[li].type_id < env->max_types) {
+                const TypeRec& st = env->types[sc->locals[li].type_id];
+                if (st.is_complete && st.size > 0u) { n_val = (int64_t)st.size; got_n = true; }
+            }
+        }
+    }
+    if (!got_n || n_val < 0) return false;
+    if (mem_op == 3u) {
+        if (n_val != 0 && n_val != 1 && n_val != 2 && n_val != 4 && n_val != 8) return false;
+    } else {
+        if (n_val > 32) return false;
+    }
+
+    uint32_t n = (uint32_t)n_val;
+    bool result_unused = (ret_tid_override == TID_VOID) || (call_tok != UINT32_MAX && call_tok == discard_call_tok);
+    discard_call_tok = UINT32_MAX;
+    bool no_sse = (env->compile_flags & CF_NO_SSE) != 0u;
+
+    // Match simple non-volatile, non-atomic stack-local `&local_var` or `(T*)&local_var`
+    auto try_match_local_addr = [&](uint32_t s, uint32_t e, int32_t& out_li) -> bool {
+        peel_outer_parens(s, e);
+        if (s < e && __ldg(cur.kinds + s) == TK_LPAREN && cur.ts->d_match) {
+            uint32_t crp = __ldg(cur.ts->d_match + s);
+            if (crp != UINT32_MAX && crp + 2u <= e) {
+                bool has_star = false, bad = false;
+                for (uint32_t p = s + 1u; p < crp; p++) {
+                    uint8_t pk = __ldg(cur.kinds + p);
+                    if (pk == TK_STAR) has_star = true;
+                    else if (pk == TK_COMMA || pk == TK_SEMI || pk == TK_LBRACE) { bad = true; break; }
+                }
+                if (has_star && !bad) {
+                    s = crp + 1u;
+                    peel_outer_parens(s, e);
+                }
+            }
+        }
+        if (s + 2u != e || __ldg(cur.kinds + s) != TK_AMP || __ldg(cur.kinds + s + 1u) != TK_IDENT) return false;
+        int32_t li = find_local(__ldg(cur.vals + s + 1u), cur.src + __ldg(cur.offs + s + 1u), __ldg(cur.lens + s + 1u));
+        if (li < 0 || sc->locals[li].kind != 0) return false;
+        if ((sc->local_vol_mask[li] & 1u) != 0u) return false;
+        if ((sc->local_flags[li] & LVF_REGISTER) != 0u) return false;
+        uint32_t ltid = sc->locals[li].type_id;
+        if (ltid >= env->max_types || env->types[ltid].is_atomic) return false;
+        out_li = li;
+        return true;
+    };
+
+    auto eval_arg = [&](int idx) -> ExprVal {
+        TokCursor saved = cur;
+        cur.pos = as[idx];
+        cur.end = ae[idx];
+        ExprVal ev = gen_assign(depth + 1);
+        cur = saved;
+        return ev;
+    };
+
+    // Helper: check if arg[idx] is a single non-float local scalar/ptr leaf (avoids PUSH/POP!)
+    auto try_arg_local_scalar = [&](int idx, int32_t& out_slot, uint32_t& out_tid) -> bool {
+        TokCursor saved = cur;
+        cur.pos = as[idx];
+        cur.end = ae[idx];
+        uint32_t np = 0;
+        bool ok = try_peek_local_scalar_leaf(np, out_slot, out_tid) && (np == ae[idx]);
+        cur = saved;
+        return ok;
+    };
+
+    auto emit_store_reg_to_mem = [&](uint8_t base, int32_t disp, uint8_t reg, uint32_t nb) {
+        if (nb == 1u) a.mov_mr8(base, disp, reg);
+        else if (nb == 2u) a.mov_mr16(base, disp, reg);
+        else if (nb == 4u) a.mov_mr32(base, disp, reg);
+        else a.mov_mr64(base, disp, reg);
+    };
+    auto emit_load_mem_to_reg = [&](uint8_t dst_r, uint8_t base, int32_t disp, uint32_t nb) {
+        if (nb == 1u) a.movzx_rm8(dst_r, base, disp);
+        else if (nb == 2u) a.movzx_rm16(dst_r, base, disp);
+        else if (nb == 4u) a.mov_rm32(dst_r, base, disp);
+        else a.mov_rm64(dst_r, base, disp);
+    };
+    // Emit unaligned copy of `nb` (0..32) bytes from [sbase + sdisp] -> [dbase + ddisp]
+    // All loads happen BEFORE any store (overlap-safe!); clobbers RAX, RCX, RDX, R8.
+    auto emit_copy_block = [&](uint8_t dbase, int32_t ddisp, uint8_t sbase, int32_t sdisp, uint32_t nb) {
+        if (nb == 0u) return;
+        if (nb == 1u || nb == 2u || nb == 4u || nb == 8u) {
+            emit_load_mem_to_reg(RAX, sbase, sdisp, nb);
+            emit_store_reg_to_mem(dbase, ddisp, RAX, nb);
+        } else if (nb == 3u) {
+            a.movzx_rm16(RAX, sbase, sdisp);
+            a.movzx_rm16(RCX, sbase, sdisp + 1);
+            a.mov_mr16(dbase, ddisp, RAX);
+            a.mov_mr16(dbase, ddisp + 1, RCX);
+        } else if (nb <= 7u) {
+            int32_t tail = (int32_t)(nb - 4u);
+            a.mov_rm32(RAX, sbase, sdisp);
+            a.mov_rm32(RCX, sbase, sdisp + tail);
+            a.mov_mr32(dbase, ddisp, RAX);
+            a.mov_mr32(dbase, ddisp + tail, RCX);
+        } else if (nb <= 15u) {
+            int32_t tail = (int32_t)(nb - 8u);
+            a.mov_rm64(RAX, sbase, sdisp);
+            a.mov_rm64(RCX, sbase, sdisp + tail);
+            a.mov_mr64(dbase, ddisp, RAX);
+            a.mov_mr64(dbase, ddisp + tail, RCX);
+        } else if (nb == 16u) {
+            a.mov_rm64(RAX, sbase, sdisp);
+            a.mov_rm64(RCX, sbase, sdisp + 8);
+            a.mov_mr64(dbase, ddisp, RAX);
+            a.mov_mr64(dbase, ddisp + 8, RCX);
+        } else if (nb <= 24u) {
+            int32_t tail = (int32_t)(nb - 8u);
+            a.mov_rm64(RAX, sbase, sdisp);
+            a.mov_rm64(RCX, sbase, sdisp + 8);
+            a.mov_rm64(RDX, sbase, sdisp + tail);
+            a.mov_mr64(dbase, ddisp, RAX);
+            a.mov_mr64(dbase, ddisp + 8, RCX);
+            a.mov_mr64(dbase, ddisp + tail, RDX);
+        } else {
+            int32_t tail = (int32_t)(nb - 8u);
+            a.mov_rm64(RAX, sbase, sdisp);
+            a.mov_rm64(RCX, sbase, sdisp + 8);
+            a.mov_rm64(RDX, sbase, sdisp + 16);
+            a.mov_rm64(R8,  sbase, sdisp + tail);
+            a.mov_mr64(dbase, ddisp, RAX);
+            a.mov_mr64(dbase, ddisp + 8, RCX);
+            a.mov_mr64(dbase, ddisp + 16, RDX);
+            a.mov_mr64(dbase, ddisp + tail, R8);
+        }
+    };
+
+    // ==================== 1. MEMCPY (N <= 32) ====================
+    if (mem_op == 1u) {
+        int32_t dst_li = -1, src_li = -1;
+        bool dst_is_loc = (n > 0u) && try_match_local_addr(as[0], ae[0], dst_li) &&
+                          (env->types[sc->locals[dst_li].type_id].size >= n);
+        bool src_is_loc = (n > 0u) && try_match_local_addr(as[1], ae[1], src_li) &&
+                          (env->types[sc->locals[src_li].type_id].size >= n);
+
+        // Scalar exact-size fast paths (1/2/4/8B): match RegAlloc slot kinds (GP/XMM) with ZERO IR_LEA!
+        auto is_exact_scalar_loc = [&](int32_t li) -> bool {
+            if (li < 0) return false;
+            const TypeRec& lt = env->types[sc->locals[li].type_id];
+            return (lt.size == n) && ty_is_scalar(lt) && lt.kind != TY_F80 && lt.kind != TY_BOOL;
+        };
+        bool dst_exact_sc = dst_is_loc && (n == 1u || n == 2u || n == 4u || n == 8u) && is_exact_scalar_loc(dst_li);
+        bool src_exact_sc = src_is_loc && (n == 1u || n == 2u || n == 4u || n == 8u) && is_exact_scalar_loc(src_li);
+
+        if (dst_is_loc) {
+            if (sc->locals[dst_li].known_kind == 1 && (sc->local_flags[dst_li] & LVF_CONSTEXPR) == 0u) {
+                sc->locals[dst_li].known_kind = 0;
+                const_memo_epoch++;
+            }
+        }
+
+        if (dst_exact_sc && src_exact_sc) {
+            // Case 1A: memcpy(&local_dst, &local_src, 1|2|4|8) -> e.g. double<->uint64 bitcast in yyjson!
+            uint32_t dtid = sc->locals[dst_li].type_id, stid = sc->locals[src_li].type_id;
+            int32_t  dslt = sc->locals[dst_li].rbp_off, sslt = sc->locals[src_li].rbp_off;
+            uint8_t  dk = env->types[dtid].kind, sk = env->types[stid].kind;
+            bool dfp = (!no_sse && (dk == TY_F32 || dk == TY_F64));
+            bool sfp = (!no_sse && (sk == TY_F32 || sk == TY_F64));
+            if (dfp && sfp) {
+                if (n == 4u) { a.movss_xm(XMM0, RBP, sslt); a.movss_mx(RBP, dslt, XMM0); }
+                else         { a.movsd_xm(XMM0, RBP, sslt); a.movsd_mx(RBP, dslt, XMM0); }
+            } else if (dfp && !sfp) {
+                emit_load(stid, RBP, sslt);
+                if (n == 4u) { a.movd_xr(XMM0, RAX); a.movss_mx(RBP, dslt, XMM0); }
+                else         { a.movq_xr(XMM0, RAX); a.movsd_mx(RBP, dslt, XMM0); }
+            } else if (!dfp && sfp) {
+                if (n == 4u) { a.movss_xm(XMM0, RBP, sslt); a.movd_rx(RAX, XMM0); a.mov_mr32(RBP, dslt, RAX); }
+                else         { a.movsd_xm(XMM0, RBP, sslt); a.movq_rx(RAX, XMM0); a.mov_mr64(RBP, dslt, RAX); }
+            } else {
+                emit_load(stid, RBP, sslt);
+                emit_store_reg_to_mem(RBP, dslt, RAX, n);
+            }
+            if (!result_unused) a.lea(RAX, RBP, dslt, n);
+        } else if (dst_exact_sc) {
+            // Case 1B: memcpy(&local_dst, src_expr, 1|2|4|8) -> XXH_read64 / LZ4_read32 / MEM_read64!
+            uint32_t dtid = sc->locals[dst_li].type_id;
+            int32_t  dslt = sc->locals[dst_li].rbp_off;
+            uint8_t  dk = env->types[dtid].kind;
+            eval_arg(1); // src pointer in RAX
+            if (!no_sse && dk == TY_F64)      { a.movsd_xm(XMM0, RAX, 0); a.movsd_mx(RBP, dslt, XMM0); }
+            else if (!no_sse && dk == TY_F32) { a.movss_xm(XMM0, RAX, 0); a.movss_mx(RBP, dslt, XMM0); }
+            else {
+                emit_load_mem_to_reg(RAX, RAX, 0, n);
+                emit_store_reg_to_mem(RBP, dslt, RAX, n);
+            }
+            if (!result_unused) a.lea(RAX, RBP, dslt, n);
+        } else if (src_exact_sc) {
+            // Case 1C: memcpy(dst_expr, &local_src, 1|2|4|8) -> LZ4_write32 / MEM_write64!
+            uint32_t stid = sc->locals[src_li].type_id;
+            int32_t  sslt = sc->locals[src_li].rbp_off;
+            uint8_t  sk = env->types[stid].kind;
+            eval_arg(0); // dst pointer in RAX
+            a.mov_rr64(R10, RAX);
+            if (!no_sse && sk == TY_F64)      { a.movsd_xm(XMM0, RBP, sslt); a.movsd_mx(R10, 0, XMM0); }
+            else if (!no_sse && sk == TY_F32) { a.movss_xm(XMM0, RBP, sslt); a.movss_mx(R10, 0, XMM0); }
+            else {
+                emit_load(stid, RBP, sslt);
+                emit_store_reg_to_mem(R10, 0, RAX, n);
+            }
+            if (!result_unused) a.mov_rr64(RAX, R10);
+        } else if (dst_is_loc && result_unused && n > 0u) {
+            // Case 1D: memcpy(&local_agg_or_arr, src_expr, N<=32) with unused return -> direct [RBP + dslt] (SROA!)
+            int32_t dslt = sc->locals[dst_li].rbp_off;
+            if (src_is_loc) {
+                emit_copy_block(RBP, dslt, RBP, sc->locals[src_li].rbp_off, n);
+            } else {
+                eval_arg(1); // src pointer in RAX
+                a.mov_rr64(R11, RAX);
+                emit_copy_block(RBP, dslt, R11, 0, n);
+            }
+        } else if (src_is_loc && n > 0u) {
+            // Case 1E: memcpy(dst_expr, &local_agg_or_arr, N<=32) -> zero IR_LEA on src!
+            int32_t sslt = sc->locals[src_li].rbp_off;
+            eval_arg(0);
+            a.mov_rr64(R10, RAX);
+            emit_copy_block(R10, 0, RBP, sslt, n);
+            if (!result_unused) a.mov_rr64(RAX, R10);
+        } else {
+            // Case 1F: general memcpy(dst_expr, src_expr, 0..32)
+            eval_arg(0); // dst in RAX
+            int32_t s_slot = 0; uint32_t s_tid = 0;
+            if (try_arg_local_scalar(1, s_slot, s_tid)) {
+                a.mov_rr64(R10, RAX);
+                emit_load(s_tid, RBP, s_slot);
+                a.mov_rr64(R11, RAX);
+            } else {
+                a.push(RAX);
+                eval_arg(1);
+                a.mov_rr64(R11, RAX);
+                a.pop(R10);
+            }
+            emit_copy_block(R10, 0, R11, 0, n);
+            if (!result_unused) a.mov_rr64(RAX, R10);
+        }
+        cur.pos = rp + 1u;
+        out_val = {ret_tid_override, false, 0, 0};
+        return true;
+    }
+
+    // ==================== 2. MEMSET (N <= 32) ====================
+    if (mem_op == 2u) {
+        int64_t c_const = 0;
+        bool c_is_const = is_range_pure_const(as[1], ae[1], c_const);
+        int32_t dst_li = -1;
+        bool dst_is_loc = (n > 0u) && result_unused && try_match_local_addr(as[0], ae[0], dst_li) &&
+                          (env->types[sc->locals[dst_li].type_id].size >= n);
+        if (dst_is_loc) {
+            if (sc->locals[dst_li].known_kind == 1 && (sc->local_flags[dst_li] & LVF_CONSTEXPR) == 0u) {
+                sc->locals[dst_li].known_kind = 0;
+                const_memo_epoch++;
+            }
+            if (!c_is_const) {
+                ExprVal cv = eval_arg(1);
+                emit_cast(ty_decay(*env, cv.type_id), TID_I32);
+            }
+        } else {
+            eval_arg(0); // dst in RAX
+            if (c_is_const) {
+                a.mov_rr64(R10, RAX);
+            } else {
+                int32_t c_slot = 0; uint32_t c_tid = 0;
+                if (try_arg_local_scalar(1, c_slot, c_tid)) {
+                    a.mov_rr64(R10, RAX);
+                    emit_load(c_tid, RBP, c_slot);
+                    emit_cast(c_tid, TID_I32);
+                } else {
+                    a.push(RAX);
+                    ExprVal cv = eval_arg(1);
+                    emit_cast(ty_decay(*env, cv.type_id), TID_I32);
+                    a.pop(R10);
+                }
+            }
+        }
+
+        if (n > 0u) {
+            // Broadcast fill byte into RCX
+            if (c_is_const) {
+                uint8_t cb = (uint8_t)c_const;
+                uint64_t pat64 = (uint64_t)cb * 0x0101010101010101ULL;
+                if (n == 1u) {
+                    if (cb == 0u) a.xor_rr32(RCX, RCX); else a.mov_ri32(RCX, cb);
+                } else if (n <= 7u) {
+                    uint32_t pat32 = (uint32_t)pat64;
+                    if (pat32 == 0u) a.xor_rr32(RCX, RCX); else a.mov_ri32(RCX, pat32);
+                } else {
+                    if (pat64 == 0ULL) a.xor_rr32(RCX, RCX); else a.mov_ri64(RCX, pat64);
+                }
+            } else {
+                if (n == 1u) {
+                    a.mov_rr32(RCX, RAX);
+                } else {
+                    a.movzx_rr8(RCX, RAX);
+                    if (n <= 7u) a.imul_rri32(RCX, RCX, 0x01010101);
+                    else { a.mov_ri64(RDX, 0x0101010101010101ULL); a.imul_rr64(RCX, RDX); }
+                }
+            }
+            uint8_t dbase = dst_is_loc ? RBP : R10;
+            int32_t ddisp = dst_is_loc ? sc->locals[dst_li].rbp_off : 0;
+            if (dst_is_loc && !no_sse && env->types[sc->locals[dst_li].type_id].size == n &&
+                (env->types[sc->locals[dst_li].type_id].kind == TY_F64 || env->types[sc->locals[dst_li].type_id].kind == TY_F32)) {
+                if (n == 4u) { a.movd_xr(XMM0, RCX); a.movss_mx(RBP, ddisp, XMM0); }
+                else         { a.movq_xr(XMM0, RCX); a.movsd_mx(RBP, ddisp, XMM0); }
+            } else if (n == 1u) {
+                a.mov_mr8(dbase, ddisp, RCX);
+            } else if (n == 2u) {
+                a.mov_mr16(dbase, ddisp, RCX);
+            } else if (n == 3u) {
+                a.mov_mr16(dbase, ddisp, RCX);
+                a.mov_mr8(dbase, ddisp + 2, RCX);
+            } else if (n == 4u) {
+                a.mov_mr32(dbase, ddisp, RCX);
+            } else if (n <= 7u) {
+                a.mov_mr32(dbase, ddisp, RCX);
+                a.mov_mr32(dbase, ddisp + (int32_t)(n - 4u), RCX);
+            } else if (n == 8u) {
+                a.mov_mr64(dbase, ddisp, RCX);
+            } else if (n <= 15u) {
+                a.mov_mr64(dbase, ddisp, RCX);
+                a.mov_mr64(dbase, ddisp + (int32_t)(n - 8u), RCX);
+            } else if (n == 16u) {
+                a.mov_mr64(dbase, ddisp, RCX);
+                a.mov_mr64(dbase, ddisp + 8, RCX);
+            } else if (n <= 24u) {
+                a.mov_mr64(dbase, ddisp, RCX);
+                a.mov_mr64(dbase, ddisp + 8, RCX);
+                a.mov_mr64(dbase, ddisp + (int32_t)(n - 8u), RCX);
+            } else {
+                a.mov_mr64(dbase, ddisp, RCX);
+                a.mov_mr64(dbase, ddisp + 8, RCX);
+                a.mov_mr64(dbase, ddisp + 16, RCX);
+                a.mov_mr64(dbase, ddisp + (int32_t)(n - 8u), RCX);
+            }
+        }
+        if (!result_unused && !dst_is_loc) a.mov_rr64(RAX, R10);
+        cur.pos = rp + 1u;
+        out_val = {ret_tid_override, false, 0, 0};
+        return true;
+    }
+
+    // ==================== 3. MEMCMP (N in {0, 1, 2, 4, 8}) ====================
+    {
+        eval_arg(0); // a in RAX
+        int32_t b_slot = 0; uint32_t b_tid = 0;
+        if (try_arg_local_scalar(1, b_slot, b_tid)) {
+            a.mov_rr64(R10, RAX);
+            emit_load(b_tid, RBP, b_slot);
+            a.mov_rr64(R11, RAX);
+        } else {
+            a.push(RAX);
+            eval_arg(1);
+            a.mov_rr64(R11, RAX);
+            a.pop(R10);
+        }
+        if (n == 0u) {
+            a.xor_rr32(RAX, RAX);
+        } else if (n == 1u) {
+            a.movzx_rm8(RAX, R10, 0);
+            a.movzx_rm8(RCX, R11, 0);
+            a.sub_rr32(RAX, RCX);
+            a.movsxd_rr(RAX, RAX);
+        } else if (n == 2u) {
+            a.movzx_rm16(RAX, R10, 0);
+            a.bswap32(RAX);
+            a.movzx_rm16(RCX, R11, 0);
+            a.bswap32(RCX);
+            a.cmp_rr32(RAX, RCX);
+            a.setcc(CC_A, RAX);
+            a.setcc(CC_B, RCX);
+            a.sub_rr32(RAX, RCX);
+            a.movsxd_rr(RAX, RAX);
+        } else if (n == 4u) {
+            a.mov_rm32(RAX, R10, 0);
+            a.bswap32(RAX);
+            a.mov_rm32(RCX, R11, 0);
+            a.bswap32(RCX);
+            a.cmp_rr32(RAX, RCX);
+            a.setcc(CC_A, RAX);
+            a.setcc(CC_B, RCX);
+            a.sub_rr32(RAX, RCX);
+            a.movsxd_rr(RAX, RAX);
+        } else { // n == 8u
+            a.mov_rm64(RAX, R10, 0);
+            a.bswap64(RAX);
+            a.mov_rm64(RCX, R11, 0);
+            a.bswap64(RCX);
+            a.cmp_rr64(RAX, RCX);
+            a.setcc(CC_A, RAX);
+            a.setcc(CC_B, RCX);
+            a.sub_rr32(RAX, RCX);
+            a.movsxd_rr(RAX, RAX);
+        }
+        cur.pos = rp + 1u;
+        out_val = {ret_tid_override, false, 0, 0};
+        return true;
+    }
 }
 

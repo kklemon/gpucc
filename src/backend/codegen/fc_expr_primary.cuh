@@ -7,6 +7,28 @@
 // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_call(uint32_t fn_tid, int32_t direct_sym, int depth, uint32_t call_tok) {
+    // -O2+ Inline small constant-size memcpy/memset/memcmp (and trivial static wrappers like XXH_memcpy!)
+    if (cf_opt_level(env->compile_flags) >= 2u && direct_sym >= 0 &&
+        (uint32_t)direct_sym < env->num_syms && cur.kind() == TK_LPAREN) {
+        const SymRec& msr = env->syms[direct_sym];
+        if (msr.kind == SYM_FUNC) {
+            uint8_t mop = 0u;
+            uint32_t mrt = TID_VOIDPTR;
+            if (!msr.is_defined && msr.name_len == 6u) {
+                const char* mnm = tu_str_ptr(*env, cur.ts->d_src, msr.name_off);
+                if (msr.name_hash == fnv1a_cstr("memcpy") && dev_streq_cstr(mnm, 6u, "memcpy")) { mop = 1u; mrt = TID_VOIDPTR; }
+                else if (msr.name_hash == fnv1a_cstr("memset") && dev_streq_cstr(mnm, 6u, "memset")) { mop = 2u; mrt = TID_VOIDPTR; }
+                else if (msr.name_hash == fnv1a_cstr("memcmp") && dev_streq_cstr(mnm, 6u, "memcmp")) { mop = 3u; mrt = TID_I32; }
+            } else if (msr.is_defined && msr.linkage == LINK_STATIC &&
+                       msr.type_id < env->max_types && env->types[msr.type_id].members_count == 3u) {
+                mop = detect_mem_wrapper_func(direct_sym, mrt);
+            }
+            if (mop != 0u) {
+                ExprVal mv{};
+                if (try_inline_mem_builtin(mop, mrt, call_tok, depth, mv)) return mv;
+            }
+        }
+    }
     // Skip calls to empty `[static inline] void foo(...) {}` (`is_inline_asm == 3`) when args have no side effects!
     // Prevents references to undefined linker symbols like `__retpoline_sites` / `__cfi_sites` passed to disabled stubs!
     if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
@@ -535,8 +557,8 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         bool probe_is_ty = (pk0 == TK_ATOMIC || pk0 == TK_TYPEOF_UNQUAL) || is_type_start(probe, *env) ||
             (pk0 == TK_IDENT && lt.find(cur.ts->d_src, probe.tok_val(), probe.tok_str(), probe.tok_len()) >= 0);
         if (probe_is_ty) {
-            cur.pos++;
-            uint32_t tid = parse_local_type_name(cur, 0, &lt);
+            uint32_t tid = parse_local_type_name(probe, 0, &lt);
+            cur.pos = probe.pos;
             cur.match(TK_RPAREN);
             if (cur.kind() == TK_LBRACE) {
                 if (env->types[tid].kind == TY_ARRAY && !env->types[tid].is_complete) {
@@ -592,25 +614,74 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             uint8_t dcm = decay_const_mask(v.type_id, v.const_mask);
             uint32_t elem_tid = (env->types[ptid].kind == TY_PTR) ? env->types[ptid].base : TID_I8;
             uint8_t new_as = was_ptr ? env->types[elem_tid].addr_space : (v.addr_space ? v.addr_space : env->types[elem_tid].addr_space);
-            a.push(RAX);
-            ExprVal iv = gen_expr(depth + 1);
-            expect_tok(TK_RBRACK, "expected ']' before token");
             bool bt_is_ptr = (env->types[v.type_id].kind == TY_PTR || env->types[v.type_id].kind == TY_ARRAY);
-            bool iv_is_ptr = (env->types[iv.type_id].kind == TY_PTR || env->types[iv.type_id].kind == TY_ARRAY);
-            if (!bt_is_ptr && !iv_is_ptr) {
-                emit_err_at(lb_tok, "subscripted value is neither array nor pointer");
-            } else if (bt_is_ptr && !ty_is_int(env->types[iv.type_id])) {
-                emit_err_at(lb_tok, "array subscript is not an integer");
-            } else if (iv_is_ptr && !ty_is_int(env->types[v.type_id])) {
-                emit_err_at(lb_tok, "array subscript is not an integer");
-            } else {
-                check_ptr_arith_pointee(bt_is_ptr ? ptid : ty_decay(*env, iv.type_id), lb_tok);
+            // Fast-path: ptr[imm] or ptr[local_scalar] without PUSH/POP!
+            bool fast_idx = false;
+            if (bt_is_ptr) {
+                uint32_t in_next = 0, in_tid = 0;
+                int64_t  in_val = 0;
+                int32_t  in_slot = 0;
+                uint32_t esz = env->types[elem_tid].size;
+                if (try_peek_imm_leaf(in_next, in_val, in_tid) && in_next < cur.end && __ldg(cur.kinds + in_next) == TK_RBRACK) {
+                    int64_t off = in_val * (int64_t)(esz ? esz : 1u);
+                    if (off >= -2147483648LL && off <= 2147483647LL) {
+                        check_ptr_arith_pointee(ptid, lb_tok);
+                        if (off != 0) a.add_ri64(RAX, (int32_t)off);
+                        cur.pos = in_next + 1u;
+                        fast_idx = true;
+                    }
+                } else if (try_peek_local_scalar_leaf(in_next, in_slot, in_tid) &&
+                           in_next < cur.end && __ldg(cur.kinds + in_next) == TK_RBRACK &&
+                           ty_is_int(env->types[in_tid])) {
+                    check_ptr_arith_pointee(ptid, lb_tok);
+                    a.mov_rr64(RCX, RAX);
+                    emit_load(in_tid, RBP, in_slot);
+                    if (cf_opt_level(env->compile_flags) >= 2u && (esz == 1u || esz == 2u || esz == 4u || esz == 8u)) {
+                        uint8_t sc_sh = (esz == 8u) ? 3u : ((esz == 4u) ? 2u : ((esz == 2u) ? 1u : 0u));
+                        a.lea_sib(RAX, RCX, RAX, sc_sh, 0);
+                    } else {
+                        if (esz > 1u) {
+                            if (cf_opt_level(env->compile_flags) >= 2u && (esz & (esz - 1u)) == 0u)
+                                a.shl_i64(RAX, (uint8_t)(__ffs((int)esz) - 1));
+                            else
+                                a.imul_rri64(RAX, RAX, (int32_t)esz);
+                        }
+                        a.add_rr64(RAX, RCX);
+                    }
+                    cur.pos = in_next + 1u;
+                    fast_idx = true;
+                }
             }
-            if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
-            uint32_t esz = env->types[elem_tid].size;
-            if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
-            a.pop(RCX);
-            a.add_rr64(RAX, RCX);
+            if (!fast_idx) {
+                a.push(RAX);
+                ExprVal iv = gen_expr(depth + 1);
+                expect_tok(TK_RBRACK, "expected ']' before token");
+                bool iv_is_ptr = (env->types[iv.type_id].kind == TY_PTR || env->types[iv.type_id].kind == TY_ARRAY);
+                if (!bt_is_ptr && !iv_is_ptr) {
+                    emit_err_at(lb_tok, "subscripted value is neither array nor pointer");
+                } else if (bt_is_ptr && !ty_is_int(env->types[iv.type_id])) {
+                    emit_err_at(lb_tok, "array subscript is not an integer");
+                } else if (iv_is_ptr && !ty_is_int(env->types[v.type_id])) {
+                    emit_err_at(lb_tok, "array subscript is not an integer");
+                } else {
+                    check_ptr_arith_pointee(bt_is_ptr ? ptid : ty_decay(*env, iv.type_id), lb_tok);
+                }
+                if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
+                uint32_t esz = env->types[elem_tid].size;
+                a.pop(RCX);
+                if (cf_opt_level(env->compile_flags) >= 2u && (esz == 1u || esz == 2u || esz == 4u || esz == 8u)) {
+                    uint8_t sc_sh = (esz == 8u) ? 3u : ((esz == 4u) ? 2u : ((esz == 2u) ? 1u : 0u));
+                    a.lea_sib(RAX, RCX, RAX, sc_sh, 0);
+                } else {
+                    if (esz > 1u) {
+                        if (cf_opt_level(env->compile_flags) >= 2u && (esz & (esz - 1u)) == 0u)
+                            a.shl_i64(RAX, (uint8_t)(__ffs((int)esz) - 1));
+                        else
+                            a.imul_rri64(RAX, RAX, (int32_t)esz);
+                    }
+                    a.add_rr64(RAX, RCX);
+                }
+            }
             v = {elem_tid, true, 0, 0, new_as, 0, (uint8_t)((dcm >> 1) & 0x3Fu), LVF_DEREF, lb_tok};
         } else if (k == TK_DOT || k == TK_ARROW) {
             bool is_arrow = (k == TK_ARROW);
@@ -976,37 +1047,86 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             uint32_t ptid = ty_decay(*env, v.type_id);
             uint32_t elem_tid = (env->types[ptid].kind == TY_PTR) ? env->types[ptid].base : TID_I8;
             uint8_t new_as = was_ptr ? env->types[elem_tid].addr_space : (v.addr_space ? v.addr_space : env->types[elem_tid].addr_space);
-            a.push(RAX);
-            ExprVal iv = gen_expr(depth + 1);
-            expect_tok(TK_RBRACK, "expected ']' before token");
             bool bt_is_ptr = (env->types[v.type_id].kind == TY_PTR || env->types[v.type_id].kind == TY_ARRAY);
-            bool iv_is_ptr = (env->types[iv.type_id].kind == TY_PTR || env->types[iv.type_id].kind == TY_ARRAY);
-            if (!bt_is_ptr && !iv_is_ptr) {
-                emit_err_at(lb_tok, "subscripted value is neither array nor pointer");
-            } else if (bt_is_ptr && !ty_is_int(env->types[iv.type_id])) {
-                emit_err_at(lb_tok, "array subscript is not an integer");
-            } else if (iv_is_ptr && !ty_is_int(env->types[v.type_id])) {
-                emit_err_at(lb_tok, "array subscript is not an integer");
-            } else {
-                check_ptr_arith_pointee(bt_is_ptr ? ptid : ty_decay(*env, iv.type_id), lb_tok);
+            uint8_t dcm = decay_const_mask(v.type_id, v.const_mask);
+            bool fast_idx = false;
+            if (bt_is_ptr) {
+                uint32_t in_next = 0, in_tid = 0;
+                int64_t  in_val = 0;
+                int32_t  in_slot = 0;
+                uint32_t esz = env->types[elem_tid].size;
+                if (try_peek_imm_leaf(in_next, in_val, in_tid) && in_next < cur.end && __ldg(cur.kinds + in_next) == TK_RBRACK) {
+                    int64_t off = in_val * (int64_t)(esz ? esz : 1u);
+                    if (off >= -2147483648LL && off <= 2147483647LL) {
+                        check_ptr_arith_pointee(ptid, lb_tok);
+                        if (off != 0) a.add_ri64(RAX, (int32_t)off);
+                        cur.pos = in_next + 1u;
+                        fast_idx = true;
+                    }
+                } else if (try_peek_local_scalar_leaf(in_next, in_slot, in_tid) &&
+                           in_next < cur.end && __ldg(cur.kinds + in_next) == TK_RBRACK &&
+                           ty_is_int(env->types[in_tid])) {
+                    check_ptr_arith_pointee(ptid, lb_tok);
+                    a.mov_rr64(RCX, RAX);
+                    emit_load(in_tid, RBP, in_slot);
+                    if (cf_opt_level(env->compile_flags) >= 2u && (esz == 1u || esz == 2u || esz == 4u || esz == 8u)) {
+                        uint8_t sc_sh = (esz == 8u) ? 3u : ((esz == 4u) ? 2u : ((esz == 2u) ? 1u : 0u));
+                        a.lea_sib(RAX, RCX, RAX, sc_sh, 0);
+                    } else {
+                        if (esz > 1u) {
+                            if (cf_opt_level(env->compile_flags) >= 2u && (esz & (esz - 1u)) == 0u)
+                                a.shl_i64(RAX, (uint8_t)(__ffs((int)esz) - 1));
+                            else
+                                a.imul_rri64(RAX, RAX, (int32_t)esz);
+                        }
+                        a.add_rr64(RAX, RCX);
+                    }
+                    cur.pos = in_next + 1u;
+                    fast_idx = true;
+                }
             }
-            uint8_t dcm = bt_is_ptr ? decay_const_mask(v.type_id, v.const_mask)
-                                    : decay_const_mask(iv.type_id, iv.const_mask);
-            if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
-            // Handle reversed `idx[ptr]` too!
-            if (!bt_is_ptr && iv_is_ptr) {
-                uint32_t dt = ty_decay(*env, iv.type_id);
-                elem_tid = env->types[dt].base;
-                new_as = env->types[elem_tid].addr_space;
-                uint32_t esz = env->types[elem_tid].size;
-                a.pop(RCX);
-                if (esz > 1) a.imul_rri64(RCX, RCX, (int32_t)esz);
-                a.add_rr64(RAX, RCX);
-            } else {
-                uint32_t esz = env->types[elem_tid].size;
-                if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
-                a.pop(RCX);
-                a.add_rr64(RAX, RCX);
+            if (!fast_idx) {
+                a.push(RAX);
+                ExprVal iv = gen_expr(depth + 1);
+                expect_tok(TK_RBRACK, "expected ']' before token");
+                bool iv_is_ptr = (env->types[iv.type_id].kind == TY_PTR || env->types[iv.type_id].kind == TY_ARRAY);
+                if (!bt_is_ptr && !iv_is_ptr) {
+                    emit_err_at(lb_tok, "subscripted value is neither array nor pointer");
+                } else if (bt_is_ptr && !ty_is_int(env->types[iv.type_id])) {
+                    emit_err_at(lb_tok, "array subscript is not an integer");
+                } else if (iv_is_ptr && !ty_is_int(env->types[v.type_id])) {
+                    emit_err_at(lb_tok, "array subscript is not an integer");
+                } else {
+                    check_ptr_arith_pointee(bt_is_ptr ? ptid : ty_decay(*env, iv.type_id), lb_tok);
+                }
+                dcm = bt_is_ptr ? decay_const_mask(v.type_id, v.const_mask)
+                                : decay_const_mask(iv.type_id, iv.const_mask);
+                if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
+                // Handle reversed `idx[ptr]` too!
+                if (!bt_is_ptr && iv_is_ptr) {
+                    uint32_t dt = ty_decay(*env, iv.type_id);
+                    elem_tid = env->types[dt].base;
+                    new_as = env->types[elem_tid].addr_space;
+                    uint32_t esz = env->types[elem_tid].size;
+                    a.pop(RCX);
+                    if (esz > 1) a.imul_rri64(RCX, RCX, (int32_t)esz);
+                    a.add_rr64(RAX, RCX);
+                } else {
+                    uint32_t esz = env->types[elem_tid].size;
+                    a.pop(RCX);
+                    if (cf_opt_level(env->compile_flags) >= 2u && (esz == 1u || esz == 2u || esz == 4u || esz == 8u)) {
+                        uint8_t sc_sh = (esz == 8u) ? 3u : ((esz == 4u) ? 2u : ((esz == 2u) ? 1u : 0u));
+                        a.lea_sib(RAX, RCX, RAX, sc_sh, 0);
+                    } else {
+                        if (esz > 1u) {
+                            if (cf_opt_level(env->compile_flags) >= 2u && (esz & (esz - 1u)) == 0u)
+                                a.shl_i64(RAX, (uint8_t)(__ffs((int)esz) - 1));
+                            else
+                                a.imul_rri64(RAX, RAX, (int32_t)esz);
+                        }
+                        a.add_rr64(RAX, RCX);
+                    }
+                }
             }
             if (env->types[elem_tid].kind != TY_ARRAY && !ty_is_agg(env->types[elem_tid])) {
                 emit_load(elem_tid, RAX, 0, new_as);
@@ -1194,9 +1314,9 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             uint8_t pk0 = probe.kind();
             if (pk0 == TK_ATOMIC || pk0 == TK_TYPEOF_UNQUAL || is_type_start(probe, *env, &lt_u)) {
                 uint32_t save = cur.pos;
-                cur.pos++;
                 uint8_t cast_cm_p = 0u;
-                uint32_t tid = parse_local_type_name(cur, 0, &lt_u, &cast_cm_p);
+                uint32_t tid = parse_local_type_name(probe, 0, &lt_u, &cast_cm_p);
+                cur.pos = probe.pos;
                 if (cur.kind() == TK_RPAREN) {
                     uint32_t rp_tok = cur.pos;
                     cur.pos++;
@@ -1207,7 +1327,20 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                     }
                     uint8_t base_td_cm = find_typedef_const_mask(save + 1u, rp_tok);
                     uint8_t cast_cm = (pk0 == TK_TYPEOF_UNQUAL) ? cast_cm_p : compute_decl_const_mask(cur.kinds, save + 1u, rp_tok, base_td_cm);
+                    uint32_t prev_disc = discard_call_tok;
+                    if (env->types[tid].kind == TY_VOID && cur.ts->d_match &&
+                        (cur.kind() == TK_IDENT || cur.kind() == TK_BUILTIN_MEMCPY || cur.kind() == TK_BUILTIN_MEMSET) &&
+                        cur.kind(1) == TK_LPAREN) {
+                        uint32_t mrp = __ldg(cur.ts->d_match + cur.pos + 1u);
+                        if (mrp != UINT32_MAX && mrp < cur.end) {
+                            uint8_t ak = (mrp + 1u < cur.end) ? __ldg(cur.kinds + mrp + 1u) : TK_EOF;
+                            if (ak != TK_LBRACK && ak != TK_DOT && ak != TK_ARROW && ak != TK_LPAREN && ak != TK_INC && ak != TK_DEC) {
+                                discard_call_tok = cur.pos;
+                            }
+                        }
+                    }
                     ExprVal v = gen_unary(depth + 1);
+                    discard_call_tok = prev_disc;
                     uint32_t from = ty_decay(*env, v.type_id);
                     const TypeRec& dst_t = env->types[tid];
                     const TypeRec& src_t = env->types[from];
@@ -1292,8 +1425,8 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             uint8_t spk = probe.kind();
             if (spk == TK_ATOMIC || spk == TK_TYPEOF_UNQUAL || is_type_start(probe, *env, &lt_s)) {
                 uint32_t save = cur.pos;
-                cur.pos++;
-                tid = parse_local_type_name(cur, 0, &lt_s);
+                tid = parse_local_type_name(probe, 0, &lt_s);
+                cur.pos = probe.pos;
                 if (cur.kind() == TK_RPAREN) {
                     cur.pos++;
                     check_sizeof_tid(tid);

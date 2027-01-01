@@ -79,6 +79,7 @@ struct FuncCompilerT {
     bool                     par_ifchain_has_more;
     uint8_t                  diag_suppress;
     uint32_t                 last_member_tok;
+    uint32_t                 discard_call_tok;
 
 
     __device__ __forceinline__ bool is_kernel_model() const;
@@ -189,6 +190,8 @@ struct FuncCompilerT {
     __device__ __noinline__ bool resolve_generic_selection(int depth, uint32_t& out_win_s, uint32_t& out_win_e, uint32_t& out_after);
     __device__ __noinline__ bool try_gen_atomic_builtin(const char* nm, uint32_t nl, int depth, ExprVal& out_val);
     __device__ __noinline__ bool try_gen_named_builtin(uint64_t h, const char* nm, uint32_t nl, int depth, ExprVal& out_val);
+    __device__ __noinline__ uint8_t detect_mem_wrapper_func(int32_t sym_id, uint32_t& out_ret_tid) const;
+    __device__ __noinline__ bool try_inline_mem_builtin(uint8_t mem_op, uint32_t ret_tid_override, uint32_t call_tok, int depth, ExprVal& out_val);
     __device__ __noinline__ ExprVal gen_postfix(int depth);
     __device__ __noinline__ ExprVal gen_unary(int depth);
     __device__ __noinline__ uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid);
