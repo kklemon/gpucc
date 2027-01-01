@@ -127,6 +127,7 @@ enum VmdExtraFlags : uint8_t {
     VMDX_FUNC_CONST_INT = 1 << 2, // VMD_FUNC_CONST whose body is a simple integer literal (simple_int_val valid!)
     VMDX_SINGLE_IDENT   = 1 << 3, // object-like macro whose trimmed body is a single identifier (alias candidate!)
     VMDX_PAREN_ARG      = 1 << 4, // VMD_FUNC_NO_RESCAN whose trimmed body is literally `param_k` or `(param_k)`!
+    VMDX_VA_OPT         = 1 << 6, // the body contains `__VA_OPT__`
     VMDX_SIMPLE_PASTE   = 1 << 5, // 1-param single `PFX##P` or `P##SFX` template with no other macros -> direct emit!
 };
 
@@ -930,6 +931,12 @@ struct PpExpCtx {
     const char*        root_out_buf;
     int                min_hs_hit;
     uint64_t           call_exp_bloom[4];
+    uint32_t           counter = 0;
+
+    // __COUNTER__: unique, but not consecutive, as chunks of the text are expanded in parallel
+    __device__ __forceinline__ uint32_t next_counter(uint32_t line) {
+        return (((uint32_t)file_id & 0x3FFu) << 21) | ((line & 0x7FFFu) << 6) | (counter++ & 63u);
+    }
 };
 
 // Forward declaration
@@ -1142,6 +1149,85 @@ __device__ __forceinline__ int pp_find_param_idx(
     return -1;
 }
 
+// `__VA_OPT__ ( tokens )` of a macro body: the tokens, or nothing if the variable arguments are empty. Done before the
+// parameters are substituted. Returns the body itself if it has none.
+__device__ __noinline__ const char* pp_resolve_va_opt_ni(
+    PpExpCtx& ctx, const VfsMacroDef& m, const char* body, uint32_t& blen,
+    const char* arg_buf, const uint32_t* arg_off, const uint32_t* arg_len, int nargs)
+{
+    const PpTuState&   st = *ctx.st;
+    const PpVfsShared& sh = *ctx.sh;
+    if (!(m.extra_flags & VMDX_VA_OPT)) return body;
+    bool empty = true;
+    if (m.num_params < nargs) {
+        const char* a = arg_buf + arg_off[m.num_params];
+        uint32_t al = arg_len[m.num_params], k = 0;
+        while (empty && k < al) {
+            if (pp_is_separator((unsigned char)a[k])) { k++; continue; }
+            uint32_t s = k;
+            while (k < al && is_ident_cont_ch((unsigned char)a[k])) k++;
+            empty = false;
+            if (k == s) break;
+            uint64_t h = fnv1a_hash(a + s, k - s);  // a macro that expands to nothing?
+            int32_t mid = bloom_test(ctx.bloom, PP_BLOOM_MASK, h) ? pp_find_macro_epoch(st, sh, a + s, k - s, h, ctx.epoch) : -1;
+            if (ctx.deps) ctx.deps->record(h, (mid >= 0) ? (uint32_t)st.macros[mid].def_id : UINT32_MAX);
+            if (mid >= 0) {
+                const VfsMacroDef& am = sh.defs[st.macros[mid].def_id];
+                empty = (am.num_params < 0 && am.body_len == 0);
+            }
+        }
+    }
+    uint32_t cap = 0, w = 0, i = 0;
+    char* buf = ctx.scr->alloc(blen + 1u, cap);
+    if (cap < blen) { ctx.scr->restore((uint32_t)(buf - ctx.scr->base)); return body; }
+    while (i < blen) {
+        char c = body[i];
+        uint32_t s = i++;
+        if (c == '"' || c == '\'') {
+            while (i < blen && body[i] != c) i += (body[i] == '\\' && i + 1u < blen) ? 2u : 1u;
+            if (i < blen) i++;
+        } else if (is_ident_cont_ch((unsigned char)c)) {
+            while (i < blen && is_ident_cont_ch((unsigned char)body[i])) i++;
+            if (i - s == 10u && dev_streq_cstr(body + s, 10, "__VA_OPT__")) {
+                while (i < blen && pp_is_separator((unsigned char)body[i])) i++;
+                uint32_t ts = i + 1u;
+                int pd = 0;
+                while (i < blen) {
+                    char d = body[i++];
+                    if (d == '"' || d == '\'') {
+                        while (i < blen && body[i] != d) i += (body[i] == '\\' && i + 1u < blen) ? 2u : 1u;
+                        if (i < blen) i++;
+                    } else if (d == '(') pd++;
+                    else if (d == ')' && --pd == 0) break;
+                }
+                if (!empty) {
+                    for (uint32_t q = ts; q + 1u < i; q++) buf[w++] = body[q];
+                } else {
+                    // `a ## __VA_OPT__(b)` pastes with nothing
+                    uint32_t q = i;
+                    while (q < blen && pp_is_separator((unsigned char)body[q])) q++;
+                    uint32_t bw = w;
+                    while (bw > 0 && pp_is_separator((unsigned char)buf[bw - 1u])) bw--;
+                    if (q + 1u < blen && body[q] == '#' && body[q + 1u] == '#' && bw > 0) {
+                        if (!(bw >= 2u && buf[bw - 1u] == '#' && buf[bw - 2u] == '#')) buf[w++] = ' ';
+                        i = q + 2u;
+                        if (!(bw >= 2u && buf[bw - 1u] == '#' && buf[bw - 2u] == '#')) continue;
+                    } else if (q + 1u < blen && body[q] == '#' && body[q + 1u] == '#') {
+                        i = q + 2u;
+                    } else if (bw >= 2u && buf[bw - 1u] == '#' && buf[bw - 2u] == '#') {
+                        w = bw - 2u;
+                        buf[w++] = ' ';
+                    }
+                }
+                continue;
+            }
+        }
+        for (uint32_t q = s; q < i; q++) buf[w++] = body[q];
+    }
+    blen = w;
+    return buf;
+}
+
 // Lean standalone template expander for VMD_FUNC_NO_RESCAN with pre-compiled VfsNrSeg segments
 // (extracted out of pp_substitute_and_expand to eliminate 140B of stack arrays from every recursive frame!)
 template <bool TRACK_MUT = false>
@@ -1352,6 +1438,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
     uint32_t arg_memo_len[4];
     uint8_t  arg_memo_st[4] = {0, 0, 0, 0};
 
+    body = pp_resolve_va_opt_ni(ctx, m, body, blen, arg_buf, arg_off, arg_len, nargs);
     uint32_t smark = scr.mark();
     uint32_t sub_cap = 0;
     uint32_t arg_bytes = 0;
@@ -1839,7 +1926,7 @@ __device__ __noinline__ void pp_expand_buffer(
                 }
                 if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
                     ctx.used_dynamic_builtin = true;
-                    out.put_uint(cur_line * 31u + i); i = j; continue;
+                    out.put_uint(ctx.next_counter(cur_line)); i = j; continue;
                 }
             }
             if (ctx.for_if_expr && ilen == 7 && c == 'd' && dev_streq_cstr(id, 7, "defined")) {
@@ -2478,7 +2565,7 @@ __device__ __noinline__ bool pp_emit_special_builtin_ni(
     }
     if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
         ctx.used_dynamic_builtin = true;
-        out.put_uint(cur_line * 31u + pos_i);
+        out.put_uint(ctx.next_counter(cur_line));
         return true;
     }
     return false;
@@ -2843,6 +2930,9 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     }
 
     if (parent_sp + 1 >= PP_ITER_MAX_STK) return false;
+    uint32_t body_len = m.body_len;
+    const char* body = pp_resolve_va_opt_ni(ctx, m, sh.text + m.body_off, body_len, arg_buf,
+                                            use_inline_1p ? &s_aoff0 : arg_off, use_inline_1p ? &s_alen0 : arg_len, nargs);
     uint32_t smark = scr.mark();
     uint32_t arg_bytes = 0;
     if (use_inline_1p) arg_bytes = s_alen0;
@@ -2863,8 +2953,8 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     sf.cur_line  = cur_line;
     sf.scr_mark  = smark;
     sf.i         = 0u;
-    sf.in_len    = m.body_len;
-    sf.in        = sh.text + m.body_off;
+    sf.in_len    = body_len;
+    sf.in        = body;
     sf.out       = PpOutBuf{sub_buf, sub_cap - 1u, 0u, false};
     sf.hs        = eff_hs;
     sf.hs_len    = (int16_t)eff_hs_len;
@@ -4167,6 +4257,11 @@ struct PpIfVal {
     bool    is_u;
 };
 
+// Value of a macro with VMD_SIMPLE_INT
+__device__ __forceinline__ PpIfVal pp_simple_int_of(const VfsMacroDef& m) {
+    return {m.simple_int_val, (m.extra_flags & VMDX_INT_UNSIGNED) != 0};
+}
+
 struct PpIfParser {
     const char*        s;
     uint32_t           n;
@@ -4283,8 +4378,7 @@ struct PpIfParser {
                 if (mid >= 0) {
                     const VfsMacroDef& m = sh->defs[st->macros[mid].def_id];
                     if (m.num_params < 0 && (m.flags & VMD_SIMPLE_INT)) {
-                        PpIfParser sub{sh->text + m.body_off, m.body_len, 0, nullptr, nullptr, false};
-                        return sub.parse_expr(true);
+                        return pp_simple_int_of(m);
                     }
                     if (m.num_params >= 0) {
                         skip_ws();
@@ -4600,8 +4694,8 @@ __device__ __noinline__ int pp_if_eval_special_func(
             if (kmid < 0) { ov = 0; return true; }
             const VfsMacroDef& dm = sh->defs[st->macros[kmid].def_id];
             PpIfVal tv;
-            if (dm.num_params < 0 && (dm.flags & VMD_SIMPLE_INT) &&
-                pp_parse_simple_int_lit(sh->text + dm.body_off, dm.body_len, tv)) {
+            if (dm.num_params < 0 && (dm.flags & VMD_SIMPLE_INT)) {
+                tv = pp_simple_int_of(dm);
                 ov = tv.val; return true;
             }
             return false;
@@ -4626,8 +4720,8 @@ __device__ __noinline__ int pp_if_eval_special_func(
         int32_t pmid = pp_if_lookup_active(st, sh, pbuf, pl + al, fnv1a_hash(pbuf, pl + al));
         if (pmid < 0) { out_val = {0, false}; return 1; }
         const VfsMacroDef& dm = sh->defs[st->macros[pmid].def_id];
-        if (dm.num_params < 0 && (dm.flags & VMD_SIMPLE_INT) &&
-            pp_parse_simple_int_lit(sh->text + dm.body_off, dm.body_len, out_val)) {
+        if (dm.num_params < 0 && (dm.flags & VMD_SIMPLE_INT)) {
+            out_val = pp_simple_int_of(dm);
             return 1;
         }
         if (dm.num_params < 0 && !(dm.flags & VMD_HAS_HASH)) {
@@ -4773,12 +4867,10 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                         if (m.num_params < 0) {
                             if (m.flags & VMD_EMPTY) continue;
                             if (m.flags & VMD_SIMPLE_INT) {
-                                PpIfVal sv;
-                                if (pp_parse_simple_int_lit(sh->text + m.body_off, m.body_len, sv)) {
-                                    if (!push_val(sv.val, sv.is_u)) return false;
-                                    expect_val = false;
-                                    continue;
-                                }
+                                PpIfVal sv = pp_simple_int_of(m);
+                                if (!push_val(sv.val, sv.is_u)) return false;
+                                expect_val = false;
+                                continue;
                             }
                             if (!(m.flags & VMD_HAS_HASH) && csp < 3) {
                                 cstk[csp++] = {s, n, p, cur_mid};
@@ -5511,11 +5603,9 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
                 }
                 const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
                 if (m.num_params < 0 && (m.flags & VMD_SIMPLE_INT)) {
-                    PpIfVal sv;
-                    if (pp_parse_simple_int_lit(sh.text + m.body_off, m.body_len, sv)) {
-                        if (p_dir_cnt) (*p_dir_cnt)++;
-                        return neg ? (sv.val == 0 ? 1 : 0) : sv.val;
-                    }
+                    PpIfVal sv = pp_simple_int_of(m);
+                    if (p_dir_cnt) (*p_dir_cnt)++;
+                    return neg ? (sv.val == 0 ? 1 : 0) : sv.val;
                 }
             }
         }
@@ -6282,9 +6372,21 @@ __global__ void k_vfs_classify_macros(
     }
     const char* b = d_text + m.body_off;
     uint32_t bl = m.body_len;
+    if (m.num_params < 0 && bl == m.name_len && dev_streq(d_text + m.name_off, m.name_len, b, bl) &&
+        (dev_streq_cstr(b, bl, "true") || dev_streq_cstr(b, bl, "false"))) {
+        // C23 predefines these as themselves: keywords for the compiler, 1 and 0 in #if
+        m.flags |= VMD_SIMPLE_LIT | VMD_SIMPLE_INT;
+        m.simple_int_val = (bl == 4u) ? 1 : 0;
+        return;
+    }
+    if (m.is_variadic) {
+        for (uint32_t q = 0; q + 10u < bl; q++) {
+            if (b[q] == '_' && b[q + 5u] == 'O' && dev_streq_cstr(b + q, 10, "__VA_OPT__")) m.extra_flags |= VMDX_VA_OPT;
+        }
+    }
     bool has_hash = false;
     bool simple = (m.num_params < 0);
-    bool func_nr = (m.num_params >= 0);
+    bool func_nr = (m.num_params >= 0) && !(m.extra_flags & VMDX_VA_OPT);
     bool uses_param = false;
     bool is_repeater = false;
     uint64_t call_h[4] = {0, 0, 0, 0};
