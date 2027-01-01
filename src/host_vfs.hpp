@@ -772,6 +772,179 @@ struct HostVfsBuilder {
         const std::string& guard_name() const { return cached ? cached->g_name : g_name; }
     };
 
+    // `1'000` -> `1000`. The preprocessor and lexer look at chunks of the text in parallel, and take a quote for the
+    // start of a character constant. Returns the new length.
+    static size_t strip_digit_separators(char* b, size_t n) {
+        auto word = [](char c) { return is_ident_cont_ch((unsigned char)c); };
+        auto is_sep = [&](size_t q) {
+            if (q == 0 || q + 1 >= n || !is_xdigit_ch((unsigned char)b[q - 1]) || !isalnum((unsigned char)b[q + 1])) return false;
+            size_t t = q;
+            while (t > 0 && (word(b[t - 1]) || b[t - 1] == '.' || (b[t - 1] == '\'' && t > 1 && word(b[t - 2])))) t--;
+            if (b[t] == '.') t++;
+            if (!is_digit_ch((unsigned char)b[t])) return false;
+            size_t p = t;
+            while (p > 0 && b[p - 1] != '\n') p--;
+            while (p < t) {  // is it within a string of this line?
+                if (is_digit_ch((unsigned char)b[p]) && (p == 0 || !word(b[p - 1]))) {
+                    while (p < t && (word(b[p]) || b[p] == '.' || (b[p] == '\'' && word(b[p + 1])))) p++;
+                    continue;
+                }
+                if (b[p] != '"' && b[p] != '\'') { p++; continue; }
+                char c = b[p++];
+                while (p < n && b[p] != c && b[p] != '\n') p += (b[p] == '\\') ? 2 : 1;
+                p++;
+            }
+            return p == t;
+        };
+        std::vector<size_t> del;
+        for (const char* q = (const char*)memchr(b, '\'', n); q; q = (const char*)memchr(q + 1, '\'', (size_t)(b + n - q - 1))) {
+            if (is_sep((size_t)(q - b))) del.push_back((size_t)(q - b));
+        }
+        if (del.empty()) return n;
+        size_t w = del[0];
+        for (size_t i = 0; i < del.size(); i++) {
+            size_t s = del[i] + 1, e = (i + 1 < del.size()) ? del[i + 1] : n;
+            memmove(b + w, b + s, e - s);
+            w += e - s;
+        }
+        return w;
+    }
+
+    // Parameters of `#embed` and `__has_embed`
+    struct EmbedReq {
+        std::string path, prefix, suffix, if_empty, error;
+        size_t limit = SIZE_MAX, offset = 0;
+    };
+    static EmbedReq parse_embed(const std::string& s, const std::string& dir, const std::vector<std::string>& embed_dirs) {
+        EmbedReq r;
+        size_t p = s.find_first_not_of(" \t");
+        if (p == std::string::npos || (s[p] != '"' && s[p] != '<')) { r.error = "#embed needs a file name"; return r; }
+        bool quoted = (s[p] == '"');
+        size_t e = s.find(quoted ? '"' : '>', p + 1);
+        if (e == std::string::npos) { r.error = "#embed needs a file name"; return r; }
+        std::string name = s.substr(p + 1, e - p - 1);
+        std::vector<std::string> cands;
+        if (!name.empty() && name[0] == '/') cands.push_back(name);
+        else {
+            if (quoted) cands.push_back(dir + "/" + name);
+            for (const auto& d : embed_dirs) cands.push_back(d + "/" + name);
+        }
+        struct stat st{};
+        for (const auto& c : cands) if (r.path.empty() && ::stat(c.c_str(), &st) == 0 && S_ISREG(st.st_mode)) r.path = c;
+        if (r.path.empty()) r.error = name + ": No such file for #embed";
+        for (p = e + 1;;) {
+            p = s.find_first_not_of(" \t", p);
+            if (p == std::string::npos) return r;
+            size_t k = p;
+            while (p < s.size() && (is_ident_cont_ch((unsigned char)s[p]) || s[p] == ':')) p++;
+            std::string key = s.substr(k, p - k), arg;
+            p = s.find_first_not_of(" \t", p);
+            if (key.empty() || p == std::string::npos || s[p] != '(') { r.error = "malformed #embed parameter"; return r; }
+            size_t as = ++p;
+            for (int pd = 1; p < s.size(); p++) {
+                if (s[p] == '"' || s[p] == '\'') { char q = s[p++]; while (p < s.size() && s[p] != q) p += (s[p] == '\\') ? 2 : 1; }
+                else if (s[p] == '(') pd++;
+                else if (s[p] == ')' && --pd == 0) break;
+            }
+            arg = s.substr(as, std::min(p, s.size()) - as);
+            p++;
+            size_t c = key.rfind(':');
+            std::string ns = (c == std::string::npos) ? "" : key.substr(0, c - 1);
+            if (c != std::string::npos) key = key.substr(c + 1);
+            if (key.size() > 4 && key.compare(0, 2, "__") == 0) key = key.substr(2, key.size() - 4);
+            if (key == "limit" || key == "offset") {
+                size_t f = arg.find_first_not_of(" \t"), l = arg.find_last_not_of(" \t");
+                char* end = nullptr;
+                if (f != std::string::npos) arg = arg.substr(f, l - f + 1);
+                size_t v = (!arg.empty() && isdigit((unsigned char)arg[0])) ? strtoull(arg.c_str(), &end, 0) : 0;
+                while (end && (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L' || *end == 'z' || *end == 'Z')) end++;
+                if (!end || *end) { r.error = "the " + key + " of #embed must be an integer literal"; return r; }
+                (key == "limit" ? r.limit : r.offset) = v;
+            }
+            else if (key == "prefix" && ns.empty())   r.prefix = arg;
+            else if (key == "suffix" && ns.empty())   r.suffix = arg;
+            else if (key == "if_empty" && ns.empty()) r.if_empty = arg;
+            else { r.error = "unknown #embed parameter '" + key + "'"; return r; }
+        }
+    }
+
+    // Replaces `#embed` lines with the numbers, and `__has_embed(...)` in #if with its value. Each line stays one line.
+    bool expand_embeds(const char* b, size_t n, const std::string& dir, std::string& out) {
+        bool any = false;
+        for (size_t p = 0; p < n;) {
+            size_t ls = p, nls = 0;
+            std::string line;
+            while (p < n) {
+                const char* nl = (const char*)memchr(b + p, '\n', n - p);
+                size_t e = nl ? (size_t)(nl - b) : n;
+                size_t s = p;
+                p = e + 1;
+                bool dir_line = (nls > 0);
+                if (!dir_line) { size_t h = s; while (h < e && (b[h] == ' ' || b[h] == '\t')) h++; dir_line = (h < e && b[h] == '#'); }
+                if (dir_line && e > s && b[e - 1] == '\\' && nl) { line.append(b + s, e - 1 - s); nls++; continue; }
+                line.append(b + s, e - s);
+                break;
+            }
+            size_t h = line.find_first_not_of(" \t");
+            size_t d = (h != std::string::npos && line[h] == '#') ? line.find_first_not_of(" \t", h + 1) : std::string::npos;
+            auto starts = [&](const char* w) { size_t l = strlen(w); return d != std::string::npos && line.compare(d, l, w) == 0 && (d + l == line.size() || !is_ident_cont_ch((unsigned char)line[d + l])); };
+            size_t he = std::string::npos;
+            if (starts("embed")) {
+                any = true;
+                EmbedReq r = parse_embed(line.substr(d + 5), dir, embed_dirs);
+                std::string data;
+                if (r.error.empty()) {
+                    std::ifstream f(r.path, std::ios::binary);
+                    data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+                    data = (r.offset < data.size()) ? data.substr(r.offset, r.limit) : std::string();
+                }
+                if (!r.error.empty()) out += "#error " + r.error;
+                else if (data.empty()) out += r.if_empty;
+                else {
+                    out += r.prefix;
+                    out += ' ';
+                    out.reserve(out.size() + data.size() * 4 + 64);
+                    char num[8];
+                    for (size_t i = 0; i < data.size(); i++) {
+                        int l = snprintf(num, sizeof(num), i ? ",%u" : "%u", (unsigned)(unsigned char)data[i]);
+                        out.append(num, (size_t)l);
+                    }
+                    out += ' ';
+                    out += r.suffix;
+                }
+            } else if ((starts("if") || starts("elif")) && (he = line.find("__has_embed")) != std::string::npos) {
+                any = true;
+                size_t from = 0;
+                for (; he != std::string::npos; he = line.find("__has_embed", from)) {
+                    size_t a = line.find_first_not_of(" \t", he + 11);
+                    if (a == std::string::npos || line[a] != '(') { out.append(line, from, he + 11 - from); from = he + 11; continue; }
+                    size_t e = a;
+                    for (int pd = 0; e < line.size(); e++) {
+                        if (line[e] == '"') { e = line.find('"', e + 1); if (e == std::string::npos) { e = line.size(); break; } }
+                        else if (line[e] == '(') pd++;
+                        else if (line[e] == ')' && --pd == 0) break;
+                    }
+                    EmbedReq r = parse_embed(line.substr(a + 1, e - a - 1), dir, embed_dirs);
+                    int v = 0;
+                    struct stat st{};
+                    if (r.error.empty() && ::stat(r.path.c_str(), &st) == 0) {
+                        v = (std::min((size_t)st.st_size - std::min((size_t)st.st_size, r.offset), r.limit) == 0) ? 2 : 1;
+                    }
+                    out.append(line, from, he - from);
+                    out += std::to_string(v);
+                    from = std::min(e + 1, line.size());
+                }
+                out.append(line, from);
+            } else {
+                out.append(b + ls, std::min(p, n) - ls);
+                continue;
+            }
+            out.append(nls + 1, '\n');
+        }
+        return any;
+    }
+    std::vector<std::string> embed_dirs;
+
     RawFileBuf read_and_guard_file(
         const std::string& np, int32_t inc_dir_id, bool detect_guard,
         int dir_fd = -1, const char* rel_name = nullptr)
@@ -834,6 +1007,17 @@ struct HostVfsBuilder {
             rd += (size_t)n;
         }
         ::close(fd);
+        rd = strip_digit_separators(buf.data(), rd);
+        bool has_embed = false;
+        if (rd > 0 && memmem(buf.data(), rd, "embed", 5)) {
+            std::string text;
+            has_embed = expand_embeds(buf.data(), rd, dirname_of(np), text);
+            if (has_embed) {
+                rd = text.size();
+                buf.alloc_uninit(rd + 2);
+                memcpy(buf.data(), text.data(), rd);
+            }
+        }
         buf.sz = rd + 2;
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';
@@ -847,7 +1031,7 @@ struct HostVfsBuilder {
             detect_include_guard(buf.data(), rd, g_hash, g_name);
         }
 
-        if (daemon_cache) {
+        if (daemon_cache && !has_embed) {  // the daemon does not watch embedded files
             auto cf = std::make_shared<DaemonCachedFile>();
             cf->st_dev = st.st_dev;
             cf->st_ino = st.st_ino;
@@ -1952,10 +2136,11 @@ struct HostVfsBuilder {
         if (is_kernel && stdc_version < 201112L) stdc_version = 201112L;
         pd += "#define __STDC_VERSION__ " + std::to_string(stdc_version) + "L\n";
         if (stdc_version >= 202311L) {
-            pd += "#define bool _Bool\n#define true 1\n#define false 0\n#define nullptr ((void *)0)\n"
+            pd += "#define bool _Bool\n#define true true\n#define false false\n#define nullptr ((void *)0)\n"
                   "#define alignas _Alignas\n#define alignof _Alignof\n#define thread_local _Thread_local\n"
-                  "#define constexpr static const\n";
+                  "#define constexpr static const\n#define __BITINT_MAXWIDTH__ 128\n";
         }
+        pd += "#define __has_embed(x) 0\n#define __STDC_EMBED_NOT_FOUND__ 0\n#define __STDC_EMBED_FOUND__ 1\n#define __STDC_EMBED_EMPTY__ 2\n";
         if (!is_kernel) add_feature_tests(pd);
         pd +=
             "#define __GPUCC__ 1\n"
@@ -1982,6 +2167,7 @@ struct HostVfsBuilder {
             "#define __SIZEOF_INT__ 4\n"
             "#define __SIZEOF_SHORT__ 2\n"
             "#define __SIZEOF_FLOAT__ 4\n"
+            "#define __SIZEOF_FLOAT128__ 16\n"
             "#define __SIZEOF_DOUBLE__ 8\n"
             "#define __SIZEOF_LONG_DOUBLE__ 16\n"
             "#define __SIZEOF_INT128__ 16\n"

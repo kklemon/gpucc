@@ -50,6 +50,7 @@ struct CliOpts {
     std::string out_dir;
     std::string emit_archive;
     std::string builtin_inc = resolve_builtin_inc();
+    std::vector<std::string> embed_dirs;
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
     bool profile = false;
@@ -213,6 +214,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--arch=B" || a == "--arch=b") { opt.arch = ARCH_B_TU_WARP; }
         else if (a == "--arch=C" || a == "--arch=c") { opt.arch = ARCH_C_FUNC_DIRECT; }
         else if (a == "--arch=D" || a == "--arch=d") { opt.arch = ARCH_D_IR_PIPELINE; }
+        else if (a.rfind("--embed-dir=", 0) == 0) { opt.embed_dirs.push_back(a.substr(12)); }
         else if (a == "-I" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
         else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
         else if (a == "-isystem" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
@@ -497,6 +499,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.push_back('\0');
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
+        for (const auto& s : opt.embed_dirs) { env_key.append("E:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
 
@@ -533,6 +536,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
     } else {
         if (daemon) daemon->vfs_snap.invalidate();
+        vfs_b.embed_dirs = opt.embed_dirs;
         all_tu_fids = vfs_b.build_host(
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.stdc_version,
