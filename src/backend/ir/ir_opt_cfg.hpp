@@ -21,6 +21,7 @@ void launch_ir_opt_cfg(
     uint32_t* d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* d_meta,
-    DevBuf& scratch_buf);
+    DevBuf& scratch_buf,
+    uint32_t wave_compile_flags = 0u);
 
 } // namespace arch_d

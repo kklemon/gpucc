@@ -26,6 +26,7 @@ void launch_ir_opt_post_ra_finish(
     const TuEnv* d_envs,
     uint32_t num_jobs,
     IrOp* d_ir_arena,
-    IrFuncMeta* d_meta);
+    IrFuncMeta* d_meta,
+    const uint32_t* d_icf_canon = nullptr);
 
 } // namespace arch_d

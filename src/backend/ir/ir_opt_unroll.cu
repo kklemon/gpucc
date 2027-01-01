@@ -1,15 +1,18 @@
 #include "backend/ir/ir_opt_unroll.hpp"
 #include "core/x86_defs.hpp"
+#include <mutex>
 
 namespace {
 
 static constexpr uint32_t MAX_OPT_IR_OPS    = 4096u;
+static constexpr uint32_t MAX_LIV_BBS       = 256u;
+static constexpr uint32_t MAX_WSC_LIV_BBS   = 1024u;
 static constexpr uint32_t UNROLL_MAX_IR_OPS = 3600u;
 static constexpr uint32_t MAX_FULL_TRIPS    = 16u;
 static constexpr uint32_t MAX_FULL_BODY_OPS = 160u;
 static constexpr uint32_t MAX_RT4_BODY_OPS  = 64u;
 static constexpr uint32_t MAX_RT2_BODY_OPS  = 240u;
-static constexpr uint32_t NUM_WORK_WARPS    = 256u;
+static constexpr uint32_t NUM_WORK_WARPS    = 328u;
 static constexpr uint32_t WARPS_PER_BLOCK   = 4u;
 static constexpr uint32_t BLOCK_THREADS     = WARPS_PER_BLOCK * 32u;
 static constexpr uint32_t SLOT_HT_CAP       = 256u;
@@ -60,17 +63,47 @@ struct alignas(16) UnrollWorkerScratch {
     uint16_t op_xu[MAX_OPT_IR_OPS];
     uint16_t op_xd[MAX_OPT_IR_OPS];
     uint8_t  op_fl[MAX_OPT_IR_OPS];
+    uint16_t bb_of[MAX_OPT_IR_OPS];
     int8_t   sp_arr[MAX_OPT_IR_OPS + 1u];
+    uint16_t wliv_bb_start[MAX_WSC_LIV_BBS];
+    uint16_t wliv_use_gp[MAX_WSC_LIV_BBS];
+    uint16_t wliv_def_gp[MAX_WSC_LIV_BBS];
+    uint16_t wliv_in_gp[MAX_WSC_LIV_BBS];
+    uint16_t wliv_use_xmm[MAX_WSC_LIV_BBS];
+    uint16_t wliv_def_xmm[MAX_WSC_LIV_BBS];
+    uint16_t wliv_in_xmm[MAX_WSC_LIV_BBS];
+    uint16_t wliv_succ0[MAX_WSC_LIV_BBS];
+    uint16_t wliv_succ1[MAX_WSC_LIV_BBS];
+    uint8_t  wliv_exit_fl[MAX_WSC_LIV_BBS];
+    uint8_t  wliv_fl_bits[MAX_WSC_LIV_BBS];
+    uint16_t ck_ug[32];
+    uint16_t ck_dg[32];
+    uint16_t ck_ux[32];
+    uint16_t ck_dx[32];
+    uint8_t  ck_uf[32];
+    uint8_t  ck_df[32];
 };
 
-// ============================================================
-// Compact Per-Warp SMEM (~4.4 KB/warp -> 17.6 KB/block at 4 warps/block)
-// Holds all dynamically-indexed tables so local-memory spills = 0!
-// ============================================================
+struct UnrollLivBbSmem {
+    uint16_t bb_start[MAX_LIV_BBS];
+    uint16_t use_gp[MAX_LIV_BBS];
+    uint16_t def_gp[MAX_LIV_BBS];
+    uint16_t in_gp[MAX_LIV_BBS];
+    uint16_t use_xmm[MAX_LIV_BBS];
+    uint16_t def_xmm[MAX_LIV_BBS];
+    uint16_t in_xmm[MAX_LIV_BBS];
+    uint8_t  succ0[MAX_LIV_BBS];
+    uint8_t  succ1[MAX_LIV_BBS];
+    uint8_t  exit_fl[MAX_LIV_BBS];
+    uint8_t  fl_bits[MAX_LIV_BBS];
+};
+
+// Compact Per-Warp SMEM (~9.0 KB/warp -> 36 KB/block at 4 warps/block)
 struct UnrollWarpSmem {
     int32_t  ht_disp[SLOT_HT_CAP];
     uint8_t  ht_width[SLOT_HT_CAP];
     uint8_t  ht_flags[SLOT_HT_CAP]; // bit0=escaped/overlap/mixed, bit1=has_load, bit2=has_store
+    uint8_t  ht_used[MAX_CLEAN_SLOTS];
     uint16_t ht_loads[SLOT_HT_CAP];
     uint16_t ht_stores[SLOT_HT_CAP];
     int32_t  lea_disp[128];
@@ -97,7 +130,11 @@ struct UnrollWarpSmem {
     uint64_t iter_vals[MAX_FULL_TRIPS];
     uint32_t skip_hdrs[MAX_SKIP_HDRS];
     uint32_t n_skip_hdrs;
+
+    UnrollLivBbSmem liv;
 };
+
+static_assert(sizeof(UnrollWarpSmem) * WARPS_PER_BLOCK <= 48000u, "UnrollWarpSmem must fit 48KB SMEM");
 
 // ============================================================
 // Exact x86-64 / SSE2 Register & EFLAGS Use-Def Analyzer
@@ -479,90 +516,416 @@ __device__ __noinline__ void normalize_prologue_op(IrOp* ops, uint32_t n, uint32
     __syncwarp();
 }
 
-// ============================================================
-// Exact Fixed-Point Backward Liveness
-// ============================================================
+// 32-lane parallel Basic-Block Summary Backward Liveness in SMEM (num_bbs <= 256)
 __device__ __noinline__ void compute_exact_liveness(
-    const IrOp* ops, uint32_t n, uint32_t lane, UnrollWorkerScratch& wsc)
+    const IrOp* ops, uint32_t n, uint32_t lane, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc)
 {
     static constexpr uint16_t RET_GP =
         (uint16_t)((1u << RAX) | (1u << RDX) | (1u << RBX) | (1u << RBP) |
                    (1u << RSP) | (1u << R12) | (1u << R13) | (1u << R14) | (1u << R15));
     static constexpr uint16_t RET_XMM = (uint16_t)((1u << XMM0) | (1u << XMM1));
 
-    for (uint32_t i = lane; i < n; i += 32u) {
-        OpEffects e = ir_op_reg_effects(ops[i]);
-        wsc.op_gu[i]    = e.gu;
-        wsc.op_gd[i]    = e.gd;
-        wsc.op_xu[i]    = e.xu;
-        wsc.op_xd[i]    = e.xd;
-        wsc.op_fl[i]    = e.fl;
-        wsc.live_gp[i]  = 0u;
-        wsc.live_xmm[i] = 0u;
-        wsc.live_fl[i]  = 0u;
-    }
     if (lane == 0u) {
         wsc.live_gp[n]  = RET_GP;
         wsc.live_xmm[n] = RET_XMM;
         wsc.live_fl[n]  = 0u;
     }
+    if (n == 0u) {
+        __syncwarp();
+        return;
+    }
+
+    for (uint32_t i = lane; i < n; i += 32u) {
+        OpEffects e = ir_op_reg_effects(ops[i]);
+        wsc.op_gu[i]   = e.gu;
+        wsc.op_gd[i]   = e.gd;
+        wsc.op_xu[i]   = e.xu;
+        wsc.op_xd[i]   = e.xd;
+        wsc.op_fl[i]   = e.fl;
+        wsc.live_fl[i] = (i == 0u) ? 1u : 0u;
+    }
     __syncwarp();
 
-    if (lane == 0u) {
-        bool converged = false;
-        for (uint32_t iter = 0u; iter < 16u; iter++) {
-            bool changed = false;
-            for (int32_t ii = (int32_t)n - 1; ii >= 0; ii--) {
-                uint32_t i = (uint32_t)ii;
-                const IrOp o = ops[i];
-                uint8_t op = o.op;
+    for (uint32_t i = lane; i < n; i += 32u) {
+        const IrOp o = ops[i];
+        uint8_t op = o.op;
+        if (op == IR_JMP || op == IR_JCC) {
+            uint32_t t = (uint32_t)o.imm;
+            if (t < n) wsc.live_fl[t] = 1u;
+            if (i + 1u < n) wsc.live_fl[i + 1u] = 1u;
+        } else if (op == IR_RET || op == IR_LEAVE || op == IR_UD2 ||
+                   (op == IR_CALL_R64 && o.r2 == 1u) || op == IR_INLINE_ASM || op == IR_RAW_BYTES) {
+            if (i + 1u < n) wsc.live_fl[i + 1u] = 1u;
+        }
+    }
+    __syncwarp();
 
-                uint16_t out_gp = 0u, out_xmm = 0u;
-                uint8_t  out_fl = 0u;
-                if (op == IR_RET || op == IR_LEAVE || op == IR_UD2) {
-                    out_gp = RET_GP; out_xmm = RET_XMM; out_fl = 0u;
-                } else if (op == IR_JMP) {
-                    uint32_t t = (uint32_t)o.imm;
-                    if (t < n) {
-                        out_gp = wsc.live_gp[t]; out_xmm = wsc.live_xmm[t]; out_fl = wsc.live_fl[t];
-                    } else {
-                        out_gp = RET_GP; out_xmm = RET_XMM;
-                    }
-                } else if (op == IR_JCC) {
-                    uint32_t t = (uint32_t)o.imm;
-                    out_gp  = wsc.live_gp[i + 1u]  | ((t < n) ? wsc.live_gp[t]  : RET_GP);
-                    out_xmm = wsc.live_xmm[i + 1u] | ((t < n) ? wsc.live_xmm[t] : RET_XMM);
-                    out_fl  = wsc.live_fl[i + 1u]  | ((t < n) ? wsc.live_fl[t]  : 0u);
-                } else if ((op == IR_CALL_R64 && o.r2 == 1u) || op == IR_INLINE_ASM || op == IR_RAW_BYTES) {
-                    out_gp = 0xFFFFu; out_xmm = 0xFFFFu; out_fl = 1u;
-                } else {
-                    out_gp = wsc.live_gp[i + 1u]; out_xmm = wsc.live_xmm[i + 1u]; out_fl = wsc.live_fl[i + 1u];
+    uint32_t cur_bb = 0u;
+    uint32_t lane_inc_mask = (lane == 31u) ? 0xFFFFFFFFu : ((1u << (lane + 1u)) - 1u);
+    for (uint32_t base = 0u; base < n; base += 32u) {
+        uint32_t i = base + lane;
+        bool ldr = (i < n) && (wsc.live_fl[i] != 0u);
+        uint32_t m = __ballot_sync(0xFFFFFFFFu, ldr);
+        uint32_t cnt = (uint32_t)__popc(m);
+        if (cur_bb + cnt <= MAX_WSC_LIV_BBS) {
+            uint32_t inc = (uint32_t)__popc(m & lane_inc_mask);
+            uint32_t bid = cur_bb + inc - 1u;
+            if (ldr) {
+                if (bid < MAX_LIV_BBS) sm.liv.bb_start[bid] = (uint16_t)i;
+                wsc.wliv_bb_start[bid] = (uint16_t)i;
+            }
+            if (i < n) wsc.bb_of[i] = (uint16_t)bid;
+        }
+        cur_bb += cnt;
+    }
+    uint32_t num_bbs = cur_bb;
+    __syncwarp();
+
+    if (num_bbs > 0u && num_bbs <= MAX_LIV_BBS) {
+        uint32_t my_giant = 0u;
+        for (uint32_t b = lane; b < num_bbs; b += 32u) {
+            uint32_t bs = (uint32_t)sm.liv.bb_start[b];
+            uint32_t be = (b + 1u < num_bbs) ? (uint32_t)sm.liv.bb_start[b + 1u] : n;
+            if (be - bs > 128u) {
+                my_giant = 1u;
+            } else {
+                uint16_t ug = 0u, dg = 0u, ux = 0u, dx = 0u;
+                uint8_t  uf = 0u, df = 0u;
+                for (uint32_t i = bs; i < be; i++) {
+                    uint16_t gu = wsc.op_gu[i], gd = wsc.op_gd[i];
+                    uint16_t xu = wsc.op_xu[i], xd = wsc.op_xd[i];
+                    uint8_t  flm = wsc.op_fl[i];
+                    ug |= (uint16_t)(gu & ~dg); dg |= gd;
+                    ux |= (uint16_t)(xu & ~dx); dx |= xd;
+                    if ((flm & 2u) && !df) uf = 1u;
+                    if (flm & 1u) df = 1u;
                 }
+                sm.liv.use_gp[b]  = ug; sm.liv.def_gp[b]  = dg; sm.liv.in_gp[b]  = ug;
+                sm.liv.use_xmm[b] = ux; sm.liv.def_xmm[b] = dx; sm.liv.in_xmm[b] = ux;
+                sm.liv.fl_bits[b] = (uint8_t)(uf | (df << 1) | (uf << 2));
+            }
 
+            const IrOp lo = ops[be - 1u];
+            uint8_t lop = lo.op;
+            uint8_t efl = 0u, s0 = 0u, s1 = 0u;
+            if (lop == IR_RET || lop == IR_LEAVE || lop == IR_UD2) {
+                efl = 4u;
+            } else if (lop == IR_JMP) {
+                uint32_t t = (uint32_t)lo.imm;
+                if (t < n) { efl = 1u; s0 = (uint8_t)wsc.bb_of[t]; }
+                else       { efl = 4u; }
+            } else if (lop == IR_JCC) {
+                if (b + 1u < num_bbs) { efl |= 1u; s0 = (uint8_t)(b + 1u); }
+                else                  { efl |= 4u; }
+                uint32_t t = (uint32_t)lo.imm;
+                if (t < n) {
+                    uint8_t bt = (uint8_t)wsc.bb_of[t];
+                    if ((efl & 1u) == 0u) { efl |= 1u; s0 = bt; }
+                    else if (bt != s0)    { efl |= 2u; s1 = bt; }
+                } else {
+                    efl |= 4u;
+                }
+            } else if ((lop == IR_CALL_R64 && lo.r2 == 1u) || lop == IR_INLINE_ASM || lop == IR_RAW_BYTES) {
+                efl = 8u;
+            } else {
+                if (b + 1u < num_bbs) { efl = 1u; s0 = (uint8_t)(b + 1u); }
+                else                  { efl = 4u; }
+            }
+            sm.liv.exit_fl[b] = efl;
+            sm.liv.succ0[b]   = s0;
+            sm.liv.succ1[b]   = s1;
+        }
+        bool has_giant = (__any_sync(0xFFFFFFFFu, my_giant != 0u) != 0);
+        __syncwarp();
+        if (has_giant) {
+            for (uint32_t b = 0u; b < num_bbs; b++) {
+                uint32_t bs = (uint32_t)sm.liv.bb_start[b];
+                uint32_t be = (b + 1u < num_bbs) ? (uint32_t)sm.liv.bb_start[b + 1u] : n;
+                if (be - bs <= 128u) continue;
+                uint32_t chunk = ((be - bs) + 31u) >> 5;
+                uint32_t cs = bs + lane * chunk;
+                uint32_t ce = cs + chunk;
+                if (cs > be) cs = be;
+                if (ce > be) ce = be;
+                uint32_t ug = 0u, dg = 0u, ux = 0u, dx = 0u, uf = 0u, df = 0u;
+                for (uint32_t i = cs; i < ce; i++) {
+                    uint32_t gu = wsc.op_gu[i], gd = wsc.op_gd[i];
+                    uint32_t xu = wsc.op_xu[i], xd = wsc.op_xd[i];
+                    uint32_t flm = wsc.op_fl[i];
+                    ug |= (gu & ~dg); dg |= gd;
+                    ux |= (xu & ~dx); dx |= xd;
+                    if ((flm & 2u) && !df) uf = 1u;
+                    if (flm & 1u) df = 1u;
+                }
+                for (int off = 1; off < 32; off <<= 1) {
+                    uint32_t ug2 = __shfl_down_sync(0xFFFFFFFFu, ug, off);
+                    uint32_t dg2 = __shfl_down_sync(0xFFFFFFFFu, dg, off);
+                    uint32_t ux2 = __shfl_down_sync(0xFFFFFFFFu, ux, off);
+                    uint32_t dx2 = __shfl_down_sync(0xFFFFFFFFu, dx, off);
+                    uint32_t uf2 = __shfl_down_sync(0xFFFFFFFFu, uf, off);
+                    uint32_t df2 = __shfl_down_sync(0xFFFFFFFFu, df, off);
+                    if (lane + (uint32_t)off < 32u) {
+                        ug |= (ug2 & ~dg); dg |= dg2;
+                        ux |= (ux2 & ~dx); dx |= dx2;
+                        uf |= (uf2 & (df ? 0u : 1u)); df |= df2;
+                    }
+                }
+                if (lane == 0u) {
+                    sm.liv.use_gp[b]  = (uint16_t)ug; sm.liv.def_gp[b]  = (uint16_t)dg; sm.liv.in_gp[b]  = (uint16_t)ug;
+                    sm.liv.use_xmm[b] = (uint16_t)ux; sm.liv.def_xmm[b] = (uint16_t)dx; sm.liv.in_xmm[b] = (uint16_t)ux;
+                    sm.liv.fl_bits[b] = (uint8_t)(uf | (df << 1) | (uf << 2));
+                }
+            }
+            __syncwarp();
+        }
+
+        uint32_t converged_flag = 0u;
+        if (lane == 0u) {
+            for (uint32_t iter = 0u; iter < 32u; iter++) {
+                bool changed = false;
+                for (int32_t bi = (int32_t)num_bbs - 1; bi >= 0; bi--) {
+                    uint32_t b = (uint32_t)bi;
+                    uint8_t efl = sm.liv.exit_fl[b];
+                    uint16_t og = 0u, ox = 0u;
+                    uint8_t  of = 0u;
+                    if (efl & 8u) {
+                        og = 0xFFFFu; ox = 0xFFFFu; of = 1u;
+                    } else {
+                        if (efl & 4u) { og = RET_GP; ox = RET_XMM; }
+                        if (efl & 1u) {
+                            uint8_t s0 = sm.liv.succ0[b];
+                            og |= sm.liv.in_gp[s0];
+                            ox |= sm.liv.in_xmm[s0];
+                            of |= (uint8_t)((sm.liv.fl_bits[s0] >> 2) & 1u);
+                        }
+                        if (efl & 2u) {
+                            uint8_t s1 = sm.liv.succ1[b];
+                            og |= sm.liv.in_gp[s1];
+                            ox |= sm.liv.in_xmm[s1];
+                            of |= (uint8_t)((sm.liv.fl_bits[s1] >> 2) & 1u);
+                        }
+                    }
+                    uint16_t ig = (uint16_t)(sm.liv.use_gp[b]  | (og & ~sm.liv.def_gp[b]));
+                    uint16_t ix = (uint16_t)(sm.liv.use_xmm[b] | (ox & ~sm.liv.def_xmm[b]));
+                    uint8_t  fb = sm.liv.fl_bits[b];
+                    uint8_t  if_ = (uint8_t)((fb & 1u) | ((fb & 2u) ? 0u : of));
+                    uint8_t  nfb = (uint8_t)((fb & 3u) | (if_ << 2));
+                    if (ig != sm.liv.in_gp[b] || ix != sm.liv.in_xmm[b] || nfb != fb) {
+                        sm.liv.in_gp[b]   = ig;
+                        sm.liv.in_xmm[b]  = ix;
+                        sm.liv.fl_bits[b] = nfb;
+                        changed = true;
+                    }
+                }
+                if (!changed) { converged_flag = 1u; break; }
+            }
+        }
+        converged_flag = __shfl_sync(0xFFFFFFFFu, converged_flag, 0);
+
+        if (!converged_flag) {
+            for (uint32_t i = lane; i < n; i += 32u) {
+                wsc.live_gp[i] = 0xFFFFu; wsc.live_xmm[i] = 0xFFFFu; wsc.live_fl[i] = 1u;
+            }
+            if (lane == 0u) { wsc.live_gp[n] = 0xFFFFu; wsc.live_xmm[n] = 0xFFFFu; wsc.live_fl[n] = 1u; }
+        } else {
+            for (uint32_t b = lane; b < num_bbs; b += 32u) {
+                uint32_t bs = (uint32_t)sm.liv.bb_start[b];
+                uint32_t be = (b + 1u < num_bbs) ? (uint32_t)sm.liv.bb_start[b + 1u] : n;
+                if (be - bs > 128u) continue;
+                uint8_t efl = sm.liv.exit_fl[b];
+                uint16_t lg = 0u, lx = 0u;
+                uint8_t  lf = 0u;
+                if (efl & 8u) {
+                    lg = 0xFFFFu; lx = 0xFFFFu; lf = 1u;
+                } else {
+                    if (efl & 4u) { lg = RET_GP; lx = RET_XMM; }
+                    if (efl & 1u) {
+                        uint8_t s0 = sm.liv.succ0[b];
+                        lg |= sm.liv.in_gp[s0];
+                        lx |= sm.liv.in_xmm[s0];
+                        lf |= (uint8_t)((sm.liv.fl_bits[s0] >> 2) & 1u);
+                    }
+                    if (efl & 2u) {
+                        uint8_t s1 = sm.liv.succ1[b];
+                        lg |= sm.liv.in_gp[s1];
+                        lx |= sm.liv.in_xmm[s1];
+                        lf |= (uint8_t)((sm.liv.fl_bits[s1] >> 2) & 1u);
+                    }
+                }
+                for (int32_t ii = (int32_t)be - 1; ii >= (int32_t)bs; ii--) {
+                    uint32_t i = (uint32_t)ii;
+                    uint16_t gu = wsc.op_gu[i], gd = wsc.op_gd[i];
+                    uint16_t xu = wsc.op_xu[i], xd = wsc.op_xd[i];
+                    uint8_t  flm = wsc.op_fl[i];
+                    lg = (uint16_t)((lg & ~gd) | gu);
+                    lx = (uint16_t)((lx & ~xd) | xu);
+                    lf = (uint8_t)(((flm & 1u) ? 0u : lf) | ((flm & 2u) ? 1u : 0u));
+                    wsc.live_gp[i]  = lg;
+                    wsc.live_xmm[i] = lx;
+                    wsc.live_fl[i]  = lf;
+                }
+            }
+            if (has_giant) {
+                __syncwarp();
+                for (uint32_t b = 0u; b < num_bbs; b++) {
+                    uint32_t bs = (uint32_t)sm.liv.bb_start[b];
+                    uint32_t be = (b + 1u < num_bbs) ? (uint32_t)sm.liv.bb_start[b + 1u] : n;
+                    if (be - bs <= 128u) continue;
+                    uint32_t chunk = ((be - bs) + 31u) >> 5;
+                    uint32_t cs = bs + lane * chunk;
+                    uint32_t ce = cs + chunk;
+                    if (cs > be) cs = be;
+                    if (ce > be) ce = be;
+                    uint32_t ug = 0u, dg = 0u, ux = 0u, dx = 0u, uf = 0u, df = 0u;
+                    for (uint32_t i = cs; i < ce; i++) {
+                        uint32_t gu = wsc.op_gu[i], gd = wsc.op_gd[i];
+                        uint32_t xu = wsc.op_xu[i], xd = wsc.op_xd[i];
+                        uint32_t flm = wsc.op_fl[i];
+                        ug |= (gu & ~dg); dg |= gd;
+                        ux |= (xu & ~dx); dx |= xd;
+                        if ((flm & 2u) && !df) uf = 1u;
+                        if (flm & 1u) df = 1u;
+                    }
+                    wsc.ck_ug[lane] = (uint16_t)ug; wsc.ck_dg[lane] = (uint16_t)dg;
+                    wsc.ck_ux[lane] = (uint16_t)ux; wsc.ck_dx[lane] = (uint16_t)dx;
+                    wsc.ck_uf[lane] = (uint8_t)uf;  wsc.ck_df[lane] = (uint8_t)df;
+                    __syncwarp();
+                    uint8_t efl = sm.liv.exit_fl[b];
+                    uint16_t lg = 0u, lx = 0u; uint8_t lf = 0u;
+                    if (efl & 8u) { lg = 0xFFFFu; lx = 0xFFFFu; lf = 1u; }
+                    else {
+                        if (efl & 4u) { lg = RET_GP; lx = RET_XMM; }
+                        if (efl & 1u) { uint8_t s0 = sm.liv.succ0[b]; lg |= sm.liv.in_gp[s0]; lx |= sm.liv.in_xmm[s0]; lf |= (uint8_t)((sm.liv.fl_bits[s0] >> 2) & 1u); }
+                        if (efl & 2u) { uint8_t s1 = sm.liv.succ1[b]; lg |= sm.liv.in_gp[s1]; lx |= sm.liv.in_xmm[s1]; lf |= (uint8_t)((sm.liv.fl_bits[s1] >> 2) & 1u); }
+                    }
+                    for (int c = 31; c > (int)lane; c--) {
+                        lg = (uint16_t)(wsc.ck_ug[c] | (lg & ~wsc.ck_dg[c]));
+                        lx = (uint16_t)(wsc.ck_ux[c] | (lx & ~wsc.ck_dx[c]));
+                        lf = (uint8_t)(wsc.ck_uf[c] | (wsc.ck_df[c] ? 0u : lf));
+                    }
+                    for (int32_t ii = (int32_t)ce - 1; ii >= (int32_t)cs; ii--) {
+                        uint32_t i = (uint32_t)ii;
+                        uint16_t gu = wsc.op_gu[i], gd = wsc.op_gd[i];
+                        uint16_t xu = wsc.op_xu[i], xd = wsc.op_xd[i];
+                        uint8_t  flm = wsc.op_fl[i];
+                        lg = (uint16_t)((lg & ~gd) | gu);
+                        lx = (uint16_t)((lx & ~xd) | xu);
+                        lf = (uint8_t)(((flm & 1u) ? 0u : lf) | ((flm & 2u) ? 1u : 0u));
+                        wsc.live_gp[i]  = lg;
+                        wsc.live_xmm[i] = lx;
+                        wsc.live_fl[i]  = lf;
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+        __syncwarp();
+        return;
+    }
+
+    if (num_bbs > MAX_LIV_BBS && num_bbs <= MAX_WSC_LIV_BBS) {
+        for (uint32_t b = lane; b < num_bbs; b += 32u) {
+            uint32_t bs = (uint32_t)wsc.wliv_bb_start[b];
+            uint32_t be = (b + 1u < num_bbs) ? (uint32_t)wsc.wliv_bb_start[b + 1u] : n;
+            uint16_t ug = 0u, dg = 0u, ux = 0u, dx = 0u;
+            uint8_t  uf = 0u, df = 0u;
+            for (uint32_t i = bs; i < be; i++) {
                 uint16_t gu = wsc.op_gu[i], gd = wsc.op_gd[i];
                 uint16_t xu = wsc.op_xu[i], xd = wsc.op_xd[i];
                 uint8_t  flm = wsc.op_fl[i];
-                uint16_t in_gp  = (uint16_t)((out_gp  & ~gd) | gu);
-                uint16_t in_xmm = (uint16_t)((out_xmm & ~xd) | xu);
-                uint8_t  in_fl  = (uint8_t)(((flm & 1u) ? 0u : out_fl) | ((flm & 2u) ? 1u : 0u));
+                ug |= (uint16_t)(gu & ~dg); dg |= gd;
+                ux |= (uint16_t)(xu & ~dx); dx |= xd;
+                if ((flm & 2u) && !df) uf = 1u;
+                if (flm & 1u) df = 1u;
+            }
+            wsc.wliv_use_gp[b]  = ug; wsc.wliv_def_gp[b]  = dg; wsc.wliv_in_gp[b]  = ug;
+            wsc.wliv_use_xmm[b] = ux; wsc.wliv_def_xmm[b] = dx; wsc.wliv_in_xmm[b] = ux;
+            wsc.wliv_fl_bits[b] = (uint8_t)(uf | (df << 1) | (uf << 2));
 
-                if (in_gp != wsc.live_gp[i] || in_xmm != wsc.live_xmm[i] || in_fl != wsc.live_fl[i]) {
-                    wsc.live_gp[i]  = in_gp;
-                    wsc.live_xmm[i] = in_xmm;
-                    wsc.live_fl[i]  = in_fl;
-                    changed = true;
+            const IrOp lo = ops[be - 1u];
+            uint8_t lop = lo.op;
+            uint8_t efl = 0u; uint16_t s0 = 0u, s1 = 0u;
+            if (lop == IR_RET || lop == IR_LEAVE || lop == IR_UD2) { efl = 4u; }
+            else if (lop == IR_JMP) {
+                uint32_t t = (uint32_t)lo.imm;
+                if (t < n) { efl = 1u; s0 = wsc.bb_of[t]; } else { efl = 4u; }
+            } else if (lop == IR_JCC) {
+                if (b + 1u < num_bbs) { efl |= 1u; s0 = (uint16_t)(b + 1u); } else { efl |= 4u; }
+                uint32_t t = (uint32_t)lo.imm;
+                if (t < n) {
+                    uint16_t bt = wsc.bb_of[t];
+                    if ((efl & 1u) == 0u) { efl |= 1u; s0 = bt; }
+                    else if (bt != s0)    { efl |= 2u; s1 = bt; }
+                } else { efl |= 4u; }
+            } else if ((lop == IR_CALL_R64 && lo.r2 == 1u) || lop == IR_INLINE_ASM || lop == IR_RAW_BYTES) {
+                efl = 8u;
+            } else {
+                if (b + 1u < num_bbs) { efl = 1u; s0 = (uint16_t)(b + 1u); } else { efl = 4u; }
+            }
+            wsc.wliv_exit_fl[b] = efl; wsc.wliv_succ0[b] = s0; wsc.wliv_succ1[b] = s1;
+        }
+        __syncwarp();
+        uint32_t converged_flag = 0u;
+        if (lane == 0u) {
+            for (uint32_t iter = 0u; iter < 24u; iter++) {
+                bool changed = false;
+                for (int32_t bi = (int32_t)num_bbs - 1; bi >= 0; bi--) {
+                    uint32_t b = (uint32_t)bi;
+                    uint8_t efl = wsc.wliv_exit_fl[b];
+                    uint16_t og = 0u, ox = 0u; uint8_t of = 0u;
+                    if (efl & 8u) { og = 0xFFFFu; ox = 0xFFFFu; of = 1u; }
+                    else {
+                        if (efl & 4u) { og = RET_GP; ox = RET_XMM; }
+                        if (efl & 1u) { uint16_t s0 = wsc.wliv_succ0[b]; og |= wsc.wliv_in_gp[s0]; ox |= wsc.wliv_in_xmm[s0]; of |= (uint8_t)((wsc.wliv_fl_bits[s0] >> 2) & 1u); }
+                        if (efl & 2u) { uint16_t s1 = wsc.wliv_succ1[b]; og |= wsc.wliv_in_gp[s1]; ox |= wsc.wliv_in_xmm[s1]; of |= (uint8_t)((wsc.wliv_fl_bits[s1] >> 2) & 1u); }
+                    }
+                    uint16_t ig = (uint16_t)(wsc.wliv_use_gp[b]  | (og & ~wsc.wliv_def_gp[b]));
+                    uint16_t ix = (uint16_t)(wsc.wliv_use_xmm[b] | (ox & ~wsc.wliv_def_xmm[b]));
+                    uint8_t  fb = wsc.wliv_fl_bits[b];
+                    uint8_t  if_ = (uint8_t)((fb & 1u) | ((fb & 2u) ? 0u : of));
+                    uint8_t  nfb = (uint8_t)((fb & 3u) | (if_ << 2));
+                    if (ig != wsc.wliv_in_gp[b] || ix != wsc.wliv_in_xmm[b] || nfb != fb) {
+                        wsc.wliv_in_gp[b] = ig; wsc.wliv_in_xmm[b] = ix; wsc.wliv_fl_bits[b] = nfb;
+                        changed = true;
+                    }
+                }
+                if (!changed) { converged_flag = 1u; break; }
+            }
+        }
+        converged_flag = __shfl_sync(0xFFFFFFFFu, converged_flag, 0);
+        if (!converged_flag) {
+            for (uint32_t i = lane; i < n; i += 32u) { wsc.live_gp[i] = 0xFFFFu; wsc.live_xmm[i] = 0xFFFFu; wsc.live_fl[i] = 1u; }
+            if (lane == 0u) { wsc.live_gp[n] = 0xFFFFu; wsc.live_xmm[n] = 0xFFFFu; wsc.live_fl[n] = 1u; }
+        } else {
+            for (uint32_t b = lane; b < num_bbs; b += 32u) {
+                uint32_t bs = (uint32_t)wsc.wliv_bb_start[b];
+                uint32_t be = (b + 1u < num_bbs) ? (uint32_t)wsc.wliv_bb_start[b + 1u] : n;
+                uint8_t efl = wsc.wliv_exit_fl[b];
+                uint16_t lg = 0u, lx = 0u; uint8_t lf = 0u;
+                if (efl & 8u) { lg = 0xFFFFu; lx = 0xFFFFu; lf = 1u; }
+                else {
+                    if (efl & 4u) { lg = RET_GP; lx = RET_XMM; }
+                    if (efl & 1u) { uint16_t s0 = wsc.wliv_succ0[b]; lg |= wsc.wliv_in_gp[s0]; lx |= wsc.wliv_in_xmm[s0]; lf |= (uint8_t)((wsc.wliv_fl_bits[s0] >> 2) & 1u); }
+                    if (efl & 2u) { uint16_t s1 = wsc.wliv_succ1[b]; lg |= wsc.wliv_in_gp[s1]; lx |= wsc.wliv_in_xmm[s1]; lf |= (uint8_t)((wsc.wliv_fl_bits[s1] >> 2) & 1u); }
+                }
+                for (int32_t ii = (int32_t)be - 1; ii >= (int32_t)bs; ii--) {
+                    uint32_t i = (uint32_t)ii;
+                    uint16_t gu = wsc.op_gu[i], gd = wsc.op_gd[i];
+                    uint16_t xu = wsc.op_xu[i], xd = wsc.op_xd[i];
+                    uint8_t  flm = wsc.op_fl[i];
+                    lg = (uint16_t)((lg & ~gd) | gu);
+                    lx = (uint16_t)((lx & ~xd) | xu);
+                    lf = (uint8_t)(((flm & 1u) ? 0u : lf) | ((flm & 2u) ? 1u : 0u));
+                    wsc.live_gp[i] = lg; wsc.live_xmm[i] = lx; wsc.live_fl[i] = lf;
                 }
             }
-            if (!changed) { converged = true; break; }
         }
-        if (!converged) {
-            for (uint32_t i = 0u; i <= n; i++) {
-                wsc.live_gp[i]  = 0xFFFFu;
-                wsc.live_xmm[i] = 0xFFFFu;
-                wsc.live_fl[i]  = 1u;
-            }
-        }
+        __syncwarp();
+        return;
     }
+
+    for (uint32_t i = lane; i < n; i += 32u) { wsc.live_gp[i] = 0xFFFFu; wsc.live_xmm[i] = 0xFFFFu; wsc.live_fl[i] = 1u; }
+    if (lane == 0u) { wsc.live_gp[n] = 0xFFFFu; wsc.live_xmm[n] = 0xFFFFu; wsc.live_fl[n] = 1u; }
     __syncwarp();
 }
 
@@ -623,6 +986,7 @@ __device__ inline int slot_ht_find_or_add_lane0(UnrollWarpSmem& sm, int32_t d) {
         if (cur == 0) {
             if (sm.ht_count >= MAX_CLEAN_SLOTS) { sm.ht_ovf = 1u; return -1; }
             sm.ht_disp[p] = d;
+            sm.ht_used[sm.ht_count] = (uint8_t)p;
             sm.ht_count++;
             return (int)p;
         }
@@ -649,16 +1013,27 @@ __device__ __noinline__ void classify_rbp_slots(
     }
     __syncwarp();
 
-    if (lane == 0u) {
-        for (uint32_t i = 0u; i < n; i++) {
+    for (uint32_t base = 0u; base < n; base += 32u) {
+        uint32_t i = base + lane;
+        bool cand = false;
+        if (i < n) {
             const IrOp o = ops[i];
-            uint8_t op = o.op;
-            if (op == IR_NOP) continue;
-            if ((o.flags & 0x30u) != 0u) continue;
-            int32_t d = (int32_t)(int64_t)o.imm;
+            if (o.op != IR_NOP && (o.flags & 0x30u) == 0u &&
+                (o.r1 == RBP || o.r2 == RBP) && (int32_t)(int64_t)o.imm < 0) {
+                cand = true;
+            }
+        }
+        uint32_t m = __ballot_sync(0xFFFFFFFFu, cand);
+        if (m == 0u) continue;
+        if (lane == 0u) {
+            while (m) {
+                int b = __ffs(m) - 1;
+                m &= (m - 1u);
+                const IrOp o = ops[base + (uint32_t)b];
+                uint8_t op = o.op;
+                int32_t d = (int32_t)(int64_t)o.imm;
 
-            if (op == IR_LEA && o.r2 == RBP) {
-                if (d < 0) {
+                if (op == IR_LEA && o.r2 == RBP) {
                     int32_t sp = (o.aux > 0u && o.aux <= 0x40000000u) ? (int32_t)o.aux : 4096;
                     if (sm.n_leas < 128u) {
                         bool merged = false;
@@ -677,45 +1052,47 @@ __device__ __noinline__ void classify_rbp_slots(
                     } else {
                         sm.lea_ovf = 1u;
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            if ((op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) && o.r2 == RBP && d < 0) {
-                int s = slot_ht_find_or_add_lane0(sm, d);
-                if (s >= 0) {
-                    sm.ht_width[s]  = 255u;
-                    sm.ht_flags[s] |= 1u | 2u | 4u;
-                    sm.ht_loads[s]  = 65535u;
-                    sm.ht_stores[s] = 65535u;
+                if ((op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) && o.r2 == RBP) {
+                    int s = slot_ht_find_or_add_lane0(sm, d);
+                    if (s >= 0) {
+                        sm.ht_width[s]  = 255u;
+                        sm.ht_flags[s] |= 1u | 2u | 4u;
+                        sm.ht_loads[s]  = 65535u;
+                        sm.ht_stores[s] = 65535u;
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            uint8_t w = 0u;
-            bool is_xmm = false;
-            if (is_mem_load_op(op, w, is_xmm)) {
-                if (o.r2 != RBP || d >= 0) continue;
-                int s = slot_ht_find_or_add_lane0(sm, d);
-                if (s < 0) continue;
-                if (sm.ht_width[s] == 0u) sm.ht_width[s] = w;
-                else if (sm.ht_width[s] != w) { sm.ht_width[s] = 255u; sm.ht_flags[s] |= 1u; }
-                sm.ht_flags[s] |= 2u;
-                if (sm.ht_loads[s] < 65534u) sm.ht_loads[s]++;
-            } else if (is_mem_store_op(op, w, is_xmm)) {
-                if (o.r1 != RBP || d >= 0) continue;
-                int s = slot_ht_find_or_add_lane0(sm, d);
-                if (s < 0) continue;
-                if (sm.ht_width[s] == 0u) sm.ht_width[s] = w;
-                else if (sm.ht_width[s] != w) { sm.ht_width[s] = 255u; sm.ht_flags[s] |= 1u; }
-                sm.ht_flags[s] |= 4u;
-                if (sm.ht_stores[s] < 65534u) sm.ht_stores[s]++;
+                uint8_t w = 0u;
+                bool is_xmm = false;
+                if (is_mem_load_op(op, w, is_xmm)) {
+                    if (o.r2 != RBP) continue;
+                    int s = slot_ht_find_or_add_lane0(sm, d);
+                    if (s < 0) continue;
+                    if (sm.ht_width[s] == 0u) sm.ht_width[s] = w;
+                    else if (sm.ht_width[s] != w) { sm.ht_width[s] = 255u; sm.ht_flags[s] |= 1u; }
+                    sm.ht_flags[s] |= 2u;
+                    if (sm.ht_loads[s] < 65534u) sm.ht_loads[s]++;
+                } else if (is_mem_store_op(op, w, is_xmm)) {
+                    if (o.r1 != RBP) continue;
+                    int s = slot_ht_find_or_add_lane0(sm, d);
+                    if (s < 0) continue;
+                    if (sm.ht_width[s] == 0u) sm.ht_width[s] = w;
+                    else if (sm.ht_width[s] != w) { sm.ht_width[s] = 255u; sm.ht_flags[s] |= 1u; }
+                    sm.ht_flags[s] |= 4u;
+                    if (sm.ht_stores[s] < 65534u) sm.ht_stores[s]++;
+                }
             }
         }
     }
     __syncwarp();
 
-    for (uint32_t s = lane; s < SLOT_HT_CAP; s += 32u) {
+    uint32_t hc = sm.ht_count;
+    for (uint32_t idx = lane; idx < hc; idx += 32u) {
+        uint32_t s = (uint32_t)sm.ht_used[idx];
         int32_t cd = sm.ht_disp[s];
         if (cd >= 0) continue;
         int32_t cw = (sm.ht_width[s] >= 1u && sm.ht_width[s] <= 8u) ? (int32_t)sm.ht_width[s] : 8;
@@ -728,13 +1105,12 @@ __device__ __noinline__ void classify_rbp_slots(
             }
         }
         if (!esc) {
-            for (uint32_t t = 0u; t < SLOT_HT_CAP; t++) {
-                if (t == s) continue;
+            for (uint32_t j = 0u; j < hc; j++) {
+                if (j == idx) continue;
+                uint32_t t = (uint32_t)sm.ht_used[j];
                 int32_t od = sm.ht_disp[t];
-                if (od < 0) {
-                    int32_t ow = (sm.ht_width[t] >= 1u && sm.ht_width[t] <= 8u) ? (int32_t)sm.ht_width[t] : 8;
-                    if (cd < od + ow && od < cd + cw) { esc = true; break; }
-                }
+                int32_t ow = (sm.ht_width[t] >= 1u && sm.ht_width[t] <= 8u) ? (int32_t)sm.ht_width[t] : 8;
+                if (cd < od + ow && od < cd + cw) { esc = true; break; }
             }
         }
         if (esc) sm.ht_flags[s] |= 1u;
@@ -747,68 +1123,103 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
 {
     if (n < 4u || n > MAX_OPT_IR_OPS) return n;
 
-    if (lane == 0u) {
-        uint16_t next_non_nop = (uint16_t)n;
-        wsc.idx_map[n] = (uint16_t)n;
-        for (int32_t ii = (int32_t)n - 1; ii >= 0; ii--) {
-            uint32_t i = (uint32_t)ii;
-            if (ops[i].op == IR_JMP) {
-                uint32_t tgt = (uint32_t)ops[i].imm;
-                if (tgt > i && tgt <= n) {
-                    uint32_t res_tgt = (uint32_t)wsc.idx_map[tgt];
-                    if (res_tgt == (uint32_t)next_non_nop) {
-                        ops[i].op = IR_NOP;
-                    }
-                }
-            }
-            if (ops[i].op != IR_NOP) next_non_nop = (uint16_t)i;
-            wsc.idx_map[i] = next_non_nop;
+    uint32_t out_p = 0u;
+    uint32_t exc_mask = (1u << lane) - 1u;
+    for (uint32_t base = 0u; base < n; base += 32u) {
+        uint32_t i = base + lane;
+        IrOp lo{};
+        bool live = false;
+        if (i < n) {
+            lo = ops[i];
+            live = (lo.op != IR_NOP);
         }
-
-        uint16_t out_p = 0u;
-        for (uint32_t i = 0u; i < n; i++) {
-            wsc.idx_map[i] = out_p;
-            if (ops[i].op != IR_NOP) {
-                wsc.buf[out_p] = ops[i];
-                wsc.buf[out_p].flags &= 0x30u;
-                out_p++;
+        uint32_t m = __ballot_sync(0xFFFFFFFFu, live);
+        uint32_t pos = out_p + (uint32_t)__popc(m & exc_mask);
+        if (i < n) {
+            wsc.idx_map[i] = (uint16_t)pos;
+            if (live) {
+                lo.flags &= 0x30u;
+                wsc.buf[pos] = lo;
             }
         }
-        wsc.idx_map[n] = out_p;
+        out_p += (uint32_t)__popc(m);
+    }
+    if (lane == 0u) wsc.idx_map[n] = (uint16_t)out_p;
+    __syncwarp();
 
-        for (uint32_t k = 0u; k < out_p; k++) {
+    uint32_t new_n = out_p;
+    if (new_n >= 3u && new_n <= n) {
+        uint32_t my_ft = 0u;
+        for (uint32_t k = lane; k < new_n; k += 32u) {
             uint8_t kop = wsc.buf[k].op;
             if (kop == IR_JMP || kop == IR_JCC || (kop == IR_LEA && wsc.buf[k].r2 == 255u)) {
                 uint32_t t  = (uint32_t)wsc.buf[k].imm;
-                uint32_t nt = (t <= n) ? (uint32_t)wsc.idx_map[t] : (uint32_t)out_p;
-                if (nt >= out_p) nt = out_p - 1u;
+                uint32_t nt = (t <= n) ? (uint32_t)wsc.idx_map[t] : new_n;
+                if (nt >= new_n) nt = new_n - 1u;
                 wsc.buf[k].imm = (uint64_t)nt;
+                if (kop == IR_JMP && nt == k + 1u) my_ft = 1u;
             }
         }
-
-        for (uint32_t k = 0u; k < out_p; k++) {
-            uint8_t kop = wsc.buf[k].op;
+        __syncwarp();
+        uint32_t has_ft = __any_sync(0xFFFFFFFFu, my_ft != 0u);
+        for (uint32_t k = lane; k < new_n; k += 32u) {
+            IrOp o = wsc.buf[k];
+            uint8_t kop = o.op;
             if (kop == IR_JMP || kop == IR_JCC) {
-                uint32_t nt = (uint32_t)wsc.buf[k].imm;
+                uint32_t nt = (uint32_t)o.imm;
                 for (int hop = 0; hop < 4; hop++) {
-                    if (nt < out_p && wsc.buf[nt].op == IR_JMP) {
+                    if (nt < new_n && wsc.buf[nt].op == IR_JMP) {
                         uint32_t t2 = (uint32_t)wsc.buf[nt].imm;
                         if (t2 != nt && t2 != k) { nt = t2; continue; }
                     }
                     break;
                 }
-                wsc.buf[k].imm = (uint64_t)nt;
+                if (kop == IR_JMP && nt == k + 1u) {
+                    o = {IR_NOP, 0, 0, 0u, 0u, 0ULL};
+                    has_ft = 1u;
+                } else {
+                    o.imm = (uint64_t)nt;
+                }
             }
-        }
-    }
-    __syncwarp();
-
-    uint32_t new_n = wsc.idx_map[n];
-    if (new_n >= 3u && new_n <= n) {
-        for (uint32_t k = lane; k < new_n; k += 32u) {
-            ops[k] = wsc.buf[k];
+            ops[k] = o;
         }
         __syncwarp();
+        if (__any_sync(0xFFFFFFFFu, has_ft != 0u)) {
+            uint32_t out2 = 0u;
+            for (uint32_t base = 0u; base < new_n; base += 32u) {
+                uint32_t i = base + lane;
+                IrOp lo{};
+                bool live = false;
+                if (i < new_n) {
+                    lo = ops[i];
+                    live = (lo.op != IR_NOP);
+                }
+                uint32_t m = __ballot_sync(0xFFFFFFFFu, live);
+                uint32_t pos = out2 + (uint32_t)__popc(m & exc_mask);
+                if (i < new_n) {
+                    wsc.idx_map[i] = (uint16_t)pos;
+                    if (live) wsc.buf[pos] = lo;
+                }
+                out2 += (uint32_t)__popc(m);
+            }
+            if (lane == 0u) wsc.idx_map[new_n] = (uint16_t)out2;
+            __syncwarp();
+            if (out2 >= 3u && out2 < new_n) {
+                for (uint32_t k = lane; k < out2; k += 32u) {
+                    IrOp o = wsc.buf[k];
+                    uint8_t kop = o.op;
+                    if (kop == IR_JMP || kop == IR_JCC || (kop == IR_LEA && o.r2 == 255u)) {
+                        uint32_t t  = (uint32_t)o.imm;
+                        uint32_t nt = (t <= new_n) ? (uint32_t)wsc.idx_map[t] : out2;
+                        if (nt >= out2) nt = out2 - 1u;
+                        o.imm = (uint64_t)nt;
+                    }
+                    ops[k] = o;
+                }
+                __syncwarp();
+                new_n = out2;
+            }
+        }
         refresh_branch_targets(ops, new_n, lane);
         return new_n;
     }
@@ -816,50 +1227,49 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
 }
 
 __device__ __noinline__ bool sweep_dead_pure_defs(
-    IrOp* ops, uint32_t n, uint32_t lane, const UnrollWarpSmem& sm, UnrollWorkerScratch& wsc)
+    IrOp* ops, uint32_t n, uint32_t lane, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc)
 {
-    compute_exact_liveness(ops, n, lane, wsc);
-    uint32_t removed = 0u;
-    if (lane == 0u) {
-        for (uint32_t i = 0u; i < n; i++) {
-            IrOp& o = ops[i];
-            uint8_t op = o.op;
-            if (op == IR_NOP) continue;
+    compute_exact_liveness(ops, n, lane, sm, wsc);
+    uint32_t my_removed = 0u;
+    for (uint32_t i = lane; i < n; i += 32u) {
+        IrOp& o = ops[i];
+        uint8_t op = o.op;
+        if (op == IR_NOP) continue;
 
-            if ((op == IR_MOV_RR64 || op == IR_MOVSD_RR || op == IR_MOVSS_RR) && o.r1 == o.r2) {
-                o = {IR_NOP, 0, 0, (uint8_t)(o.flags & 1u), 0u, 0ULL};
-                removed = 1u;
-                continue;
-            }
+        if ((op == IR_MOV_RR64 || op == IR_MOVSD_RR || op == IR_MOVSS_RR) && o.r1 == o.r2) {
+            o = {IR_NOP, 0, 0, (uint8_t)(o.flags & 1u), 0u, 0ULL};
+            my_removed = 1u;
+            continue;
+        }
 
-            OpEffects e = ir_op_reg_effects(o);
-            bool pdef = (e.fl & 4u) != 0u;
-            bool wf   = (e.fl & 1u) != 0u;
+        uint16_t gd  = wsc.op_gd[i];
+        uint16_t xd  = wsc.op_xd[i];
+        uint8_t  flm = wsc.op_fl[i];
+        bool wf   = (flm & 1u) != 0u;
+        bool pdef = (flm & 4u) != 0u;
 
-            bool clean_dead_load = false;
-            if (!pdef && (o.flags & 0x30u) == 0u && sm.ht_ovf == 0u) {
-                uint8_t lw = 0u; bool lxmm = false;
-                if (is_mem_load_op(op, lw, lxmm) && o.r2 == RBP) {
-                    int32_t d = (int32_t)(int64_t)o.imm;
-                    int s = slot_ht_find(sm, d);
-                    if (s >= 0 && (sm.ht_flags[s] & 1u) == 0u && (lxmm || (o.r1 != RSP && o.r1 != RBP))) {
-                        clean_dead_load = true;
-                    }
+        bool clean_dead_load = false;
+        if (!pdef && (o.flags & 0x30u) == 0u && sm.ht_ovf == 0u) {
+            uint8_t lw = 0u; bool lxmm = false;
+            if (is_mem_load_op(op, lw, lxmm) && o.r2 == RBP) {
+                int32_t d = (int32_t)(int64_t)o.imm;
+                int s = slot_ht_find(sm, d);
+                if (s >= 0 && (sm.ht_flags[s] & 1u) == 0u && (lxmm || (o.r1 != RSP && o.r1 != RBP))) {
+                    clean_dead_load = true;
                 }
             }
-            if (!pdef && !clean_dead_load) continue;
-            if (e.gd == 0u && e.xd == 0u) continue;
+        }
+        if (!pdef && !clean_dead_load) continue;
+        if (gd == 0u && xd == 0u) continue;
 
-            uint16_t og, ox; uint8_t ofl;
-            get_live_out(ops, i, n, wsc, og, ox, ofl);
-            if ((e.gd & og) == 0u && (e.xd & ox) == 0u && (!wf || ofl == 0u)) {
-                o = {IR_NOP, 0, 0, (uint8_t)(o.flags & 1u), 0u, 0ULL};
-                removed = 1u;
-            }
+        uint16_t og, ox; uint8_t ofl;
+        get_live_out(ops, i, n, wsc, og, ox, ofl);
+        if ((gd & og) == 0u && (xd & ox) == 0u && (!wf || ofl == 0u)) {
+            o = {IR_NOP, 0, 0, (uint8_t)(o.flags & 1u), 0u, 0ULL};
+            my_removed = 1u;
         }
     }
-    __syncwarp();
-    return __shfl_sync(0xFFFFFFFFu, removed, 0) != 0u;
+    return (__any_sync(0xFFFFFFFFu, my_removed != 0u) != 0);
 }
 
 // ============================================================
@@ -1327,9 +1737,64 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
     uint32_t n = io_n;
     if (n < 10u || n >= UNROLL_MAX_IR_OPS) return false;
 
+    // Fast 32-lane pre-check BEFORE classify_rbp_slots & compute_exact_liveness:
+    // require compact call-free backward `IR_JMP` with header `JCC -> latch+1` AND RBP IV store right before latch!
+    uint32_t my_cand = 0u;
+    for (uint32_t latch = 5u + lane; latch + 1u < n; latch += 32u) {
+        if (ops[latch].op != IR_JMP) continue;
+        uint32_t hdr = (uint32_t)ops[latch].imm;
+        if (hdr < 3u || hdr >= latch || (latch - hdr) > MAX_FULL_BODY_OPS + 32u) continue;
+        uint8_t prev_op = ops[hdr - 1u].op;
+        if (prev_op == IR_JMP || prev_op == IR_RET || prev_op == IR_LEAVE || prev_op == IR_UD2) continue;
+        int32_t lp = (int32_t)latch - 1;
+        while (lp > (int32_t)hdr && ops[lp].op == IR_NOP) lp--;
+        if (lp <= (int32_t)hdr) continue;
+        uint8_t lop = ops[lp].op;
+        if (!((lop == IR_MOV_MR32 || lop == IR_MOV_MR64) && ops[lp].r1 == RBP && (int32_t)(int64_t)ops[lp].imm < 0)) continue;
+        uint32_t lim = (hdr + 20u < latch) ? (hdr + 20u) : latch;
+        bool jcc_ok = false;
+        for (uint32_t k = hdr; k < lim; k++) {
+            if (ops[k].op == IR_JCC) {
+                if ((uint32_t)ops[k].imm == latch + 1u) jcc_ok = true;
+                break;
+            }
+        }
+        if (!jcc_ok) continue;
+        bool bad = false;
+        for (uint32_t k = hdr; k < latch; k++) {
+            uint8_t kop = ops[k].op;
+            if (kop == IR_CALL_SYM || kop == IR_CALL_R64 || kop == IR_INLINE_ASM ||
+                kop == IR_ASM_BARRIER || kop == IR_RAW_BYTES) { bad = true; break; }
+            if ((kop == IR_JMP || kop == IR_JCC) && (uint32_t)ops[k].imm <= k) { bad = true; break; }
+        }
+        if (!bad) { my_cand = 1u; break; }
+    }
+    if (!__any_sync(0xFFFFFFFFu, my_cand != 0u)) return false;
+
     classify_rbp_slots(ops, n, lane, sm);
     if (sm.ht_ovf != 0u) return false;
-    compute_exact_liveness(ops, n, lane, wsc);
+
+    // Lazy liveness check: verify at least ONE loop passes `parse_loop_header_and_step` BEFORE running `compute_exact_liveness`!
+    uint32_t any_parsed = 0u;
+    if (lane == 0u) {
+        for (uint32_t latch = 5u; latch + 1u < n; latch++) {
+            if (ops[latch].op != IR_JMP) continue;
+            uint32_t hdr = (uint32_t)ops[latch].imm;
+            if (hdr < 3u || hdr >= latch || (latch - hdr) > MAX_FULL_BODY_OPS + 32u) continue;
+            uint8_t prev_op = ops[hdr - 1u].op;
+            if (prev_op == IR_JMP || prev_op == IR_RET || prev_op == IR_LEAVE || prev_op == IR_UD2) continue;
+            LoopDesc ld{};
+            if (parse_loop_header_and_step(ops, n, hdr, latch, sm, ld) &&
+                ld.bound_kind == BK_CONST &&
+                ld.step_start > ld.body_start && (ld.step_start - ld.body_start) <= MAX_FULL_BODY_OPS) {
+                any_parsed = 1u;
+                break;
+            }
+        }
+    }
+    if (__shfl_sync(0xFFFFFFFFu, any_parsed, 0) == 0u) return false;
+
+    compute_exact_liveness(ops, n, lane, sm, wsc);
 
     uint32_t did_unroll = 0u;
     uint32_t new_off = fm.ir_off;
@@ -1607,8 +2072,15 @@ __device__ __noinline__ bool run_scalarize_arrays(
     IrOp* ops, uint32_t& io_n, uint32_t lane, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc)
 {
     uint32_t n = io_n;
+    // Fast 32-lane pre-filter: skip entirely if function has 0 non-sentinel `IR_LEA RBP`!
+    uint32_t my_lea = 0u;
+    for (uint32_t i = lane; i < n; i += 32u) {
+        if (ops[i].op == IR_LEA && ops[i].r2 == RBP && ops[i].r1 != R11) { my_lea = 1u; break; }
+    }
+    if (!__any_sync(0xFFFFFFFFu, my_lea != 0u)) return false;
+
     uint32_t changed = 0u;
-    compute_exact_liveness(ops, n, lane, wsc);
+    compute_exact_liveness(ops, n, lane, sm, wsc);
 
     if (lane == 0u) {
         int psp = 0;
@@ -1987,10 +2459,10 @@ __device__ __noinline__ bool run_scalarize_arrays(
                 continue;
             }
 
-            // Default: invalidate all defined GP regs and RSP stack if RSP touched
-            OpEffects e = ir_op_reg_effects(o);
-            if ((e.gu | e.gd) & (1u << RSP)) psp = 0;
-            uint16_t gd = e.gd;
+            // Default: invalidate all defined GP regs and RSP stack if RSP touched (reuse precomputed wsc.op_gu/op_gd!)
+            uint16_t gu = wsc.op_gu[i];
+            uint16_t gd = wsc.op_gd[i];
+            if ((gu | gd) & (1u << RSP)) psp = 0;
             while (gd != 0u) {
                 int b = __ffs((uint32_t)gd) - 1;
                 gd &= (uint16_t)(gd - 1u);
@@ -2005,7 +2477,7 @@ __device__ __noinline__ bool run_scalarize_arrays(
     if (changed != 0u) {
         // Sweep dead address-computation chains (including dead `IR_LEA r, RBP`, preserving `R11` volatile sentinels!)
         classify_rbp_slots(ops, n, lane, sm);
-        for (int s = 0; s < 3; s++) {
+        for (int s = 0; s < 2; s++) {
             if (!sweep_dead_pure_defs(ops, n, lane, sm, wsc)) break;
         }
         io_n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
@@ -2032,9 +2504,69 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
     uint32_t n = io_n;
     if (n < 10u || n >= UNROLL_MAX_IR_OPS) return false;
 
+    // Fast 32-lane pre-check BEFORE classify_rbp_slots & compute_exact_liveness:
+    // require unvisited compact call-free single-BB backward `IR_JMP` with header `JCC -> latch+1` AND RBP IV store!
+    uint32_t my_cand = 0u;
+    for (uint32_t latch = 5u + lane; latch + 1u < n; latch += 32u) {
+        if (ops[latch].op != IR_JMP) continue;
+        uint32_t hdr = (uint32_t)ops[latch].imm;
+        if (hdr < 3u || hdr >= latch || (latch - hdr) > MAX_RT2_BODY_OPS + 36u) continue;
+        bool skipped = false;
+        for (uint32_t s = 0u; s < sm.n_skip_hdrs; s++) {
+            if (sm.skip_hdrs[s] == hdr) { skipped = true; break; }
+        }
+        if (skipped) continue;
+        int32_t lp = (int32_t)latch - 1;
+        while (lp > (int32_t)hdr && ops[lp].op == IR_NOP) lp--;
+        if (lp <= (int32_t)hdr) continue;
+        uint8_t lop = ops[lp].op;
+        if (!((lop == IR_MOV_MR32 || lop == IR_MOV_MR64) && ops[lp].r1 == RBP && (int32_t)(int64_t)ops[lp].imm < 0)) continue;
+        uint32_t lim = (hdr + 24u < latch) ? (hdr + 24u) : latch;
+        uint32_t jcc_pos = 0u;
+        for (uint32_t k = hdr; k < lim; k++) {
+            if (ops[k].op == IR_JCC) {
+                if ((uint32_t)ops[k].imm == latch + 1u) jcc_pos = k;
+                break;
+            }
+        }
+        if (jcc_pos == 0u) continue;
+        bool bad = false;
+        for (uint32_t k = jcc_pos + 1u; k < latch; k++) {
+            uint8_t kop = ops[k].op;
+            if (kop == IR_JMP || kop == IR_JCC || kop == IR_RET || kop == IR_LEAVE ||
+                kop == IR_CALL_SYM || kop == IR_CALL_R64 || kop == IR_INLINE_ASM ||
+                kop == IR_ASM_BARRIER || kop == IR_RAW_BYTES) { bad = true; break; }
+        }
+        if (!bad) { my_cand = 1u; break; }
+    }
+    if (!__any_sync(0xFFFFFFFFu, my_cand != 0u)) return false;
+
     classify_rbp_slots(ops, n, lane, sm);
     if (sm.ht_ovf != 0u) return false;
-    compute_exact_liveness(ops, n, lane, wsc);
+
+    // Lazy liveness check: verify at least ONE unvisited loop passes `parse_loop_header_and_step` BEFORE `compute_exact_liveness`!
+    uint32_t any_rt_parsed = 0u;
+    if (lane == 0u) {
+        for (uint32_t latch = 5u; latch + 1u < n; latch++) {
+            if (ops[latch].op != IR_JMP) continue;
+            uint32_t hdr = (uint32_t)ops[latch].imm;
+            if (hdr < 3u || hdr >= latch || (latch - hdr) > MAX_RT2_BODY_OPS + 36u) continue;
+            bool skipped = false;
+            for (uint32_t s = 0u; s < sm.n_skip_hdrs; s++) {
+                if (sm.skip_hdrs[s] == hdr) { skipped = true; break; }
+            }
+            if (skipped) continue;
+            LoopDesc ld{};
+            if (parse_loop_header_and_step(ops, n, hdr, latch, sm, ld) &&
+                ld.step_start > ld.body_start && (ld.step_start - ld.body_start) <= MAX_RT2_BODY_OPS) {
+                any_rt_parsed = 1u;
+                break;
+            }
+        }
+    }
+    if (__shfl_sync(0xFFFFFFFFu, any_rt_parsed, 0) == 0u) return false;
+
+    compute_exact_liveness(ops, n, lane, sm, wsc);
 
     uint32_t did_unroll = 0u;
     uint32_t new_off = fm.ir_off;
@@ -2265,6 +2797,44 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
                 return false;
             };
 
+            auto try_match_lea_sib = [&](uint32_t pos, uint8_t r_idx, uint32_t& out_lea_k, int64_t& out_scale) -> bool {
+                if (pos >= ld.step_start) return false;
+                auto check_sib = [&](uint32_t q) -> bool {
+                    const IrOp& lo = ops[q];
+                    if (lo.op != IR_LEA_SIB) return false;
+                    uint8_t idx_r = (uint8_t)(lo.aux & 0xFFu);
+                    uint8_t sc    = (uint8_t)((lo.aux >> 8) & 0xFFu);
+                    if (idx_r != r_idx || lo.r2 == r_idx || sc > 3u) return false;
+                    if (lo.r1 >= 16u || lo.r1 == RSP || lo.r1 == RBP) return false;
+                    if (lo.r1 != r_idx && (wsc.live_gp[q + 1u] & (1u << r_idx)) != 0u) return false;
+                    out_lea_k = q;
+                    out_scale = 1LL << sc;
+                    return true;
+                };
+                if (check_sib(pos)) return true;
+                uint8_t rbase = 255u;
+                if (pos + 1u < ld.step_start && is_pure_base_op(ops[pos], r_idx, rbase) && check_sib(pos + 1u)) {
+                    return true;
+                }
+                return false;
+            };
+
+            auto emit_lea_sib_offset_fold = [&](uint32_t& pos, uint32_t start_k, uint32_t lea_k, int64_t byte_off, uint32_t& io_k) -> bool {
+                int64_t nd = (int64_t)(int32_t)(int64_t)ops[lea_k].imm + byte_off;
+                if (nd < -2147483648LL || nd > 2147483647LL) return false;
+                for (uint32_t q = start_k; q < lea_k; q++) {
+                    IrOp co = ops[q];
+                    co.flags &= 0x30u;
+                    wsc.buf[pos++] = co;
+                }
+                IrOp lo = ops[lea_k];
+                lo.flags &= 0x30u;
+                lo.imm = (uint64_t)(int64_t)(int32_t)nd;
+                wsc.buf[pos++] = lo;
+                io_k = lea_k;
+                return true;
+            };
+
             // Emit folded `+(u * scale)` right after `ops[add_k]`, directly into adjacent dead-addr load/store if possible!
             auto emit_addr_offset_fold = [&](uint32_t& pos, uint32_t add_k, uint8_t r_addr, int64_t byte_off, uint32_t& io_k) {
                 if (add_k + 1u < ld.step_start && (ops[add_k + 1u].flags & 0x30u) == 0u) {
@@ -2374,8 +2944,13 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
                     }
                     uint8_t r_iv = ops[k].r1;
 
-                    // Pattern P1: Direct scaled pointer `[base + i*scale + 0]` -> fold `+(u * scale)` into disp!
+                    // Pattern P1: Direct scaled pointer `[base + i*scale + 0]` (either `IR_LEA_SIB` or `SHL + ADD`)!
                     {
+                        uint32_t lea_k = 0u; int64_t sib_scale = 1LL;
+                        if (try_match_lea_sib(k + 1u, r_iv, lea_k, sib_scale) &&
+                            emit_lea_sib_offset_fold(out_p, k, lea_k, (int64_t)u * sib_scale, k)) {
+                            continue;
+                        }
                         uint32_t p = k + 1u;
                         int64_t scale = 1LL;
                         if (p < ld.step_start && get_scale_factor(ops[p], r_iv, scale)) {
@@ -2397,17 +2972,31 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
                     // Since `u = 0` already executed `row + i` without UB and `u` executes `row + (i + u)`,
                     // `(int64_t)(int32_t)(row + (i + u)) == (int64_t)(int32_t)(row + i) + u` is 100% exact!
                     if (no_wrapv && is_signed_lt && ld.iv_width == 4u && ld.iv_signed_load &&
-                        k >= ld.body_start + 2u && k + 3u < ld.step_start &&
+                        k >= ld.body_start + 1u && k + 3u < ld.step_start &&
                         ops[k + 1u].op == IR_ADD_RR32 && ops[k + 1u].r1 == r_iv &&
                         ops[k + 2u].op == IR_MOVSXD_RR && ops[k + 2u].r1 == r_iv && ops[k + 2u].r2 == r_iv)
                     {
                         uint8_t r_row = ops[k + 1u].r2;
-                        if (r_row != r_iv && r_row < 16u &&
-                            ops[k - 1u].op == IR_MOV_RR64 && ops[k - 1u].r1 == r_row &&
-                            ops[k - 2u].op == IR_MOVSXD_RM && ops[k - 2u].r1 == ops[k - 1u].r2 &&
-                            ops[k - 2u].r2 == RBP && (ops[k - 2u].flags & 0x30u) == 0u &&
-                            is_slot_loop_invariant((int32_t)(int64_t)ops[k - 2u].imm))
-                        {
+                        bool row_inv = false;
+                        if (r_row != r_iv && r_row < 16u) {
+                            if (k >= ld.body_start + 2u &&
+                                ops[k - 1u].op == IR_MOV_RR64 && ops[k - 1u].r1 == r_row &&
+                                ops[k - 2u].op == IR_MOVSXD_RM && ops[k - 2u].r1 == ops[k - 1u].r2 &&
+                                ops[k - 2u].r2 == RBP && (ops[k - 2u].flags & 0x30u) == 0u &&
+                                is_slot_loop_invariant((int32_t)(int64_t)ops[k - 2u].imm)) {
+                                row_inv = true;
+                            } else if (ops[k - 1u].op == IR_MOVSXD_RM && ops[k - 1u].r1 == r_row &&
+                                       ops[k - 1u].r2 == RBP && (ops[k - 1u].flags & 0x30u) == 0u &&
+                                       is_slot_loop_invariant((int32_t)(int64_t)ops[k - 1u].imm)) {
+                                row_inv = true;
+                            }
+                        }
+                        if (row_inv) {
+                            uint32_t lea_k = 0u; int64_t sib_scale = 1LL;
+                            if (try_match_lea_sib(k + 3u, r_iv, lea_k, sib_scale) &&
+                                emit_lea_sib_offset_fold(out_p, k, lea_k, (int64_t)u * sib_scale, k)) {
+                                continue;
+                            }
                             uint32_t p = k + 3u;
                             int64_t scale = 1LL;
                             if (p < ld.step_start && get_scale_factor(ops[p], r_iv, scale)) {
@@ -2589,42 +3178,8 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
 }
 
 // ============================================================
-// Helper Kernels & Main Work-Stealing Warp Kernel
+// Main Work-Stealing Warp Kernel
 // ============================================================
-__global__ void k_check_any_unroll(
-    const FuncJob* __restrict__ d_jobs,
-    const TuEnv* __restrict__ d_envs,
-    uint32_t num_jobs,
-    uint32_t* __restrict__ d_any)
-{
-    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (jid >= num_jobs) return;
-    const FuncJob fj = d_jobs[jid];
-    if (job_is_dead_or_dup(fj)) return;
-    if (env_wants_unroll(d_envs[fj.tu_id].compile_flags)) {
-        atomicOr(d_any, 1u);
-    }
-}
-
-__global__ void k_sync_icf_dups(
-    const FuncJob* __restrict__ d_jobs,
-    uint32_t num_jobs,
-    const uint32_t* __restrict__ d_old_ir_off,
-    IrFuncMeta* __restrict__ d_meta)
-{
-    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (jid >= num_jobs) return;
-    if (!(d_jobs[jid].func_flags & 512u)) return;
-    uint32_t my_off = d_meta[jid].ir_off;
-    if (d_meta[jid].ir_len == 0u) return;
-    for (uint32_t c = 0u; c < num_jobs; c++) {
-        if (!(d_jobs[c].func_flags & 512u) && d_old_ir_off[c] == my_off) {
-            d_meta[jid] = d_meta[c];
-            break;
-        }
-    }
-}
-
 __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
     const FuncJob* __restrict__ d_jobs,
     const uint32_t* __restrict__ d_sorted_job_idx,
@@ -2635,9 +3190,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
     uint32_t* __restrict__ d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* __restrict__ d_meta,
-    uint32_t* __restrict__ d_old_ir_off,
-    uint32_t* __restrict__ d_any_changed,
-    uint32_t* __restrict__ d_has_icf_dup,
     UnrollWorkerScratch* __restrict__ d_wscratch)
 {
     __shared__ UnrollWarpSmem s_smem[WARPS_PER_BLOCK];
@@ -2656,13 +3208,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
         if (idx >= num_jobs) break;
 
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[idx] : idx;
-        if (lane == 0u) d_old_ir_off[jid] = d_meta[jid].ir_off;
-
         const FuncJob fj = d_jobs[jid];
-        if ((fj.func_flags & 512u) != 0u) {
-            if (lane == 0u) atomicOr(d_has_icf_dup, 1u);
-            continue;
-        }
         if (job_is_dead_or_dup(fj)) continue;
 
         const TuEnv& env = d_envs[fj.tu_id];
@@ -2690,33 +3236,19 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
 
         bool any_changed = false;
 
-        // -----------------------------------------------------------------
-        // Part 1: Full Small Constant-Trip Inner-Loop Unrolling (up to 4 loops)
-        //         + Post-Unroll Stack-Array Scalarization
-        // -----------------------------------------------------------------
-        bool any_full = false;
+        // Part 1: Full Small Constant-Trip Inner-Loop Unrolling (up to 4 loops) + Post-Unroll Stack-Array Scalarization
         for (int pass = 0; pass < 4; pass++) {
             if (!try_full_unroll_one_loop(ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc)) {
                 break;
             }
-            any_full = true;
             any_changed = true;
-            run_scalarize_arrays(ops, n, lane, sm, wsc);
-            if (lane == 0u) fm.ir_len = n;
-            __syncwarp();
-        }
-        if (any_full) {
-            // One final scalarize + compact pass in case nested unrolling exposed more stack array slots!
             if (run_scalarize_arrays(ops, n, lane, sm, wsc)) {
                 if (lane == 0u) fm.ir_len = n;
                 __syncwarp();
             }
         }
 
-        // -----------------------------------------------------------------
-        // Part 2: Overflow-Proof `4x`/`2x` Runtime-Counted & Large-Const
-        //         Single-BB Innermost Loop Unrolling (up to 4 loops/function)
-        // -----------------------------------------------------------------
+        // Part 2: Overflow-Proof `4x`/`2x` Runtime-Counted & Large-Const Single-BB Innermost Loop Unrolling
         for (int pass = 0; pass < 4; pass++) {
             if (!try_runtime_unroll_one_loop(ops, n, lane, env.compile_flags, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc)) {
                 break;
@@ -2726,7 +3258,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
 
         if (any_changed && lane == 0u) {
             d_meta[jid] = fm;
-            atomicOr(d_any_changed, 1u);
         }
         __syncwarp();
     }
@@ -2746,19 +3277,17 @@ void launch_ir_opt_unroll(
     uint32_t* d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* d_meta,
-    DevBuf& scratch_buf)
+    DevBuf& scratch_buf,
+    uint32_t wave_compile_flags)
 {
     if (num_jobs == 0u) return;
+    if (wave_compile_flags != 0u &&
+        (cf_opt_level(wave_compile_flags) < 3u ||
+         (wave_compile_flags & (CF_NO_UNROLL_LOOPS | CF_SYNTAX_ONLY)) != 0u ||
+         cf_is_opt_size(wave_compile_flags))) {
+        return;
+    }
 
-    // 1. Fast check if ANY live job enables `-O3` loop unrolling: zero work on `-O0/-O1/-O2/-Os` waves!
-    uint32_t* d_ctrl_probe = scratch_buf.ensure<uint32_t>(16u);
-    CUDA_CHECK(cudaMemsetAsync(d_ctrl_probe, 0, sizeof(uint32_t)));
-    k_check_any_unroll<<<(num_jobs + 255u) / 256u, 256u>>>(d_jobs, d_envs, num_jobs, d_ctrl_probe);
-    uint32_t h_any = 0u;
-    CUDA_CHECK(cudaMemcpy(&h_any, d_ctrl_probe, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    if (h_any == 0u) return;
-
-    // 2. Partition `scratch_buf` for control words, `old_ir_off`, and per-warp scratch
     uint32_t active_warps = (num_jobs < NUM_WORK_WARPS) ? num_jobs : NUM_WORK_WARPS;
     if (active_warps < 1u) active_warps = 1u;
     uint32_t work_blocks = (active_warps + WARPS_PER_BLOCK - 1u) / WARPS_PER_BLOCK;
@@ -2767,29 +3296,20 @@ void launch_ir_opt_unroll(
 
     auto align16 = [](size_t x) -> size_t { return (x + 15ULL) & ~15ULL; };
     size_t off_ctrl   = 0ULL;
-    size_t off_oldoff = align16(off_ctrl   + 16ULL * sizeof(uint32_t));
-    size_t off_wscr   = align16(off_oldoff + (size_t)num_jobs * sizeof(uint32_t));
-    size_t total_sz   = align16(off_wscr   + (size_t)(work_blocks * WARPS_PER_BLOCK) * sizeof(UnrollWorkerScratch));
+    size_t off_wscr   = align16(off_ctrl + 16ULL * sizeof(uint32_t));
+    size_t total_sz   = align16(off_wscr + (size_t)(work_blocks * WARPS_PER_BLOCK) * sizeof(UnrollWorkerScratch));
 
     uint8_t* base              = scratch_buf.ensure<uint8_t>(total_sz);
     uint32_t* d_ctrl           = reinterpret_cast<uint32_t*>(base + off_ctrl);
-    uint32_t* d_old_off        = reinterpret_cast<uint32_t*>(base + off_oldoff);
     UnrollWorkerScratch* d_wsc = reinterpret_cast<UnrollWorkerScratch*>(base + off_wscr);
 
-    CUDA_CHECK(cudaMemsetAsync(d_ctrl, 0, 4u * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemsetAsync(d_ctrl, 0, sizeof(uint32_t)));
 
-    // 3. Launch GPU-parallel `-O3` Loop Unrolling & Post-Unroll Stack-Array Scalarization pass
+    static std::once_flag s_unr_once;
+    std::call_once(s_unr_once, []() { gpu_prefer_max_l1(k_opt_unroll); });
     k_opt_unroll<<<work_blocks, BLOCK_THREADS>>>(
-        d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ctrl + 0u,
-        d_ir_arena, d_ir_bump, ir_arena_cap, d_meta,
-        d_old_off, d_ctrl + 1u, d_ctrl + 2u, d_wsc);
-
-    // 4. Sync multi-TU ICF duplicates if any canonical IR slices changed
-    uint32_t h_flags[2] = {0u, 0u};
-    CUDA_CHECK(cudaMemcpy(h_flags, d_ctrl + 1u, 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    if (h_flags[0] != 0u && h_flags[1] != 0u) {
-        k_sync_icf_dups<<<(num_jobs + 255u) / 256u, 256u>>>(d_jobs, num_jobs, d_old_off, d_meta);
-    }
+        d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ctrl,
+        d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc);
 }
 
 } // namespace arch_d

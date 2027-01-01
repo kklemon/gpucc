@@ -1173,37 +1173,72 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
     OptTraceRec* d_otr = S.tr ? S.P.opt_trace.ensure<OptTraceRec>(1) : nullptr;
     if (S.tr) CUDA_CHECK(cudaMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
 
+    cudaEvent_t oe_sroa = nullptr, oe_ltco = nullptr, oe_unr = nullptr,
+                oe_cfg = nullptr, oe_cmov = nullptr, oe_ra = nullptr;
+    if (S.tr) {
+        CUDA_CHECK(cudaEventCreate(&oe_sroa));
+        CUDA_CHECK(cudaEventCreate(&oe_ltco));
+        CUDA_CHECK(cudaEventCreate(&oe_unr));
+        CUDA_CHECK(cudaEventCreate(&oe_cfg));
+        CUDA_CHECK(cudaEventCreate(&oe_cmov));
+        CUDA_CHECK(cudaEventCreate(&oe_ra));
+    }
+
     CUDA_CHECK(cudaEventRecord(S.P.ev0));
     if (S.total_funcs > 0) {
+        const uint32_t* icf_canon = S.enable_icf ? S.d_icf_canon : nullptr;
         if (cf_opt_level(S.compile_flags) >= 2u) {
             arch_d::launch_ir_opt_inline_sroa(
                 S.warp_blocks, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
-                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
+                S.compile_flags, icf_canon);
+            if (S.tr) CUDA_CHECK(cudaEventRecord(oe_sroa));
             arch_d::launch_ir_opt_loop_tco(
                 S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
-                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
+                S.compile_flags);
+            if (S.tr) CUDA_CHECK(cudaEventRecord(oe_ltco));
             if (cf_opt_level(S.compile_flags) >= 3u &&
                 !(S.compile_flags & CF_NO_UNROLL_LOOPS) &&
                 !cf_is_opt_size(S.compile_flags)) {
                 arch_d::launch_ir_opt_unroll(
                     S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
-                    S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+                    S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
+                    S.compile_flags);
             }
+            if (S.tr) CUDA_CHECK(cudaEventRecord(oe_unr));
             arch_d::launch_ir_opt_cfg(
                 S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
-                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
+                S.compile_flags);
+            if (S.tr) CUDA_CHECK(cudaEventRecord(oe_cfg));
             arch_d::launch_ir_opt_cmov_select(
                 S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+            if (S.tr) CUDA_CHECK(cudaEventRecord(oe_cmov));
+        } else if (S.tr) {
+            CUDA_CHECK(cudaEventRecord(oe_sroa));
+            CUDA_CHECK(cudaEventRecord(oe_ltco));
+            CUDA_CHECK(cudaEventRecord(oe_unr));
+            CUDA_CHECK(cudaEventRecord(oe_cfg));
+            CUDA_CHECK(cudaEventRecord(oe_cmov));
         }
         arch_d::launch_opt_regalloc(
             S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs, S.ts.d_src, S.total_funcs,
             S.d_bumps + 4, S.d_ir_arena, S.d_meta, d_otr);
+        if (S.tr) CUDA_CHECK(cudaEventRecord(oe_ra));
         if (cf_opt_level(S.compile_flags) >= 2u) {
             arch_d::launch_ir_opt_post_ra_finish(
                 S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
-                S.total_funcs, S.d_ir_arena, S.d_meta);
+                S.total_funcs, S.d_ir_arena, S.d_meta, icf_canon);
         }
+    } else if (S.tr) {
+        CUDA_CHECK(cudaEventRecord(oe_sroa));
+        CUDA_CHECK(cudaEventRecord(oe_ltco));
+        CUDA_CHECK(cudaEventRecord(oe_unr));
+        CUDA_CHECK(cudaEventRecord(oe_cfg));
+        CUDA_CHECK(cudaEventRecord(oe_cmov));
+        CUDA_CHECK(cudaEventRecord(oe_ra));
     }
     CUDA_CHECK(cudaEventRecord(S.P.ev1));
     CUDA_CHECK(cudaEventSynchronize(S.P.ev1));
@@ -1211,10 +1246,21 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
     CUDA_CHECK(cudaEventElapsedTime(&fms, S.P.ev0, S.P.ev1));
     prof.gpu_ir_opt_regalloc_ms = fms;
     if (S.tr) {
+        float t_sroa = 0, t_ltco = 0, t_unr = 0, t_cfg = 0, t_cmov = 0, t_ra = 0, t_post = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&t_sroa, S.P.ev0, oe_sroa));
+        CUDA_CHECK(cudaEventElapsedTime(&t_ltco, oe_sroa, oe_ltco));
+        CUDA_CHECK(cudaEventElapsedTime(&t_unr,  oe_ltco, oe_unr));
+        CUDA_CHECK(cudaEventElapsedTime(&t_cfg,  oe_unr,  oe_cfg));
+        CUDA_CHECK(cudaEventElapsedTime(&t_cmov, oe_cfg,  oe_cmov));
+        CUDA_CHECK(cudaEventElapsedTime(&t_ra,   oe_cmov, oe_ra));
+        CUDA_CHECK(cudaEventElapsedTime(&t_post, oe_ra,   S.P.ev1));
+        cudaEventDestroy(oe_sroa); cudaEventDestroy(oe_ltco); cudaEventDestroy(oe_unr);
+        cudaEventDestroy(oe_cfg);  cudaEventDestroy(oe_cmov); cudaEventDestroy(oe_ra);
         OptTraceRec ot{};
         CUDA_CHECK(cudaMemcpy(&ot, d_otr, sizeof(OptTraceRec), cudaMemcpyDeviceToHost));
-        fprintf(stderr, "[TRACE] OptRA done (%.2fms slow_opt=%uKclk@tu=%u(%u ir, nc=%u): s0=%uK s1=%uK sj=%uK cand=%uK lea=%uK rew=%uK s3=%uK)\n",
-                fms, ot.max_kclk, ot.tu_id, ot.ir_len, ot.nc,
+        fprintf(stderr, "[TRACE] OptRA done (%.2fms [sroa=%.2f ltco=%.2f unr=%.2f cfg=%.2f cmov=%.2f ra=%.2f post=%.2f] slow_opt=%uKclk@tu=%u(%u ir, nc=%u): s0=%uK s1=%uK sj=%uK cand=%uK lea=%uK rew=%uK s3=%uK)\n",
+                fms, t_sroa, t_ltco, t_unr, t_cfg, t_cmov, t_ra, t_post,
+                ot.max_kclk, ot.tu_id, ot.ir_len, ot.nc,
                 ot.s0_kclk, ot.s1_kclk, ot.s2_setjmp_kclk, ot.s2_cand_kclk, ot.s2_lea_kclk, ot.s2_rew_kclk, ot.s3_kclk);
         fflush(stderr);
     }
