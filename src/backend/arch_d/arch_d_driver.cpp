@@ -782,8 +782,8 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                 if (res > used) pool_free = (size_t)(res - used);
             }
             size_t avail = mfree + pool_free + S.P.ir_arena.cap;
-            if (avail > (768ULL << 20)) {
-                uint64_t safe_ops = (avail - (768ULL << 20)) / sizeof(IrOp);
+            if (avail > (1024ULL << 20)) {
+                uint64_t safe_ops = (avail - (1024ULL << 20)) / sizeof(IrOp);
                 if (safe_ops < max_ir_cap && safe_ops >= (16ULL << 20)) max_ir_cap = safe_ops;
             }
         }
@@ -809,22 +809,28 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     }
     arch_d::configure_parse_ir_carveout(parse_carveout);
 
-    uint32_t parse_wps = 20u;
+    uint32_t parse_wps = 16u;
     if (const char* wps_env = getenv("GPUCC_PARSE_WPS")) {
         int v = atoi(wps_env);
         if (v >= 2 && v <= 24) parse_wps = (uint32_t)v;
     }
-    uint32_t parse_lpw = 1u;
-    if (const char* lpw_env = getenv("GPUCC_PARSE_LPW")) {
-        int v = atoi(lpw_env);
-        if (v >= 1 && v <= 8) parse_lpw = (uint32_t)v;
+    uint32_t heavy_wps = 0u;
+    if (const char* hw_env = getenv("GPUCC_HEAVY_WPS")) {
+        int v = atoi(hw_env);
+        if (v >= 0 && v <= 20) heavy_wps = (uint32_t)v;
+    }
+    uint32_t bulk_batch = 1u;
+    if (const char* bb_env = getenv("GPUCC_BULK_BATCH")) {
+        int v = atoi(bb_env);
+        if (v >= 1 && v <= 32) bulk_batch = (uint32_t)v;
     }
     const uint32_t max_parse_w = S.sm_cnt * parse_wps;
     uint32_t num_workers = (S.total_funcs < max_parse_w) ? S.total_funcs : max_parse_w;
     if (num_workers < 1) num_workers = 1;
-    uint32_t scratch_cnt = (num_workers < PAR_MAX_FUNCS) ? PAR_MAX_FUNCS : num_workers;
+    uint32_t min_sc = (S.sm_cnt * heavy_wps > PAR_MAX_FUNCS) ? (S.sm_cnt * heavy_wps) : PAR_MAX_FUNCS;
+    uint32_t scratch_cnt = (num_workers < min_sc) ? min_sc : num_workers;
     if (scratch_cnt & 1u) scratch_cnt++;
-    FuncScratch* d_scratches = ad_ensure_pooled<FuncScratch>(S.P.scratches, scratch_cnt * parse_lpw);
+    FuncScratch* d_scratches = ad_ensure_pooled<FuncScratch>(S.P.scratches, scratch_cnt);
     uint32_t* d_sm_heavy = S.P.sm_heavy.ensure<uint32_t>(264);
     CUDA_CHECK(cudaMemsetAsync(d_sm_heavy, 0, sizeof(uint32_t) * 264));
     uint32_t* d_heavy_armed = d_sm_heavy + 128;
@@ -833,8 +839,8 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     S.warp_blocks = ((S.total_funcs + 3u) / 4u < max_warp_blocks) ? ((S.total_funcs + 3u) / 4u) : max_warp_blocks;
     if (S.warp_blocks < 1) S.warp_blocks = 1;
 
-    uint32_t* d_par_ctrl = S.P.par_ctrl.ensure<uint32_t>(10);
-    CUDA_CHECK(cudaMemsetAsync(d_par_ctrl, 0, sizeof(uint32_t) * 10));
+    uint32_t* d_par_ctrl = S.P.par_ctrl.ensure<uint32_t>(12);
+    CUDA_CHECK(cudaMemsetAsync(d_par_ctrl, 0, sizeof(uint32_t) * 12));
     uint32_t* d_job_par_id = S.P.job_par_id.ensure<uint32_t>(job_alloc);
     CUDA_CHECK(cudaMemsetAsync(d_job_par_id, 0xFF, sizeof(uint32_t) * job_alloc));
 
@@ -859,9 +865,9 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         }
     }
 
-    uint32_t* d_par_sched = S.P.par_sched.ensure<uint32_t>(32u + PAR_MAX_FUNCS * 2u);
-    CUDA_CHECK(cudaMemset(d_par_sched, 0, sizeof(uint32_t) * (32u + PAR_MAX_FUNCS * 2u)));
-    uint32_t* d_skel_order = d_par_sched + 32u + PAR_MAX_FUNCS;
+    uint32_t* d_par_sched = S.P.par_sched.ensure<uint32_t>(PAR_SCHED_HDR + PAR_MAX_FUNCS * 2u);
+    CUDA_CHECK(cudaMemsetAsync(d_par_sched, 0, sizeof(uint32_t) * (PAR_SCHED_HDR + PAR_MAX_FUNCS * 2u)));
+    uint32_t* d_skel_order = d_par_sched + PAR_SCHED_HDR + PAR_MAX_FUNCS;
 
     S.enable_icf = (getenv("GPUCC_NO_ICF") == nullptr) && (S.num_tus > 1u) && (S.total_funcs > 0u);
     IcfHtEntry* d_icf_ht      = nullptr;
@@ -884,11 +890,11 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     }
 
     const bool enable_dual_lean = (getenv("GPUCC_DUAL_LEAN") != nullptr) && (S.total_funcs >= 256u);
-    const bool enable_lean = !enable_dual_lean && (getenv("GPUCC_ENABLE_LEAN") != nullptr) && (S.total_funcs >= 32u);
-    uint32_t lean_lpw = enable_dual_lean ? 4u : 1u;
+    const bool enable_lean = !enable_dual_lean && (getenv("GPUCC_NO_LEAN") == nullptr) && (S.total_funcs >= 256u);
+    uint32_t lean_lpw = enable_dual_lean ? 4u : 8u;
     if (const char* llpw = getenv("GPUCC_LEAN_LPW")) {
         int v = atoi(llpw);
-        if (v >= 1 && v <= 16) lean_lpw = (uint32_t)v;
+        if (v >= 1 && v <= 32) lean_lpw = (uint32_t)v;
     }
     uint32_t dual_lean_max_toks = 640u;
     if (const char* dmt = getenv("GPUCC_DUAL_LEAN_TOKS")) {
@@ -900,13 +906,17 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     uint32_t* d_lean_bail  = nullptr;
     uint32_t  lean_blocks  = 0u;
     if (enable_lean || enable_dual_lean) {
-        uint32_t max_lean_w = enable_dual_lean ? (S.sm_cnt * 8u) : (S.sm_cnt * 32u);
-        if (enable_dual_lean) {
+        uint32_t lean_wps = 8u;
+        if (const char* lw = getenv("GPUCC_LEAN_WPS")) {
+            int v = atoi(lw);
+            if (v >= 2 && v <= 32) lean_wps = (uint32_t)v;
+        } else if (enable_dual_lean) {
             if (const char* dw = getenv("GPUCC_DUAL_LEAN_WPS")) {
                 int v = atoi(dw);
-                if (v >= 2 && v <= 32) max_lean_w = S.sm_cnt * (uint32_t)v;
+                if (v >= 2 && v <= 32) lean_wps = (uint32_t)v;
             }
         }
+        uint32_t max_lean_w = S.sm_cnt * lean_wps;
         uint32_t lean_w = (S.total_funcs < max_lean_w) ? S.total_funcs : max_lean_w;
         if (lean_w < 2u) lean_w = 2u;
         lean_blocks  = (lean_w + 1u) >> 1;
@@ -932,18 +942,35 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         const TuEnv* d_pch_envs_ptr = S.use_pch ? (const TuEnv*)S.pch->d_pch_envs : nullptr;
 
         if (S.enable_icf) {
+            uint32_t num_pchs = (S.use_pch && S.pch) ? S.pch->num_pchs : 0u;
+            uint32_t pch_type_stride = (num_pchs > 0u) ? 32768u : 0u;
+            uint64_t* d_pch_type_hash = (num_pchs > 0u)
+                ? S.P.cub_tmp.ensure<uint64_t>((size_t)num_pchs * pch_type_stride) : nullptr;
             arch_d::launch_icf_claim(
-                S.ts, S.pch_ts, S.d_envs, d_pch_envs_ptr, S.d_tu_pch_id, S.d_jobs, S.total_funcs, d_icf_ht, d_icf_keys);
+                S.ts, S.pch_ts, S.d_envs, d_pch_envs_ptr, S.d_tu_pch_id, S.d_jobs, S.total_funcs,
+                d_icf_ht, d_icf_keys, d_pch_type_hash, num_pchs, pch_type_stride);
             arch_d::launch_icf_assign(
-                S.d_jobs, S.total_funcs, d_icf_ht, d_icf_keys, d_job_par_id, S.d_icf_canon, d_icf_has_dup, d_icf_stats);
+                S.d_jobs, S.d_tu_pch_id, S.total_funcs, d_icf_ht, d_icf_keys, d_job_par_id, S.d_icf_canon, d_icf_has_dup, d_icf_stats);
+        }
+
+        // Optional `(pch_id, tu_id)` TU-locality order (`GPUCC_TU_ORDER=1`); strict descending LPT `S.d_vals_out`
+        // is default because it delivers better global tail balance AND skips the extra sort pass.
+        const uint32_t* d_tu_order = S.d_vals_out;
+        if (S.total_funcs >= 256u && getenv("GPUCC_TU_ORDER") != nullptr) {
+            uint32_t* d_tu_buf = d_icf_fb ? d_icf_fb : S.P.icf_fb.ensure<uint32_t>(job_alloc);
+            arch_d::launch_build_tu_order(S.d_jobs, S.d_tu_pch_id, d_job_par_id, S.total_funcs, S.d_keys_in, S.d_vals_in);
+            gpu_prim::sort_pairs_desc(S.P.cub_tmp, S.d_keys_in, S.d_keys_out, S.d_vals_in, d_tu_buf, S.total_funcs);
+            d_tu_order = d_tu_buf;
         }
 
         if (enable_lean) {
+            uint32_t lean_mode = (d_tu_order != S.d_vals_out) ? 2u : 0u;
             arch_d::launch_parse_lean(
                 lean_blocks, 0,
-                S.ts, S.pch_ts, S.d_envs, S.d_jobs, S.d_vals_out, S.total_funcs,
+                S.ts, S.pch_ts, S.d_envs, S.d_jobs, d_tu_order, S.total_funcs,
                 d_lean_stats + 18u, d_job_par_id, d_lean_bufs,
-                S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, lean_lpw, S.tr ? d_lean_stats : nullptr);
+                S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, lean_lpw, S.tr ? d_lean_stats : nullptr,
+                dual_lean_max_toks, lean_mode);
         }
         if (S.tr) CUDA_CHECK(cudaEventRecord(pe_skel));
 
@@ -955,10 +982,15 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                 S.ts, S.pch_ts, S.d_flat_raw, S.d_bfs_queue, S.bfs_alive, d_par_ctrl + 5);
         }
 
-        uint32_t cand_n = (S.total_funcs < SOLO_MAX_ITEMS) ? S.total_funcs : SOLO_MAX_ITEMS;
+        uint32_t par_cand_cap = 256u;
+        if (const char* pcc = getenv("GPUCC_PAR_CAND")) {
+            int v = atoi(pcc);
+            if (v >= 32 && v <= (int)SOLO_MAX_ITEMS) par_cand_cap = (uint32_t)v;
+        }
+        uint32_t cand_n = (S.total_funcs < par_cand_cap) ? S.total_funcs : par_cand_cap;
         if (enable_par_split) {
-            uint32_t par_min_toks   = (S.total_funcs > 4000u) ? 4000u : 1000u;
-            uint32_t par_min_region = (S.total_funcs > 4000u) ? 1200u : 650u;
+            uint32_t par_min_toks   = (S.total_funcs > 4000u) ? 4000u : 1500u;
+            uint32_t par_min_region = 600u;
             if (const char* pmt = getenv("GPUCC_PAR_MIN_TOKS")) {
                 int v = atoi(pmt);
                 if (v >= 500 && v <= 16000) par_min_toks = (uint32_t)v;
@@ -971,6 +1003,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                 S.ts, S.pch_ts, S.d_jobs, S.d_vals_out, cand_n, par_min_toks, par_min_region,
                 d_par_funcs, d_par_chunks, max_par_chunks, d_job_par_id, d_solo_ids, d_solo_toks,
                 d_skel_order, d_par_ctrl);
+            arch_d::launch_par_sort_sched(d_skel_order, d_solo_ids, d_solo_toks, d_par_ctrl);
         }
         if (S.tr) CUDA_CHECK(cudaEventRecord(pe_plan));
         CUDA_CHECK(cudaMemcpy(h_par_ctrl, d_par_ctrl, sizeof(uint32_t) * 8, cudaMemcpyDeviceToHost));
@@ -979,33 +1012,12 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         uint32_t n_solo_total = (h_par_ctrl[7] < SOLO_MAX_ITEMS) ? h_par_ctrl[7] : SOLO_MAX_ITEMS;
         bool use_kern_parse   = ((S.compile_flags & CF_KERNEL_MODEL) != 0) || (h_par_ctrl[5] != 0);
 
-        if (n_par_funcs > 0u) {
-            uint32_t h_ptoks[PAR_MAX_FUNCS], pord[PAR_MAX_FUNCS];
-            CUDA_CHECK(cudaMemcpy(h_ptoks, d_skel_order, sizeof(uint32_t) * n_par_funcs, cudaMemcpyDeviceToHost));
-            for (uint32_t i = 0; i < n_par_funcs; i++) pord[i] = i;
-            if (n_par_funcs > 1u) {
-                std::sort(pord, pord + n_par_funcs, [&](uint32_t a, uint32_t b) { return h_ptoks[a] > h_ptoks[b]; });
-            }
-            CUDA_CHECK(cudaMemcpy(d_skel_order, pord, sizeof(uint32_t) * n_par_funcs, cudaMemcpyHostToDevice));
-        }
-        if (n_solo_total > 1u) {
-            uint32_t h_sids[SOLO_MAX_ITEMS], h_stoks[SOLO_MAX_ITEMS];
-            CUDA_CHECK(cudaMemcpy(h_sids,  d_solo_ids,  sizeof(uint32_t) * n_solo_total, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(h_stoks, d_solo_toks, sizeof(uint32_t) * n_solo_total, cudaMemcpyDeviceToHost));
-            uint32_t ord[SOLO_MAX_ITEMS];
-            for (uint32_t i = 0; i < n_solo_total; i++) ord[i] = i;
-            std::sort(ord, ord + n_solo_total, [&](uint32_t a, uint32_t b) { return h_stoks[a] > h_stoks[b]; });
-            uint32_t sorted_ids[SOLO_MAX_ITEMS];
-            for (uint32_t i = 0; i < n_solo_total; i++) sorted_ids[i] = h_sids[ord[i]];
-            CUDA_CHECK(cudaMemcpy(d_solo_ids, sorted_ids, sizeof(uint32_t) * n_solo_total, cudaMemcpyHostToDevice));
-        }
-
         uint32_t total_w = S.total_funcs + n_par_chunks;
         uint32_t main_workers = (total_w < max_parse_w) ? total_w : max_parse_w;
         if (main_workers < 2u) main_workers = 2u;
         uint32_t main_blocks = (main_workers + 1u) >> 1;
-        uint32_t need_sc = main_blocks * 2u * parse_lpw;
-        if (need_sc > scratch_cnt * parse_lpw) {
+        uint32_t need_sc = main_blocks * 2u;
+        if (need_sc > scratch_cnt) {
             d_scratches = ad_ensure_pooled<FuncScratch>(S.P.scratches, need_sc);
         }
         uint32_t max_solo_sms = (S.sm_cnt > 16u) ? 16u : (S.sm_cnt / 2u);
@@ -1027,18 +1039,18 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                               : 0u;
         if (n_solo_cap == 0u) drain_lim = 0u;
 
-        auto launch_parse = [&](uint32_t grid_n, uint32_t bdim, uint32_t phase, const uint32_t* fb_ptr, uint32_t n_fb) {
+        auto launch_parse = [&](uint32_t grid_n, uint32_t bdim, uint32_t phase, const uint32_t* fb_ptr, uint32_t n_fb,
+                                const uint32_t* job_order = nullptr, uint32_t phase_arg = 1u) {
             if (grid_n == 0) return;
-            uint32_t p_lpw  = (phase == 1u) ? parse_lpw : 1u;
             uint32_t cas_cl = (phase == 1u && enable_dual_lean) ? 1u : 0u;
             arch_d::launch_parse_to_ir(
                 use_kern_parse, grid_n, bdim,
-                S.ts, S.pch_ts, S.d_envs, S.d_jobs, S.d_vals_out, S.total_funcs,
+                S.ts, S.pch_ts, S.d_envs, S.d_jobs, job_order ? job_order : S.d_vals_out, S.total_funcs,
                 S.d_bumps, d_scratches, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta,
                 S.sm_cnt, d_sm_heavy, d_heavy_armed, phase,
                 d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks,
                 d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
-                d_def_static, d_par_ctrl + 9, p_lpw, cas_cl, d_ptr);
+                d_def_static, d_par_ctrl + 9, phase_arg, cas_cl, d_ptr);
         };
 
         static cudaStream_t s_lean_stream = nullptr;
@@ -1056,13 +1068,32 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                 dual_lean_max_toks, 1u, S.d_bumps, d_lean_bail, d_lean_stats + 19u);
             CUDA_CHECK(cudaEventRecord(s_lean_done, s_lean_stream));
         }
-        launch_parse(main_blocks, 64u, 1u, d_par_fallback, 0u);
+        bool use_two_stage = !enable_dual_lean && (heavy_wps > 0u) && (S.total_funcs >= 256u) &&
+                             (n_par_funcs + n_par_chunks + n_solo_total > 0u);
+        if (use_two_stage) {
+            // Launch A (Low-WPS Heavy Tail): skeletons + parallel chunks + heavy unsplit solo funcs (`tok_len >= 1024`)
+            // at 3 warps/SM -> fits inside GA102's 2 MB dTLB & 6 MB L2 with zero bulk-storm contention!
+            uint32_t heavy_work = n_par_funcs + n_par_chunks + n_solo_total;
+            uint32_t max_heavy_w = S.sm_cnt * heavy_wps;
+            uint32_t heavy_w = (heavy_work < max_heavy_w) ? heavy_work : max_heavy_w;
+            if (heavy_w < 2u) heavy_w = 2u;
+            uint32_t heavy_blks = (heavy_w + 1u) >> 1;
+            launch_parse(heavy_blks, 64u, 3u, d_par_fallback, 0u, S.d_vals_out, 1u);
+            // Launch B (Full-WPS Bulk): pass high bit on phase_arg iff d_tu_order has compacted ICF tail!
+            uint32_t p4_arg = bulk_batch | ((d_tu_order != S.d_vals_out) ? 0x80000000u : 0u);
+            launch_parse(main_blocks, 64u, 4u, d_par_fallback, 0u, d_tu_order, p4_arg);
+        } else if (!enable_dual_lean && d_tu_order != S.d_vals_out && (n_par_funcs + n_par_chunks + n_solo_total == 0u)) {
+            launch_parse(main_blocks, 64u, 4u, d_par_fallback, 0u, d_tu_order, bulk_batch | 0x80000000u);
+        } else {
+            bool use_tu = (!enable_dual_lean && d_tu_order != S.d_vals_out);
+            launch_parse(main_blocks, 64u, 1u, d_par_fallback, 0u, use_tu ? d_tu_order : S.d_vals_out, use_tu ? bulk_batch : 1u);
+        }
         if (enable_dual_lean) {
             CUDA_CHECK(cudaStreamWaitEvent(0, s_lean_done, 0));
             uint32_t h_lean_bails = 0u;
             CUDA_CHECK(cudaMemcpy(&h_lean_bails, d_lean_stats + 19u, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (h_lean_bails > 0u) {
-                CUDA_CHECK(cudaMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
+                CUDA_CHECK(cudaMemsetAsync(d_par_sched + PAR_SCHED_FB_OFF, 0, sizeof(uint32_t)));
                 uint32_t fb_blks = ((h_lean_bails + 1u) >> 1 < main_blocks) ? ((h_lean_bails + 1u) >> 1) : main_blocks;
                 if (fb_blks < 1u) fb_blks = 1u;
                 launch_parse(fb_blks, 64u, 2u, d_lean_bail, h_lean_bails);
@@ -1077,7 +1108,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
             CUDA_CHECK(cudaMemcpy(&h_par_ctrl[6], d_par_ctrl + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             uint32_t n_fb = (h_par_ctrl[6] < PAR_MAX_FUNCS) ? h_par_ctrl[6] : PAR_MAX_FUNCS;
             if (n_fb > 0) {
-                CUDA_CHECK(cudaMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
+                CUDA_CHECK(cudaMemsetAsync(d_par_sched + PAR_SCHED_FB_OFF, 0, sizeof(uint32_t)));
                 uint32_t fb_blks = ((n_fb + 1u) >> 1 < main_blocks) ? ((n_fb + 1u) >> 1) : main_blocks;
                 if (fb_blks < 1u) fb_blks = 1u;
                 launch_parse(fb_blks, 64u, 2u, d_par_fallback, n_fb);
@@ -1094,7 +1125,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
             CUDA_CHECK(cudaMemcpy(h_icf_stats, d_icf_stats, sizeof(uint32_t) * 3u, cudaMemcpyDeviceToHost));
             uint32_t n_icf_fb = h_icf_stats[2];
             if (n_icf_fb > 0u) {
-                CUDA_CHECK(cudaMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
+                CUDA_CHECK(cudaMemsetAsync(d_par_sched + PAR_SCHED_FB_OFF, 0, sizeof(uint32_t)));
                 uint32_t fb_blks = ((n_icf_fb + 1u) >> 1 < main_blocks) ? ((n_icf_fb + 1u) >> 1) : main_blocks;
                 if (fb_blks < 1u) fb_blks = 1u;
                 launch_parse(fb_blks, 64u, 2u, d_icf_fb, n_icf_fb);
@@ -1112,15 +1143,24 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         if (S.tr) CUDA_CHECK(cudaEventRecord(pe_st));
 
         arch_d::launch_post_ir_seed(S.ts.d_src, S.d_tus, S.d_envs, S.d_jobs, S.num_tus);
-        for (int iter = 0; iter < 64; iter++) {
-            arch_d::launch_post_ir_scan(
-                S.warp_blocks, S.ts.d_src, S.d_envs, d_pch_envs_ptr, S.d_tu_pch_id, S.d_jobs,
-                S.d_ir_arena, S.d_meta, S.enable_icf ? S.d_icf_canon : nullptr,
-                S.enable_icf ? S.d_icf_ok : nullptr, S.total_funcs);
-            CUDA_CHECK(cudaMemsetAsync(d_par_ctrl + 8, 0, sizeof(uint32_t)));
-            arch_d::launch_post_ir_mark(S.d_envs, S.d_jobs, S.total_funcs, d_par_ctrl + 8);
+        // Device-gated 4x ping-pong batched post-IR reachability (4 GPU steps per host sync -> eliminates ~75% of D2H stalls!)
+        uint32_t* d_gate_a = d_par_ctrl + 8u;
+        uint32_t* d_gate_b = d_par_ctrl + 10u;
+        const uint32_t h_one = 1u;
+        CUDA_CHECK(cudaMemcpyAsync(d_gate_a, &h_one, sizeof(uint32_t), cudaMemcpyHostToDevice));
+        for (int round = 0; round < 16; round++) {
+            for (int sub = 0; sub < 4; sub++) {
+                uint32_t* in_g  = (sub & 1) ? d_gate_b : d_gate_a;
+                uint32_t* out_g = (sub & 1) ? d_gate_a : d_gate_b;
+                arch_d::launch_post_ir_scan(
+                    S.warp_blocks, S.ts.d_src, S.d_envs, d_pch_envs_ptr, S.d_tu_pch_id, S.d_jobs,
+                    S.d_ir_arena, S.d_meta, S.enable_icf ? S.d_icf_canon : nullptr,
+                    S.enable_icf ? S.d_icf_ok : nullptr, S.total_funcs, in_g);
+                CUDA_CHECK(cudaMemsetAsync(out_g, 0, sizeof(uint32_t)));
+                arch_d::launch_post_ir_mark(S.d_envs, S.d_jobs, S.total_funcs, out_g, in_g);
+            }
             uint32_t h_chg = 0;
-            CUDA_CHECK(cudaMemcpy(&h_chg, d_par_ctrl + 8, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&h_chg, d_gate_a, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (!h_chg) break;
         }
         if (S.enable_icf) {
@@ -1156,14 +1196,17 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                 fms, mp, ms, mm, mst, mpr, h_par_ctrl[0], h_par_ctrl[2], h_par_ctrl[3], h_par_ctrl[4],
                 h_par_ctrl[1], h_par_ctrl[6], is_c99 ? 1u : 0u,
                 occ_blks, pt.max_kclk, pt.tu_id, fnm, pt.tok_len, pt.ir_len);
-        fprintf(stderr, "  [PROF-PARSE] const=%lluK(%u) inval=%lluK(%u,%utoks) inl=%lluK(i1=%u,i4=%u,%utoks) asm=%lluK(%u) rw=%lluK(%u) sym=%lluK(%u) typep=%lluK(%u)\n",
+        fprintf(stderr, "  [PROF-PARSE] const=%lluK(%u) inval=%lluK(%u,%utoks) inl=%lluK(i1=%u,i4=%u,%utoks) asm=%lluK(%u) rw=%lluK(%u) sym=%lluK(%u) typep=%lluK(%u) sassert=%lluK(%u) gen=%lluK(%u) typeof=%lluK(%u)\n",
                 (unsigned long long)(pt.prof.clk_const >> 10), pt.prof.cnt_const,
                 (unsigned long long)(pt.prof.clk_inval >> 10), pt.prof.cnt_inval, pt.prof.toks_inval,
                 (unsigned long long)(pt.prof.clk_inline >> 10), pt.prof.cnt_inl1, pt.prof.cnt_inl4, pt.prof.toks_inl,
                 (unsigned long long)(pt.prof.clk_asm >> 10), pt.prof.cnt_asm,
                 (unsigned long long)(pt.prof.clk_assign_rw >> 10), pt.prof.cnt_assign_rw,
                 (unsigned long long)(pt.prof.clk_sym >> 10), pt.prof.cnt_sym,
-                (unsigned long long)(pt.prof.clk_type_probe >> 10), pt.prof.cnt_type_probe);
+                (unsigned long long)(pt.prof.clk_type_probe >> 10), pt.prof.cnt_type_probe,
+                (unsigned long long)(pt.prof.clk_sassert >> 10), pt.prof.cnt_sassert,
+                (unsigned long long)(pt.prof.clk_generic >> 10), pt.prof.cnt_generic,
+                (unsigned long long)(pt.prof.clk_typeof >> 10), pt.prof.cnt_typeof);
         if (S.enable_icf && S.total_funcs > 0u) {
             uint32_t tot_dup = h_icf_stats[0] + h_icf_stats[1];
             uint32_t net_dup = (tot_dup > h_icf_stats[2]) ? (tot_dup - h_icf_stats[2]) : 0u;

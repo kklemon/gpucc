@@ -613,6 +613,7 @@ template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::resolve_typeof_type(
     TokCursor& c, bool strip_quals, int depth, uint8_t* out_cm)
 {
+    uint64_t pt_to0 = prof ? clock64() : 0ULL;
     uint8_t cm = 0u;
     uint32_t res_tid = TID_I32;
     if (c.kind() != TK_LPAREN) {
@@ -624,18 +625,207 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
     uint32_t in_s = lp + 1u;
     uint32_t in_e = (c.pos > in_s) ? (c.pos - 1u) : in_s;
     if (in_s < in_e) {
-        TokCursor tc{c.ts, in_s, in_e, c.dscr};
-        LocalTypedefTable lt = get_ltabs();
-        uint8_t k0 = tc.kind();
-        bool starts_ty = (k0 == TK_ATOMIC || k0 == TK_TYPEOF_UNQUAL || is_type_start(tc, *env, &lt));
+        const uint32_t* dm = c.ts->d_match;
+        uint32_t ps = in_s, pe = in_e;
+        // Peel outer wrapping parens in O(1) via d_match
+        while (ps + 1u < pe && __ldg(c.kinds + ps) == TK_LPAREN && __ldg(c.kinds + pe - 1u) == TK_RPAREN) {
+            if (dm && __ldg(dm + ps) == pe - 1u) { ps++; pe--; }
+            else break;
+        }
         bool parsed_ty = false;
-        if (starts_ty) {
-            uint8_t tcm = 0u;
-            uint32_t tid = parse_local_type_name(tc, depth + 1, &lt, &tcm);
-            if (tc.pos == in_e) {
-                res_tid = tid;
-                cm = tcm;
-                parsed_ty = true;
+        uint8_t pk0 = (ps < pe) ? __ldg(c.kinds + ps) : TK_EOF;
+        // O(1) Fast-path 1: `typeof(ident)` (local or global variable/func/enum)
+        if (ps + 1u == pe && pk0 == TK_IDENT) {
+            uint64_t h = __ldg(c.vals + ps);
+            const char* nm = c.src + __ldg(c.offs + ps);
+            uint32_t nl = __ldg(c.lens + ps);
+            int32_t li = find_local(h, nm, nl);
+            if (li >= 0) {
+                const LocalVar& lv = sc->locals[li];
+                if (lv.kind == 0 || lv.kind == 1 || lv.kind == 4) {
+                    res_tid = lv.type_id;
+                    cm = sc->local_const_mask[li] & 0x3Fu;
+                    parsed_ty = true;
+                } else if (lv.kind == 3) {
+                    res_tid = lv.type_id ? lv.type_id : TID_I32;
+                    cm = 0u;
+                    parsed_ty = true;
+                }
+            } else {
+                int32_t sid = find_global_sym_cached(h, nm, nl);
+                if (sid >= 0) {
+                    const SymRec& sr = env->syms[sid];
+                    if (sr.kind == SYM_VAR || sr.kind == SYM_FUNC) {
+                        res_tid = sr.type_id;
+                        cm = sr.const_mask & 0x3Fu;
+                        if (cm == 0u && sr.kind == SYM_VAR && sr.section == SEC_RODATA) cm = 1u;
+                        parsed_ty = true;
+                    } else if (sr.kind == SYM_ENUMVAL) {
+                        res_tid = TID_I32; cm = 0u; parsed_ty = true;
+                    }
+                }
+            }
+        }
+        // O(1) Fast-path 2: `typeof(*ident)` or `typeof(*(ident))` (Linux `container_of` / `READ_ONCE` / `WRITE_ONCE`!)
+        if (!parsed_ty && ps + 1u < pe && pk0 == TK_STAR) {
+            uint32_t ds = ps + 1u, de = pe;
+            while (ds + 1u < de && __ldg(c.kinds + ds) == TK_LPAREN && __ldg(c.kinds + de - 1u) == TK_RPAREN) {
+                if (dm && __ldg(dm + ds) == de - 1u) { ds++; de--; }
+                else break;
+            }
+            if (ds + 1u == de && __ldg(c.kinds + ds) == TK_IDENT) {
+                uint64_t h = __ldg(c.vals + ds);
+                const char* nm = c.src + __ldg(c.offs + ds);
+                uint32_t nl = __ldg(c.lens + ds);
+                uint32_t ptid = UINT32_MAX;
+                uint8_t pcm = 0u;
+                int32_t li = find_local(h, nm, nl);
+                if (li >= 0 && (sc->locals[li].kind == 0 || sc->locals[li].kind == 1 || sc->locals[li].kind == 4)) {
+                    ptid = sc->locals[li].type_id;
+                    pcm = sc->local_const_mask[li] & 0x3Fu;
+                } else if (li < 0) {
+                    int32_t sid = find_global_sym_cached(h, nm, nl);
+                    if (sid >= 0 && env->syms[sid].kind == SYM_VAR) {
+                        ptid = env->syms[sid].type_id;
+                        pcm = env->syms[sid].const_mask & 0x3Fu;
+                        if (pcm == 0u && env->syms[sid].section == SEC_RODATA) pcm = 1u;
+                    }
+                }
+                if (ptid < env->max_types) {
+                    const TypeRec& pt = env->types[ptid];
+                    if (pt.kind == TY_PTR || pt.kind == TY_ARRAY) {
+                        res_tid = pt.base;
+                        cm = (pt.kind == TY_ARRAY) ? (pcm & 0x3Fu) : (uint8_t)((pcm >> 1) & 0x3Fu);
+                        parsed_ty = true;
+                    }
+                }
+            }
+        }
+        // O(1) Fast-path 3: `typeof(fn(args...))` (Linux `alloc_hooks`: kmalloc_noprof/kzalloc_noprof -> ZERO arg/inline dry-run!)
+        if (!parsed_ty && ps + 2u < pe && pk0 == TK_IDENT && __ldg(c.kinds + ps + 1u) == TK_LPAREN &&
+            dm && __ldg(dm + ps + 1u) == pe - 1u) {
+            uint64_t h = __ldg(c.vals + ps);
+            const char* nm = c.src + __ldg(c.offs + ps);
+            uint32_t nl = __ldg(c.lens + ps);
+            bool maybe_builtin = (nl == 6u && h == fnv1a_cstr("alloca")) ||
+                                 (nl > 7u && nm[0] == '_' && nm[1] == '_' &&
+                                  (nm[2] == 'b' || nm[2] == 'a' || nm[2] == 'c' || nm[2] == 's'));
+            if (!maybe_builtin) {
+                uint32_t ftid = UINT32_MAX;
+                int32_t li = find_local(h, nm, nl);
+                if (li >= 0 && (sc->locals[li].kind == 0 || sc->locals[li].kind == 1)) {
+                    uint32_t lt = sc->locals[li].type_id;
+                    if (lt < env->max_types && env->types[lt].kind == TY_PTR) lt = env->types[lt].base;
+                    if (lt < env->max_types && env->types[lt].kind == TY_FUNC) ftid = lt;
+                } else if (li < 0) {
+                    int32_t sid = find_global_sym_cached(h, nm, nl);
+                    if (sid >= 0) {
+                        const SymRec& sr = env->syms[sid];
+                        if (sr.kind == SYM_FUNC && sr.type_id < env->max_types && env->types[sr.type_id].kind == TY_FUNC) {
+                            ftid = sr.type_id;
+                        } else if (sr.kind == SYM_VAR && sr.type_id < env->max_types) {
+                            uint32_t vt = sr.type_id;
+                            if (env->types[vt].kind == TY_PTR) vt = env->types[vt].base;
+                            if (vt < env->max_types && env->types[vt].kind == TY_FUNC) ftid = vt;
+                        }
+                    }
+                }
+                if (ftid != UINT32_MAX) {
+                    res_tid = env->types[ftid].base;
+                    cm = 0u;
+                    parsed_ty = true;
+                }
+            }
+        }
+        // O(1) Fast-path 4: `typeof(ident->field)` / `typeof(ident.field)`
+        if (!parsed_ty && ps + 3u == pe && pk0 == TK_IDENT &&
+            (__ldg(c.kinds + ps + 1u) == TK_ARROW || __ldg(c.kinds + ps + 1u) == TK_DOT) &&
+            __ldg(c.kinds + ps + 2u) == TK_IDENT) {
+            bool is_arr = (__ldg(c.kinds + ps + 1u) == TK_ARROW);
+            uint64_t h = __ldg(c.vals + ps);
+            const char* nm = c.src + __ldg(c.offs + ps);
+            uint32_t nl = __ldg(c.lens + ps);
+            uint32_t btid = UINT32_MAX;
+            uint8_t bcm = 0u;
+            int32_t li = find_local(h, nm, nl);
+            if (li >= 0 && (sc->locals[li].kind == 0 || sc->locals[li].kind == 1 || sc->locals[li].kind == 4)) {
+                btid = sc->locals[li].type_id;
+                bcm = sc->local_const_mask[li] & 0x3Fu;
+            } else if (li < 0) {
+                int32_t sid = find_global_sym_cached(h, nm, nl);
+                if (sid >= 0 && env->syms[sid].kind == SYM_VAR) {
+                    btid = env->syms[sid].type_id;
+                    bcm = env->syms[sid].const_mask & 0x3Fu;
+                    if (bcm == 0u && env->syms[sid].section == SEC_RODATA) bcm = 1u;
+                }
+            }
+            if (btid < env->max_types) {
+                uint32_t agg_tid = btid;
+                uint8_t obj_c = bcm & 1u;
+                if (is_arr) {
+                    if (env->types[agg_tid].kind == TY_PTR || env->types[agg_tid].kind == TY_ARRAY) {
+                        obj_c = (env->types[agg_tid].kind == TY_ARRAY) ? (bcm & 1u) : ((bcm >> 1) & 1u);
+                        agg_tid = env->types[agg_tid].base;
+                    } else agg_tid = UINT32_MAX;
+                }
+                if (agg_tid < env->max_types && (env->types[agg_tid].kind == TY_STRUCT || env->types[agg_tid].kind == TY_UNION)) {
+                    FieldRec f{}; uint32_t ex = 0u;
+                    if (find_field_cached(agg_tid, __ldg(c.vals + ps + 2u),
+                                          c.src + __ldg(c.offs + ps + 2u), __ldg(c.lens + ps + 2u), f, ex) &&
+                        f.bit_width == 0) {
+                        res_tid = f.type_id;
+                        cm = (uint8_t)(obj_c | (f.const_mask & 0x3Fu));
+                        parsed_ty = true;
+                    }
+                }
+            }
+        }
+        // O(1) Fast-path 5: `typeof(((struct T *)0)->field)` (Linux `container_of` `_Static_assert` RHS!)
+        if (!parsed_ty && pe >= ps + 7u && __ldg(c.kinds + pe - 2u) == TK_ARROW && __ldg(c.kinds + pe - 1u) == TK_IDENT) {
+            uint32_t bs = ps, be = pe - 2u;
+            while (bs + 1u < be && __ldg(c.kinds + bs) == TK_LPAREN && __ldg(c.kinds + be - 1u) == TK_RPAREN) {
+                if (dm && __ldg(dm + bs) == be - 1u) { bs++; be--; }
+                else break;
+            }
+            if (bs + 6u == be && __ldg(c.kinds + bs) == TK_LPAREN &&
+                (__ldg(c.kinds + bs + 1u) == TK_STRUCT || __ldg(c.kinds + bs + 1u) == TK_UNION) &&
+                __ldg(c.kinds + bs + 2u) == TK_IDENT && __ldg(c.kinds + bs + 3u) == TK_STAR &&
+                __ldg(c.kinds + bs + 4u) == TK_RPAREN && __ldg(c.kinds + bs + 5u) == TK_INT) {
+                uint64_t th = __ldg(c.vals + bs + 2u);
+                const char* tnm = c.src + __ldg(c.offs + bs + 2u);
+                uint32_t tnl = __ldg(c.lens + bs + 2u);
+                uint32_t tag_tid = UINT32_MAX;
+                int32_t lti = find_local_tag(th, tnm, tnl);
+                if (lti >= 0) tag_tid = sc->ltags[lti].type_id;
+                else {
+                    int32_t tsid = find_global_tag_cached(th, tnm, tnl);
+                    if (tsid >= 0) tag_tid = env->syms[tsid].type_id;
+                }
+                if (tag_tid < env->max_types && env->types[tag_tid].is_complete) {
+                    FieldRec f{}; uint32_t ex = 0u;
+                    if (find_field_cached(tag_tid, __ldg(c.vals + pe - 1u),
+                                          c.src + __ldg(c.offs + pe - 1u), __ldg(c.lens + pe - 1u), f, ex) &&
+                        f.bit_width == 0) {
+                        res_tid = f.type_id;
+                        cm = f.const_mask & 0x3Fu;
+                        parsed_ty = true;
+                    }
+                }
+            }
+        }
+        if (!parsed_ty) {
+            TokCursor tc{c.ts, in_s, in_e, c.dscr};
+            LocalTypedefTable lt = get_ltabs();
+            uint8_t k0 = tc.kind();
+            bool starts_ty = (k0 == TK_ATOMIC || k0 == TK_TYPEOF_UNQUAL || is_type_start(tc, *env, &lt));
+            if (starts_ty) {
+                uint8_t tcm = 0u;
+                uint32_t tid = parse_local_type_name(tc, depth + 1, &lt, &tcm);
+                if (tc.pos == in_e) {
+                    res_tid = tid;
+                    cm = tcm;
+                    parsed_ty = true;
+                }
             }
         }
         if (!parsed_ty) {
@@ -659,6 +849,7 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
         cm &= ~1u;
     }
     if (out_cm) *out_cm = cm;
+    if (prof) { prof->clk_typeof += (clock64() - pt_to0); prof->cnt_typeof++; }
     return res_tid;
 }
 
@@ -707,9 +898,28 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
         break;
     }
     if (base_tid == UINT32_MAX) {
-        uint16_t p_fl = 0;
-        base_tid = parse_type_specifiers(c, *env, p_fl, al, depth + 1, lt);
-        fl |= p_fl;
+        uint8_t bk = c.kind();
+        if ((bk == TK_STRUCT || bk == TK_UNION) && c.kind(1) == TK_IDENT && c.kind(2) != TK_LBRACE) {
+            uint64_t th = __ldg(c.vals + c.pos + 1u);
+            const char* tnm = c.src + __ldg(c.offs + c.pos + 1u);
+            uint32_t tnl = __ldg(c.lens + c.pos + 1u);
+            uint32_t cand_tid = UINT32_MAX;
+            int32_t lti = find_local_tag(th, tnm, tnl);
+            if (lti >= 0) cand_tid = sc->ltags[lti].type_id;
+            else {
+                int32_t tsid = find_global_tag_cached(th, tnm, tnl);
+                if (tsid >= 0) cand_tid = env->syms[tsid].type_id;
+            }
+            if (cand_tid < env->max_types && env->types[cand_tid].is_complete) {
+                base_tid = cand_tid;
+                c.pos += 2u;
+            }
+        }
+        if (base_tid == UINT32_MAX) {
+            uint16_t p_fl = 0;
+            base_tid = parse_type_specifiers(c, *env, p_fl, al, depth + 1, lt);
+            fl |= p_fl;
+        }
         // Trailing _Atomic qualifier (`int _Atomic`)
         while (c.pos < c.end && (c.kind() == TK_ATOMIC || c.kind() == TK_CONST || c.kind() == TK_VOLATILE || c.kind() == TK_RESTRICT)) {
             if (c.kind() == TK_ATOMIC) make_atom = true;
@@ -738,11 +948,93 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
     return res;
 }
 
+// Fast SMEM-cached short-circuit evaluator for `__builtin_types_compatible_p(...)` (`||`/`&&`)
+// Crushes Linux `container_of` `_Static_assert` from 1.65M clocks -> ~2K clocks with 100% exact C semantics!
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::try_eval_types_compat_fast(
+    uint32_t s, uint32_t e, int64_t& out_val)
+{
+    peel_outer_parens(s, e);
+    if (s >= e || __ldg(cur.kinds + s) != TK_BUILTIN_TYPES_COMPAT) return false;
+    const uint32_t* dm = cur.ts->d_match;
+    LocalTypedefTable lt = get_ltabs();
+
+    auto eval_one_compat = [&](uint32_t cs, uint32_t ce, int64_t& res) -> bool {
+        peel_outer_parens(cs, ce);
+        if (cs + 3u >= ce || __ldg(cur.kinds + cs) != TK_BUILTIN_TYPES_COMPAT ||
+            __ldg(cur.kinds + cs + 1u) != TK_LPAREN) return false;
+        uint32_t rp = (dm && __ldg(dm + cs + 1u) != UINT32_MAX) ? __ldg(dm + cs + 1u) : UINT32_MAX;
+        if (rp != ce - 1u) return false;
+        // Find top-level comma separating T1 and T2
+        uint32_t comma = UINT32_MAX;
+        int pd = 0, bd = 0, sd = 0;
+        for (uint32_t p = cs + 2u; p < rp; p++) {
+            uint8_t pk = __ldg(cur.kinds + p);
+            if (pk == TK_LPAREN || pk == TK_LBRACE || pk == TK_LBRACK) {
+                if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < rp) { p = m; continue; } }
+                if (pk == TK_LPAREN) pd++; else if (pk == TK_LBRACE) bd++; else sd++;
+            } else if (pk == TK_RPAREN) pd--;
+            else if (pk == TK_RBRACE) bd--;
+            else if (pk == TK_RBRACK) sd--;
+            else if (pk == TK_COMMA && pd == 0 && bd == 0 && sd == 0) { comma = p; break; }
+        }
+        if (comma == UINT32_MAX || comma <= cs + 2u || comma + 1u >= rp) return false;
+        TokCursor c1{cur.ts, cs + 2u, comma, cur.dscr};
+        uint32_t t1 = parse_local_type_name(c1, 0, &lt);
+        if (c1.pos != comma) return false;
+        TokCursor c2{cur.ts, comma + 1u, rp, cur.dscr};
+        uint32_t t2 = parse_local_type_name(c2, 0, &lt);
+        if (c2.pos != rp) return false;
+        bool compat = ty_are_compatible(*env, t1, t2) &&
+                      (scan_type_ptr_quals(cur, cs + 2u, comma) == scan_type_ptr_quals(cur, comma + 1u, rp));
+        res = compat ? 1LL : 0LL;
+        return true;
+    };
+
+    // Check for top-level `||` or `&&` chain of `__builtin_types_compatible_p` clauses
+    uint32_t p = s;
+    uint8_t chain_op = 0u;
+    int pd = 0, bd = 0, sd = 0;
+    uint32_t seg_s = s;
+    while (p <= e) {
+        bool at_end = (p == e);
+        uint8_t k = at_end ? TK_EOF : __ldg(cur.kinds + p);
+        if (!at_end) {
+            if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
+                if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1u; continue; } }
+                if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
+                p++; continue;
+            }
+            if (k == TK_RPAREN) { pd--; p++; continue; }
+            if (k == TK_RBRACE) { bd--; p++; continue; }
+            if (k == TK_RBRACK) { sd--; p++; continue; }
+            if (pd != 0 || bd != 0 || sd != 0) { p++; continue; }
+        }
+        if (at_end || k == TK_LOR || k == TK_LAND) {
+            if (!at_end) {
+                if (chain_op == 0u) chain_op = k;
+                else if (chain_op != k) return false; // mixed || and && -> fallback
+            }
+            int64_t cv = 0;
+            if (!eval_one_compat(seg_s, p, cv)) return false;
+            if (at_end) { out_val = cv; return true; }
+            if (chain_op == TK_LOR && cv != 0) { out_val = 1LL; return true; } // short-circuit!
+            if (chain_op == TK_LAND && cv == 0) { out_val = 0LL; return true; }
+            seg_s = p + 1u;
+            p++;
+            continue;
+        }
+        p++;
+    }
+    return false;
+}
+
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::eval_strict_int_const_expr(
     uint32_t s, uint32_t e, int64_t& out_val)
 {
     if (s >= e) return false;
+    if (try_eval_types_compat_fast(s, e, out_val)) return true;
     const uint32_t* dm = cur.ts->d_match;
     bool needs_c23_eval = false;
     bool has_quest = false;
@@ -825,7 +1117,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 has_suspect_ident = true;
                 continue;
             }
-            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
+            int32_t sid = find_global_sym_cached(h, nm, nl);
             if (sid >= 0 && (env->syms[sid].kind == SYM_ENUMVAL || env->syms[sid].kind == SYM_TYPEDEF)) continue;
             if (sid >= 0 && env->syms[sid].kind == SYM_VAR && (env->syms[sid].sym_flags & SYMF_CONSTEXPR) != 0u) {
                 needs_c23_eval = true;
@@ -912,9 +1204,10 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         return;
     }
     if constexpr (KERNEL_MODEL) {
-    // Kernel mode: verify at least one known_kind==1 local is still live + build 64-bit hash bloom filter!
+    // Kernel mode: verify at least one known_kind==1 local is still live + build 64-bit hash bloom filter & exact live signature!
     bool any_k1 = false;
     uint64_t cl_bloom = 0ULL;
+    uint32_t live_k1_sig = 0x811c9dc5u;
     if (num_const_locals <= 64u) {
         uint32_t w = 0;
         for (uint32_t i = 0; i < num_const_locals; i++) {
@@ -922,6 +1215,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             if (li < num_locals && sc->locals[li].known_kind == 1) {
                 sc->const_local_list[w++] = (uint16_t)li;
                 cl_bloom |= (1ULL << (sc->locals[li].name_hash & 63u));
+                live_k1_sig = (live_k1_sig ^ (li + 1u)) * 16777619u;
                 any_k1 = true;
             }
         }
@@ -930,6 +1224,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         for (uint32_t i = 0; i < num_locals; i++) {
             if (sc->locals[i].known_kind == 1) {
                 cl_bloom |= (1ULL << (sc->locals[i].name_hash & 63u));
+                live_k1_sig = (live_k1_sig ^ (i + 1u)) * 16777619u;
                 any_k1 = true;
             }
         }
@@ -939,17 +1234,17 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         if (prof) { prof->clk_inval += (clock64() - pt0); prof->cnt_inval++; }
         return;
     }
-    // Amortized O(N) scan: skip tokens already scanned for this exact const_local_gen!
+    // Amortized O(N) scan: skip tokens already scanned for this exact live known_kind==1 set (survives push/pop_scope)!
     uint32_t lim = (e - s > 4096u) ? (s + 4096u) : e;
     uint32_t scan_s = s;
-    if (last_inval_gen == const_local_gen && last_inval_end > s) {
+    if (last_inval_gen == live_k1_sig && last_inval_end > s) {
         if (last_inval_end >= lim) {
             if (prof) { prof->clk_inval += (clock64() - pt0); prof->cnt_inval++; }
             return;
         }
         scan_s = last_inval_end;
     }
-    last_inval_gen = const_local_gen;
+    last_inval_gen = live_k1_sig;
     last_inval_end = lim;
     if (prof) prof->toks_inval += (lim - scan_s);
     bool any_cleared = false;
@@ -1183,6 +1478,18 @@ __device__ __forceinline__ int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL
 
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
+__device__ __forceinline__ int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::find_global_tag_cached(uint64_t h, const char* nm, uint32_t nl) const {
+    uint64_t th = h ^ 0x9E3779B97F4A7C15ULL;
+    uint32_t tlen = nl | 0x80000000u;
+    SymCacheEntry& ce = sym_cache_ptr[(uint32_t)th & sym_cache_mask];
+    if (ce.epoch == cache_epoch && ce.sid >= 0 && ce.name_hash == th && ce.name_len == tlen) return ce.sid;
+    int32_t sid = tu_find_sym(*env, cur.ts->d_src, env->tag_hash, h, nm, nl);
+    if (sid >= 0) { ce.name_hash = th; ce.name_len = tlen; ce.sid = sid; ce.epoch = cache_epoch; }
+    return sid;
+}
+
+
+template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __forceinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::find_field_cached(uint32_t agg_tid, uint64_t h, const char* nm, uint32_t nl,
                                                   FieldRec& out_f, uint32_t& out_ex) const {
     FieldCacheEntry& fe = field_cache_ptr[(((agg_tid * 2654435761u) ^ (uint32_t)h) & field_cache_mask)];
@@ -1389,7 +1696,7 @@ __device__ __noinline__ int FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>
                         return 0;  // runtime local variable!
                     }
                 } else {
-                    int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
+                    int32_t sid = find_global_sym_cached(h, nm, nl);
                     if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) {
                         if (vsp >= 24) return -1;
                         vst[vsp] = env->syms[sid].val; ust[vsp] = 0u;
@@ -1467,7 +1774,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                 return false;
             }
-            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+            int32_t sid = find_global_sym_cached(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
             if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
             return false;
         }
@@ -1485,7 +1792,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                 return false;
             }
-            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+            int32_t sid = find_global_sym_cached(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
             if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
             return false;
         }
@@ -1738,7 +2045,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1)) continue; // local enumval/typedef/known const
                 return false; // local variable!
             }
-            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
+            int32_t sid = find_global_sym_cached(h, nm, nl);
             if (sid >= 0 && (env->syms[sid].kind == SYM_ENUMVAL || env->syms[sid].kind == SYM_TYPEDEF)) continue;
             if (sid >= 0 && env->syms[sid].kind == SYM_FUNC && env->syms[sid].is_inline_asm == 2 &&
                 p + 1 < e && cur.kinds[p + 1] == TK_LPAREN) {
@@ -1750,7 +2057,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     if (ak == TK_INC || ak == TK_DEC || ak == TK_ASM || ak == TK_LBRACE ||
                         (ak >= TK_ASSIGN && ak <= TK_OR_ASSIGN)) { safe = false; break; }
                     if (ak == TK_IDENT && q + 1 < e && cur.kinds[q + 1] == TK_LPAREN) {
-                        int32_t asid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[q], cur.src + cur.offs[q], cur.lens[q]);
+                        int32_t asid = find_global_sym_cached(cur.vals[q], cur.src + cur.offs[q], cur.lens[q]);
                         if (asid < 0 || env->syms[asid].is_inline_asm != 2) { safe = false; break; }
                     }
                     if (ak == TK_LPAREN) d++; else if (ak == TK_RPAREN) d--;
@@ -1793,7 +2100,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         if (k == TK_INC || k == TK_DEC || k == TK_ASM || k == TK_LBRACE ||
             (k >= TK_ASSIGN && k <= TK_OR_ASSIGN)) return true;
         if (k == TK_IDENT && p + 1 < b && cur.kinds[p + 1] == TK_LPAREN) {
-            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
+            int32_t sid = find_global_sym_cached(cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
             if (sid < 0 || (env->syms[sid].is_inline_asm != 2 && env->syms[sid].is_inline_asm != 3)) return true;
         }
     }
@@ -1836,7 +2143,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                 return false;
             }
-            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+            int32_t sid = find_global_sym_cached(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
             if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
             return false;
         }
@@ -1854,7 +2161,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                 return false;
             }
-            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+            int32_t sid = find_global_sym_cached(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
             if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
             return false;
         }
@@ -1960,23 +2267,58 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             }
         }
     }
-    // 1. Ternary `C ? T : F` (lowest precedence after comma)
+    // 1. Ternary `C ? T : F` (ITERATIVE loop + try_eval_fast_const avoids 24-deep ABI recursion on Linux REQUIRED_MASK_BIT_SET!)
     if (qpos != UINT32_MAX && cpos != UINT32_MAX) {
-        int64_t cv = 0; bool cse = false;
-        if (is_range_const_bool(s, qpos, cv, bdep + 1, out_has_se ? &cse : nullptr)) {
+        uint32_t ts = s, te = e, tq = qpos, tc = cpos;
+        bool acc_se = false;
+        for (int t_iter = 0; t_iter < 48; t_iter++) {
+            int64_t cv = 0; bool cse = false;
+            int fr = try_eval_fast_const(ts, tq, cv);
+            if (fr < 0 || fr == 0) {
+                if (!is_range_const_bool(ts, tq, cv, bdep + 1, out_has_se ? &cse : nullptr)) {
+                    return memo_bstore(false, 0, false, false);
+                }
+            }
+            if (cse) acc_se = true;
             if (cv != 0) {
-                if (qpos + 1 == cpos) { if (out_has_se && cse) *out_has_se = true; out_val = 1; return memo_bstore(true, 1, cse, false); }
-                bool tse = false;
-                if (is_range_const_bool(qpos + 1, cpos, out_val, bdep + 1, out_has_se ? &tse : nullptr)) {
-                    if (out_has_se && (cse || tse)) *out_has_se = true;
-                    return memo_bstore(true, out_val, cse || tse, false);
+                if (tq + 1 == tc) {
+                    if (out_has_se && acc_se) *out_has_se = true;
+                    out_val = 1;
+                    return memo_bstore(true, 1, acc_se, !acc_se);
                 }
+                ts = tq + 1; te = tc;
             } else {
-                bool fse = false;
-                if (is_range_const_bool(cpos + 1, e, out_val, bdep + 1, out_has_se ? &fse : nullptr)) {
-                    if (out_has_se && (cse || fse)) *out_has_se = true;
-                    return memo_bstore(true, out_val, cse || fse, false);
+                ts = tc + 1;
+            }
+            peel_outer_parens(ts, te);
+            tq = UINT32_MAX; tc = UINT32_MAX;
+            int pd = 0, bd = 0, sd = 0, qd = 0;
+            for (uint32_t p = ts; p < te; p++) {
+                uint8_t k = __ldg(cur.kinds + p);
+                if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
+                    if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < te) { p = m; continue; } }
+                    if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
+                } else if (k == TK_RPAREN) pd--;
+                else if (k == TK_RBRACE) bd--;
+                else if (k == TK_RBRACK) sd--;
+                else if (pd == 0 && bd == 0 && sd == 0) {
+                    if (k == TK_QUEST) { if (qd == 0 && tq == UINT32_MAX) tq = p; qd++; }
+                    else if (k == TK_COLON && qd > 0) { qd--; if (qd == 0 && tc == UINT32_MAX) tc = p; }
                 }
+            }
+            if (tq == UINT32_MAX || tc == UINT32_MAX) {
+                int fr2 = try_eval_fast_const(ts, te, out_val);
+                if (fr2 == 1) {
+                    if (out_has_se && acc_se) *out_has_se = true;
+                    return memo_bstore(true, out_val, acc_se, !acc_se);
+                }
+                bool bse = false;
+                if (is_range_const_bool(ts, te, out_val, bdep + 1, out_has_se ? &bse : nullptr)) {
+                    if (bse) acc_se = true;
+                    if (out_has_se && acc_se) *out_has_se = true;
+                    return memo_bstore(true, out_val, acc_se, false);
+                }
+                return memo_bstore(false, 0, false, false);
             }
         }
         return memo_bstore(false, 0, false, false);

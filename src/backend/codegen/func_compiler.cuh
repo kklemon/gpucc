@@ -18,8 +18,10 @@ struct FuncCompilerT {
     FuncScratch* sc;
     int16_t*         local_hash_ptr;
     SymCacheEntry*   sym_cache_ptr;
+    SymCacheEntry*   tag_cache_ptr;
     FieldCacheEntry* field_cache_ptr;
     uint32_t         sym_cache_mask;
+    uint32_t         tag_cache_mask;
     uint32_t         field_cache_mask;
     uint32_t         func_sym_id;
     uint32_t     func_type_id;
@@ -97,6 +99,7 @@ struct FuncCompilerT {
     __device__ __noinline__ uint8_t find_typedef_const_mask(uint32_t ts, uint32_t te) const;
     __device__ __noinline__ bool check_dup_local(uint32_t name_tok, bool is_extern = false);
     __device__ __noinline__ bool eval_strict_int_const_expr(uint32_t s, uint32_t e, int64_t& out_val);
+    __device__ __noinline__ bool try_eval_types_compat_fast(uint32_t s, uint32_t e, int64_t& out_val);
     __device__ __noinline__ bool read_constexpr_scalar_from_bytes(uint32_t tid, const uint8_t* base, uint32_t cap, uint32_t off, int64_t& out_val) const;
     __device__ __noinline__ bool eval_c23_const_expr(uint32_t s, uint32_t e, int64_t& out_val, int depth = 0);
     __device__ __noinline__ uint32_t resolve_typeof_type(TokCursor& c, bool strip_quals, int depth, uint8_t* out_cm = nullptr);
@@ -120,6 +123,7 @@ struct FuncCompilerT {
     __device__ inline void add_local_tag(uint64_t h, uint32_t off, uint32_t len, uint32_t tid, uint8_t kind);
     __device__ inline int32_t find_local(uint64_t h, const char* /*nm*/, uint32_t len) const;
     __device__ __forceinline__ int32_t find_global_sym_cached(uint64_t h, const char* nm, uint32_t nl) const;
+    __device__ __forceinline__ int32_t find_global_tag_cached(uint64_t h, const char* nm, uint32_t nl) const;
     __device__ __forceinline__ bool find_field_cached(uint32_t agg_tid, uint64_t h, const char* nm, uint32_t nl,
                                                       FieldRec& out_f, uint32_t& out_ex) const;
     __device__ inline bool is_local_or_global_type_start() const;
