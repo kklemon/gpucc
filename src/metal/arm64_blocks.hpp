@@ -40,10 +40,15 @@ __attribute__((noinline)) bool end_block() {
     return true;
 }
 
-// Publish the exact lexical environment at the return, including
-// shadowed names. The tree kernel reads it before the owner's dispatch.
-bool tree_locals() {
-    if (p.proto.result == ARM_VOID || p.proto.result >= ARM_PTR || !p.take(TK_RETURN)) return false;
+// Replay up to the first operand, including pending lvalues, arguments
+// and control flow. For trees, target and binding are unused. Store the
+// two stack heights there so the tree can reproduce spills and limits.
+__attribute__((noinline)) void tree_locals() {
+    device ArmBlock& b = *tree_job;
+    b.locals = live;
+    b.offset = p.used;
+    b.target = p.depth;
+    b.binding = p.top;
     for (uint i = 0; i < live; ++i) {
         auto l = locals[i];
         uint t = l.type;
@@ -51,21 +56,18 @@ bool tree_locals() {
         p.words[1+2*i] = l.name;
         p.words[2+2*i] = (l.offset << 16) | t;
     }
-    p.pos = p.end;
-    return true;
+    b.flags = 1;
 }
 
-// The tree owns only the expression. The surrounding parser handles
-// the return conversion, ABI, epilogue and all later statements.
+// Accept one value at the existing stack height. The enclosing parser
+// retains the operator stack, labels, conversions, and argument staging.
 bool finish_tree() {
-    device ArmBlock& b = *next_block;
-    if (p.used != b.offset) return false;
+    device ArmBlock& b = *tree_job;
+    if (!b.flags || !b.output.count || p.used != b.offset || p.depth != b.target ||
+        p.top != b.binding || b.locals != live || b.output.count-1 > p.capacity-p.used) return false;
     p.used += b.output.count-1;
-    p.values[0] = {8,b.output.name,0};
-    p.depth = 1;
-    if (!return_value() || !epilogue()) return false;
-    p.depth = 0;
-    falls = false;
+    p.values[p.depth] = {8+p.depth,b.output.name,0};
+    ++p.depth;
     p.pos = b.end;
     b.consumed = 1;
     return true;
@@ -124,7 +126,7 @@ bool block_edge(uint32_t token, uint32_t kind) {
 
 bool can_merge() const {
     device const ArmBlock& b = *next_block;
-    return b.output.count && (b.mode != ARM_TREE || b.offset == p.used) && b.locals == live && falls && !has_vla &&
+    return b.output.count && b.locals == live && falls && !has_vla &&
            (stack[level-1].kind == TK_LBRACE || (!b.mode && stack[level-1].kind == TK_IF)) &&
            !p.depth && !p.top && !staged && p.used+b.output.count-1 <= p.capacity &&
            p.out->calls+b.output.calls <= site_capacity;

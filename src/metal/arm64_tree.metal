@@ -1,4 +1,4 @@
-// One 256-lane group per arithmetic return. An operator's children span
+// One 256-lane group per arithmetic interval. An operator's children span
 // the leaves between its two nearest lower-priority neighbours. Equal
 // priority closes on the right only (C left associativity). Range queries
 // combine type information, never the values or instructions themselves.
@@ -31,9 +31,9 @@ inline uint tree_common(uint a, uint b) {
 
 // The host admitted only keywords or a single identifier inside a
 // possible cast. Keep an ordinary parenthesized variable as an operand.
-inline bool tree_value(device const uchar* kind, uint k) {
+inline bool tree_value(device const uchar* kind, uint k, uint end) {
     return arm_tree_leaf(kind[k]) && !(kind[k] == TK_IDENT && kind[k-1] == TK_LPAREN &&
-        kind[k+1] == TK_RPAREN && arm_tree_leaf(kind[k+2]));
+        k+2 < end && kind[k+1] == TK_RPAREN && arm_tree_leaf(kind[k+2]));
 }
 
 // Resolve parameters and locals from innermost to outermost. Literals
@@ -93,10 +93,10 @@ inline bool tree_leaf(thread ArmEmitter<ArmFlowCode>& p, device const TreeNode& 
 }
 
 inline bool tree_reduce(thread ArmEmitter<ArmFlowCode>& p, device const TreeNode& a,
-                        bool left_local, bool spill) {
-    uint d = min(uint(a.depth),4u), r = 8+d;
+                        uint base, bool left_local, bool spill) {
+    uint d = min(base+a.depth,4u), r = 8+d;
     uint lhs = a.args & 65535, rhs = a.args >> 16;
-    if (a.depth >= 4) {
+    if (base+a.depth >= 4) {
         if (!p.emit(0xaa0003e0u | (r << 16) | (r+1)) || !p.emit(0xf84107e0u | r)) return false;
     } else if (left_local && !p.emit(arm_memory_word(false,lhs,r,r,0))) return false;
     p.depth = d+2;
@@ -124,7 +124,7 @@ kernel void arm_tree(device const char* src [[buffer(0)]],
     threadgroup uint2 tiles[2*(ARM_TREE_LIMIT/16)];
     device ArmBlock& b = blocks[trees[group]];
     if (!(b.flags & 1)) return;
-    // The owner treats zero as a request to reparse the entire return.
+    // The owner treats zero as a request to reparse the original expression.
     if (!lane) b.output.count = 0;
     device const ArmFlowJob& job = jobs[b.owner];
     device uint* locals = words+job.first_word+b.word+1;
@@ -135,14 +135,15 @@ kernel void arm_tree(device const char* src [[buffer(0)]],
     p.plain_char = job.plain_char;
     p.bindings = refs+job.first_ref;
     p.binding_count = job.bindings;
-    uint begin = b.first+1, tokens = b.end-1-begin;
+    uint begin = b.first, tokens = b.end-begin;
+    uint base = b.target, outer = b.binding;
     uint first = begin+tokens*lane/256, end = begin+tokens*(lane+1)/256;
     uint count = 0, nesting = 0;
     for (uint k = first; k < end; ++k) {
         uchar op = kind[k];
         if (op == TK_LPAREN) ++nesting;
         else if (op == TK_RPAREN) --nesting;
-        else if (tree_value(kind,k)) ++count;
+        else if (tree_value(kind,k,b.end)) ++count;
     }
     uint2 leaves = tree_scan(count,lane,partial);
     uint2 levels = tree_scan(nesting,lane,partial);
@@ -159,7 +160,7 @@ kernel void arm_tree(device const char* src [[buffer(0)]],
             if (!pos || pos >= n) { ok = false; break; }
             nodes[pos-1].priority = level*8+rank;
             nodes[pos-1].op = op;
-        } else if (tree_value(kind,k)) {
+        } else if (tree_value(kind,k,b.end)) {
             if (pos >= n || (op == TK_IDENT && specifiers[k] && kind[k-1] == TK_LPAREN) ||
                 !tree_operand(p,nodes[pos],locals,b.locals,k)) {
                 ok = false;
@@ -248,7 +249,7 @@ kernel void arm_tree(device const char* src [[buffer(0)]],
     for (uint i = lane; i+1 < n; i += 256) {
         uint depth = 0;
         for (uint j = nodes[i].first; j && depth < ARM_OPERATORS; j = nodes[j-1].first) ++depth;
-        if (depth + (nodes[i].priority-1)/8 >= ARM_OPERATORS) ok = false;
+        if (outer + depth + (nodes[i].priority-1)/8 >= ARM_OPERATORS) ok = false;
         nodes[i].depth = depth;
     }
     if (tree_scan(!ok,lane,partial).y) return;
@@ -261,20 +262,20 @@ kernel void arm_tree(device const char* src [[buffer(0)]],
     for (uint i = lane; i < n; i += 256) {
         device const TreeNode& a = nodes[i];
         uint depth = i ? nodes[i-1].depth+1 : 0;
-        if (depth+a.level+uint(a.source != ARM_INVALID) > ARM_OPERATORS) ok = false;
+        if (outer+depth+a.level+uint(a.source != ARM_INVALID) > ARM_OPERATORS) ok = false;
         device TreeCode& leaf = code[2*i-depth];
         p.words = leaf.words;
         p.used = 0;
-        if (!tree_leaf(p,a,depth,i+1 < n && a.depth == depth)) ok = false;
+        if (!tree_leaf(p,a,base+depth,i+1 < n && a.depth == depth)) ok = false;
         leaf.count = p.used;
         if (i+1 == n) continue;
         device TreeCode& op = code[2*a.last-a.depth];
         p.words = op.words;
         p.used = 0;
-        bool spill = a.depth >= 4 && a.last+1 < n && nodes[a.last].depth == a.depth;
-        if (!tree_reduce(p,a,a.first == i && a.local && a.source == ARM_INVALID,spill)) ok = false;
+        bool spill = base+a.depth >= 4 && a.last+1 < n && nodes[a.last].depth == a.depth;
+        if (!tree_reduce(p,a,base,a.first == i && a.local && a.source == ARM_INVALID,spill)) ok = false;
         op.count = p.used;
-        if (ok && a.last+1 == n && !a.depth) b.output.name = p.values[0].type;
+        if (ok && a.last+1 == n && !a.depth) b.output.name = p.values[base].type;
     }
     if (tree_scan(!ok,lane,partial).y) return;
     threadgroup_barrier(mem_flags::mem_device);

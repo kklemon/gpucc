@@ -95,6 +95,9 @@ struct ArmFlowParser {
     device const ulong* hashes;
     device ArmBlock* block_job = nullptr;
     device ArmBlock* next_block = nullptr;
+    device ArmBlock* tree_job = nullptr;
+    uint32_t tree_start = no_site;
+    bool tree_worker = false;
     uint32_t remaining = 0;
     bool recording = false;
 #endif
@@ -863,6 +866,19 @@ struct ArmFlowParser {
         uint32_t blocks = 0;
         while (p.pos < p.end && (blocks || p.peek() != TK_SEMI)) {
             uint8_t op = p.peek();
+#ifdef GPUCC_METAL_SHADER
+            if (arm_parallel && operand && p.pos == tree_start) {
+                tree_start = no_site;
+                if (tree_worker) {
+                    if (!blocks && !has_vla && p.depth <= 4) tree_locals();
+                    return false; // stop prefix replay, no standalone function
+                }
+                if (finish_tree()) {
+                    operand = false;
+                    continue;
+                }
+            }
+#endif
             if (operand && op == TK_EXTENSION) { ++p.pos; continue; }
             if (blocks && operand && p.top > floor && p.ops[p.top-1] == stmt_op &&
                 marks[p.top-1].first == stmt_start) {
@@ -2444,9 +2460,7 @@ struct ArmFlowParser {
         while (level && p.pos < p.end) {
 #ifdef GPUCC_METAL_SHADER
             if (arm_parallel && block_job && !recording && p.pos >= block_job->anchor) {
-                if (block_job->mode == ARM_TREE) block_job->offset = p.used;
                 if (p.pos != block_job->anchor || !begin_block()) return false;
-                if (block_job->mode == ARM_TREE) return tree_locals() && end_block();
                 if (block_job->mode == ARM_EXPRESSION) return expression_block() && end_block();
             } else if (arm_parallel && remaining && p.pos >= next_block->first) {
                 if (next_block->mode == ARM_EXPRESSION && next_block->first == next_block->anchor &&
@@ -2456,9 +2470,7 @@ struct ArmFlowParser {
                 }
                 bool used = p.pos == next_block->first && can_merge();
                 if (used) {
-                    if (next_block->mode == ARM_TREE) {
-                        if (!finish_tree()) return false;
-                    } else if (next_block->span && next_block->span <= p.capacity-p.used) {
+                    if (next_block->span && next_block->span <= p.capacity-p.used) {
                         // This group needs no external fixups. Reserve
                         // space now and let the final dispatch copy it.
                         device ArmBlock& last = next_block[31];
@@ -2759,14 +2771,22 @@ kernel void arm_block_flow(device const char* src [[buffer(0)]],
     device ArmFlowCode* dest = worker ? &part->output : output+owner;
     ArmFlowParser<true> parser{src, kind, off, len, job, dest, signatures, refs, sites, words, records, fields};
     if (worker) {
-        parser.block_job = part;
         parser.p.words += part->word;
         parser.p.capacity = part->capacity;
         parser.sites += part->site;
         parser.site_capacity = part->site_capacity;
-    } else if (job->blocks) {
-        parser.next_block = blocks+job->first_block;
-        parser.remaining = job->blocks;
+    }
+    if (job->blocks) {
+        device ArmBlock* interval = worker ? part : blocks+job->first_block;
+        if (interval->mode == ARM_TREE) {
+            parser.tree_job = interval;
+            parser.tree_start = interval->first;
+            parser.tree_worker = worker;
+        } else if (worker) parser.block_job = interval;
+        else {
+            parser.next_block = interval;
+            parser.remaining = job->blocks;
+        }
     }
     parser.gaps = gaps;
     parser.hashes = hashes;

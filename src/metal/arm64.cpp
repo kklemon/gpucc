@@ -2342,16 +2342,25 @@ void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, u
         finish();
         if (score > def.tokens()*3/4) break;
     }
-    // A binary arithmetic tree can hide an arbitrarily long chain
-    // behind a single pair of parentheses. Only screen the token class
-    // here. Metal constructs the tree and resolves the operand types.
+    // A dominant arithmetic operand can occur in a return, assignment,
+    // initializer, test or call. Include only entire balanced groups.
+    // A comparison or shift is a safe cut only when every outer operator
+    // inside the interval binds more tightly. Leave the cut operator and
+    // its other operand to the owner, including any short-circuit effects.
     if (best.empty()) for (uint32_t k = def.body+1; k < limit; ++k) {
-        if (kind[k] != TK_RETURN) continue;
-        uint32_t i = k+1, n = 0;
+        uint8_t prev = kind[k];
+        uint32_t left = ArmEmitter<ArmFlowCode>::precedence(prev);
+        if (prev == TK_LPAREN) {
+            auto before = kind[k-1];
+            if (before != TK_IF && before != TK_WHILE && before != TK_SWITCH &&
+                before != TK_FOR && before != TK_IDENT && before != TK_RPAREN) continue;
+        } else if (prev != TK_RETURN && prev != TK_COMMA && prev != TK_SEMI &&
+                   prev != TK_LAND && prev != TK_LOR && prev != TK_QUEST && prev != TK_COLON &&
+                   !(prev >= TK_ASSIGN && prev <= TK_OR_ASSIGN) && !(left >= 4 && left <= 6)) continue;
+        uint32_t i = k+1, n = 0, depth = 0, rank = 9;
         bool operand = true;
         for (; i < end && n <= ARM_TREE_LIMIT; ++i) {
             auto op = kind[i];
-            if (op == TK_SEMI) break;
             if (operand && op == TK_LPAREN) {
                 auto close = ts.d_match[i];
                 if (close <= i || close >= end) break;
@@ -2365,26 +2374,31 @@ void ArmUnit::find_statements(const TokenStreamSoA& ts, const Definition& def, u
                         if (spec != close) break;
                     }
                     i = close;
-                }
+                } else if (++depth > ARM_OPERATORS) break;
                 continue;
             }
-            if (!operand && op == TK_RPAREN) continue;
+            if (!operand && op == TK_RPAREN && depth) { --depth; continue; }
             if (operand) {
                 if (!arm_tree_leaf(op)) break;
                 ++n;
             } else {
                 auto r = ArmEmitter<ArmFlowCode>::precedence(op);
                 if (!r || r == 9 || (r >= 4 && r <= 6)) break;
+                if (!depth) rank = std::min(rank,r);
             }
             operand = !operand;
         }
-        if (i < end && kind[i] == TK_SEMI && !operand && n >= 64 && n <= ARM_TREE_LIMIT &&
-            i-k >= def.tokens()/2) {
-            blocks.push_back({def.index,k,k,i+1,0,0});
-            blocks.back().mode = ARM_TREE;
-            blocks.back().leaves = n;
-            return;
-        }
+        if (i >= end || operand || depth || n < 64 || n > ARM_TREE_LIMIT ||
+            i-k < def.tokens()/2 || left >= rank) continue;
+        auto stop = kind[i];
+        auto right = ArmEmitter<ArmFlowCode>::precedence(stop);
+        if (stop != TK_RPAREN && stop != TK_SEMI && stop != TK_COMMA && stop != TK_RBRACE &&
+            stop != TK_LAND && stop != TK_LOR && stop != TK_QUEST && stop != TK_COLON &&
+            !(right >= 4 && right <= 6 && right < rank)) continue;
+        blocks.push_back({def.index,k+1,k+1,i,0,0});
+        blocks.back().mode = ARM_TREE;
+        blocks.back().leaves = n;
+        return;
     }
     // A long return expression can itself be the dominant statement.
     // Split immediately before operators of the lowest left-associative

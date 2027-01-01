@@ -37,10 +37,10 @@ def compare(args, work, stack):
         return run
 
     builds = {"before": daemon("before", args.before), "after": daemon("after", args.after)}
-    builds["before"]("--cpu")
+    oracle = builds["before"]("--cpu")
     expected = [obj.read_bytes() for obj in objects]
+    builds["cpu"] = builds["after"]
     if args.trees:
-        builds["cpu"] = builds["after"]
         # All tree functions exceed the cutoff. Hybrid mode assigns
         # single functions to host workers, whereas --cpu groups 16.
         builds["host"] = builds["after"]
@@ -54,7 +54,8 @@ def compare(args, work, stack):
             if name in ("cpu", "host"):
                 flags = ["--cpu"] if name == "cpu" else ["--metal", "--arm-gpu-limit", "256"]
                 stats = builds[name](*flags)
-                if int(stats["gpu_parsed"]) or stats["pp"] != "native":
+                if int(stats["gpu_parsed"]) or stats["pp"] != "native" or any(
+                        stats[k] != oracle[k] for k in ("units", "functions", "definition_tokens", "arm_flow")):
                     raise AssertionError(stats)
                 for obj, data in zip(objects, expected):
                     if obj.read_bytes() != data:
@@ -72,7 +73,8 @@ def compare(args, work, stack):
                      "gpu_expression_trees", "gpu_typed_operators", "gpu_type_candidates") if k in stats}
             if split["gpu_parallel_tokens"] > now["definition_tokens"] or splits.setdefault(name, split) != split:
                 raise AssertionError((name, trial, split))
-            if stats["pp"] != "native" or now["units"] != len(files) or (coverage and coverage != now):
+            if (stats["pp"] != "native" or now["units"] != len(files) or (coverage and coverage != now) or
+                    any(now[k] != int(oracle[k]) for k in ("units", "functions", "definition_tokens", "arm_flow"))):
                 raise AssertionError((name, trial, coverage, now))
             coverage = now
             for obj, data in zip(objects, expected):
@@ -115,7 +117,8 @@ def trees(args, work):
     # A wide constant halfway through the sum changes only later conversions.
     result = {}
     args.sources = [work / f"tree{i}.c" for i in range(min(args.copies, 32))]
-    for shape in ("flat", "nested", "balanced", "wide", "double", "cast"):
+    for shape in ("flat", "nested", "balanced", "wide", "double", "cast",
+                  "assignment", "initializer", "condition", "argument"):
         terms = [f"(x*{i+1}u+y)" for i in range(512)]
         result_type = arg = "unsigned"
         if shape == "balanced":
@@ -132,8 +135,13 @@ def trees(args, work):
         expr = "+".join(terms)
         if shape in ("nested", "double"):
             expr = "x+(" + expr + ")"
+        body = {"assignment": f"x^={expr}; return x;",
+                "initializer": f"unsigned v={expr}; return v-y;",
+                "condition": f"if ({expr}>y) return x; return y;",
+                "argument": f"return combine(x,{expr});"}.get(shape, f"return {expr};")
+        prefix = "unsigned combine(unsigned,unsigned);\n" if shape == "argument" else ""
         for i, source in enumerate(args.sources):
-            source.write_text("".join(f"{result_type} f{j}({arg} x,{arg} y){{return {expr};}}\n"
+            source.write_text(prefix + "".join(f"{result_type} f{j}({arg} x,{arg} y){{{body}}}\n"
                                       for j in range(i, args.copies, len(args.sources))))
         with ExitStack() as stack:
             row = compare(args, work, stack)
@@ -152,7 +160,7 @@ def main():
     parser.add_argument("after", type=Path)
     parser.add_argument("sources", type=Path, nargs="*")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--trees", action="store_true", help="measure nested returns and changes in operand type")
+    mode.add_argument("--trees", action="store_true", help="measure arithmetic tree shapes, types and expression contexts")
     mode.add_argument("--skew", action="store_true", help="generate fixed-token batches with increasingly long functions")
     parser.add_argument("--copies", type=int, default=1, help="copies per tree shape across up to 32 C files")
     parser.add_argument("-D", action="append", default=[])

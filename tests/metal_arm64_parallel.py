@@ -15,7 +15,7 @@ cc = args.compiler.resolve()
 export = args.export
 metal = sys.platform == "darwin"
 target = "--target=arm64-darwin"
-helper = "unsigned mix(unsigned);\n"
+helper = "unsigned mix(unsigned); unsigned pair(unsigned, unsigned);\n"
 cases = {}
 
 
@@ -86,6 +86,36 @@ proto, source, mode = cases["enumerated"]
 cases["enumerated"] = (proto, "enum { external_y = 7 };\n" + source, mode)
 
 
+# Keep the parent parser live across the tree, including saved lvalues,
+# staged arguments, short circuits and promotions. The parent must also
+# resume at the exact delimiter on the far side of the operand.
+chain = "+".join(f"(x*{i+1}u-y)" for i in range(96))
+case("store", f"unsigned z; z={chain}; return z+y;", expected="tree")
+case("update", f"unsigned z=x; z^={chain}; return z;", expected="tree")
+case("indirect_store", f"unsigned z; unsigned *a=&z; *a={chain}; return z;", expected="tree")
+case("stacked", f"unsigned a,b,c,d; a=b=c=d={chain}; return a+b+c+d;", expected="tree")
+case("init", f"unsigned short z={chain}; return x+z;", expected="tree")
+case("wide_init", "unsigned long t=" + "x+"*96 + "(unsigned long)y" + "+x"*96 + "; return t;",
+     result="unsigned long", expected="tree")
+case("fp_update", "double z=y; z-=" + "-".join(f"(x*{i}.125+y)" for i in range(96)) + "; return z;",
+     result="double", args="double", expected="tree")
+case("test_left", f"if ({chain} > y) return x; return y;", expected="tree")
+case("test_right", f"if (x < {chain}) return y; return x;", expected="tree")
+case("test_or", f"if ((x&1u) || {chain} < x) y++; return y;", expected="tree")
+case("test_loop", f"unsigned z=0; while ({chain}) {{ z=y; break; }} return z;", expected="tree")
+case("test_for", f"unsigned z=0; for (;{chain} && z<2;z++) x++; return x;", expected="tree")
+case("test_ternary", f"return (y&2u) ? {chain} : mix(x);", expected="tree")
+case("first_arg", f"return pair({chain},mix(y));", expected="tree")
+case("second_arg", f"return x+pair(mix(y),{chain});", expected="tree")
+case("nested_arg", f"return mix(pair(x,mix({chain})));", expected="tree")
+case("side_effect", f"unsigned z = {chain} + mix(y); return z;", expected="fallback")
+case("bitwise_cut", "if (" + "|".join(["x","y"]*96) + " == x) return 1; return 0;",
+     expected="fallback")
+case("late_external", f"unsigned z={chain}+other_y; return z;", expected="fallback")
+proto, source, mode = cases["late_external"]
+cases["late_external"] = (proto, "enum { other_y = 7 };\n" + source, mode)
+
+
 def run(*flags, bad=False):
     p = subprocess.run([cc, target, "-std=c99", *flags], cwd=work, text=True,
                        capture_output=True, timeout=120)
@@ -97,6 +127,7 @@ def run(*flags, bad=False):
 with tempfile.TemporaryDirectory() as d:
     work = Path(d)
     mix = "unsigned mix(unsigned x){return (x ^ (x>>17))*13u+5u;}"
+    mix += "\nunsigned pair(unsigned a,unsigned b){return a*23u-b;}"
     driver = [mix]
     prototypes = []
     checks = []
@@ -135,7 +166,7 @@ with tempfile.TemporaryDirectory() as d:
                     assert scattered >= 128 and scattered % 32 == 0, report
         prototypes.append(proto+";")
         driver.extend([proto+";", "#define "+name+" ref_"+name, source, "#undef "+name])
-        values = "x*0.1,y*0.003" if name in ("subtract", "deep_fp") else "x,y"
+        values = "x*0.1,y*0.003" if name in ("subtract", "deep_fp", "fp_update") else "x,y"
         checks.append(f"if ({name}({values})!=ref_{name}({values})) return {len(checks)+1};")
 
     # Vary the positions and kinds of operators around the cuts. All
@@ -174,7 +205,11 @@ with tempfile.TemporaryDirectory() as d:
             terms[j:j+2] = [("(" + expr + ")") if rng.randrange(4) else expr]
         name = f"fold{len(functions)}"
         proto = "unsigned long long " + name + "(unsigned x, unsigned y)"
-        source = proto + "{ return " + terms[0] + "; }\n"
+        expr = terms[0]
+        body = (f"return {expr};", f"unsigned long long v={expr}; return v;",
+                f"unsigned long long v=y; v^={expr}; return v;",
+                f"return pair(x,{expr});", f"if ({expr}) return x; return y;")[index % 5]
+        source = proto + "{ " + body + " }\n"
         functions.append(source)
         prototypes.append(proto+";")
         driver.extend([proto+";", "#define "+name+" ref_"+name, source, "#undef "+name])
@@ -225,7 +260,7 @@ with tempfile.TemporaryDirectory() as d:
                    "int main(void){ for(unsigned i=0;i<1024;i++){",
                    "unsigned x=i*314159u,y=i*7381u+1u; unsigned long long word; double fp;"]
         for name in [*cases, *(f"fold{i}" for i in range(len(functions)))]:
-            if name in ("subtract", "deep_fp"):
+            if name in ("subtract", "deep_fp", "fp_update"):
                 program.append(f"fp={name}(x*0.1,y*0.003); memcpy(&word,&fp,sizeof word);")
             else:
                 program.append(f"word={name}(x,y);")
