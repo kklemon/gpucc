@@ -39,7 +39,7 @@ struct MetalBackend::Impl {
     Pipeline armWriter;
     Buffer machJobs, machTiles, machInput, machOutput;
     Pipeline armLeaf, armFlow[2]{}, armDeclarations;
-    Buffer armJobs, armOutput, armFlowJobs, armFlowOutput, armBlocks;
+    Buffer armGaps, armJobs, armOutput, armFlowJobs, armFlowOutput, armBlocks;
     Buffer armSignatures, armRefs, armSites, armWords, armRecords, armFields;
     Buffer instructions, code, relocs, raw, rawRecords, local;
     struct Scan {
@@ -477,7 +477,8 @@ struct MetalBackend::Impl {
                     // One word per token pair fits in the retired token
                     // tiles. The shader checks capacity before reusing ol.
                     static_assert(TILE_TOKENS >= 16);
-                    dispatch(enc, armDeclarations, t.cap_tokens, {src,kind,off,len,links,tokens.total(),ol});
+                    reserve(armGaps, ((size_t(t.cap_tokens)+31)/32)*sizeof(uint32_t));
+                    dispatch(enc, armDeclarations, t.cap_tokens, {src,kind,off,len,links,tokens.total(),ol,armGaps});
                     stats.arm_shapes = static_cast<const uint32_t*>(ol.contents);
                 }
             };
@@ -589,6 +590,8 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
             p.reserve(p.armFlowOutput, batch.gpu_flow*sizeof(ArmFlowCode));
             p.reserve(p.armSites, (batch.site_count+batch.block_sites)*sizeof(ArmCall));
             p.reserve(p.armWords, (batch.word_count+batch.block_words)*sizeof(uint32_t));
+            [enc setBuffer:p.armGaps offset:0 atIndex:14];
+            [enc setBuffer:p.val offset:0 atIndex:15];
             if (!split) {
                 p.dispatch(enc, p.armFlow[0], batch.gpu_flow, {p.src, p.kind, p.off, p.len,
                            p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords,

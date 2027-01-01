@@ -4950,6 +4950,30 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run(["clang", "attributes_cast.o", "-o", "attributes_cast"], cwd=work, check=True)
         subprocess.run([work / "attributes_cast"], cwd=work, check=True, timeout=10)
 
+    # All eight field names hash to bucket zero. Compare both ends of
+    # the chain and a typedef used in a declaration and a later cast.
+    (work / "buckets.i").write_text("""
+        typedef struct { int f1, f9, f10, f18, f21, f29, f36, f47; } Row;
+        typedef unsigned Count;
+        int main(void) {
+            Row r = {1,2,3,4,5,6,7,8};
+            Count n = (Count)r.f47;
+            return n != 8 || r.f1 != 1 || r.f21 != 5 || r.f9 != 2;
+        }
+    """)
+    run("--check", "buckets.i")
+    if metal and platform.machine() == "arm64":
+        subprocess.run(["clang", "buckets.o", "-o", "buckets"], cwd=work, check=True)
+        subprocess.run([work / "buckets"], cwd=work, check=True, timeout=10)
+
+    # Place an invalid gap in consecutive SIMD words, including the
+    # high bit of the first word and the partial word at the end.
+    for count in (0, 18, 19, 20, 50, 51, 52):
+        source = "int f(int x){int y=x;" + ";" * count + " $ return y;}"
+        (work / "gap.i").write_text(source)
+        run("gap.i", fail=True)
+        assert not (work / "gap.o").exists()
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -5118,6 +5142,7 @@ with tempfile.TemporaryDirectory() as d:
                 'void f(char *p){__builtin_os_log_format(p,"%d");}',
                 'long f(char *p){return __builtin_os_log_format_buffer_size(p);}',
                 "int f(void *p){return ((int (__attribute__((ms_abi)) *)(int))p)(1);}",
+                "struct R{int f1,f9,f10,f18,f21,f29,f36,f47;}; int f(struct R *p){return p->f54;}",
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

@@ -75,10 +75,18 @@ kernel void arm_declarations(device const char* src [[buffer(0)]],
                              device const uint* match [[buffer(4)]],
                              device const uint* total [[buffer(5)]],
                              device uint* result [[buffer(6)]],
+                             device uint* gaps [[buffer(7)]],
                              constant uint& capacity [[buffer(12)]],
                              uint i [[thread_position_in_grid]]) {
     uint end = *total;
     if (end > capacity || i >= end) return;
+    // Record invalid bytes before each token while the lanes already
+    // cover the source. Each SIMD group owns one word, including the
+    // final partial group. A function need only test its own interval.
+    uint lane = i & 31;
+    bool bad = i && !arm_space(src, off[i-1]+len[i-1], off[i]);
+    uint mask = simd_sum(uint(bad) << lane);
+    if (!lane) gaps[i >> 5] = mask;
     if (i && kind[i-1] != TK_SEMI && kind[i-1] != TK_RBRACE && kind[i-1] != TK_EOF) {
         if (kind[i-1] != TK_RPAREN) return;
         uint open = match[i-1];

@@ -70,6 +70,8 @@ struct ArmFlowParser {
     uint32_t nlabels, ncases, ranges;
     bool falls, has_vla, has_label_values, indirect_jump;
 #ifdef GPUCC_METAL_SHADER
+    device const uint* gaps;
+    device const ulong* hashes;
     device ArmBlock* block_job = nullptr;
     device ArmBlock* next_block = nullptr;
     uint32_t remaining = 0;
@@ -2345,7 +2347,23 @@ struct ArmFlowParser {
     bool parse() {
         bool verify_gaps = true;
 #ifdef GPUCC_METAL_SHADER
-        verify_gaps = !arm_parallel || !block_job;
+        binding = 0;
+        p.cursor = &binding;
+        verify_gaps = false;
+        if (!arm_parallel || !block_job) {
+            // The CPU reference checks these gaps inline in signature().
+            uint first = job->range.first+1, last = job->range.end-1;
+            for (uint i = first >> 5; i <= (last >> 5); ++i) {
+                uint mask = gaps[i];
+                if (i == (first >> 5)) mask &= ~0u << (first & 31);
+                if (i == (last >> 5)) mask &= ~0u >> (31 - (last & 31));
+                if (mask) {
+                    p.pos = (i << 5) + ctz(mask);
+                    p.end = job->range.end;
+                    return false;
+                }
+            }
+        }
 #endif
         if (!p.signature(job->range, ARM_BODY_TOKENS, verify_gaps)) return false;
         frame_align = 16;
@@ -2567,8 +2585,12 @@ kernel void arm_flow(device const char* src [[buffer(0)]],
                      device uint* words [[buffer(9)]],
                      device const ArmRecord* records [[buffer(10)]],
                      device const ArmField* fields [[buffer(11)]],
+                     device const uint* gaps [[buffer(14)]],
+                     device const ulong* hashes [[buffer(15)]],
                      uint i [[thread_position_in_grid]]) {
     ArmFlowParser<false> parser{src, kind, off, len, jobs+i, output+i, signatures, refs, sites, words, records, fields};
+    parser.gaps = gaps;
+    parser.hashes = hashes;
     parser.compile();
 }
 
@@ -2586,6 +2608,8 @@ kernel void arm_block_flow(device const char* src [[buffer(0)]],
                      device const ArmField* fields [[buffer(11)]],
                      device ArmBlock* blocks [[buffer(12)]],
                      constant uint& phase [[buffer(13)]],
+                     device const uint* gaps [[buffer(14)]],
+                     device const ulong* hashes [[buffer(15)]],
                      uint i [[thread_position_in_grid]]) {
     bool worker = phase;
     device ArmBlock* part = worker ? blocks+i : nullptr;
@@ -2602,6 +2626,8 @@ kernel void arm_block_flow(device const char* src [[buffer(0)]],
         parser.next_block = blocks+job->first_block;
         parser.remaining = job->blocks;
     }
+    parser.gaps = gaps;
+    parser.hashes = hashes;
     parser.compile();
 }
 #endif

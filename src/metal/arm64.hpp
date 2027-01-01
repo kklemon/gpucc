@@ -84,7 +84,9 @@ struct ArmEmitter {
     ARM_DEVICE const ArmField* fields = nullptr;
     ARM_DEVICE const ArmBinding* bindings = nullptr;
     uint32_t binding_count = 0, plain_char = ARM_CHAR;
-#ifndef GPUCC_METAL_SHADER
+#ifdef GPUCC_METAL_SHADER
+    thread const uint32_t* cursor = nullptr;
+#else
     const ArmAliases* host_aliases = nullptr;
     const ArmAliases* host_tags = nullptr;
     const TokenStreamSoA* file_objects = nullptr;
@@ -126,6 +128,17 @@ struct ArmEmitter {
         // The host resolves file-scope typedef names in source order.
         // The GPU still parses declarators, casts and expression types.
         uint32_t lo = 0, hi = binding_count;
+#ifdef GPUCC_METAL_SHADER
+        // Most type lookups are at the current statement. A lookahead
+        // or a rewind can still require the complete binary search.
+        if (cursor && *cursor <= hi) {
+            auto next = *cursor;
+            if (next && bindings[next-1].token >= id) hi = next;
+            else if (next == hi || bindings[next].token > id) return ARM_INVALID;
+            else if (bindings[next].token == id) lo = hi = next;
+            else lo = next+1;
+        }
+#endif
         while (lo < hi) {
             uint32_t mid = lo + (hi-lo)/2;
             if (bindings[mid].token < id) lo = mid+1;
@@ -692,7 +705,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
     parser.compile(jobs[i]);
 }
 #else
-static_assert(sizeof(ArmRecord) == 28 && sizeof(ArmField) == 20);
+static_assert(sizeof(ArmRecord) == 28 && sizeof(ArmField) == 24);
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
 static_assert(sizeof(ArmFlowCode) == 12 && sizeof(ArmFlowJob) == 64 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);

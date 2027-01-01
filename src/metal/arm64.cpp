@@ -2305,6 +2305,18 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         batch.records[cursor.records++] = record;
     }
     std::copy(fields.begin(),fields.end(),batch.fields.ptr+base.fields);
+    // Keep declaration order for initializers. Reverse insertion makes
+    // a bucket traverse fields in the same order as the linear lookup.
+    if (batch.gpu_flow) for (const auto& rec : records) {
+        if (rec.count < ARM_INDEXED_FIELDS) continue;
+        auto* members = batch.fields.ptr+base.fields+rec.first_field;
+        for (uint32_t i = rec.count; i; --i) {
+            auto& f = members[i-1];
+            auto& head = members[uint32_t(ts.d_val[f.name]) % rec.count].head;
+            f.next = head;
+            head = uint16_t(i);
+        }
+    }
     for (auto& type : callbacks) batch.signatures[cursor.targets++] = type;
     uint32_t next_call = 0;
     for (auto& def : definitions) {

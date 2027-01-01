@@ -45,6 +45,15 @@ bool copy_value(uint32_t t, uint32_t dst, uint32_t src) {
 uint32_t member_index(uint32_t type, uint32_t name) const {
     if (!arm_record(type) || type-ARM_RECORD >= job->records) return no_site;
     ARM_DEVICE const auto& rec = records[type-ARM_RECORD];
+#ifdef GPUCC_METAL_SHADER
+    if (rec.count >= ARM_INDEXED_FIELDS) {
+        device const auto* members = fields+rec.first_field;
+        uint bucket = uint(hashes[name]) % rec.count;
+        for (uint i = members[bucket].head; i; i = members[i-1].next)
+            if (p.same(members[i-1].name, name)) return i-1;
+        return no_site;
+    }
+#endif
     for (uint32_t i = 0; i < rec.count; ++i)
         if (p.same(fields[rec.first_field+i].name, name)) return i;
     return no_site;

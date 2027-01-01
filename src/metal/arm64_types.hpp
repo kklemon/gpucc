@@ -50,10 +50,14 @@ struct ArmPrototype {
 enum : uint32_t { ARM_ENUM = 0xfffffffeu, ARM_CASE = 0xfffffffdu,
                   ARM_LABEL = 0xfffffffcu, ARM_EVAL = 0xfffffffbu, ARM_LABEL_VALUE = 0x80000000u, ARM_ARRAY_FIELD = 0x80000000u,
                   ARM_SAVED_STRIDE = 1u<<31, ARM_LAYOUT_LIMIT = 1u<<27, ARM_UNKNOWN_COUNT = (1u<<28)-1 };
+enum : uint32_t { ARM_INDEXED_FIELDS = 8 };
 struct ArmField {
     uint32_t name, type, offset, bits;
     // Sibling alternatives of an anonymous union occupy one initializer slot.
     uint32_t alternatives;
+    // In large records each slot also heads one bucket. Indices are
+    // one-based within this record, independent of batch placement.
+    uint16_t head, next;
 };
 // In the homogeneous aggregate descriptor, vector elements use a
 // marker outside the type namespace. Their width determines ABI placement.
