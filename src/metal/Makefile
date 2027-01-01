@@ -6,13 +6,17 @@ OBJECTS := $(OUT)/arm64.o $(OUT)/arm64_acle.o $(OUT)/arm64_data.o $(OUT)/arm64_a
 ifeq ($(shell uname),Darwin)
 OBJECTS += $(OUT)/metal.o
 LIB := $(OUT)/lexer.metallib
+HEADERS := $(OUT)/gpucc-include/tgmath.h
 LINK := -framework Metal -framework Foundation -Wl,-sectcreate,__TEXT,__gpucc,$(LIB)
 endif
 .PHONY: all
 all: $(OUT)/gpucc $(OUT)/gpucc-client
 $(OUT)/gpucc-client: src/gpucc_client.c | $(OUT)
 	$(CC) -O2 -DGPUCC_METAL_CLIENT $< -o $@
-$(OUT)/gpucc: $(OBJECTS) $(LIB)
+$(OUT)/gpucc-include/%.h: $(SRC)/include/%.h | $(OUT)
+	mkdir -p $(OUT)/gpucc-include
+	cp $< $@
+$(OUT)/gpucc: $(OBJECTS) $(LIB) | $(HEADERS)
 	$(CXX) $(OBJECTS) $(LINK) -pthread -o $@
 $(OUT):
 	mkdir -p $@

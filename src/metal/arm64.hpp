@@ -306,14 +306,19 @@ struct ArmEmitter {
         }
         uint32_t elem = arm_pointee(a.type);
         uint32_t size = arm_record(elem) ? layouts[elem-ARM_RECORD].size : arm_size(elem);
-        if (!size) return false;
-        if (a.bits) {
+        bool variable = Output::typed && (a.bits & ARM_SAVED_STRIDE);
+        if (variable) {
+            uint32_t offset = a.bits & ~ARM_SAVED_STRIDE;
+            if (!arm_record(elem) || layouts[elem-ARM_RECORD].numeric != ARM_VARIABLE_ROW ||
+                offset % 8 || offset >= 32768 || !emit(0xf9400270u | ((offset/8) << 10))) return false;
+        } else if (!size) return false;
+        if (!variable && a.bits) {
             if (a.bits == ARM_UNKNOWN_COUNT || uint64_t(a.bits)*size > 0xffffffffu) return false;
             size *= a.bits;
         }
         if (arm_record(elem) || a.bits) {
-            if (!emit(0xd2800010u | ((size & 65535) << 5)) ||
-                (size > 65535 && !emit(0xf2a00010u | ((size >> 16) << 5)))) return false;
+            if (!variable && (!emit(0xd2800010u | ((size & 65535) << 5)) ||
+                (size > 65535 && !emit(0xf2a00010u | ((size >> 16) << 5))))) return false;
             if (b.type >= ARM_PTR) {
                 if (a.type != b.type || a.bits != b.bits || op != TK_MINUS) return false;
                 values[depth-1] = Value{dst, ARM_LONG};
@@ -751,7 +756,7 @@ struct ArmUnit {
     std::vector<Incomplete> incomplete;
     std::vector<ArmRecord> records;
     std::vector<ArmField> fields{ArmField{}};
-    uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0, bool allow_incomplete = false);
+    uint32_t row_type(ArmParser&, uint32_t, unsigned depth = 0, bool allow_incomplete = false, bool variable = false);
     uint32_t build_layout(const TokenStreamSoA&, Tag&, unsigned depth = 0);
     uint32_t record_type(const TokenStreamSoA&, uint32_t id);
     uint32_t literal_count(const TokenStreamSoA&, ArmParser, unsigned depth = 0) const;

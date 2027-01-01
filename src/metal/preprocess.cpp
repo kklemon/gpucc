@@ -822,7 +822,16 @@ struct Unit {
         int first = next ? dir+1 : (arg.front() == '"' || name.is_absolute() ? -1 : 0);
         for (int i = first; i < (int)dirs.size(); ++i) {
             auto base = i < 0 ? fs::path(path).parent_path() : fs::path(dirs[i]);
-            auto p = (base / name).string();
+            fs::path relative = name;
+            if (cache.arm64 && i >= 0 && size_t(i) >= dirs.size()-cache.dialect->framework_dirs.size()) {
+                // A framework search root maps <Foo/Path.h> to
+                // Foo.framework/Headers/Path.h. Probes use the same rule.
+                auto path = name.string();
+                auto slash = path.find('/');
+                if (slash == string::npos || !slash || slash+1 == path.size()) continue;
+                relative = path.substr(0,slash)+".framework/Headers/"+path.substr(slash+1);
+            }
+            auto p = (base / relative).string();
             if (probe) {
                 if (fs::is_regular_file(cache.resolve(p))) return true;
             } else if (auto h = cache.load(cache.resolve(p))) {
@@ -993,6 +1002,10 @@ struct Unit {
             } else if (opt.rfind("-include=", 0) != 0) {
                 throw runtime_error("unsupported per-file option: " + opt);
             }
+        }
+        if (cache.arm64) {
+            auto& frameworks = cache.dialect->framework_dirs;
+            dirs.insert(dirs.end(),frameworks.begin(),frameworks.end());
         }
         if (search.dirs != dirs) {
             search.resolved.clear();

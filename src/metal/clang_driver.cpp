@@ -11,6 +11,9 @@
 #include <stdexcept>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 extern char** environ;
 
@@ -95,6 +98,20 @@ string clang_input(const string& name, const std::vector<string>& cpp, string& d
         args.insert(args.end(), {"-c", "-fPIC", "-Qunused-arguments", "-x",
             fs::path(name).extension() == ".S" ? "assembler-with-cpp" : "assembler", "-o", "-"});
     } else args.insert(args.end(), {"-E", "-P", "-std=gnu99", "-x", "c"});
+#ifdef __APPLE__
+    // Use the same resource directory for Clang preprocessing and native
+    // SDK path discovery (-v). Explicit user -I directories take precedence.
+    if (arm64 && !assembly) {
+        static const string headers = [] {
+            uint32_t size = 0;
+            _NSGetExecutablePath(nullptr,&size);
+            std::vector<char> path(size);
+            if (!size || _NSGetExecutablePath(path.data(),&size)) return string();
+            return (fs::canonical(path.data()).parent_path()/"gpucc-include").string();
+        }();
+        if (!headers.empty()) args.insert(args.end(),{"-isystem",headers.c_str()});
+    }
+#endif
     if (!arm64) args.insert(args.end(), {"-Wno-builtin-macro-redefined",
         "-U__GNUC__", "-U__clang__", "-U__clang_major__", "-U__has_extension",
         "-U__has_builtin", "-U__SSE2__", "-U__SSE__", "-U__MMX__"});

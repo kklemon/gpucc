@@ -46,7 +46,7 @@ struct ArmPrototype {
 // translation unit interns its own signatures and layout indices.
 enum : uint32_t { ARM_ENUM = 0xfffffffeu, ARM_CASE = 0xfffffffdu,
                   ARM_LABEL = 0xfffffffcu, ARM_EVAL = 0xfffffffbu, ARM_LABEL_VALUE = 0x80000000u, ARM_ARRAY_FIELD = 0x80000000u,
-                  ARM_LAYOUT_LIMIT = 1u<<27, ARM_UNKNOWN_COUNT = (1u<<28)-1 };
+                  ARM_SAVED_STRIDE = 1u<<31, ARM_LAYOUT_LIMIT = 1u<<27, ARM_UNKNOWN_COUNT = (1u<<28)-1 };
 struct ArmField {
     uint32_t name, type, offset, bits;
     // Sibling alternatives of an anonymous union occupy one initializer slot.
@@ -70,7 +70,10 @@ struct ArmRecord {
 enum : uint32_t { ARM_I128 = ARM_RECORD, ARM_U128 = ARM_RECORD+1,
                   ARM_CF32 = ARM_RECORD+2, ARM_CF64 = ARM_RECORD+3,
                   ARM_ATOMIC_I128 = ARM_RECORD+4, ARM_ATOMIC_U128 = ARM_RECORD+5, ARM_SCALAR_LAYOUTS = 6 };
-enum : uint32_t { ARM_INTEGER_PAIR = 1, ARM_COMPLEX_PAIR = 2 };
+enum : uint32_t {
+    ARM_INTEGER_PAIR = 1, ARM_COMPLEX_PAIR = 2, ARM_POINTER_UNION = 3,
+    ARM_VARIABLE_ROW = 4, ARM_VARIABLE_TYPEDEF = 5
+};
 inline bool arm_record(uint32_t t) { return t >= ARM_RECORD && t < ARM_RECORD+ARM_RECORD_LIMIT; }
 // Keep _Atomic through address formation and remove it on lvalue conversion.
 // Distinguish a pointer to an atomic integer from an atomic pointer. Scalar

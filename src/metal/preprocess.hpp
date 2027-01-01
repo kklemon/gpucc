@@ -72,7 +72,7 @@ struct PpInput {
 
 struct NativeTarget {
     std::string macros;
-    std::vector<std::string> system_dirs;
+    std::vector<std::string> system_dirs, framework_dirs;
 };
 
 class HeaderCache {

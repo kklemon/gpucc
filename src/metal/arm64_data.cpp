@@ -411,10 +411,24 @@ bool ArmUnit::integer_expr(ArmParser& p, Constant& value, unsigned minimum,
         }
         if (sign == TK_BANG) { value = !truth(value,t); t = ARM_INT; }
     } else if (p.peek() == TK_IDENT) {
-        auto it = enumerators.find({p.src+p.off[p.pos], p.len[p.pos]});
-        if (it == enumerators.end()) return false;
-        value = it->second;
-        if (value > 0x7fffffffu && value <= 0xffffffffu) t = ARM_UINT;
+        std::string_view key(p.src+p.off[p.pos],p.len[p.pos]);
+        auto it = enumerators.find(key);
+        if (it != enumerators.end()) {
+            value = it->second;
+            if (value > 0x7fffffffu && value <= 0xffffffffu) t = ARM_UINT;
+        } else {
+            // Clang permits an earlier constant scalar in a static
+            // initializer. Use its converted value, including signedness.
+            auto found = global_names.find(key);
+            if (found == global_names.end()) return false;
+            auto& g = globals.at(found->second);
+            if (g.section != MachImage::constants || !g.initialized || g.attrs.tls ||
+                g.count || g.type >= ARM_PTR || !g.addresses.empty() ||
+                g.bytes.size() != arm_size(g.type) || g.bytes.size() > sizeof(value)) return false;
+            value = 0;
+            memcpy(&value,g.bytes.data(),g.bytes.size());
+            t = g.type;
+        }
         ++p.pos;
     } else {
         if (p.peek() != TK_INT && p.peek() != TK_CHAR && p.peek() != TK_FLOAT && p.peek() != PENDING_LITERAL)
@@ -560,7 +574,7 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
     auto decl = lookup.find(key);
     if (decl == lookup.end()) {
         auto it = tags.find(key);
-        if (tagged && it != tags.end() && it->second.declared < id) return it->second.type;
+        if (tagged && it != tags.end() && it->second.declared <= id) return it->second.type;
         return ARM_INVALID;
     }
     auto& range = sources.at(decl->second);
@@ -574,14 +588,25 @@ uint32_t ArmUnit::record_type(const TokenStreamSoA& ts, uint32_t id) {
     return type;
 }
 
-uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth, bool allow_incomplete) {
+uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth, bool allow_incomplete, bool variable) {
     // Intern row layouts. An array row has no named fields, and
     // decays to its element pointer only after the outer subscript.
     uint64_t columns = 0;
     bool incomplete = allow_incomplete && p.peek() == TK_RBRACK;
+    if (variable && p.pos+1 < p.end && p.kind[p.pos+1] == TK_RBRACK &&
+        (p.peek() == TK_STAR || (p.peek() == TK_IDENT &&
+         !enumerators.count({p.src+p.off[p.pos],p.len[p.pos]})))) {
+        // The runtime stride belongs to the declarator, never to the
+        // shared row type. A prototype may use [*] for the same row.
+        ++p.pos;
+        incomplete = true;
+    } else variable = false;
     if (depth >= 16 || (!incomplete && (!integer_expr(p,columns) || !columns)) ||
         !p.take(TK_RBRACK)) return ARM_INVALID;
-    if (p.take(TK_LBRACK)) type = row_type(p,type,depth+1);
+    if (p.take(TK_LBRACK)) {
+        if (variable) return ARM_INVALID;
+        type = row_type(p,type,depth+1);
+    }
     if (type == ARM_INVALID) return ARM_INVALID;
     uint32_t size = arm_record(type) ? records.at(type-ARM_RECORD).size : arm_size(type);
     if (!size || columns > ARM_LAYOUT_LIMIT/size) return ARM_INVALID;
@@ -589,11 +614,13 @@ uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth, bool all
     size_t i = 0;
     for (; i < records.size(); ++i) {
         auto& r = records[i];
-        if (!r.count && fields[r.first_field].type == type && fields[r.first_field].bits == bits) break;
+        if (!r.count && (r.numeric == ARM_VARIABLE_ROW) == variable &&
+            fields[r.first_field].type == type && fields[r.first_field].bits == bits) break;
     }
     if (i == records.size()) {
         if (i >= ARM_RECORD_LIMIT) throw runtime_error("ARM64 record limit exceeded");
         ArmRecord row{};
+        if (variable) row.numeric = ARM_VARIABLE_ROW;
         row.size = uint32_t(columns)*size;
         row.align = arm_record(type) ? records.at(type-ARM_RECORD).align : size;
         row.first_field = fields.size();
@@ -609,8 +636,8 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
     if (range.type != ARM_INVALID) return range.type;
     if (depth >= 32) return ARM_INVALID;
     uint32_t reserved = UINT32_MAX;
-    if (range.open == range.first+2 && sources.count(range.first)) {
-        uint32_t id = range.first+1;
+    if (ts.d_kind[range.open-1] == TK_IDENT && sources.count(range.first)) {
+        uint32_t id = range.open-1;
         reserve_tag(ts,id);
         auto prior = opaque.find({ts.d_src+ts.d_off[id],ts.d_len[id]});
         if (prior != opaque.end()) reserved = prior->second;
@@ -845,7 +872,7 @@ uint32_t ArmUnit::build_layout(const TokenStreamSoA& ts, Tag& range, unsigned de
         if (!r.second && r.first->second.type != range.type)
             throw runtime_error("conflicting ARM64 type " + std::string(name));
     };
-    if (range.open == range.first+2) bind(tags, range.first+1);
+    if (ts.d_kind[range.open-1] == TK_IDENT) bind(tags, range.open-1);
     if (range.alias != UINT32_MAX) bind(aliases, range.alias);
     return range.type;
 }
@@ -989,12 +1016,12 @@ void ArmUnit::variable(const TokenStreamSoA& ts, uint32_t start, uint32_t end, b
         auto key = spelling(id);
         g.name = key;
         if (!block && (symbols.count(key) || aliases.count(key))) throw runtime_error("conflicting declarations of " + g.name);
-        while (ext && p.take(TK_ATTRIBUTE)) {
-            if (p.pos+2 >= end || p.peek() != TK_LPAREN || p.kind[p.pos+1] != TK_LPAREN ||
-                (spelling(p.pos+2) != "__swift_attr__" && spelling(p.pos+2) != "availability") ||
-                ts.d_match[p.pos] >= end)
-                throw runtime_error("unsupported ARM64 import attribute");
-            p.pos = ts.d_match[p.pos]+1;
+        while (ext && p.peek() == TK_ATTRIBUTE) {
+            auto next = g.attrs.parse(ts,p.pos,p.end);
+            if (g.attrs.unsupported || g.attrs.descriptor || !g.attrs.alias.empty() ||
+                !g.attrs.section.empty() || g.attrs.lifetime.active())
+                throw runtime_error("unsupported ARM64 import attribute at byte " + std::to_string(p.off[p.pos]));
+            p.pos = next;
         }
         bool array = p.take(TK_LBRACK);
         if (!array && arm_record(g.type) && !records[g.type-ARM_RECORD].count) {

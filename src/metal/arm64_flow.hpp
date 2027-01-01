@@ -40,7 +40,11 @@ struct ArmFlowParser {
     ARM_DEVICE ArmCall* sites;
     ARM_DEVICE const ArmRecord* records;
     ARM_DEVICE const ArmField* fields;
-    enum : uint32_t { slots = 256, frame_limit = 1u<<20, dynamic_array = 0x80000u, static_storage = 0x40000u, no_site = 0xffffffffu };
+    enum : uint32_t {
+        slots = 256, frame_limit = 1u<<20, no_site = 0xffffffffu,
+        static_storage = 0x40000u, dynamic_array = 0x80000u,
+        matrix_parameter = 0x100000u, saved_bound = 0x200000u
+    };
     struct Local { uint32_t name, type, offset, count, alignment; };
     Local locals[slots];
     struct Argument { uint32_t end, type; };
@@ -98,13 +102,26 @@ struct ArmFlowParser {
         return live;
     }
 
+    bool variable_row(uint32_t t) const {
+        return arm_record(t) && records[t-ARM_RECORD].numeric == ARM_VARIABLE_ROW;
+    }
+    bool variable_alias(uint32_t t) const {
+        return arm_record(t) && records[t-ARM_RECORD].numeric == ARM_VARIABLE_TYPEDEF;
+    }
+    bool load_bound(uint32_t t, uint32_t reg) {
+        for (uint32_t i = live; i; --i)
+            if (locals[i-1].type == (saved_bound | t))
+                return memory(false,ARM_LONG,reg,19,locals[i-1].offset);
+        return false;
+    }
     // Darwin requires 16-byte SP alignment at calls. All local bases are
     // 8-byte aligned. Elements within an array retain their natural stride.
     uint32_t extent() const {
         if (!live) return by_address(p.proto.result) ? 8u : 0u;
         auto v = locals[live-1];
         if (v.type == static_storage) return v.offset;
-        if (v.type & dynamic_array) return v.offset+24;
+        if (v.type & matrix_parameter) return v.offset+8;
+        if (v.type & dynamic_array) return v.offset+(variable_row(v.type & ARM_TYPE_MASK) ? 32 : 24);
         if (arm_record(v.type)) return v.offset + ((size_of(v.type)*(v.count ? v.count : 1)+7) & ~7u);
         return v.offset + (v.count ? (arm_size(v.type)*v.count+7) & ~7u : 8u);
     }
@@ -149,6 +166,10 @@ struct ArmFlowParser {
         auto v = locals[slot];
         if (v.type == static_storage) return global_value(id);
         uint32_t r = 8+p.depth;
+        if (v.type & matrix_parameter) {
+            p.values[p.depth++] = {r,v.type & ARM_TYPE_MASK,ARM_SAVED_STRIDE | v.count};
+            return memory(false,ARM_LONG,r,19,v.offset);
+        }
         if (v.type & dynamic_array) {
             // The combination of an lvalue marker and an array bound
             // denotes a VLA descriptor. sizeof reads its saved byte count.
@@ -205,6 +226,10 @@ struct ArmFlowParser {
         uint32_t t = v.type & ARM_TYPE_MASK;
         if (v.type & ARM_ARRAY) {
             p.values[i].bits = 0;
+            if (variable_row(t)) {
+                if (!v.bits || v.bits > live) return false;
+                p.values[i].bits = ARM_SAVED_STRIDE | (locals[v.bits-1].offset+24);
+            }
             if (!arm_deeper(t)) return false;
             p.values[i].type = arm_pointer_to(t);
         } else if (v.type & ARM_LVALUE) {
@@ -236,6 +261,12 @@ struct ArmFlowParser {
         // A pointer to a row provides the stride for indexing and sizeof.
         // It does not describe the allocation behind the pointer, which
         // can span several rows. Keep the bound separate from provenance.
+        if (variable_row(base)) {
+            if (!(p.values[p.depth-1].bits & ARM_SAVED_STRIDE)) return false;
+            auto f = fields[records[base-ARM_RECORD].first_field];
+            p.values[p.depth-1].type = f.type | ARM_ARRAY | ARM_LVALUE;
+            return true;
+        }
         if (p.values[p.depth-1].bits) {
             p.values[p.depth-1].type = base | ARM_ARRAY | ARM_UNKNOWN_EXTENT;
             return true;
@@ -294,6 +325,16 @@ struct ArmFlowParser {
         if (i >= type.arity && !type.variadic) return false;
         uint32_t t = i < type.arity ? type.args[i] : arm_promote(p.values[mark.base].type);
         if (i >= type.arity && (t == ARM_FLOAT || t == ARM_HALF)) t = ARM_DOUBLE;
+        if (arm_record(t) && records[t-ARM_RECORD].numeric == ARM_POINTER_UNION &&
+            p.values[mark.base].type != t) {
+            auto rec = records[t-ARM_RECORD];
+            uint32_t actual = p.values[mark.base].type;
+            bool member = actual == ARM_PTR+ARM_VOID;
+            for (uint32_t n = 0; n < rec.count && !member; ++n)
+                member = fields[rec.first_field+n].type == actual;
+            if (!member) return false;
+            t = actual;
+        }
         if (!coerce(mark.base,t)) return false;
         uint32_t offset = temporary_base(), end = offset+staged_size(t);
         if (end <= offset || end > frame_limit) return false;
@@ -673,6 +714,8 @@ struct ArmFlowParser {
             if (!mark.first && (t & ARM_LVALUE) && (t & ARM_ARRAY)) {
                 uint32_t slot = count-1;
                 p.values[i] = {8+i, ARM_ULONG};
+                if (count & ARM_SAVED_STRIDE)
+                    return memory(false,ARM_LONG,8+i,19,count & ~ARM_SAVED_STRIDE);
                 return slot < live && memory(false, ARM_LONG, 8+i, 19, locals[slot].offset+16);
             }
             --p.depth;
@@ -1188,6 +1231,13 @@ struct ArmFlowParser {
                             else { t = callback_type; p.pos = after; }
                         }
                         if (t == ARM_INVALID) return false;
+                        if (size && op == TK_SIZEOF && variable_alias(t)) {
+                            uint32_t r = 8+p.depth;
+                            if (p.depth == 8 || !p.take(TK_RPAREN) || !load_bound(t,r)) return false;
+                            p.values[p.depth++] = {r,ARM_ULONG};
+                            operand = false;
+                            continue;
+                        }
                         if (size) {
                             uint64_t bytes = op == TK_ALIGNOF ? align_of(t) : size_of(t);
                             if (op == TK_ALIGNOF && p.specified_align(spec,t)) bytes = p.specified_align(spec,t);
@@ -1398,12 +1448,27 @@ struct ArmFlowParser {
     }
     // Preserve the fixed frame in x19 while SP tracks the most recent
     // variable-length allocation and outgoing call arguments.
-    __attribute__((noinline)) bool variable_array(uint32_t id, uint32_t t, uint32_t alignment) {
+    // Evaluate the identifier bound once, before the body or allocation.
+    // The saved byte stride survives assignment to the bound variable.
+    bool save_stride(uint32_t row, uint32_t token, uint32_t offset, uint32_t limit) {
+        if (token >= p.end || p.kind[token] != TK_IDENT) return false;
+        uint32_t index = lookup(token);
+        if (index >= limit || index >= live || locals[index].count || locals[index].type >= ARM_VOID)
+            return false;
+        uint32_t bytes = size_of(fields[records[row-ARM_RECORD].first_field].type);
+        if (!bytes || bytes > 65535 || !memory(false,locals[index].type,16,19,locals[index].offset))
+            return false;
+        if (bytes != 1 && (!p.emit(0xd2800011u | (bytes << 5)) || !p.emit(0x9b117e10u))) return false;
+        return memory(true,ARM_LONG,16,19,offset);
+    }
+
+    __attribute__((noinline)) bool variable_array(uint32_t id, uint32_t t, uint32_t alignment,
+                                                  uint32_t bound = no_site, bool byte_count = false) {
         if (p.peek() == TK_ASSIGN) return false;
         if (!coerce(0,ARM_ULONG)) return false;
         p.depth = 0;
         uint32_t parent = array_scope(), size = size_of(t), natural = align_of(t);
-        if (!size || !natural || p.used+2 > p.capacity ||
+        if ((!size && !variable_row(t)) || !natural || p.used+2 > p.capacity ||
             !bind(id, dynamic_array | t, 0)) return false;
         has_vla = true;
         uint32_t offset = locals[live-1].offset;
@@ -1411,10 +1476,12 @@ struct ArmFlowParser {
         p.words[p.capacity] = parent;
         p.words[p.capacity+1] = offset+8;
         locals[live-1].count = p.capacity;
-        if (size == 2 || size == 4 || size == 8) {
+        if (variable_row(t)) {
+            if (!save_stride(t,bound,offset+24,live-1) || !p.emit(0x9b107d08u)) return false;
+        } else if (!byte_count && (size == 2 || size == 4 || size == 8)) {
             uint32_t shift = size == 8 ? 3 : size == 4 ? 2 : 1;
             if (!p.emit(0x8b0803e8u | (shift << 10))) return false;
-        } else if (size != 1) {
+        } else if (!byte_count && size != 1) {
             if (!p.emit(0xd2800010u | ((size & 65535) << 5)) ||
                 (size > 65535 && !p.emit(0xf2a00010u | ((size >> 16) << 5))) ||
                 !p.emit(0x9b107d08u)) return false; // mul x8,x8,x16
@@ -1473,6 +1540,22 @@ struct ArmFlowParser {
         uint32_t depth = 0, next = 0;
         for (;;) {
             if (p.peek() != TK_RBRACE) {
+                // Designators restart at the innermost enclosing brace.
+                // Each subscript narrows the span of the next dimension.
+                if (p.peek() == TK_LBRACK) {
+                    uint32_t range = depth ? widths[depth-1] : ends[0];
+                    uint32_t d = depth;
+                    next = ends[depth]-range;
+                    do {
+                        uint32_t index;
+                        if (d >= dimensions || !widths[d] || !p.take(TK_LBRACK) ||
+                            !constant_argument(index,range/widths[d]-1) || !p.take(TK_RBRACK)) return false;
+                        range = widths[d++];
+                        next += index*range;
+                    } while (p.peek() == TK_LBRACK);
+                    if (!p.take(TK_ASSIGN)) return false;
+                    if (p.peek() == TK_LBRACE && d != depth+1) return false;
+                }
                 if (next >= ends[depth]) return false;
                 if (p.take(TK_LBRACE)) {
                     if (depth+1 == dimensions || next % widths[depth]) return false;
@@ -1652,6 +1735,13 @@ struct ArmFlowParser {
                 }
             }
             if (after) p.pos = after;
+            if (variable_alias(type)) {
+                auto element = fields[records[type-ARM_RECORD].first_field].type;
+                if (p.depth || !load_bound(type,8) || stack[level-1].kind != TK_LBRACE) return false;
+                p.values[p.depth++] = {8,ARM_ULONG};
+                if (!variable_array(id,element,item_align,no_site,true)) return false;
+                continue;
+            }
             if (arm_record(type) && !records[type-ARM_RECORD].count && p.peek() != TK_LBRACK) {
                 auto row = fields[records[type-ARM_RECORD].first_field];
                 if (!row.bits) return false;
@@ -1690,10 +1780,20 @@ struct ArmFlowParser {
                     count = fixed_bound(start);
                     if (count == no_site) {
                         ++p.pos;
+                        uint32_t bound = no_site;
+                        if (p.peek() == TK_LBRACK) {
+                            uint32_t after = 0;
+                            uint32_t row = p.nested_type(p.pos,after);
+                            if (!arm_record(row) || records[row-ARM_RECORD].count ||
+                                fields[records[row-ARM_RECORD].first_field].type != type) return false;
+                            bound = p.pos+1;
+                            type = row;
+                            p.pos = after;
+                        }
                         if (stack[level-1].kind != TK_LBRACE || !local_attributes(item_align)) return false;
                         auto required = p.specified_align(spec,type);
                         if (required > item_align && required >= align_of(type)) item_align = required;
-                        if (!variable_array(id,type,item_align)) return false;
+                        if (!variable_array(id,type,item_align,bound)) return false;
                         continue;
                     }
                     p.used = start;
@@ -1720,7 +1820,14 @@ struct ArmFlowParser {
                 } while (element != type && arm_record(element));
                 if (element != type) return false;
                 type = row.type;
+                uint32_t bound = p.pos+1;
                 p.pos = row.upper;
+                if (variable_row(type)) {
+                    if (grouped_array || stack[level-1].kind != TK_LBRACE ||
+                        !local_attributes(item_align) || !p.immediate(count,ARM_ULONG) ||
+                        !variable_array(id,type,item_align,bound)) return false;
+                    continue;
+                }
             }
             if ((grouped_array && !p.take(TK_RPAREN)) || !local_attributes(item_align)) return false;
             auto required = p.specified_align(spec,type);
@@ -1940,7 +2047,8 @@ struct ArmFlowParser {
 
     __attribute__((noinline)) bool selection() {
         if (!push(TK_SWITCH) || !p.take(TK_LPAREN) || !expression() ||
-            !p.take(TK_RPAREN) || (p.peek() != TK_LBRACE && p.peek() != TK_DO)) return false;
+            !p.take(TK_RPAREN) || (p.peek() != TK_LBRACE && p.peek() != TK_DO &&
+            p.peek() != TK_CASE && p.peek() != TK_DEFAULT)) return false;
         uint32_t t = arm_promote(p.values[0].type);
         if (arm_fp(t) || t >= ARM_PTR) return false;
         stack[level-1].start = p.used;
@@ -2233,6 +2341,21 @@ struct ArmFlowParser {
             } else if (arm_fp(t) && !p.from_fp(t, loc, 16)) return false;
             if (!bind(p.args[i], t, 0) || !memory(true, t, reg, 19, locals[i].offset)) return false;
         }
+        // Capture adjusted matrix parameter strides after saving every
+        // incoming register. Scratch slots follow the ordinary parameters.
+        for (uint32_t i = 0; i < p.nargs; ++i) {
+            auto t = p.proto.args[i];
+            if (t < ARM_RECORD+ARM_RECORD_LIMIT || !variable_row(arm_pointee(t))) continue;
+            auto pos = p.pos;
+            p.pos = p.args[i]+1;
+            if (!p.take(TK_LBRACK) || !p.parameter_bound() || !p.take(TK_LBRACK) ||
+                !bind(no_site,ARM_ULONG,0)) return false;
+            uint32_t offset = locals[live-1].offset;
+            if (!save_stride(arm_pointee(t),p.pos,offset,i)) return false;
+            locals[i].type |= matrix_parameter;
+            locals[i].count = offset;
+            p.pos = pos;
+        }
         if (!push(TK_LBRACE)) return false;
         stack[0].scope = 0; // parameters share the outermost scope
         while (level && p.pos < p.end) {
@@ -2297,7 +2420,12 @@ struct ArmFlowParser {
                 while (binding < job->bindings && refs[binding].token < p.pos) ++binding;
                 if (binding == job->bindings || refs[binding].token != p.pos ||
                     refs[binding].index != ARM_EVAL) return false;
-                p.pos = refs[binding++].upper;
+                auto decl = refs[binding++];
+                p.pos = decl.upper;
+                if (k == TK_TYPEDEF && decl.type) {
+                    if (!variable_alias(decl.type) || !bind(no_site,saved_bound | decl.type,0) ||
+                        !save_stride(decl.type,p.pos-2,locals[live-1].offset,live-1)) return false;
+                }
                 if (!p.take(TK_SEMI)) return false;
             } else if (p.take(TK_BUILTIN_TRAP) || p.take(TK_BUILTIN_UNREACHABLE)) {
                 if (!p.take(TK_LPAREN) || !p.take(TK_RPAREN) || !p.take(TK_SEMI) ||
