@@ -4,7 +4,7 @@
 
 namespace {
 
-// Vectorized 240 GB/s template/PCH clone into all TUs in wave (1 block per TU!)
+// Vectorized 240 GB/s template/PCH clone into all TUs in wave (1 block per TU, CTA early-cull on d_tu_list_cnt!)
 __global__ void k_pp_clone_template(
     const PpTuState* __restrict__ d_tmpl,
     const PpTuState* __restrict__ d_pch_states,
@@ -12,40 +12,44 @@ __global__ void k_pp_clone_template(
     PpTuState* __restrict__ d_states,
     uint32_t num_tus,
     uint32_t once_words,
-    const uint32_t* __restrict__ d_tu_list = nullptr)
+    const uint32_t* __restrict__ d_tu_list = nullptr,
+    const uint32_t* __restrict__ d_tu_list_cnt = nullptr)
 {
-    uint32_t idx = blockIdx.x;
-    if (idx >= num_tus) return;
-    uint32_t tu = d_tu_list ? d_tu_list[idx] : idx;
-    int8_t pid = d_tu_pch_id ? d_tu_pch_id[tu] : -1;
-    const PpTuState& src = (pid >= 0 && d_pch_states) ? d_pch_states[(uint32_t)pid] : d_tmpl[0];
-    PpTuState& dst = d_states[tu];
+    uint32_t total = d_tu_list_cnt ? *d_tu_list_cnt : num_tus;
+    if (total == 0u) return;
 
-    // Copy hash_head (uint4 vectorized)
-    uint32_t h8 = src.hash_cap >> 3;
-    const uint4* hs = (const uint4*)src.hash_head;
-    uint4*       hd = (uint4*)dst.hash_head;
-    for (uint32_t i = threadIdx.x; i < h8; i += blockDim.x) hd[i] = hs[i];
+    for (uint32_t idx = blockIdx.x; idx < total; idx += gridDim.x) {
+        uint32_t tu = d_tu_list ? d_tu_list[idx] : idx;
+        int8_t pid = d_tu_pch_id ? d_tu_pch_id[tu] : -1;
+        const PpTuState& src = (pid >= 0 && d_pch_states) ? d_pch_states[(uint32_t)pid] : d_tmpl[0];
+        PpTuState& dst = d_states[tu];
 
-    // Copy active PpMacroVer entries (16B each == uint4!)
-    uint32_t nm = src.num_macros;
-    const uint4* ms = (const uint4*)src.macros;
-    uint4*       md = (uint4*)dst.macros;
-    for (uint32_t i = threadIdx.x; i < nm; i += blockDim.x) md[i] = ms[i];
+        // Copy hash_head (uint4 vectorized)
+        uint32_t h8 = src.hash_cap >> 3;
+        const uint4* hs = (const uint4*)src.hash_head;
+        uint4*       hd = (uint4*)dst.hash_head;
+        for (uint32_t i = threadIdx.x; i < h8; i += blockDim.x) hd[i] = hs[i];
 
-    // Copy 16KB Bloom filter (uint4 vectorized)
-    uint32_t b4 = PP_BLOOM_WORDS >> 2;
-    const uint4* bs = (const uint4*)src.bloom;
-    uint4*       bd = (uint4*)dst.bloom;
-    for (uint32_t i = threadIdx.x; i < b4; i += blockDim.x) bd[i] = bs[i];
+        // Copy active PpMacroVer entries (16B each == uint4!, clamped to dst.max_macros)
+        uint32_t nm = (src.num_macros < dst.max_macros) ? src.num_macros : dst.max_macros;
+        const uint4* ms = (const uint4*)src.macros;
+        uint4*       md = (uint4*)dst.macros;
+        for (uint32_t i = threadIdx.x; i < nm; i += blockDim.x) md[i] = ms[i];
 
-    // Copy pragma_once bitset
-    for (uint32_t i = threadIdx.x; i < once_words; i += blockDim.x) dst.pragma_once[i] = src.pragma_once[i];
+        // Copy 16KB Bloom filter (uint4 vectorized)
+        uint32_t b4 = PP_BLOOM_WORDS >> 2;
+        const uint4* bs = (const uint4*)src.bloom;
+        uint4*       bd = (uint4*)dst.bloom;
+        for (uint32_t i = threadIdx.x; i < b4; i += blockDim.x) bd[i] = bs[i];
 
-    if (threadIdx.x == 0) {
-        dst.num_macros = src.num_macros;
-        dst.epoch      = src.epoch;
-        dst.err_code   = 0;
+        // Copy pragma_once bitset
+        for (uint32_t i = threadIdx.x; i < once_words; i += blockDim.x) dst.pragma_once[i] = src.pragma_once[i];
+
+        if (threadIdx.x == 0) {
+            dst.num_macros = nm;
+            dst.epoch      = src.epoch;
+            dst.err_code   = 0;
+        }
     }
 }
 
@@ -502,12 +506,12 @@ __device__ __noinline__ bool pp_check_if_fb_cache_ni(
 
 __device__ __noinline__ bool pp_rec_child_p1_deps_ni(
     const PpTuState& lst, const PpVfsShared& sh, const PpP1HdrCache& p1h,
-    int32_t target, uint64_t guard_hash, uint32_t rec_entry_epoch,
+    uint32_t target_slot, uint64_t guard_hash, uint32_t rec_entry_epoch,
     bool rec_had_undef, const PpP1Act* rec_acts, uint32_t rec_nacts,
     HdrCacheDep* rec_deps, uint32_t& rec_ndeps, uint32_t max_deps,
     bool& rec_ok, bool& rec_had_undef_out)
 {
-    PpP1HdrMeta tm = p1h.meta[target];
+    PpP1HdrMeta tm = p1h.meta[target_slot];
     uint32_t tdc = tm.dep_cnt & 0x7FFFFFFFu;
     if (!pp_verify_dep_list_serial(lst, sh, p1h.deps, tm.dep_off, tdc)) return false;
     if (tm.dep_cnt & 0x80000000u) { rec_had_undef_out = true; }
@@ -542,12 +546,12 @@ __device__ __noinline__ bool pp_rec_child_p1_deps_ni(
 
 __device__ __noinline__ bool pp_merge_finished_child_p1_deps_ni(
     const PpTuState& lst, const PpVfsShared& sh, const PpP1HdrCache& p1h,
-    int32_t target, uint64_t guard_hash, uint32_t rec_entry_epoch, uint32_t child_entry_epoch,
+    uint32_t target_slot, uint64_t guard_hash, uint32_t rec_entry_epoch, uint32_t child_entry_epoch,
     bool rec_had_undef, const PpP1Act* rec_acts, uint32_t rec_nacts,
     HdrCacheDep* rec_deps, uint32_t& rec_ndeps, uint32_t max_deps,
     bool& rec_ok, bool& rec_had_undef_out)
 {
-    PpP1HdrMeta tm = p1h.meta[target];
+    PpP1HdrMeta tm = p1h.meta[target_slot];
     uint32_t tdc = tm.dep_cnt & 0x7FFFFFFFu;
     if (tm.dep_cnt & 0x80000000u) { rec_had_undef_out = true; }
     auto push_undef_dep = [&](uint64_t dh) {
@@ -583,7 +587,7 @@ __device__ __noinline__ bool pp_merge_finished_child_p1_deps_ni(
 }
 
 __device__ __noinline__ void pp_commit_p1hdr_ni(
-    PpP1HdrCache p1h, int32_t rec_fid, const PpP1Act* rec_acts, uint32_t rec_nacts,
+    PpP1HdrCache p1h, uint32_t rec_slot, const PpP1Act* rec_acts, uint32_t rec_nacts,
     const HdrCacheDep* rec_deps, uint32_t rec_ndeps, bool rec_had_undef)
 {
     uint32_t aoff = (rec_nacts > 0) ? atomicAdd(p1h.bumps + 0, rec_nacts) : 0u;
@@ -591,12 +595,12 @@ __device__ __noinline__ void pp_commit_p1hdr_ni(
     if (aoff + rec_nacts <= p1h.acts_cap && doff + rec_ndeps <= p1h.deps_cap) {
         for (uint32_t k = 0; k < rec_nacts; k++) p1h.acts[aoff + k] = rec_acts[k];
         for (uint32_t k = 0; k < rec_ndeps; k++) p1h.deps[doff + k] = rec_deps[k];
-        p1h.meta[rec_fid] = {aoff, rec_nacts, doff, rec_ndeps | (rec_had_undef ? 0x80000000u : 0u)};
+        p1h.meta[rec_slot] = {aoff, rec_nacts, doff, rec_ndeps | (rec_had_undef ? 0x80000000u : 0u)};
         __threadfence();
-        st_release_u32(p1h.state + rec_fid, 2u);
+        st_release_u32(p1h.state + rec_slot, 2u);
         if (p1h.bumps) atomicAdd(p1h.bumps + 3, 1u);
     } else {
-        st_release_u32(p1h.state + rec_fid, 3u);
+        st_release_u32(p1h.state + rec_slot, 3u);
     }
 }
 
@@ -703,6 +707,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
         static constexpr uint32_t P1_MAX_REC_DEPS     = 384u;
         struct P1RecFrame {
             int32_t      fid;
+            uint32_t     slot; // 2-way p1hdr slot = fid * 2u + way
             int32_t      cur_chunk_fid;
             int          sp;
             int          pause_sp;
@@ -758,7 +763,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
         };
         auto rec_release_all = [&](uint32_t st_val) {
             while (rec_top >= 0) {
-                if (p1h.state) st_release_u32(p1h.state + rec_stk[rec_top].fid, st_val);
+                if (p1h.state) st_release_u32(p1h.state + rec_stk[rec_top].slot, st_val);
                 scr.restore(rec_stk[rec_top].smark);
                 rec_top--;
             }
@@ -840,7 +845,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 }
             }
         };
-        auto push_file_scalar = [&](int32_t fid, bool warp_checked_hit = false) {
+        auto push_file_scalar = [&](int32_t fid, int warp_hit_way = -1) {
             if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
                 int same_cnt = 0;
                 for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
@@ -849,18 +854,44 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 const VfsFileEntry& f = vfs.d_files[fid];
                 uint32_t ds = d_fdir_start[fid], de = d_fdir_end[fid];
                 if (p1h.state && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
-                    uint32_t st_h = ld_acquire_u32(p1h.state + fid);
-                    if (st_h == 2u) {
-                        PpP1HdrMeta meta = p1h.meta[fid];
+                    uint32_t base_sl = (uint32_t)fid * 2u;
+                    if (warp_hit_way >= 0) {
+                        PpP1HdrMeta meta = p1h.meta[base_sl + (uint32_t)warp_hit_way];
+                        if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
+                        if (meta.act_cnt > 0) {
+                            inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt, 0, -1, (uint32_t)if_sp};
+                        }
+                        return;
+                    }
+                    uint32_t st0 = ld_acquire_u32(p1h.state + base_sl);
+                    if (st0 == 2u) {
+                        PpP1HdrMeta meta = p1h.meta[base_sl];
                         uint32_t dc = meta.dep_cnt & 0x7FFFFFFFu;
-                        if (warp_checked_hit || pp_verify_dep_list_serial(lst, sh, p1h.deps, meta.dep_off, dc)) {
+                        if (pp_verify_dep_list_serial(lst, sh, p1h.deps, meta.dep_off, dc)) {
                             if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
                             if (meta.act_cnt > 0) {
                                 inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt, 0, -1, (uint32_t)if_sp};
                             }
                             return;
                         }
-                    } else if (st_h == 0u && rec_top + 1 < P1_MAX_REC_DEPTH && (de - ds) >= 2u && atomicCAS(p1h.state + fid, 0u, 1u) == 0u) {
+                    }
+                    uint32_t st1 = (st0 == 2u) ? ld_acquire_u32(p1h.state + base_sl + 1u) : 3u;
+                    if (st1 == 2u) {
+                        PpP1HdrMeta meta = p1h.meta[base_sl + 1u];
+                        uint32_t dc = meta.dep_cnt & 0x7FFFFFFFu;
+                        if (pp_verify_dep_list_serial(lst, sh, p1h.deps, meta.dep_off, dc)) {
+                            if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
+                            if (meta.act_cnt > 0) {
+                                inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt, 0, -1, (uint32_t)if_sp};
+                            }
+                            return;
+                        }
+                    }
+                    uint32_t claim_sl = UINT32_MAX;
+                    if (st0 == 0u) claim_sl = base_sl;
+                    else if (st0 == 2u && st1 == 0u) claim_sl = base_sl + 1u;
+                    if (claim_sl != UINT32_MAX && rec_top + 1 < P1_MAX_REC_DEPTH && (de - ds) >= 2u &&
+                        atomicCAS(p1h.state + claim_sl, 0u, 1u) == 0u) {
                         uint32_t smark = scr.mark();
                         uint32_t want_acts = (rec_top < 0) ? P1_MAX_REC_ACTS_0 : P1_MAX_REC_ACTS_SUB;
                         uint32_t acap = 0, dcap = 0;
@@ -868,14 +899,14 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         HdrCacheDep* d_ptr = (HdrCacheDep*)scr.alloc(P1_MAX_REC_DEPS * sizeof(HdrCacheDep), dcap);
                         if (acap >= want_acts * sizeof(PpP1Act) && dcap >= P1_MAX_REC_DEPS * sizeof(HdrCacheDep)) {
                             P1RecFrame& rf = rec_stk[++rec_top];
-                            rf.fid = fid; rf.cur_chunk_fid = fid; rf.sp = inc_sp; rf.pause_sp = 255; rf.entry_if_sp = if_sp; rf.entry_epoch = lst.epoch;
+                            rf.fid = fid; rf.slot = claim_sl; rf.cur_chunk_fid = fid; rf.sp = inc_sp; rf.pause_sp = 255; rf.entry_if_sp = if_sp; rf.entry_epoch = lst.epoch;
                             rf.smark = smark; rf.acts = a_ptr; rf.deps = d_ptr; rf.max_acts = want_acts;
                             rf.nacts = 0; rf.ndeps = 0; rf.ok = true; rf.child_inc = false;
                             rf.had_undef = false; rf.retry_child = false;
                             rf.pend_child_fid = -1; rf.pend_child_epoch = 0u; rf.pend_child_guard_hash = 0ULL;
                         } else {
                             scr.restore(smark);
-                            st_release_u32(p1h.state + fid, 3u);
+                            st_release_u32(p1h.state + claim_sl, 3u);
                         }
                     }
                 }
@@ -1113,9 +1144,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         int32_t target = (int32_t)(uint32_t)__shfl_sync(0xFFFFFFFFu, (uint32_t)act.w0, 0);
                         uint32_t w2_0  = __shfl_sync(0xFFFFFFFFu, act.w2, 0);
                         bool pre_verified = ((w2_0 & (1u << 27)) != 0u);
+                        uint32_t pre_way  = (w2_0 >> 26) & 1u;
                         uint32_t need_push = 0u;
                         uint32_t p1_ready  = 0u;
-                        uint32_t dep_off = 0u, dep_cnt = 0u;
+                        uint32_t dep_off0 = 0u, dep_cnt0 = 0u;
+                        uint32_t dep_off1 = 0u, dep_cnt1 = 0u;
                         uint64_t ti0 = (lane == 0 && d_p1_prof) ? clock64() : 0ULL;
                         if (lane == 0) {
                             lst.epoch = cur_ep; lst.num_macros = cur_nm; nchunks = cur_nc;
@@ -1123,10 +1156,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             uint32_t word = (uint32_t)target >> 5;
                             uint32_t bit  = 1u << ((uint32_t)target & 31);
                             if (pre_verified && !(lst.pragma_once[word] & bit)) {
-                                // Parent p1hdr deps ALREADY proved target guard absent & all target deps match!
-                                // Zero guard lookup, zero redundant warp dep-check!
+                                // Parent p1hdr deps ALREADY proved target guard absent & target[pre_way] deps match!
                                 if (d_file_pure_guard[target]) lst.pragma_once[word] |= bit;
-                                need_push = 2u; // 2 = push directly with warp_checked_hit=true!
+                                need_push = 2u + pre_way; // 2 = way 0, 3 = way 1!
                             } else if (!(lst.pragma_once[word] & bit)) {
                                 const VfsFileEntry& tf = vfs.d_files[target];
                                 bool guarded = (tf.guard_hash != 0 &&
@@ -1136,10 +1168,16 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 } else {
                                     if (d_file_pure_guard[target]) lst.pragma_once[word] |= bit;
                                     need_push = 1u;
-                                    if (p1h.state && cont_pbal == 0 && target >= 0 && target != root_fid && d_file_pure_guard[target] &&
-                                        ld_acquire_u32(p1h.state + target) == 2u) {
-                                        PpP1HdrMeta meta = p1h.meta[target];
-                                        p1_ready = 1u; dep_off = meta.dep_off; dep_cnt = meta.dep_cnt & 0x7FFFFFFFu;
+                                    if (p1h.state && cont_pbal == 0 && target >= 0 && target != root_fid && d_file_pure_guard[target]) {
+                                        uint32_t bsl = (uint32_t)target * 2u;
+                                        if (ld_acquire_u32(p1h.state + bsl) == 2u) {
+                                            PpP1HdrMeta m0 = p1h.meta[bsl];
+                                            p1_ready |= 1u; dep_off0 = m0.dep_off; dep_cnt0 = m0.dep_cnt & 0x7FFFFFFFu;
+                                        }
+                                        if (ld_acquire_u32(p1h.state + bsl + 1u) == 2u) {
+                                            PpP1HdrMeta m1 = p1h.meta[bsl + 1u];
+                                            p1_ready |= 2u; dep_off1 = m1.dep_off; dep_cnt1 = m1.dep_cnt & 0x7FFFFFFFu;
+                                        }
                                     }
                                 }
                             }
@@ -1147,18 +1185,27 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         need_push = __shfl_sync(0xFFFFFFFFu, need_push, 0);
                         aidx++;
                         if (need_push) {
-                            bool dep_ok = (need_push == 2u);
-                            if (!dep_ok) {
+                            int hit_way = (need_push >= 2u) ? (int)(need_push - 2u) : -1;
+                            if (hit_way < 0) {
                                 p1_ready = __shfl_sync(0xFFFFFFFFu, p1_ready, 0);
-                                if (p1_ready) {
-                                    dep_off = __shfl_sync(0xFFFFFFFFu, dep_off, 0);
-                                    dep_cnt = __shfl_sync(0xFFFFFFFFu, dep_cnt, 0);
-                                    dep_ok = (dep_cnt == 0u) ? true : pp_verify_deps_warp(lane, lst, sh, p1h.deps, dep_off, dep_cnt);
+                                if (p1_ready & 1u) {
+                                    dep_off0 = __shfl_sync(0xFFFFFFFFu, dep_off0, 0);
+                                    dep_cnt0 = __shfl_sync(0xFFFFFFFFu, dep_cnt0, 0);
+                                    if (dep_cnt0 == 0u || pp_verify_deps_warp(lane, lst, sh, p1h.deps, dep_off0, dep_cnt0)) {
+                                        hit_way = 0;
+                                    }
+                                }
+                                if (hit_way < 0 && (p1_ready & 2u)) {
+                                    dep_off1 = __shfl_sync(0xFFFFFFFFu, dep_off1, 0);
+                                    dep_cnt1 = __shfl_sync(0xFFFFFFFFu, dep_cnt1, 0);
+                                    if (dep_cnt1 == 0u || pp_verify_deps_warp(lane, lst, sh, p1h.deps, dep_off1, dep_cnt1)) {
+                                        hit_way = 1;
+                                    }
                                 }
                             }
                             if (lane == 0) {
                                 inc_stk[cur_sp - 1].act_idx = aidx;
-                                push_file_scalar(target, dep_ok);
+                                push_file_scalar(target, hit_way);
                                 if (d_p1_prof) t_inc += clock64() - ti0;
                                 s_ctrl[0] = (uint32_t)inc_sp;
                                 s_ctrl[1] = nchunks;
@@ -1233,15 +1280,16 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         if (fr.file_id == cont_fid) { cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0; }
                         if (rec_top >= 0 && inc_sp - 1 == rec_stk[rec_top].sp) {
                             P1RecFrame& rf = rec_stk[rec_top];
-                            int32_t finished_fid = rf.fid;
+                            int32_t  finished_fid  = rf.fid;
+                            uint32_t finished_slot = rf.slot;
                             bool committed = false;
                             if (rf.ok && if_sp == rf.entry_if_sp && cont_pbal == 0) {
-                                pp_commit_p1hdr_ni(p1h, rf.fid, rf.acts, rf.nacts, rf.deps, rf.ndeps, rf.had_undef);
-                                committed = (ld_acquire_u32(p1h.state + finished_fid) == 2u);
+                                pp_commit_p1hdr_ni(p1h, finished_slot, rf.acts, rf.nacts, rf.deps, rf.ndeps, rf.had_undef);
+                                committed = (ld_acquire_u32(p1h.state + finished_slot) == 2u);
                             } else {
-                                p1h.meta[rf.fid].act_cnt = (rf.nacts << 16) | (rf.ndeps & 0xFFFFu);
-                                p1h.meta[rf.fid].dep_cnt = (rf.child_inc ? 1u : 0u) | (rf.retry_child ? 2u : 0u) | ((uint32_t)(!rf.ok) << 2);
-                                st_release_u32(p1h.state + rf.fid, rf.retry_child ? 0u : 3u);
+                                p1h.meta[finished_slot].act_cnt = (rf.nacts << 16) | (rf.ndeps & 0xFFFFu);
+                                p1h.meta[finished_slot].dep_cnt = (rf.child_inc ? 1u : 0u) | (rf.retry_child ? 2u : 0u) | ((uint32_t)(!rf.ok) << 2);
+                                st_release_u32(p1h.state + finished_slot, rf.retry_child ? 0u : 3u);
                             }
                             scr.restore(rf.smark);
                             rec_top--;
@@ -1254,14 +1302,15 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 bool pre_ok = false;
                                 if (committed && pf.ok) {
                                     pre_ok = pp_merge_finished_child_p1_deps_ni(
-                                        lst, sh, p1h, finished_fid, cgh, pf.entry_epoch, cep,
+                                        lst, sh, p1h, finished_slot, cgh, pf.entry_epoch, cep,
                                         pf.had_undef, pf.acts, pf.nacts,
                                         pf.deps, pf.ndeps, P1_MAX_REC_DEPS, pf.ok, pf.had_undef);
                                 }
                                 if (!pre_ok) pf.child_inc = true;
                                 if (pf.ok) {
+                                    uint32_t way_bit = (finished_slot & 1u) ? (1u << 26) : 0u;
                                     rec_push_act((uint64_t)(uint32_t)finished_fid, 0u,
-                                                 ((uint32_t)P1ACT_INC << 28) | (pre_ok ? (1u << 27) : 0u));
+                                                 ((uint32_t)P1ACT_INC << 28) | (pre_ok ? ((1u << 27) | way_bit) : 0u));
                                     pf.cur_chunk_fid = pf.fid;
                                 }
                             }
@@ -1394,19 +1443,48 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             }
                             if (d_file_pure_guard[target]) lst.pragma_once[word] |= bit;
                             bool pre_p1_hit = false;
+                            int  pre_p1_way = 0;
                             bool defer_inc_act = false;
                             bool inline_child = false;
                             if (rec_here) {
                                 P1RecFrame& rf = rec_stk[rec_top];
                                 if (p1h.state && cont_pbal == 0 && target != root_fid &&
                                     d_file_pure_guard[target] && tf.guard_hash != 0) {
-                                    uint32_t tst = ld_acquire_u32(p1h.state + target);
+                                    uint32_t tsl0 = (uint32_t)target * 2u;
+                                    uint32_t tst = ld_acquire_u32(p1h.state + tsl0);
                                     if (tst == 2u) {
                                         if (!rf.child_inc &&
-                                            pp_rec_child_p1_deps_ni(lst, sh, p1h, target, tf.guard_hash, rf.entry_epoch,
+                                            pp_rec_child_p1_deps_ni(lst, sh, p1h, tsl0, tf.guard_hash, rf.entry_epoch,
                                                                     rf.had_undef, rf.acts, rf.nacts,
                                                                     rf.deps, rf.ndeps, P1_MAX_REC_DEPS, rf.ok, rf.had_undef)) {
                                             pre_p1_hit = true;
+                                            pre_p1_way = 0;
+                                        } else if (!rf.child_inc && rf.ok) {
+                                            // Way 0 had incompatible macro context (e.g. DEBUG); try Way 1!
+                                            uint32_t tst1 = ld_acquire_u32(p1h.state + tsl0 + 1u);
+                                            if (tst1 == 2u) {
+                                                if (pp_rec_child_p1_deps_ni(lst, sh, p1h, tsl0 + 1u, tf.guard_hash, rf.entry_epoch,
+                                                                            rf.had_undef, rf.acts, rf.nacts,
+                                                                            rf.deps, rf.ndeps, P1_MAX_REC_DEPS, rf.ok, rf.had_undef)) {
+                                                    pre_p1_hit = true;
+                                                    pre_p1_way = 1;
+                                                } else {
+                                                    rf.child_inc = true;
+                                                }
+                                            } else if (tst1 == 0u || tst1 == 1u) {
+                                                uint32_t cds = d_fdir_start[target], cde = d_fdir_end[target];
+                                                if (tst1 == 0u && (cde - cds) >= 2u && rec_top + 1 < P1_MAX_REC_DEPTH) {
+                                                    rf.pend_child_fid        = target;
+                                                    rf.pend_child_epoch      = lst.epoch;
+                                                    rf.pend_child_guard_hash = tf.guard_hash;
+                                                    defer_inc_act = true;
+                                                } else {
+                                                    rf.child_inc = true;
+                                                    rf.retry_child = true;
+                                                }
+                                            } else {
+                                                rf.child_inc = true;
+                                            }
                                         } else {
                                             rf.child_inc = true;
                                         }
@@ -1439,9 +1517,10 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                     rf.child_inc = true;
                                 }
                                 if (rec_here && !defer_inc_act && !inline_child && rec_stk[rec_top].ok) {
-                                    // Bit 27 = pre_verified child p1hdr (replay skips guard & warp dep check!)
+                                    // Bit 27 = pre_verified child p1hdr, Bit 26 = pre_p1_way (0 or 1)!
+                                    uint32_t pre_bits = pre_p1_hit ? ((1u << 27) | ((uint32_t)pre_p1_way << 26)) : 0u;
                                     rec_push_act((uint64_t)(uint32_t)target, 0u,
-                                                 ((uint32_t)P1ACT_INC << 28) | (pre_p1_hit ? (1u << 27) : 0u));
+                                                 ((uint32_t)P1ACT_INC << 28) | pre_bits);
                                     rf.cur_chunk_fid = rf.fid;
                                 }
                             }
@@ -1450,7 +1529,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             if (rec_here && !defer_inc_act && !inline_child) {
                                 rec_stk[rec_top].pause_sp = pre_sp;
                             }
-                            push_file_scalar(target, pre_p1_hit);
+                            push_file_scalar(target, pre_p1_hit ? pre_p1_way : -1);
                             if (defer_inc_act && rec_top == prev_top) {
                                 // Child did NOT start recording (e.g., another worker claimed it or scratch full)
                                 P1RecFrame& pf = rec_stk[rec_top];
@@ -1699,8 +1778,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
 
 namespace pp {
 
-void launch_pp_clone_template(uint32_t num_tus, const PpTuState* d_tmpl, const PpTuState* d_pch_states, const int8_t* d_tu_pch_id, PpTuState* d_states, uint32_t once_words, const uint32_t* d_tu_list) {
-    k_pp_clone_template<<<num_tus, 256>>>(d_tmpl, d_pch_states, d_tu_pch_id, d_states, num_tus, once_words, d_tu_list);
+void launch_pp_clone_template(uint32_t num_tus, const PpTuState* d_tmpl, const PpTuState* d_pch_states, const int8_t* d_tu_pch_id, PpTuState* d_states, uint32_t once_words, const uint32_t* d_tu_list, const uint32_t* d_tu_list_cnt) {
+    if (num_tus == 0u) return;
+    k_pp_clone_template<<<num_tus, 256>>>(d_tmpl, d_pch_states, d_tu_pch_id, d_states, num_tus, once_words, d_tu_list, d_tu_list_cnt);
 }
 
 void launch_pp_save_pch_states(uint32_t num_pchs, const PpTuState* d_src_states, PpTuState* d_pch_states, uint32_t once_words) {

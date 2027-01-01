@@ -694,10 +694,13 @@ std::string serialize_mini_subset_to_gas(
 {
     std::string out;
     out.reserve(func_idxs.size() * 1024 + 512);
-    const char* sp = pack.strs.data();
-    const size_t ssz = pack.strs.size();
-    const char* ap = pack.asms.data();
-    const size_t asz = pack.asms.size();
+    const char* sp = pack.strs_data();
+    const size_t ssz = pack.strs_size();
+    const char* ap = pack.asms_data();
+    const size_t asz = pack.asms_size();
+    const MiniFuncDesc* funcs_p = pack.funcs_data();
+    const MiniAliasDesc* aliases_p = pack.aliases_data();
+    const IrOp* ops_p = pack.ops_data();
 
     auto app_packed_str = [&](std::string& dst, uint64_t packed) {
         uint32_t off = (uint32_t)(packed & 0xFFFFFFFFULL);
@@ -727,7 +730,7 @@ std::string serialize_mini_subset_to_gas(
     }
 
     for (uint32_t fi : func_idxs) {
-        const MiniFuncDesc& fd = pack.funcs[sl.func_off + fi];
+        const MiniFuncDesc& fd = funcs_p[sl.func_off + fi];
         if (fd.sec_len > 0 && (size_t)fd.sec_off + fd.sec_len <= ssz) {
             out.append("\t.section ", 10);
             out.append(sp + fd.sec_off, fd.sec_len);
@@ -747,7 +750,7 @@ std::string serialize_mini_subset_to_gas(
 
         emit_ir_func_body(
             out, fd.sym_id, sl.compile_flags, fd.used_callee_mask, fd.callee_save_base,
-            pack.ops.data() + fd.op_off, fd.op_len,
+            ops_p + fd.op_off, fd.op_len,
             app_packed_str, app_mini_reloc, app_packed_str, app_packed_asm);
 
         out.append(".Lir_", 5); app_u64(out, fd.sym_id); out.append("_end:\n\t.size ", 13);
@@ -755,7 +758,7 @@ std::string serialize_mini_subset_to_gas(
     }
 
     for (uint32_t ai : alias_idxs) {
-        const MiniAliasDesc& ad = pack.aliases[sl.alias_off + ai];
+        const MiniAliasDesc& ad = aliases_p[sl.alias_off + ai];
         if ((size_t)ad.name_off + ad.name_len > ssz || (size_t)ad.tgt_off + ad.tgt_len > ssz) continue;
         if (ad.linkage == LINK_GLOBAL) {
             out.append(ad.is_weak ? "\t.weak " : "\t.globl ");

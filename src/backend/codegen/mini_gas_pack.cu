@@ -35,6 +35,7 @@ __global__ void k_mini_gas_count(
     const IrOp* __restrict__ d_ir_arena,
     const IrFuncMeta* __restrict__ d_meta,
     uint32_t num_tus,
+    uint32_t* __restrict__ d_asm_cnts,
     arch_d::MiniTuCounts* __restrict__ d_cnts)
 {
     uint32_t tu = blockIdx.x;
@@ -42,8 +43,12 @@ __global__ void k_mini_gas_count(
     uint32_t tid  = threadIdx.x;
     uint32_t lane = tid & 31u;
     const TuEnv& env = d_envs[tu];
-    if (env.has_real_asm != 1u) {
-        if (tid == 0u) d_cnts[tu] = arch_d::MiniTuCounts{0, 0, 0, 0, 0, 0};
+    uint32_t has_asm = env.has_real_asm;
+    if (has_asm != 1u) {
+        if (tid == 0u) {
+            if (d_asm_cnts && has_asm == 2u) atomicAdd(d_asm_cnts + 1, 1u);
+            d_cnts[tu] = arch_d::MiniTuCounts{0, 0, 0, 0, 0, 0, env.compile_flags, has_asm};
+        }
         return;
     }
 
@@ -52,6 +57,7 @@ __global__ void k_mini_gas_count(
     __syncthreads();
 
     if (tid == 0u) {
+        if (d_asm_cnts) atomicAdd(d_asm_cnts + 0, 1u);
         uint32_t top_b = 0u;
         for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) top_b += env.top_asm_lens[k];
         s_tot[5] = top_b;
@@ -125,7 +131,7 @@ __global__ void k_mini_gas_count(
     }
     __syncthreads();
     if (tid == 0u) {
-        d_cnts[tu] = arch_d::MiniTuCounts{s_tot[0], s_tot[1], s_tot[2], s_tot[3], s_tot[4], s_tot[5]};
+        d_cnts[tu] = arch_d::MiniTuCounts{s_tot[0], s_tot[1], s_tot[2], s_tot[3], s_tot[4], s_tot[5], env.compile_flags, 1u};
     }
 }
 
@@ -137,6 +143,7 @@ __global__ void k_mini_gas_pack(
     const IrOp* __restrict__ d_ir_arena,
     const IrFuncMeta* __restrict__ d_meta,
     uint32_t num_tus,
+    const arch_d::MiniTuCounts* __restrict__ d_cnts,
     const arch_d::MiniTuCounts* __restrict__ d_offs,
     host_asm::MiniFuncDesc* __restrict__ d_funcs,
     host_asm::MiniAliasDesc* __restrict__ d_aliases,
@@ -149,6 +156,7 @@ __global__ void k_mini_gas_pack(
     uint32_t tid = threadIdx.x;
     const TuEnv& env = d_envs[tu];
     if (env.has_real_asm != 1u) return;
+    if (d_cnts && d_cnts[tu].n_funcs == 0u && d_cnts[tu].n_aliases == 0u && d_cnts[tu].n_top_asm_bytes == 0u) return;
 
     __shared__ uint32_t s_pos[5];
     if (tid == 0u) {
@@ -269,23 +277,26 @@ __global__ void k_mini_gas_pack(
         d_funcs[my_fpos] = fd;
     }
 
-    for (uint32_t s = tid; s < nsyms; s += 256u) {
-        if (__ldg(&env.syms[s].is_alias) == 0u) continue;
-        const SymRec& sym = env.syms[s];
-        if (sym.alias_len == 0u) continue;
-        const char* anm = tu_str_ptr(env, d_src, sym.alias_off);
-        int32_t tsid = tu_find_sym_ro(env, d_src, env.sym_hash, fnv1a_hash(anm, sym.alias_len), anm, sym.alias_len);
-        if (tsid >= 0 && (uint32_t)tsid < nsyms && (env.syms[tsid].is_referenced & 8u)) {
-            const char* p; uint32_t l;
-            mini_sym_name_slice(env, d_src, s, p, l);
-            uint32_t my_apos = atomicAdd(&s_pos[1], 1u);
-            uint32_t my_spos = atomicAdd(&s_pos[3], l + sym.alias_len);
-            uint32_t no = my_spos;
-            for (uint32_t i = 0; i < l; i++) d_strs[my_spos + i] = p[i];
-            my_spos += l;
-            uint32_t to = my_spos;
-            for (uint32_t i = 0; i < sym.alias_len; i++) d_strs[my_spos + i] = anm[i];
-            d_aliases[my_apos] = host_asm::MiniAliasDesc{no, l, to, sym.alias_len, sym.linkage, sym.is_weak, 0};
+    // Skip scanning all nsyms (~32K SymRecs/TU!) when count pass found 0 aliases in this TU!
+    if (!d_cnts || d_cnts[tu].n_aliases > 0u) {
+        for (uint32_t s = tid; s < nsyms; s += 256u) {
+            if (__ldg(&env.syms[s].is_alias) == 0u) continue;
+            const SymRec& sym = env.syms[s];
+            if (sym.alias_len == 0u) continue;
+            const char* anm = tu_str_ptr(env, d_src, sym.alias_off);
+            int32_t tsid = tu_find_sym_ro(env, d_src, env.sym_hash, fnv1a_hash(anm, sym.alias_len), anm, sym.alias_len);
+            if (tsid >= 0 && (uint32_t)tsid < nsyms && (env.syms[tsid].is_referenced & 8u)) {
+                const char* p; uint32_t l;
+                mini_sym_name_slice(env, d_src, s, p, l);
+                uint32_t my_apos = atomicAdd(&s_pos[1], 1u);
+                uint32_t my_spos = atomicAdd(&s_pos[3], l + sym.alias_len);
+                uint32_t no = my_spos;
+                for (uint32_t i = 0; i < l; i++) d_strs[my_spos + i] = p[i];
+                my_spos += l;
+                uint32_t to = my_spos;
+                for (uint32_t i = 0; i < sym.alias_len; i++) d_strs[my_spos + i] = anm[i];
+                d_aliases[my_apos] = host_asm::MiniAliasDesc{no, l, to, sym.alias_len, sym.linkage, sym.is_weak, 0};
+            }
         }
     }
 }
@@ -311,10 +322,11 @@ void launch_mini_gas_count(
     const IrOp* d_ir_arena,
     const IrFuncMeta* d_meta,
     uint32_t num_tus,
+    uint32_t* d_asm_cnts,
     MiniTuCounts* d_cnts,
     cudaStream_t stream)
 {
-    k_mini_gas_count<<<num_tus, 256, 0, stream>>>(d_src, d_tus, d_envs, d_jobs, d_ir_arena, d_meta, num_tus, d_cnts);
+    k_mini_gas_count<<<num_tus, 256, 0, stream>>>(d_src, d_tus, d_envs, d_jobs, d_ir_arena, d_meta, num_tus, d_asm_cnts, d_cnts);
 }
 
 void launch_mini_gas_pack(
@@ -325,6 +337,7 @@ void launch_mini_gas_pack(
     const IrOp* d_ir_arena,
     const IrFuncMeta* d_meta,
     uint32_t num_tus,
+    const MiniTuCounts* d_cnts,
     const MiniTuCounts* d_offs,
     host_asm::MiniFuncDesc* d_funcs,
     host_asm::MiniAliasDesc* d_aliases,
@@ -335,7 +348,7 @@ void launch_mini_gas_pack(
 {
     k_mini_gas_pack<<<num_tus, 256, 0, stream>>>(
         d_src, d_tus, d_envs, d_jobs, d_ir_arena, d_meta, num_tus,
-        d_offs, d_funcs, d_aliases, d_ops, d_strs, d_asms);
+        d_cnts, d_offs, d_funcs, d_aliases, d_ops, d_strs, d_asms);
 }
 
 } // namespace arch_d

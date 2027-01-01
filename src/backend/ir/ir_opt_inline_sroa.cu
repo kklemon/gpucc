@@ -10,7 +10,6 @@ static constexpr uint32_t MAX_OPT_IR_OPS        = 20480u;
 static constexpr uint32_t MAX_CALLEE_OPS        = 7680u;
 static constexpr uint32_t MAX_LIV_BBS           = 256u;
 static constexpr uint32_t MAX_WSC_LIV_BBS       = 1024u;
-static constexpr uint32_t NUM_WORK_WARPS        = 328u;
 static constexpr uint32_t WARPS_PER_BLOCK       = 4u;
 static constexpr uint32_t BLOCK_THREADS         = WARPS_PER_BLOCK * 32u;
 static constexpr uint32_t SLOT_HT_CAP           = 256u;
@@ -5440,7 +5439,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_sroa_clean(
     uint32_t lane    = threadIdx.x & 31u;
     uint32_t wid_blk = threadIdx.x >> 5;
     uint32_t g_wid   = blockIdx.x * WARPS_PER_BLOCK + wid_blk;
-    if (g_wid >= NUM_WORK_WARPS) return;
 
     SroaWarpSmem& sm   = s_smem[wid_blk];
     WorkerScratch& wsc = d_wscratch[g_wid];
@@ -6427,7 +6425,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 4) void k_inline_round(
     if (d_gate != nullptr && ((*d_gate) & gate_mask) == 0u) return;
     uint32_t lane  = threadIdx.x & 31u;
     uint32_t g_wid = blockIdx.x * WARPS_PER_BLOCK + (threadIdx.x >> 5);
-    if (g_wid >= NUM_WORK_WARPS) return;
 
     WorkerScratch& wsc = d_wscratch[g_wid];
 
@@ -6833,7 +6830,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_xmm_promote(
     uint32_t lane    = threadIdx.x & 31u;
     uint32_t wid_blk = threadIdx.x >> 5;
     uint32_t g_wid   = blockIdx.x * WARPS_PER_BLOCK + wid_blk;
-    if (g_wid >= NUM_WORK_WARPS) return;
 
     SroaWarpSmem& sm   = s_smem[wid_blk];
     WorkerScratch& wsc = d_wscratch[g_wid];
@@ -7322,7 +7318,10 @@ void launch_ir_opt_inline_sroa(
     while (ht_cap < num_jobs * 4u && ht_cap < (1u << 22)) ht_cap <<= 1;
     uint32_t ht_mask = ht_cap - 1u;
 
-    uint32_t active_warps = (num_jobs < NUM_WORK_WARPS) ? num_jobs : NUM_WORK_WARPS;
+    uint32_t sm_cnt = (uint32_t)gpu_dev_info().sm_count;
+    uint32_t max_work_warps = sm_cnt * WARPS_PER_BLOCK;
+    if (max_work_warps < 32u) max_work_warps = 32u;
+    uint32_t active_warps = (num_jobs < max_work_warps) ? num_jobs : max_work_warps;
     if (active_warps < 1u) active_warps = 1u;
     uint32_t work_blocks = (active_warps + WARPS_PER_BLOCK - 1u) / WARPS_PER_BLOCK;
     if (warp_blocks > 0u && work_blocks > warp_blocks) work_blocks = warp_blocks;

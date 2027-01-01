@@ -203,6 +203,15 @@ static __device__ __noinline__ void warp_exec_flat_struct_or_2d(
 
         uint32_t lb1_mask = __ballot_sync(0xFFFFFFFFu, in_r && k0 == TK_LBRACE && depth == 1);
         uint32_t lb2_mask = (mode == 2u) ? __ballot_sync(0xFFFFFFFFu, in_r && k0 == TK_LBRACE && depth == 2) : lb1_mask;
+        // For incomplete arrays (alen == UINT32_MAX), lazy-zero each element on its opening `{` before writing fields!
+        if (alen == UINT32_MAX && lb1_mask != 0u) {
+            if (in_r && k0 == TK_LBRACE && depth == 1) {
+                uint32_t open_i0 = cur_i0 + __popc(lb1_mask & below);
+                uint32_t eo = doff + open_i0 * esz;
+                tu_zero_bytes(dbase, eo, eo + esz, dcap);
+            }
+            __syncwarp();
+        }
         uint32_t num_mask = __ballot_sync(0xFFFFFFFFu, is_num);
         if (is_num) {
             uint32_t lb1_before = lb1_mask & below;

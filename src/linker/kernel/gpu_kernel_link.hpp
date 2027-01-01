@@ -17,6 +17,7 @@ struct MemoryObject {
     size_t size = 0;
     bool whole_archive = true;
     int group_id = -1;
+    const uint8_t* dev_data = nullptr; // Optional VRAM pointer for zero-bounce VRAM-direct scatter!
 };
 
 struct InputFileSpec {
@@ -43,6 +44,7 @@ struct KernelLinkOptions {
     bool enable_sorttable = true;
     bool emit_symtab = false;          // false = stripped ELF ready for vmlinux.bin / fast_bzimage
     bool reuse_pinned_out = false;     // true = zero-copy result in persistent pinned host buffer (res.elf_ptr/elf_size)
+    bool keep_vmlinux_in_vram = false; // true = patch ELF headers/shdrs in d_out_img + async D2H for GPU bzImage
     // Optional: keep exact VMA layout for this output section, but skip allocating/copying its file bytes
     // (used by fast_bzimage to link compressed/vmlinux in <0.5ms without copying 40MB .rodata..compressed!)
     std::string compact_skip_section;
@@ -67,6 +69,9 @@ struct KernelLinkResult {
     // Always valid pointer/size to output ELF (points to pinned pool when reuse_pinned_out=true, else elf_bytes)
     const uint8_t* elf_ptr = nullptr;
     size_t elf_size = 0;
+    // Valid device pointer to complete ELF in VRAM when keep_vmlinux_in_vram=true
+    const uint8_t* d_elf_ptr = nullptr;
+    bool d2h_async_pending = false;
 
     std::unordered_map<std::string, uint64_t> symbols;
     struct OutSecInfo {

@@ -40,6 +40,32 @@ struct ArchDPool {
         if (!ev1) CUDA_CHECK(cudaEventCreate(&ev1));
     }
 
+    size_t total_cap_bytes() const {
+        return types.cap + fields.cap + params.cap + syms.cap +
+               shash.cap + thash.cap + rodata.cap + data.cap +
+               drelocs.cap + synth.cap + envs.cap +
+               csecs.cap + cdata.cap + asm_text.cap +
+               raw_jobs.cap + fcnt.cap + foff.cap + decl_scratches.cap +
+               deferred_decls.cap + deferred_structs.cap + deferred_inits.cap +
+               def_claimed.cap + live_def_idx.cap + slow_structs.cap + pend_a.cap + pend_b.cap +
+               giant_tus.cap + tu_giant_idx.cap + pre_items.cap + pre_cnts.cap +
+               jobs.cap + raw_flat_jobs.cap + job_alive.cap +
+               front_a.cap + front_b.cap + live_cnt.cap + live_off.cap +
+               keys_in.cap + keys_out.cap + vals_in.cap + vals_out.cap +
+               ir_arena.cap + meta.cap + bumps.cap + scratches.cap +
+               ir_to_byte.cap + code_arena.cap + reloc_arena.cap +
+               elf_out.cap + elf_szs.cap + elf_offs.cap +
+               sym_map.cap + elf_buf.cap + cub_tmp.cap + opt_scratch.cap +
+               mini_cnts.cap + mini_offs.cap + mini_funcs.cap +
+               mini_aliases.cap + mini_ops.cap + mini_strs.cap + mini_asms.cap +
+               parse_trace.cap + opt_trace.cap + sm_heavy.cap + pch_memo.cap +
+               par_funcs.cap + par_chunks.cap + job_par_id.cap +
+               par_ctrl.cap + par_fallback.cap + par_sched.cap +
+               icf_ht.cap + icf_keys.cap + icf_canon.cap +
+               icf_has_dup.cap + icf_ok.cap + icf_fb.cap + icf_stats.cap +
+               lean_buf.cap + lean_stats.cap;
+    }
+
     void release_all() {
         types.release(); fields.release(); params.release(); syms.release();
         shash.release(); thash.release(); rodata.release(); data.release();

@@ -81,7 +81,7 @@ struct GpuPpCache {
     DevBuf tiles, miss_cids, dedup_ht, heavy_cids, uniq_cids, dup_cids, rem_cids;
     DevBuf cout_len, cout_off, stage_off, stage_buf, exp_scr, worker_out, exp_ccache, exp_cc_text;
     DevBuf tu_mcnt, tu_hcnt, tu_moff, tu_hoff, tu_hpos, tu_upos, sorted_cids;
-    DevBuf cub_tmp, counters;
+    DevBuf cub_tmp, counters, p1_prof, fb_diag;
 
     // Last non-PCH wave metadata for cold-path diagnostic source-map resolution
     uint32_t last_num_tus = 0;
@@ -135,7 +135,7 @@ struct GpuPpCache {
         exp_scr.release(); worker_out.release(); exp_ccache.release(); exp_cc_text.release();
         tu_mcnt.release(); tu_hcnt.release(); tu_moff.release(); tu_hoff.release();
         tu_hpos.release(); tu_upos.release(); sorted_cids.release();
-        cub_tmp.release(); counters.release();
+        cub_tmp.release(); counters.release(); p1_prof.release(); fb_diag.release();
         if (e0) { cudaEventDestroy(e0); e0 = nullptr; }
         if (e1) { cudaEventDestroy(e1); e1 = nullptr; }
     }

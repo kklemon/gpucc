@@ -354,6 +354,12 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
     }
 }
 
+__device__ __forceinline__ bool ir_op_needs_patch(const IrOp& o) {
+    uint8_t op = o.op;
+    return op == IR_JMP || op == IR_JCC || (op == IR_LEA && o.r2 == 255u) ||
+           op == IR_JTABLE_JMP || op == IR_JTABLE_TARGET;
+}
+
 __device__ inline void lower_x86_warp(
     uint32_t jid,
     uint32_t lane,
@@ -377,24 +383,28 @@ __device__ inline void lower_x86_warp(
     const IrFuncMeta fm = d_meta[jid];
     uint32_t n = fm.ir_len;
     const IrOp* ops = d_ir_arena + fm.ir_off;
+
+    // Exact balanced 32-lane partition (eliminates tail lane skew for non-multiples of 32)
     uint32_t* ir_pos = d_ir_to_byte + fm.ir_off;
+    uint32_t q = n >> 5;
+    uint32_t r = n & 31u;
+    uint32_t c_s = lane * q + ((lane < r) ? lane : r);
+    uint32_t c_e = c_s + q + ((lane < r) ? 1u : 0u);
 
-    uint32_t c_s = 0u, c_e = 0u;
-    if (n < 128u) {
-        if (lane == 0u) { c_s = 0u; c_e = n; }
-    } else {
-        uint32_t chunk = (n + 31u) >> 5;
-        c_s = lane * chunk;
-        c_e = (c_s + chunk < n) ? (c_s + chunk) : n;
-    }
-
-    // Pass 1A: Zero-write exact sizing per chunk
+    // Pass 1A: Zero-write exact sizing per chunk + branch detection
     X64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
-    for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op(ops[i], fm, sizer);
+    uint32_t my_br = 0u;
+    for (uint32_t i = c_s; i < c_e; i++) {
+        IrOp o = ops[i];
+        emit_one_ir_op(o, fm, sizer);
+        if (ir_op_needs_patch(o)) my_br = 1u;
+    }
     uint32_t my_cb = sizer.pos;
     uint32_t my_rc = sizer.num_relocs;
+    bool has_br = (__any_sync(0xFFFFFFFFu, my_br != 0u) != 0);
 
     uint32_t inc_cb = my_cb, inc_rc = my_rc;
+    #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
         uint32_t ncb = __shfl_up_sync(0xFFFFFFFFu, inc_cb, off);
         uint32_t nrc = __shfl_up_sync(0xFFFFFFFFu, inc_rc, off);
@@ -408,7 +418,7 @@ __device__ inline void lower_x86_warp(
     uint32_t code_off = 0u, rel_off = 0u;
     if (lane == 0u) {
         code_off = atomicAdd(d_code_bump, (tot_code + 15u) & ~15u);
-        rel_off  = atomicAdd(d_reloc_bump, tot_rel);
+        if (tot_rel > 0u) rel_off = atomicAdd(d_reloc_bump, tot_rel);
     }
     code_off = __shfl_sync(0xFFFFFFFFu, code_off, 0);
     rel_off  = __shfl_sync(0xFFFFFFFFu, rel_off, 0);
@@ -417,42 +427,49 @@ __device__ inline void lower_x86_warp(
         return;
     }
 
-    // Pass 1B: Parallel emit into exact disjoint slices
+    // Pass 1B: Parallel emit into exact disjoint slices (skip d_ir_to_byte writes when branch-free!)
     X64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
-    for (uint32_t i = c_s; i < c_e; i++) {
-        ir_pos[i] = a.pos;
-        emit_one_ir_op(ops[i], fm, a);
-    }
-    __syncwarp();
-
-    // Pass 2: Parallel JMP / JCC / RIP-relative label-LEA patching
-    X64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
-    for (uint32_t i = lane; i < n; i += 32u) {
-        uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC) {
-            uint32_t tgt_ir = (uint32_t)ops[i].imm;
-            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
-            pa.patch_branch(disp_at, tgt_byte);
-        } else if (op == IR_LEA && ops[i].r2 == 255u) {
-            uint32_t tgt_ir = (uint32_t)ops[i].imm;
-            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            uint32_t disp_at = ir_pos[i] + 3u;
-            pa.patch_branch(disp_at, tgt_byte);
-        } else if (op == IR_JTABLE_JMP) {
-            uint32_t tbl_ir = (uint32_t)ops[i].imm;
-            uint32_t tbl_byte = (tbl_ir < n) ? ir_pos[tbl_ir] : tot_code;
-            uint32_t disp_at = ir_pos[i] + 3u;
-            pa.patch_branch(disp_at, tbl_byte);
-        } else if (op == IR_JTABLE_TARGET) {
-            uint32_t tgt_ir = (uint32_t)ops[i].imm;
-            uint32_t tbl_ir = ops[i].aux;
-            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            uint32_t tbl_byte = (tbl_ir < n) ? ir_pos[tbl_ir] : tot_code;
-            pa.patch32(ir_pos[i], (uint32_t)((int32_t)tgt_byte - (int32_t)tbl_byte));
+    if (has_br) {
+        for (uint32_t i = c_s; i < c_e; i++) {
+            ir_pos[i] = a.pos;
+            emit_one_ir_op(ops[i], fm, a);
         }
+        __syncwarp();
+
+        // Pass 2: Parallel JMP / JCC / RIP-relative label-LEA / jump-table patching
+        X64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
+        for (uint32_t i = lane; i < n; i += 32u) {
+            uint8_t op = ops[i].op;
+            if (op == IR_JMP || op == IR_JCC) {
+                uint32_t tgt_ir = (uint32_t)ops[i].imm;
+                uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+                uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
+                pa.patch_branch(disp_at, tgt_byte);
+            } else if (op == IR_LEA && ops[i].r2 == 255u) {
+                uint32_t tgt_ir = (uint32_t)ops[i].imm;
+                uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+                uint32_t disp_at = ir_pos[i] + 3u;
+                pa.patch_branch(disp_at, tgt_byte);
+            } else if (op == IR_JTABLE_JMP) {
+                uint32_t tbl_ir = (uint32_t)ops[i].imm;
+                uint32_t tbl_byte = (tbl_ir < n) ? ir_pos[tbl_ir] : tot_code;
+                uint32_t disp_at = ir_pos[i] + 3u;
+                pa.patch_branch(disp_at, tbl_byte);
+            } else if (op == IR_JTABLE_TARGET) {
+                uint32_t tgt_ir = (uint32_t)ops[i].imm;
+                uint32_t tbl_ir = ops[i].aux;
+                uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+                uint32_t tbl_byte = (tbl_ir < n) ? ir_pos[tbl_ir] : tot_code;
+                pa.patch32(ir_pos[i], (uint32_t)((int32_t)tgt_byte - (int32_t)tbl_byte));
+            }
+        }
+        __syncwarp();
+    } else {
+        for (uint32_t i = c_s; i < c_e; i++) {
+            emit_one_ir_op(ops[i], fm, a);
+        }
+        __syncwarp();
     }
-    __syncwarp();
 
     if (lane == 0u) {
         fj.code_off    = code_off;
@@ -488,6 +505,7 @@ __global__ void k_arch_d_lower_x86(
         lower_x86_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
                        d_code_arena, d_code_bump, code_arena_cap,
                        d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+        __syncwarp();
     }
 }
 
@@ -512,7 +530,9 @@ void launch_lower_x86(
     uint32_t reloc_arena_cap)
 {
     static std::once_flag s_attr_once;
-    std::call_once(s_attr_once, []() { gpu_prefer_max_l1(k_arch_d_lower_x86); });
+    std::call_once(s_attr_once, []() {
+        gpu_prefer_max_l1(k_arch_d_lower_x86);
+    });
     k_arch_d_lower_x86<<<warp_blocks, 128>>>(
         d_jobs, d_sorted_job_idx, num_jobs, d_next_job, d_ir_arena, d_meta, d_ir_to_byte,
         d_code_arena, d_code_bump, code_arena_cap,

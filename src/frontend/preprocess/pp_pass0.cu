@@ -2714,7 +2714,7 @@ __global__ void k_vfs_inc_process_fid0(
         d_fdir_e[0] = de;
         d_fbase_nl[0] = 0u;
         d_pure_g[0] = 0u;
-        if (d_p1_hdr_state) d_p1_hdr_state[0] = 0u;
+        if (d_p1_hdr_state) { d_p1_hdr_state[0] = 0u; d_p1_hdr_state[1] = 0u; }
     }
 }
 

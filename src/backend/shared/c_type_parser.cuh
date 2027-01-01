@@ -468,19 +468,39 @@ __device__ inline void validate_bitfield_diag_dev(
     }
 }
 
-__device__ inline void check_struct_fields_diag_dev(
+__device__ inline void bloom_add_anon_fields_dev(
+    const TuEnv& env, uint32_t agg_tid, uint64_t& bloom0, uint64_t& bloom1, int depth = 0)
+{
+    if (depth > 8 || agg_tid >= env.max_types) return;
+    const TypeRec& at = env.types[agg_tid];
+    if (at.kind != TY_STRUCT && at.kind != TY_UNION) return;
+    for (uint32_t k = 0u; k < at.members_count && at.members_start + k < env.max_fields; k++) {
+        const FieldRec& af = env.fields[at.members_start + k];
+        if (!af.is_anon && af.name_len > 0u) {
+            bloom0 |= (1ULL << (af.name_hash & 63u));
+            bloom1 |= (1ULL << ((af.name_hash >> 6) & 63u));
+        } else if (af.is_anon && af.type_id < env.max_types) {
+            uint8_t ak = env.types[af.type_id].kind;
+            if (ak == TY_STRUCT || ak == TY_UNION) {
+                bloom_add_anon_fields_dev(env, af.type_id, bloom0, bloom1, depth + 1);
+            }
+        }
+    }
+}
+
+static __device__ __noinline__ void check_struct_fields_diag_dev(
     const TuEnv& env, const char* src, const FieldRec* fields, uint32_t nf,
     bool is_union, bool check_incomplete)
 {
     if (!env.diags || !fields || nf == 0u) return;
-    uint64_t seen_bloom = 0ULL;
-    bool any_anon = false;
+    uint64_t bloom0 = 0ULL, bloom1 = 0ULL;
     for (uint32_t i = 0u; i < nf; i++) {
         const FieldRec& fi = fields[i];
-        // 1. Duplicate named field check (including names promoted from earlier anonymous structs/unions)
+        // 1. Duplicate named field check (128-bit bloom includes promoted anonymous struct/union subfields!)
         if (!fi.is_anon && fi.name_len > 0u) {
-            uint64_t bm = (1ULL << (fi.name_hash & 63u)) | (1ULL << ((fi.name_hash >> 6) & 63u));
-            if (any_anon || (seen_bloom & bm) == bm) {
+            uint64_t b0 = (1ULL << (fi.name_hash & 63u));
+            uint64_t b1 = (1ULL << ((fi.name_hash >> 6) & 63u));
+            if ((bloom0 & b0) && (bloom1 & b1)) {
                 const char* nmi = tu_str_ptr(env, src, fi.name_off);
                 bool dup = false;
                 for (uint32_t j = 0u; j < i; j++) {
@@ -502,15 +522,17 @@ __device__ inline void check_struct_fields_diag_dev(
                                        "duplicate member '", nmi, fi.name_len, "'");
                 }
             }
-            seen_bloom |= bm;
+            bloom0 |= b0;
+            bloom1 |= b1;
         } else if (fi.is_anon && fi.type_id < env.max_types &&
                    (env.types[fi.type_id].kind == TY_STRUCT || env.types[fi.type_id].kind == TY_UNION)) {
             const TypeRec& at = env.types[fi.type_id];
             for (uint32_t k = 0u; k < at.members_count && at.members_start + k < env.max_fields; k++) {
                 const FieldRec& af = env.fields[at.members_start + k];
                 if (af.is_anon || af.name_len == 0u) continue;
-                uint64_t abm = (1ULL << (af.name_hash & 63u)) | (1ULL << ((af.name_hash >> 6) & 63u));
-                if (any_anon || (seen_bloom & abm) == abm) {
+                uint64_t b0 = (1ULL << (af.name_hash & 63u));
+                uint64_t b1 = (1ULL << ((af.name_hash >> 6) & 63u));
+                if ((bloom0 & b0) && (bloom1 & b1)) {
                     const char* anm = tu_str_ptr(env, src, af.name_off);
                     bool dup = false;
                     for (uint32_t j = 0u; j < i; j++) {
@@ -533,7 +555,7 @@ __device__ inline void check_struct_fields_diag_dev(
                     }
                 }
             }
-            any_anon = true;
+            bloom_add_anon_fields_dev(env, fi.type_id, bloom0, bloom1, 0);
         }
 
         // 2. Incomplete member type check (C99 §6.7.2.1)
@@ -876,13 +898,16 @@ __device__ inline bool layout_struct_fields_dev(
     uint32_t nf     = st.members_count;
 
     // Helper: in parallel Phase 3B-Layout (d_def_structs != nullptr, pass_tag >= 2), a deferred dependency
-    // is ONLY considered ready if it completed in an EARLIER kernel launch (1 <= done < pass_tag)!
-    // That guarantees 100% L1/L2 coherence across all SMs with zero atomics and zero races!
+    // is ONLY considered ready if it completed in an EARLIER pass (1 <= done < pass_tag)!
+    // Pass 0 (pass_tag == 2) starts with fresh L1D caches -> ZERO ld.global.cg needed!
+    // Passes 1..31 (pass_tag >= 3) use ld.global.cg ONLY on mutable struct/union/array TypeRecs & done flags!
+    const bool coop_cg = (d_def_structs != nullptr && pass_tag >= 3u);
     auto dep_ready = [&](const TypeRec& tr) -> bool {
         if (tr.kind != TY_STRUCT && tr.kind != TY_UNION) return true;
         if (d_def_structs && pass_tag >= 2u) {
-            if (tr.base == 0u) return true;
-            uint8_t dd = d_def_structs[tr.base - 1u].done;
+            uint32_t b = coop_cg ? dev_ld_cg_u32(&tr.base) : tr.base;
+            if (b == 0u) return true;
+            uint8_t dd = coop_cg ? dev_ld_cg_u8(&d_def_structs[b - 1u].done) : d_def_structs[b - 1u].done;
             return (dd >= 1u && dd < pass_tag);
         }
         return tr.is_complete || tr.base == 0u;
@@ -892,7 +917,7 @@ __device__ inline bool layout_struct_fields_dev(
     if (!force_complete) {
         for (uint32_t i = 0; i < nf && fstart + i < env.max_fields; i++) {
             uint32_t ftid = env.fields[fstart + i].type_id;
-            if (ftid >= env.max_types) continue;
+            if (ftid < TID_FIRST_CUSTOM || ftid >= env.max_types) continue;
             const TypeRec& ft = env.types[ftid];
             if (ft.kind == TY_STRUCT || ft.kind == TY_UNION) {
                 if (!dep_ready(ft)) return false;
@@ -903,7 +928,7 @@ __device__ inline bool layout_struct_fields_dev(
                     cur_t = env.types[cur_t].base;
                     cn++;
                 }
-                if (cur_t < env.max_types && !dep_ready(env.types[cur_t])) return false;
+                if (cur_t >= TID_FIRST_CUSTOM && cur_t < env.max_types && !dep_ready(env.types[cur_t])) return false;
             }
         }
     }
@@ -911,7 +936,7 @@ __device__ inline bool layout_struct_fields_dev(
     // Pass B: Refresh array sizes & alignments bottom-up now that all element types are guaranteed complete!
     for (uint32_t i = 0; i < nf && fstart + i < env.max_fields; i++) {
         uint32_t ftid = env.fields[fstart + i].type_id;
-        if (ftid >= env.max_types || env.types[ftid].kind != TY_ARRAY) continue;
+        if (ftid < TID_FIRST_CUSTOM || ftid >= env.max_types || env.types[ftid].kind != TY_ARRAY) continue;
         uint32_t chain[8];
         int cn = 0;
         uint32_t cur_t = ftid;
@@ -920,11 +945,20 @@ __device__ inline bool layout_struct_fields_dev(
             cur_t = env.types[cur_t].base;
         }
         if (cur_t < env.max_types) {
+            bool mut_elem = coop_cg && cur_t >= TID_FIRST_CUSTOM &&
+                            (env.types[cur_t].kind == TY_STRUCT || env.types[cur_t].kind == TY_UNION);
+            uint32_t bsz = mut_elem ? dev_ld_cg_u32(&env.types[cur_t].size) : env.types[cur_t].size;
+            uint16_t bal = mut_elem ? dev_ld_cg_u16(&env.types[cur_t].align) : env.types[cur_t].align;
             for (int c = cn - 1; c >= 0; c--) {
                 TypeRec& at = env.types[chain[c]];
-                const TypeRec& bt = env.types[at.base];
-                at.align = bt.align ? bt.align : 1;
-                if (at.is_complete) at.size = bt.size * at.array_len;
+                at.align = bal ? bal : 1;
+                if (at.is_complete) {
+                    bsz = bsz * at.array_len;
+                    at.size = bsz;
+                } else {
+                    bsz = 0u;
+                }
+                bal = at.align;
             }
         }
     }
@@ -942,12 +976,16 @@ __device__ inline bool layout_struct_fields_dev(
 
     for (uint32_t i = 0; i < nf && fstart + i < env.max_fields; i++) {
         FieldRec& f = env.fields[fstart + i];
-        const TypeRec& ft = env.types[f.type_id];
+        uint32_t ftid = f.type_id;
+        const TypeRec& ft = env.types[ftid];
         uint32_t field_align_ov = f.offset;
         bool field_packed  = packed || ((f.pad & 1) != 0);
         bool field_alignas = ((f.pad & 2) != 0);
         f.pad = 0;
-        uint32_t nat_align = ft.align ? ft.align : 1;
+        bool mut_ft = coop_cg && ftid >= TID_FIRST_CUSTOM &&
+                      (ft.kind == TY_STRUCT || ft.kind == TY_UNION || ft.kind == TY_ARRAY);
+        uint32_t ft_al_raw = mut_ft ? (uint32_t)dev_ld_cg_u16(&ft.align) : (uint32_t)ft.align;
+        uint32_t nat_align = ft_al_raw ? ft_al_raw : 1u;
         if (field_alignas && field_align_ov > 0u && field_align_ov < nat_align && env.diags) {
             if (!f.is_anon && f.name_len > 0u) {
                 tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, f.name_off, f.name_len,
@@ -961,7 +999,7 @@ __device__ inline bool layout_struct_fields_dev(
         uint32_t fal = field_packed ? 1 : nat_align;
         if (field_align_ov > fal) fal = field_align_ov;
         if (pack_align > 0 && fal > pack_align) fal = pack_align;
-        uint32_t fsz = ft.size;
+        uint32_t fsz = mut_ft ? dev_ld_cg_u32(&ft.size) : ft.size;
         if (!field_is_unnamed_bitfield(env, f) && fal > max_align) max_align = fal;
 
         if (is_union) {

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 using namespace gpucc::klink;
 
@@ -150,7 +151,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const bool use_gpu_bz = !out_bzimage_path.empty() && (std::getenv("GPUCC_NO_GPU_BZIMAGE") == nullptr);
     opts.reuse_pinned_out = true;
+    opts.keep_vmlinux_in_vram = use_gpu_bz;
 
     std::vector<std::vector<uint8_t>> preloaded_bufs;
     std::string err;
@@ -167,15 +170,28 @@ int main(int argc, char** argv) {
         if (!gpu_kernel_link(opts, res, err)) return false;
 
         write_elf_ms = 0.0;
-        if (write_outputs && !out_elf_path.empty()) {
-            auto tw = std::chrono::steady_clock::now();
-            if (!write_file(out_elf_path, res.elf_ptr, res.elf_size, err)) return false;
-            write_elf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+        std::thread vml_thr;
+        bool vml_ok = true;
+        std::string vml_err;
+        auto start_vml_write = [&]() {
+            if (!write_outputs || out_elf_path.empty()) return;
+            const uint8_t* ptr = res.elf_ptr;
+            size_t sz = res.elf_size;
+            vml_thr = std::thread([ptr, sz, &out_elf_path, &vml_ok, &vml_err, &write_elf_ms]() {
+                auto tw = std::chrono::steady_clock::now();
+                vml_ok = write_file(out_elf_path, ptr, sz, vml_err);
+                write_elf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+            });
+        };
+
+        if (write_outputs && !out_elf_path.empty() && !res.d2h_async_pending) {
+            start_vml_write();
         }
 
         bzt = {};
         if (!out_bzimage_path.empty()) {
             if (linux_tree_dir.empty()) {
+                if (vml_thr.joinable()) vml_thr.join();
                 err = "--bzimage requires --linux-tree <dir>";
                 return false;
             }
@@ -189,11 +205,27 @@ int main(int argc, char** argv) {
             vo.vo_bss_start    = get_sym("__bss_start");
             vo.vo_end          = get_sym("_end");
 
-            if (!build_linux_bzimage(res.elf_ptr, res.elf_size, vo,
-                                     linux_tree_dir, write_outputs ? out_bzimage_path : "",
-                                     &bzt, err, opts.num_threads)) {
+            bool bz_ok = false;
+            if (use_gpu_bz && res.d_elf_ptr != nullptr) {
+                bz_ok = build_linux_bzimage_from_vram(
+                    res.d_elf_ptr, res.elf_size, vo, linux_tree_dir,
+                    write_outputs ? out_bzimage_path : "",
+                    res.d2h_async_pending,
+                    res.d2h_async_pending ? std::function<void()>(start_vml_write) : std::function<void()>(),
+                    &bzt, err, opts.num_threads);
+            } else {
+                bz_ok = build_linux_bzimage(res.elf_ptr, res.elf_size, vo,
+                                            linux_tree_dir, write_outputs ? out_bzimage_path : "",
+                                            &bzt, err, opts.num_threads);
+            }
+            if (!bz_ok) {
+                if (vml_thr.joinable()) vml_thr.join();
                 return false;
             }
+        }
+        if (vml_thr.joinable()) {
+            vml_thr.join();
+            if (!vml_ok) { err = vml_err; return false; }
         }
         total_wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
         return true;

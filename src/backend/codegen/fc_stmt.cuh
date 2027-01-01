@@ -1123,14 +1123,16 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         return;
     }
     uint32_t expr_s = cur.pos;
+    const uint32_t* dm_sa = cur.ts->d_match;
     int pd = 0, bd = 0, sd = 0;
     while (cur.pos < cur.end) {
         uint8_t tk = cur.kind();
-        if (tk == TK_LPAREN) pd++;
+        if (tk == TK_LPAREN || tk == TK_LBRACE || tk == TK_LBRACK) {
+            if (dm_sa) { uint32_t m = __ldg(dm_sa + cur.pos); if (m != UINT32_MAX && m < cur.end) { cur.pos = m + 1u; continue; } }
+            if (tk == TK_LPAREN) pd++; else if (tk == TK_LBRACE) bd++; else sd++;
+        }
         else if (tk == TK_RPAREN) { if (pd == 0) break; pd--; }
-        else if (tk == TK_LBRACE) bd++;
         else if (tk == TK_RBRACE) { if (bd > 0) bd--; else break; }
-        else if (tk == TK_LBRACK) sd++;
         else if (tk == TK_RBRACK) { if (sd > 0) sd--; else break; }
         else if (tk == TK_COMMA && pd == 0 && bd == 0 && sd == 0) break;
         cur.pos++;
@@ -1181,7 +1183,9 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     }
     if (k == TK_SEMI) { cur.pos++; return; }
     if (k == TK_STATIC_ASSERT) {
+        uint64_t pt0 = prof ? clock64() : 0ULL;
         gen_static_assert();
+        if (prof) { prof->clk_sassert += (clock64() - pt0); prof->cnt_sassert++; }
         return;
     }
     if (k == TK_IDENT && cur.tok_len() == 9u && dev_streq_cstr(cur.tok_str(), 9u, "__label__")) {
@@ -1375,6 +1379,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     func_has_volatile = false;
     if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
     if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
+    if (!tag_cache_ptr)   { tag_cache_ptr = sc->tag_cache; tag_cache_mask = 15u; }
     if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
     // Epoch-based O(1) cache invalidation (eliminates 640 strided global stores = 10.7KB per function!)
     const_memo_epoch = ++sc->memo_epoch;
@@ -1382,11 +1387,14 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         for (int m = 0; m < 256; m++) sc->const_memo[m].epoch = 0;
         const_memo_epoch = sc->memo_epoch = 1u;
     }
-    cache_epoch = ++sc->cache_epoch;
     if (cache_epoch == 0u) {
-        for (uint32_t c = 0; c <= field_cache_mask; c++) field_cache_ptr[c].pad = 0;
-        for (uint32_t c = 0; c <= sym_cache_mask; c++) sym_cache_ptr[c].epoch = 0;
-        cache_epoch = sc->cache_epoch = 1u;
+        cache_epoch = ++sc->cache_epoch;
+        if (cache_epoch == 0u) {
+            for (uint32_t c = 0; c <= field_cache_mask; c++) field_cache_ptr[c].pad = 0;
+            for (uint32_t c = 0; c <= sym_cache_mask; c++) sym_cache_ptr[c].epoch = 0;
+            for (uint32_t c = 0; c <= tag_cache_mask; c++) tag_cache_ptr[c].epoch = 0;
+            cache_epoch = sc->cache_epoch = 1u;
+        }
     }
 
     // Prologue: push rbp; mov rbp, rsp; sub rsp, <imm32 patched at end>
@@ -1785,12 +1793,16 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     }
     if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
     if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
+    if (!tag_cache_ptr)   { tag_cache_ptr = sc->tag_cache; tag_cache_mask = 15u; }
     if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
-    cache_epoch           = ++sc->cache_epoch;
     if (cache_epoch == 0u) {
-        for (uint32_t c = 0; c <= field_cache_mask; c++) field_cache_ptr[c].pad = 0;
-        for (uint32_t c = 0; c <= sym_cache_mask; c++) sym_cache_ptr[c].epoch = 0;
-        cache_epoch = sc->cache_epoch = 1u;
+        cache_epoch = ++sc->cache_epoch;
+        if (cache_epoch == 0u) {
+            for (uint32_t c = 0; c <= field_cache_mask; c++) field_cache_ptr[c].pad = 0;
+            for (uint32_t c = 0; c <= sym_cache_mask; c++) sym_cache_ptr[c].epoch = 0;
+            for (uint32_t c = 0; c <= tag_cache_mask; c++) tag_cache_ptr[c].epoch = 0;
+            cache_epoch = sc->cache_epoch = 1u;
+        }
     }
     err_code              = 0;
     diag_suppress         = 0;
@@ -1837,8 +1849,10 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     if (pd.mode == PAR_SWITCH) {
         switch_depth = 1;
         sc->switches[0] = {UINT32_MAX, 0, 0, -1, 0, pd.sw_expr_tid, pd.sw_expr_slot};
-        loop_depth = 1;
-        sc->loops[0] = {0, 0, true, num_locals, scope_depth};
+        if (pd.has_outer_loop) {
+            sc->loops[loop_depth++] = {0, 0, false, num_locals, scope_depth};
+        }
+        sc->loops[loop_depth++] = {0, 0, true, num_locals, scope_depth};
     } else if (pd.has_outer_loop) {
         loop_depth = 1;
         sc->loops[0] = {0, 0, false, num_locals, scope_depth};

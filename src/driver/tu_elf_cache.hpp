@@ -1,0 +1,90 @@
+#pragma once
+#include "core/types.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace gpucc {
+namespace tucache {
+
+struct TuDigest256 {
+    uint64_t w[4] = {0, 0, 0, 0};
+
+    bool operator==(const TuDigest256& o) const {
+        return w[0] == o.w[0] && w[1] == o.w[1] && w[2] == o.w[2] && w[3] == o.w[3];
+    }
+};
+
+struct TuDigestHash {
+    size_t operator()(const TuDigest256& d) const noexcept {
+        return (size_t)(d.w[0] ^ (d.w[1] * 0x9e3779b97f4a7c15ULL) ^ d.w[2] ^ d.w[3]);
+    }
+};
+
+struct TuCacheEntry {
+    TuDigest256    digest{};
+    uint8_t*       d_ptr      = nullptr; // 16B-aligned persistent GPU VRAM pointer
+    const uint8_t* h_ptr      = nullptr; // 16B-aligned persistent Host RAM mirror
+    uint32_t       elf_size   = 0;
+    uint32_t       text_size  = 0;
+    uint32_t       tok_count  = 0;
+    uint32_t       func_count = 0;
+    uint8_t        origin     = 0;       // 0=pure GPU, 1=Mini-GAS, 2=Full-GAS
+};
+
+struct TuStoreInput {
+    TuDigest256    digest{};
+    const uint8_t* h_ptr      = nullptr; // Host ELF bytes (optional if d_ptr is set)
+    const uint8_t* d_ptr      = nullptr; // Device ELF bytes (optional if h_ptr is set)
+    uint32_t       elf_size   = 0;
+    uint32_t       text_size  = 0;
+    uint32_t       tok_count  = 0;
+    uint32_t       func_count = 0;
+    uint8_t        origin     = 0;
+};
+
+// GPU kernel launcher (defined in tu_elf_cache_gpu.cu):
+// Computes 256-bit Merkle-SHA256 content digests over preprocessed ts.d_src[tu.pp_off..+tu.pp_len]
+// + compiler binary ABI salt + compile_flags + PCH closure signature.
+void launch_merkle_sha256_pp_tus(
+    const char* d_src,
+    const TuDesc* d_tus,
+    const int8_t* d_tu_pch_id,
+    uint32_t num_tus,
+    uint64_t salt0, uint64_t salt1, uint64_t salt2, uint64_t salt3,
+    uint64_t pch_sig_lo, uint64_t pch_sig_hi,
+    TuDigest256* d_out_digests);
+
+// Compute 256-bit digests for all TUs in the current wave on GPU (~0.3ms for 1,473 Linux TUs)
+void compute_wave_tu_digests(
+    const char* d_src,
+    const TuDesc* d_tus,
+    const int8_t* d_tu_pch_id,
+    uint32_t num_tus,
+    uint32_t compile_flags,
+    uint64_t pch_sig_lo,
+    uint64_t pch_sig_hi,
+    std::vector<TuDigest256>& out_digests);
+
+// Look up digests in VRAM/RAM cache (transparently loading matching two-tier /dev/shm or /var/tmp
+// persistent packs via multi-stream WC-pinned DMA on cold misses). Returns number of hits.
+uint32_t lookup_wave_tu_cache(
+    const std::vector<TuDigest256>& digests,
+    std::vector<const TuCacheEntry*>& out_hits);
+
+// Store newly compiled wave/sub-wave ELF64 objects into VRAM + Host RAM slabs, optionally
+// persisting substantial packs to /dev/shm (+ /var/tmp), and returning live cache pointers.
+bool store_wave_tu_cache(
+    const std::vector<TuStoreInput>& inputs,
+    bool persist_to_disk,
+    std::vector<const TuCacheEntry*>& out_entries);
+
+// True when in-memory cache or L1 /dev/shm cache already holds at least one .gtup pack
+bool has_any_tu_cache_data();
+
+// Release all cached VRAM + Host slabs (called on daemon cache invalidation or clean exit)
+void release_tu_elf_cache();
+
+} // namespace tucache
+} // namespace gpucc

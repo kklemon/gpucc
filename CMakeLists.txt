@@ -29,6 +29,12 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/scripts/fast_ccache.py" AND NOT DEFINED ENV{GPUCC_NO_BUILD_CACHE})
+    set(CMAKE_C_COMPILER_LAUNCHER "${CMAKE_SOURCE_DIR}/scripts/fast_ccache.py" CACHE STRING "" FORCE)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${CMAKE_SOURCE_DIR}/scripts/fast_ccache.py" CACHE STRING "" FORCE)
+    set(CMAKE_CUDA_COMPILER_LAUNCHER "${CMAKE_SOURCE_DIR}/scripts/fast_ccache.py" CACHE STRING "" FORCE)
+endif()
+
 find_package(Threads REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
@@ -51,6 +57,7 @@ add_library(gpucc_host OBJECT
     src/host/asm/gas_serialize.cpp
     src/host/asm/inproc_asm.cpp
     src/host/vfs/vfs_cache.cpp
+    src/host/vfs/persistent_cache.cpp
     src/host/vfs/vfs_scanner.cpp
     src/host/vfs/pch_planner.cpp
     src/host/vfs/vfs_upload.cpp
@@ -65,6 +72,7 @@ add_library(gpucc_host OBJECT
     src/driver/cli.cpp
     src/driver/output_writer.cpp
     src/driver/linker.cpp
+    src/driver/tu_elf_cache.cpp
     src/driver/wave_runner.cpp
 )
 target_include_directories(gpucc_host PUBLIC "${CMAKE_SOURCE_DIR}/src")
@@ -81,9 +89,10 @@ set(GPUCC_FRONTEND_CUDA_SOURCES
     src/frontend/preprocess/pp_pass2.cu
     src/frontend/lexer.cu
     src/frontend/struct_index.cu
+    src/driver/tu_elf_cache_gpu.cu
 )
 set_source_files_properties(${GPUCC_FRONTEND_CUDA_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-O3;--ptxas-options=-O3;--threads=0;--split-compile=0"
+    COMPILE_OPTIONS "-O3;--ptxas-options=-O3;--threads=4;--split-compile=4"
 )
 
 # Backend & shared GPU stages (-O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O2)
@@ -106,7 +115,7 @@ set(GPUCC_BACKEND_CUDA_SOURCES
     src/backend/elf/elf_emit.cu
 )
 set_source_files_properties(${GPUCC_BACKEND_CUDA_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-O3;-Xcompiler;-O3,-mavx2;--ptxas-options=-O2;--threads=0;--split-compile=0"
+    COMPILE_OPTIONS "-O3;-Xcompiler;-O3,-mavx2;--ptxas-options=-O2;--threads=4;--split-compile=4"
 )
 
 # GPU ELF64 Core & User-Space Static/Dynamic Linker
@@ -116,7 +125,7 @@ set(GPUCC_LINKER_CUDA_SOURCES
     src/linker/gpu_reloc_patch.cu
 )
 set_source_files_properties(${GPUCC_LINKER_CUDA_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-O3;-Xcompiler;-O3,-mavx2;--ptxas-options=-O2;--threads=0;--split-compile=0"
+    COMPILE_OPTIONS "-O3;-Xcompiler;-O3,-mavx2;--ptxas-options=-O2;--threads=4;--split-compile=4"
 )
 add_library(gpucc_linker STATIC
     src/linker/elf_archive_loader.cpp
@@ -160,7 +169,7 @@ set_source_files_properties(
     src/linker/kernel/gpu_kallsyms.cu
     src/linker/kernel/gpu_sorttable.cu
     src/linker/kernel/gpu_kernel_link.cu
-    PROPERTIES COMPILE_OPTIONS "-O3;-Xcompiler;-O3,-mavx2;--ptxas-options=-O2;--threads=0;--split-compile=0"
+    PROPERTIES COMPILE_OPTIONS "-O3;-Xcompiler;-O3,-mavx2;--ptxas-options=-O2;--threads=4;--split-compile=4"
 )
 
 add_executable(gpucc-kernel-ld

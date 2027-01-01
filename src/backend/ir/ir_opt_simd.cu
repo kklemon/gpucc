@@ -10,7 +10,6 @@ static constexpr uint32_t MAX_DAG_NODES    = 256u;
 static constexpr uint32_t MAX_PTR_GROUPS   = 12u;
 static constexpr uint32_t MAX_VEC_STORES   = 8u;
 static constexpr uint32_t MAX_VEC_LOOPS    = 16u;
-static constexpr uint32_t NUM_WORK_WARPS   = 328u;
 static constexpr uint32_t WARPS_PER_BLOCK  = 4u;
 static constexpr uint32_t BLOCK_THREADS    = WARPS_PER_BLOCK * 32u;
 
@@ -7563,7 +7562,10 @@ void launch_ir_opt_simd(
     if (num_jobs == 0u) return;
     if (wave_compile_flags != 0u && !env_wants_simd(wave_compile_flags) && !env_wants_jtable(wave_compile_flags)) return;
 
-    uint32_t active_warps = (num_jobs < NUM_WORK_WARPS) ? num_jobs : NUM_WORK_WARPS;
+    uint32_t sm_cnt = (uint32_t)gpu_dev_info().sm_count;
+    uint32_t max_work_warps = sm_cnt * WARPS_PER_BLOCK;
+    if (max_work_warps < 32u) max_work_warps = 32u;
+    uint32_t active_warps = (num_jobs < max_work_warps) ? num_jobs : max_work_warps;
     if (active_warps < 1u) active_warps = 1u;
     uint32_t work_blocks = (active_warps + WARPS_PER_BLOCK - 1u) / WARPS_PER_BLOCK;
     if (warp_blocks > 0u && work_blocks > warp_blocks) work_blocks = warp_blocks;

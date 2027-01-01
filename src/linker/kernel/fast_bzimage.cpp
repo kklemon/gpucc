@@ -319,7 +319,7 @@ static std::vector<uint8_t> build_piggy_stub_obj(size_t gz_size, size_t vmlinux_
     return buf;
 }
 
-// Persistent cache for compressed/*.o + setup.bin + bzImage output buffer (eliminates repeated 40MB mmap/zero-fault!)
+// Persistent cache for compressed/*.o + setup.bin + compressed/vmlinux link + bzImage output buffer
 struct BzImageCache {
     std::string cached_tree;
     std::string comp_lds_text;
@@ -328,9 +328,14 @@ struct BzImageCache {
     std::vector<uint8_t> setup_bin;
     std::vector<uint8_t> bzimage_buf;
 
+    // Cached compressed/vmlinux link result keyed by (cached_tree, cached_vmlinux_sz)
+    size_t cached_comp_vmlinux_sz = SIZE_MAX;
+    KernelLinkResult cached_cres;
+
     bool load_tree(const std::string& tree, std::string& err) {
         if (cached_tree == tree && !setup_bin.empty() && !comp_lds_text.empty()) return true;
         cached_tree.clear();
+        cached_comp_vmlinux_sz = SIZE_MAX;
         comp_obj_bufs.clear();
         comp_obj_names.clear();
         setup_bin.clear();
@@ -446,30 +451,40 @@ bool build_linux_bzimage(
     size_t num_blocks = (vmlinux_sz == 0) ? 1 : ((vmlinux_sz + kBlockMax - 1) / kBlockMax);
     size_t gz_size = 10 + vmlinux_sz + num_blocks * 5 + 8;
 
-    // 2. Link compressed/vmlinux in-memory with ZERO-COPY stub piggy.o (only 26 KB payload on GPU -> < 0.5 ms!)
-    std::vector<uint8_t> piggy_stub = build_piggy_stub_obj(gz_size, vmlinux_sz);
-    KernelLinkOptions copts;
-    copts.lds_text = cache.comp_lds_text;
-    copts.max_page_size = 0x1000;
-    copts.is_pie = true;
-    copts.build_id_sha1 = false;
-    copts.enable_kallsyms = false;
-    copts.enable_sorttable = false;
-    copts.emit_symtab = false;
-    copts.reuse_pinned_out = false; // 28KB vector, preserves caller's pinned vmlinux buffer!
-    copts.compact_skip_section = ".rodata..compressed";
-    copts.num_threads = num_threads;
+    // 2. Link compressed/vmlinux in-memory with ZERO-COPY stub piggy.o (cached per (tree, vmlinux_sz)!)
+    const KernelLinkResult* cres_ptr = nullptr;
+    if (cache.cached_comp_vmlinux_sz == vmlinux_sz && !cache.cached_cres.symbols.empty()) {
+        cres_ptr = &cache.cached_cres;
+    } else {
+        std::vector<uint8_t> piggy_stub = build_piggy_stub_obj(gz_size, vmlinux_sz);
+        KernelLinkOptions copts;
+        copts.lds_text = cache.comp_lds_text;
+        copts.max_page_size = 0x1000;
+        copts.is_pie = true;
+        copts.build_id_sha1 = false;
+        copts.enable_kallsyms = false;
+        copts.enable_sorttable = false;
+        copts.emit_symtab = false;
+        copts.reuse_pinned_out = false; // 28KB vector, preserves caller's pinned vmlinux buffer!
+        copts.compact_skip_section = ".rodata..compressed";
+        copts.num_threads = num_threads;
 
-    for (size_t i = 0; i < cache.comp_obj_bufs.size(); ++i) {
-        copts.memory_objects.push_back({cache.comp_obj_names[i], cache.comp_obj_bufs[i].data(), cache.comp_obj_bufs[i].size(), true, -1});
-    }
-    copts.memory_objects.push_back({"piggy.o", piggy_stub.data(), piggy_stub.size(), true, -1});
+        for (size_t i = 0; i < cache.comp_obj_bufs.size(); ++i) {
+            copts.memory_objects.push_back({cache.comp_obj_names[i], cache.comp_obj_bufs[i].data(), cache.comp_obj_bufs[i].size(), true, -1, nullptr});
+        }
+        copts.memory_objects.push_back({"piggy.o", piggy_stub.data(), piggy_stub.size(), true, -1, nullptr});
 
-    KernelLinkResult cres;
-    if (!gpu_kernel_link(copts, cres, err)) {
-        err = "Failed to link compressed/vmlinux: " + err;
-        return false;
+        KernelLinkResult cres_new;
+        if (!gpu_kernel_link(copts, cres_new, err)) {
+            err = "Failed to link compressed/vmlinux: " + err;
+            return false;
+        }
+        cache.cached_cres = std::move(cres_new);
+        cache.cached_cres.elf_ptr = cache.cached_cres.elf_bytes.data();
+        cache.cached_comp_vmlinux_sz = vmlinux_sz;
+        cres_ptr = &cache.cached_cres;
     }
+    const KernelLinkResult& cres = *cres_ptr;
 
     auto get_zo = [&](const char* nm, uint64_t def = 0) -> uint64_t {
         auto it = cres.symbols.find(nm);
@@ -657,6 +672,289 @@ bool build_linux_bzimage(
 
     tm.patch_crc_write_ms = ms_since(t0);
     tm.total_ms = ms_since(t_all);
+    if (timings_out) *timings_out = tm;
+    return true;
+}
+
+bool build_linux_bzimage_from_vram(
+    const uint8_t* d_vmlinux,
+    size_t vmlinux_sz,
+    const BzImageVmlinuxInfo& vo,
+    const std::string& linux_tree_dir,
+    const std::string& out_bzimage_path,
+    bool vmlinux_d2h_async_pending,
+    std::function<void()> on_vmlinux_d2h_ready,
+    BzImageTimings* timings_out,
+    std::string& err,
+    int num_threads)
+{
+    auto t_all = Clock::now();
+    auto t0 = t_all;
+    BzImageTimings tm{};
+
+    auto& cache = BzImageCache::instance();
+    if (!cache.load_tree(linux_tree_dir, err)) return false;
+
+    static constexpr size_t kBlockMax = 65535;
+    size_t num_blocks = (vmlinux_sz == 0) ? 1 : ((vmlinux_sz + kBlockMax - 1) / kBlockMax);
+    size_t body_len   = vmlinux_sz + num_blocks * 5;
+    size_t gz_size    = 10 + body_len + 8;
+
+    // 1. Link or fetch cached compressed/vmlinux (uses d_comp_out_img so d_vmlinux in d_out_img is untouched!)
+    const KernelLinkResult* cres_ptr = nullptr;
+    if (cache.cached_comp_vmlinux_sz == vmlinux_sz && !cache.cached_cres.symbols.empty()) {
+        cres_ptr = &cache.cached_cres;
+    } else {
+        std::vector<uint8_t> piggy_stub = build_piggy_stub_obj(gz_size, vmlinux_sz);
+        KernelLinkOptions copts;
+        copts.lds_text = cache.comp_lds_text;
+        copts.max_page_size = 0x1000;
+        copts.is_pie = true;
+        copts.build_id_sha1 = false;
+        copts.enable_kallsyms = false;
+        copts.enable_sorttable = false;
+        copts.emit_symtab = false;
+        copts.reuse_pinned_out = false;
+        copts.compact_skip_section = ".rodata..compressed";
+        copts.num_threads = num_threads;
+
+        for (size_t i = 0; i < cache.comp_obj_bufs.size(); ++i) {
+            copts.memory_objects.push_back({cache.comp_obj_names[i], cache.comp_obj_bufs[i].data(), cache.comp_obj_bufs[i].size(), true, -1, nullptr});
+        }
+        copts.memory_objects.push_back({"piggy.o", piggy_stub.data(), piggy_stub.size(), true, -1, nullptr});
+
+        KernelLinkResult cres_new;
+        if (!gpu_kernel_link(copts, cres_new, err)) {
+            err = "Failed to link compressed/vmlinux: " + err;
+            return false;
+        }
+        cache.cached_cres = std::move(cres_new);
+        cache.cached_cres.elf_ptr = cache.cached_cres.elf_bytes.data();
+        cache.cached_comp_vmlinux_sz = vmlinux_sz;
+        cres_ptr = &cache.cached_cres;
+    }
+    const KernelLinkResult& cres = *cres_ptr;
+
+    auto get_zo = [&](const char* nm, uint64_t def = 0) -> uint64_t {
+        auto it = cres.symbols.find(nm);
+        return (it != cres.symbols.end()) ? it->second : def;
+    };
+    uint64_t zo_edata      = get_zo("_edata");
+    uint64_t zo_end        = get_zo("_end");
+    uint64_t zo_ehead      = get_zo("_ehead");
+    uint64_t zo_startup32  = get_zo("startup_32");
+    uint64_t zo_input_data = get_zo("input_data");
+    uint64_t zo_kinfo      = get_zo("kernel_info");
+    uint64_t zo_z_in       = get_zo("z_input_len", gz_size);
+    uint64_t zo_z_out      = get_zo("z_output_len", vmlinux_sz);
+    if (zo_edata < 4) {
+        err = "compressed/vmlinux _edata symbol missing or invalid";
+        return false;
+    }
+    tm.link_compressed_ms = ms_since(t0);
+    t0 = Clock::now();
+
+    size_t setup_raw_sz = cache.setup_bin.size();
+    if (setup_raw_sz < 1024 || setup_raw_sz > 64 * 512) {
+        err = "Invalid setup.bin size: " + std::to_string(setup_raw_sz);
+        return false;
+    }
+    size_t setup_sectors = ((setup_raw_sz + 4095) / 4096) * 8;
+    if (setup_sectors < 5) setup_sectors = 5;
+    size_t setup_padded_sz = setup_sectors * 512;
+    size_t total_bz_sz = setup_padded_sz + zo_edata;
+    size_t body_start  = setup_padded_sz + zo_input_data + 10;
+    size_t body_end    = body_start + body_len;
+    size_t crc_end     = total_bz_sz - 4;
+
+    auto& pool = KernelLinkPool::instance();
+    pool.ensure_streams();
+
+    uint8_t*       d_bz_body = pool.d_bz_body.ensure<uint8_t>(body_len ? body_len : 64, pool.stream_bzimage);
+    GpuBzBlockCrc* d_bz_crcs = pool.d_bz_crcs.ensure<GpuBzBlockCrc>(num_blocks, pool.stream_bzimage);
+    uint8_t*       h_bz      = pool.h_bz_img.ensure<uint8_t>(total_bz_sz, cudaHostAllocDefault);
+    GpuBzBlockCrc* h_crcs    = pool.h_bz_crcs.ensure<GpuBzBlockCrc>(num_blocks, cudaHostAllocDefault);
+    if (!d_bz_body || !d_bz_crcs || !h_bz || !h_crcs) {
+        err = "Failed to allocate GPU/pinned buffers for bzImage";
+        return false;
+    }
+
+    // 2. Launch GPU Stored-Gzip + Parallel Warp-Shuffle CRC32 on stream_bzimage (overlaps vmlinux D2H!)
+    cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_vmlinux_ready, 0);
+    if (!gpu_launch_bzimage_gzip_crc32(d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs, pool.stream_bzimage, err)) {
+        return false;
+    }
+    cudaMemcpyAsync(h_crcs, d_bz_crcs, num_blocks * sizeof(GpuBzBlockCrc), cudaMemcpyDeviceToHost, pool.stream_bzimage);
+    cudaEventRecord(pool.ev_bz_crcs, pool.stream_bzimage);
+
+    // Stream bzImage body D2H in 4 chunks so disk write starts after the FIRST 25% arrives!
+    constexpr int kChunks = KernelLinkPool::kBzD2hChunks;
+    size_t chunk_off[kChunks + 1];
+    chunk_off[0] = 0;
+    for (int c = 1; c <= kChunks; ++c) {
+        chunk_off[c] = (body_len * (size_t)c) / (size_t)kChunks;
+    }
+    for (int c = 0; c < kChunks; ++c) {
+        size_t len_c = chunk_off[c + 1] - chunk_off[c];
+        if (len_c > 0) {
+            cudaMemcpyAsync(h_bz + body_start + chunk_off[c], d_bz_body + chunk_off[c],
+                            len_c, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+        }
+        cudaEventRecord(pool.ev_bz_chunk[c], pool.stream_bzimage);
+    }
+
+    // 3. Concurrently on CPU: fill tiny prefix [0..body_start) (~16 KB) and suffix [body_end..total_bz_sz) (~20 KB)!
+    std::memcpy(h_bz, cache.setup_bin.data(), setup_raw_sz);
+    std::memset(h_bz + setup_raw_sz, 0, setup_padded_sz - setup_raw_sz);
+    if (get_le16(h_bz + 510) != 0xAA55u || std::memcmp(h_bz + 0x202, "HdrS", 4) != 0) {
+        cudaStreamSynchronize(pool.stream_bzimage);
+        err = "Invalid setup.bin boot signature/HdrS magic";
+        return false;
+    }
+
+    uint64_t zo_extra = (zo_z_out >> 8) + 131072ull;
+    uint64_t zo_extract = (zo_z_out > zo_z_in) ? (zo_z_out + zo_extra - zo_z_in) : zo_extra;
+    uint64_t ehead_diff = (zo_ehead > zo_startup32) ? (zo_ehead - zo_startup32) : 0;
+    uint64_t zo_min_extract = (std::max(ehead_diff, zo_extract) + 4095ull) & ~4095ull;
+    uint64_t zo_init_size = (zo_end - zo_startup32) + zo_min_extract;
+    uint64_t vo_init_size = (vo.vo_end > vo.vo_text) ? (vo.vo_end - vo.vo_text) : 0;
+    uint64_t init_size = std::max(zo_init_size, vo_init_size);
+
+    put_le32(h_bz + 0x1f4, (uint32_t)(zo_edata / 16));
+    put_le32(h_bz + 0x248, (uint32_t)zo_input_data);
+    put_le32(h_bz + 0x24c, (uint32_t)zo_z_in);
+    put_le32(h_bz + 0x260, (uint32_t)init_size);
+    put_le32(h_bz + 0x268, (uint32_t)zo_kinfo);
+
+    uint8_t* boot_base = h_bz + setup_padded_sz;
+    if (zo_input_data > 0) std::memset(boot_base, 0, zo_input_data);
+    size_t tail_start = zo_input_data + gz_size;
+    if (tail_start < zo_edata) std::memset(boot_base + tail_start, 0, zo_edata - tail_start);
+
+    for (const auto& os : cres.out_sections) {
+        if (os.skipped_payload || os.sh_type == elf64::SHT_NOBITS || !(os.sh_flags & elf64::SHF_ALLOC) || os.size == 0) continue;
+        if (os.vaddr >= zo_edata) continue;
+        size_t copy_sz = (size_t)std::min<uint64_t>(os.size, zo_edata - os.vaddr);
+        if (os.file_off + copy_sz <= cres.elf_size) {
+            std::memcpy(boot_base + os.vaddr, cres.elf_ptr + os.file_off, copy_sz);
+        }
+    }
+
+    if (vo.vo_end > vo.vo_text) {
+        auto it_kt = cres.symbols.find("kernel_text_size");
+        if (it_kt != cres.symbols.end() && it_kt->second + 8 <= zo_edata && vo.vo_start_rodata > vo.vo_text) {
+            put_le64(boot_base + it_kt->second, vo.vo_start_rodata - vo.vo_text);
+        }
+        auto it_ktot = cres.symbols.find("kernel_total_size");
+        if (it_ktot != cres.symbols.end() && it_ktot->second + 8 <= zo_edata) {
+            put_le64(boot_base + it_ktot->second, vo.vo_end - vo.vo_text);
+        }
+    }
+
+    uint8_t* gz = boot_base + zo_input_data;
+    static const uint8_t kGzHdr[10] = {0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03};
+    std::memcpy(gz, kGzHdr, 10);
+
+    // Compute prefix CRC (~16 KB -> 5 us) while GPU & DMA run!
+    uint32_t std_bz_crc = crc32_slice8(h_bz, body_start);
+
+    // Pre-open bzImage fd while vmlinux D2H is finishing!
+    int bz_fd = -1;
+    if (!out_bzimage_path.empty()) {
+        bz_fd = ::open(out_bzimage_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (bz_fd < 0) {
+            cudaStreamSynchronize(pool.stream_bzimage);
+            err = "Failed to open output file for writing: " + out_bzimage_path;
+            return false;
+        }
+    }
+
+    // Wait for vmlinux async D2H to finish, then IMMEDIATELY trigger vmlinux disk write thread
+    // while bzImage chunks are streaming over PCIe D2H!
+    if (vmlinux_d2h_async_pending) {
+        cudaEventSynchronize(pool.ev_vmlinux_d2h);
+        if (on_vmlinux_d2h_ready) on_vmlinux_d2h_ready();
+    } else if (on_vmlinux_d2h_ready) {
+        on_vmlinux_d2h_ready();
+    }
+
+    // 4. Wait for tiny GPU block CRCs (5 KB), combine via precomputed GF(2) matrices in ~0.015 ms!
+    cudaEventSynchronize(pool.ev_bz_crcs);
+    const auto& bmats = crc32_block_mats();
+    uint32_t total_gz_crc = 0;
+    bool gz_started = false;
+    for (size_t b = 0; b < num_blocks; ++b) {
+        size_t src_off = b * kBlockMax;
+        size_t blen = (vmlinux_sz > src_off) ? std::min(kBlockMax, vmlinux_sz - src_off) : 0;
+        uint32_t pc = h_crcs[b].pay_crc;
+        uint32_t bc = h_crcs[b].bz_crc;
+        if (blen == kBlockMax) {
+            total_gz_crc = gz_started ? (gf2_matrix_times(bmats.m_65535, total_gz_crc) ^ pc) : pc;
+            gz_started = true;
+            std_bz_crc = gf2_matrix_times(bmats.m_65540, std_bz_crc) ^ bc;
+        } else {
+            if (blen > 0) {
+                total_gz_crc = gz_started ? crc32_combine_gf2(total_gz_crc, pc, blen) : pc;
+                gz_started = true;
+            }
+            std_bz_crc = crc32_combine_gf2(std_bz_crc, bc, blen + 5);
+        }
+    }
+
+    put_le32(gz + gz_size - 8, total_gz_crc);
+    put_le32(gz + gz_size - 4, (uint32_t)vmlinux_sz);
+    if (crc_end > body_end) {
+        uint32_t tail_crc = crc32_slice8(h_bz + body_end, crc_end - body_end);
+        std_bz_crc = crc32_combine_gf2(std_bz_crc, tail_crc, crc_end - body_end);
+    }
+    put_le32(h_bz + crc_end, ~std_bz_crc);
+
+    // 5. Pipelined chunked D2H -> write(): write each 25% slice as soon as its DMA event completes!
+    if (bz_fd >= 0) {
+        auto write_slice = [&](const uint8_t* p, size_t len) -> bool {
+            size_t done = 0;
+            while (done < len) {
+                ssize_t n = ::write(bz_fd, p + done, len - done);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                done += (size_t)n;
+            }
+            return true;
+        };
+
+        cudaEventSynchronize(pool.ev_bz_chunk[0]);
+        tm.gzip_ms = ms_since(t0);
+        t0 = Clock::now();
+
+        bool wok = write_slice(h_bz, body_start + chunk_off[1]);
+        for (int c = 1; c < kChunks && wok; ++c) {
+            cudaEventSynchronize(pool.ev_bz_chunk[c]);
+            size_t s_off = body_start + chunk_off[c];
+            size_t e_off = (c + 1 == kChunks) ? total_bz_sz : (body_start + chunk_off[c + 1]);
+            wok = write_slice(h_bz + s_off, e_off - s_off);
+        }
+        ::close(bz_fd);
+        if (!wok) {
+            cudaStreamSynchronize(pool.stream_bzimage);
+            err = "Write failed on: " + out_bzimage_path;
+            return false;
+        }
+    } else {
+        cudaStreamSynchronize(pool.stream_bzimage);
+        tm.gzip_ms = ms_since(t0);
+        t0 = Clock::now();
+    }
+
+    tm.patch_crc_write_ms = ms_since(t0);
+    tm.total_ms = ms_since(t_all);
+    if (std::getenv("GPUCC_TRACE")) {
+        std::fprintf(stderr, "[TRACE-BZ-GPU] link_c=%.2fms gpu+crc+d2h=%.2fms write=%.2fms total=%.2fms (sz=%.2fMB)\n",
+                     tm.link_compressed_ms, tm.gzip_ms, tm.patch_crc_write_ms, tm.total_ms,
+                     (double)total_bz_sz / (1024.0 * 1024.0));
+        std::fflush(stderr);
+    }
     if (timings_out) *timings_out = tm;
     return true;
 }

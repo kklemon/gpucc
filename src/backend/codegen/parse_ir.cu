@@ -35,7 +35,7 @@ __global__ void k_match_func_parens(
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
         const FuncJob fj = d_jobs[jid];
         bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_kind != nullptr);
-        if (in_pch && (fj.func_flags & 512u)) continue; // Canonical PCH job already matches pch_ts.d_match!
+        if (in_pch && (fj.func_flags & 2048u)) continue; // Same-PCH canonical job already matches pch_ts.d_match!
         if (d_job_par_id) {
             uint32_t pst = d_job_par_id[jid];
             if (pst == 0xFFFFFFFCu) {
@@ -276,7 +276,8 @@ __global__ void k_par_plan_splits(
     uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
     const FuncJob fj = d_jobs[jid];
     if ((fj.func_flags & 512u) || (d_job_par_id && d_job_par_id[jid] != UINT32_MAX)) return; // ICF dup or Lean-completed skipped!
-    if (fj.tok_len < par_min_toks) {
+    uint32_t sw_min_toks = par_min_toks;
+    if (fj.tok_len < sw_min_toks) {
         if (fj.tok_len >= 1800u && d_solo_ids && d_solo_toks) {
             uint32_t si = atomicAdd(&d_par_ctrl[7], 1u);
             if (si < SOLO_MAX_ITEMS) {
@@ -287,6 +288,7 @@ __global__ void k_par_plan_splits(
         }
         return;
     }
+    bool allow_seq_split = (fj.tok_len >= par_min_toks);
 
     bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_kind != nullptr);
     const uint8_t*  kinds = in_pch ? pch_ts.d_kind  : ts.d_kind;
@@ -294,7 +296,7 @@ __global__ void k_par_plan_splits(
     uint32_t bs = fj.body_start;
     uint32_t be = fj.body_end;
     if (!match || bs + 2u >= be || __ldg(kinds + bs) != TK_LBRACE || __ldg(kinds + be) != TK_RBRACE) {
-        if (fj.tok_len >= 1800u && d_solo_ids && d_solo_toks) {
+        if (fj.tok_len >= 1024u && d_solo_ids && d_solo_toks) {
             uint32_t si = atomicAdd(&d_par_ctrl[7], 1u);
             if (si < SOLO_MAX_ITEMS) {
                 d_solo_ids[si]  = jid;
@@ -483,7 +485,6 @@ __global__ void k_par_plan_splits(
                         best_sw_len = sl;
                         best_sw_lb  = lb;
                         best_sw_rb  = rb;
-                        if (sl * 2u >= fj.tok_len) break;
                     }
                 }
             }
@@ -631,18 +632,19 @@ __global__ void k_par_plan_splits(
         }
     }
 
-    // Priority 2 (PAR_IFCHAIN) & Priority 3 (top-level PAR_SEQ)
-    if (mode == PAR_NONE) {
+    // Priority 2 (PAR_IFCHAIN) & Priority 3 (top-level PAR_SEQ) — gated by `allow_seq_split` (`par_min_toks`)
+    // so mid-sized Linux functions relying on sequential local const-prop (`signal.c` `ia32_fxstate`) stay unsplit!
+    if (mode == PAR_NONE && allow_seq_split) {
         try_seq_block(bs, be, true);
     }
     // Priority 4 (giant loop `{ ... }` body PAR_SEQ or PAR_IFCHAIN, e.g. blake2s_compress_generic, KeccakF1600Step!)
-    if (mode == PAR_NONE && best_lp_len >= par_min_region && best_lp_len * 2u >= fj.tok_len) {
+    if (mode == PAR_NONE && allow_seq_split && best_lp_len >= par_min_region && best_lp_len * 2u >= fj.tok_len) {
         try_seq_block(best_lp_lb, best_lp_rb, true);
     }
 
     // Priority 5: Iteratively peel single dominant inner `{ ... }` block (up to 4 levels deep!)
     // Splits `xbr_filter` (for -> for -> if/else if) and `planarCopyWrapper` (for -> else -> if -> if/else if)!
-    if (mode == PAR_NONE) {
+    if (mode == PAR_NONE && allow_seq_split) {
         uint32_t cur_lb = bs, cur_rb = be;
         for (int peel = 0; peel < 4 && mode == PAR_NONE; peel++) {
             uint32_t sub_lb = 0, sub_rb = 0, sub_len = 0;
@@ -728,6 +730,95 @@ __global__ void k_par_plan_splits(
         cr.err_code   = 0;
     }
     d_job_par_id[jid] = pfid;
+}
+
+// Build `(pch_id, tu_id, desc tok_len)` sort keys for active non-ICF jobs so both `parse_lean` and
+// `k_arch_d_parse_to_ir` bulk waves sweep through 1-2 PCHs / ~100 TUs inside GA102's 2 MB dTLB & 6 MB L2!
+__global__ void k_build_tu_order(
+    const FuncJob* __restrict__ d_jobs,
+    const int8_t* __restrict__ d_tu_pch_id,
+    const uint32_t* __restrict__ d_job_par_id,
+    uint32_t total_funcs,
+    uint32_t* __restrict__ d_keys_in,
+    uint32_t* __restrict__ d_vals_in)
+{
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= total_funcs) return;
+    d_vals_in[jid] = jid;
+    if (d_job_par_id && d_job_par_id[jid] != UINT32_MAX) {
+        d_keys_in[jid] = 0u; // ICF dup -> sorted to very end, never touched!
+        return;
+    }
+    const FuncJob fj = d_jobs[jid];
+    int32_t pid = d_tu_pch_id ? (int32_t)d_tu_pch_id[fj.tu_id] : -1;
+    // 4-Tier LPT + `(pch_id, tu_id)` locality key:
+    // Heavy/medium tiers run FIRST (zero LPT tail stragglers!), while functions inside each tier stay
+    // TU-contiguous so SMEM sym/field caches + GA102 L2/dTLB remain hot across batches of same-TU functions!
+    uint32_t tier = (fj.tok_len >= 512u) ? 3u : (fj.tok_len >= 192u) ? 2u : (fj.tok_len >= 64u) ? 1u : 0u;
+    uint32_t p_inv  = 63u - ((uint32_t)(pid + 1) & 63u);
+    uint32_t tu_inv = 32767u - (fj.tu_id & 32767u);
+    uint32_t t_bits = (fj.tok_len >= 1020u) ? 255u : (fj.tok_len >> 2);
+    d_keys_in[jid] = 0x80000000u | (tier << 29) | (p_inv << 23) | (tu_inv << 8) | t_bits;
+}
+
+// Single-CTA GPU Shared-Memory Bitonic Sort (< 6 us, ZERO D2H+H2D round-trips!)
+// Modeled on gpuvm/src/engine_arch_c.cu:67-109.
+// CTA 0 sorts d_skel_order[0..n_par_funcs) descending by token length (input in d_skel_order[i] = toks -> output = pfid order).
+// CTA 1 sorts d_solo_ids[0..n_solo_total) descending by d_solo_toks[i].
+__global__ void k_par_sort_sched(
+    uint32_t* __restrict__ d_skel_order,
+    uint32_t* __restrict__ d_solo_ids,
+    const uint32_t* __restrict__ d_solo_toks,
+    const uint32_t* __restrict__ d_par_ctrl)
+{
+    __shared__ uint32_t s_keys[PAR_MAX_FUNCS];
+    __shared__ uint32_t s_vals[PAR_MAX_FUNCS];
+    uint32_t tid = threadIdx.x;
+    bool is_solo = (blockIdx.x == 1u);
+    uint32_t n = is_solo ? d_par_ctrl[7] : d_par_ctrl[0];
+    uint32_t lim = is_solo ? SOLO_MAX_ITEMS : PAR_MAX_FUNCS;
+    if (n > lim) n = lim;
+    if (n == 0u) return;
+    if (n == 1u) {
+        if (!is_solo && tid == 0u) d_skel_order[0] = 0u;
+        return;
+    }
+
+    uint32_t pow2 = 1u;
+    while (pow2 < n) pow2 <<= 1;
+    for (uint32_t i = tid; i < pow2; i += blockDim.x) {
+        if (i < n) {
+            s_keys[i] = is_solo ? d_solo_toks[i] : d_skel_order[i];
+            s_vals[i] = is_solo ? d_solo_ids[i]  : i;
+        } else {
+            s_keys[i] = 0u;
+            s_vals[i] = UINT32_MAX;
+        }
+    }
+    __syncthreads();
+
+    // Parallel Bitonic Sort descending by s_keys[i]
+    for (uint32_t k = 2u; k <= pow2; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            for (uint32_t i = tid; i < pow2; i += blockDim.x) {
+                uint32_t ixj = i ^ j;
+                if (ixj > i) {
+                    bool desc = ((i & k) == 0u);
+                    uint32_t ki = s_keys[i], kj = s_keys[ixj];
+                    if ((desc && ki < kj) || (!desc && ki > kj)) {
+                        s_keys[i] = kj; s_keys[ixj] = ki;
+                        uint32_t vi = s_vals[i]; s_vals[i] = s_vals[ixj]; s_vals[ixj] = vi;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    uint32_t* dst = is_solo ? d_solo_ids : d_skel_order;
+    for (uint32_t i = tid; i < n; i += blockDim.x) {
+        dst[i] = s_vals[i];
+    }
 }
 
 // O(log2 K) Balanced Binary-Search + Contiguous-Range Switch Dispatch Emitter for PAR_SWITCH at -O2+!
@@ -1653,20 +1744,18 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     uint32_t wid = blockIdx.x * warps_per_blk + w_in_blk;
     if (par_phase == 0u && wid >= n_par_funcs) return;
     // SMEM-resident hot parser state (~5.0 KB/block -> 50 KB at 10 blks/SM inside 64 KB SMEM carveout -> occ=10 + 64 KB L1D!)
-    // Eliminates 32-lane interleaved local-memory L1D thrashing for FuncCompilerT, local_hash[256], sym_cache[32], and field_cache[16]!
+    // Keeping lane 0 only + zero local-memory FuncCompilerT copy preserves STACK:256 (2.75x less local-memory spill traffic!).
     __shared__ alignas(16) uint8_t s_fc_raw[2][sizeof(FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>)];
     __shared__ int16_t         s_local_hash[2][256];
     __shared__ SymCacheEntry   s_sym_cache[2][32];
     __shared__ FieldCacheEntry s_field_cache[2][16];
-    (void)lpw;
-    // 32-lane warp-parallel ONCE-per-worker init (~8 cycles in SMEM + ~8 cycles in VRAM!)
-    FuncScratch* my_sc = &d_scratches[wid];
-    for (uint32_t i = lane; i < 256u; i += 32u) {
-        s_local_hash[w_in_blk][i] = -1;
-        my_sc->const_memo[i].epoch = 0u;
-    }
+
+    // 32-lane warp-parallel ONCE-per-worker init (~8 cycles in SMEM + ~16 cycles in VRAM!)
+    for (uint32_t i = lane; i < 256u; i += 32u) s_local_hash[w_in_blk][i] = -1;
     s_sym_cache[w_in_blk][lane].epoch = 0u;
     if (lane < 16u) s_field_cache[w_in_blk][lane].pad = 0u;
+    FuncScratch* my_sc = &d_scratches[wid];
+    for (uint32_t i = lane; i < 256u; i += 32u) my_sc->const_memo[i].epoch = 0u;
     if (lane == 0u) {
         my_sc->memo_epoch  = 1u;
         my_sc->cache_epoch = 1u;
@@ -1676,7 +1765,13 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     if (lane != 0u) return;
     FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>& fc =
         *reinterpret_cast<FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>*>(s_fc_raw[w_in_blk]);
+    int16_t*         my_lhash  = s_local_hash[w_in_blk];
+    SymCacheEntry*   my_scache = s_sym_cache[w_in_blk];
+    uint32_t         my_smask  = 31u;
+    FieldCacheEntry* my_fcache = s_field_cache[w_in_blk];
+    uint32_t         my_fmask  = 15u;
     FuncProf& local_prof = my_sc->prof_buf;
+    uint32_t last_tu_id = UINT32_MAX;
 
     auto run_full_func = [&](uint32_t jid, ParFuncDesc* pdesc) {
         uint64_t t0 = d_trace ? clock64() : 0ULL;
@@ -1706,11 +1801,13 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.env = &d_envs[fj.tu_id];
         fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false};
         fc.sc  = my_sc;
-        fc.local_hash_ptr   = s_local_hash[w_in_blk];
-        fc.sym_cache_ptr    = s_sym_cache[w_in_blk];
-        fc.sym_cache_mask   = 31u;
-        fc.field_cache_ptr  = s_field_cache[w_in_blk];
-        fc.field_cache_mask = 15u;
+        fc.local_hash_ptr   = my_lhash;
+        fc.sym_cache_ptr    = my_scache;
+        fc.sym_cache_mask   = my_smask;
+        fc.field_cache_ptr  = my_fcache;
+        fc.field_cache_mask = my_fmask;
+        if (fj.tu_id == last_tu_id && my_sc->cache_epoch != 0u) fc.cache_epoch = my_sc->cache_epoch;
+        last_tu_id = fj.tu_id;
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
         fc.tu_id        = fj.tu_id;
@@ -1771,11 +1868,13 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.env = &d_envs[fj.tu_id];
         fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false};
         fc.sc  = my_sc;
-        fc.local_hash_ptr   = s_local_hash[w_in_blk];
-        fc.sym_cache_ptr    = s_sym_cache[w_in_blk];
-        fc.sym_cache_mask   = 31u;
-        fc.field_cache_ptr  = s_field_cache[w_in_blk];
-        fc.field_cache_mask = 15u;
+        fc.local_hash_ptr   = my_lhash;
+        fc.sym_cache_ptr    = my_scache;
+        fc.sym_cache_mask   = my_smask;
+        fc.field_cache_ptr  = my_fcache;
+        fc.field_cache_mask = my_fmask;
+        if (fj.tu_id == last_tu_id && my_sc->cache_epoch != 0u) fc.cache_epoch = my_sc->cache_epoch;
+        last_tu_id = fj.tu_id;
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
         fc.tu_id        = fj.tu_id;
@@ -1807,7 +1906,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         run_full_func(pd.jid, &pd);
         __threadfence();
         if (pd.skel_ok && pd.num_chunks > 0u) {
-            atomicOr(&d_par_sched[2u + (pf >> 5)], 1u << (pf & 31u));
+            atomicOr(&d_par_sched[PAR_SCHED_MASK_OFF + (pf >> 5)], 1u << (pf & 31u));
             __threadfence();
         }
         atomicAdd(&d_par_sched[1u], 1u);
@@ -1821,12 +1920,88 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         return;
     }
 
-    // Phase 2: Work-stealing fallback for aborted split funcs OR ICF fallback funcs!
+    // Phase 2: Work-stealing fallback for aborted split funcs OR ICF fallback funcs (fine-grained batch=1 -> zero stragglers!)
     if (par_phase == 2u) {
         while (true) {
-            uint32_t fi = atomicAdd(&d_par_sched[18u], 1u);
+            uint32_t fi = atomicAdd(&d_par_sched[PAR_SCHED_FB_OFF], 1u);
             if (fi >= n_fallback) break;
             run_full_func(d_fallback_jids[fi], nullptr);
+        }
+        return;
+    }
+
+    // Phase 3 (Launch A): Low-WPS Heavy Tail Stage (skeletons + parallel chunks + heavy unsplit solo funcs)!
+    // Runs at 2-4 warps/SM inside GA102's 2 MB dTLB & 6 MB L2 with zero bulk-storm contention (~4x faster per straggler!).
+    if (par_phase == 3u) {
+        while (true) {
+            if (n_par_funcs > 0u && *((volatile uint32_t*)&d_par_sched[0u]) < n_par_funcs) {
+                uint32_t ord_pf = atomicAdd(&d_par_sched[0u], 1u);
+                if (ord_pf < n_par_funcs) {
+                    run_skel(d_par_sched[PAR_SCHED_HDR + PAR_MAX_FUNCS + ord_pf]);
+                    continue;
+                }
+            }
+            if (n_par_chunks > 0u) {
+                uint32_t claimed_cid = UINT32_MAX;
+                for (uint32_t w = 0u; w < PAR_SCHED_MASK_WORDS; w++) {
+                    uint32_t m = *((volatile uint32_t*)&d_par_sched[PAR_SCHED_MASK_OFF + w]);
+                    if (!m) continue;
+                    uint32_t b = (uint32_t)(__ffs((int)m) - 1);
+                    uint32_t pf = (w << 5) | b;
+                    uint32_t c = atomicAdd(&d_par_sched[PAR_SCHED_HDR + pf], 1u);
+                    uint32_t nc = d_par_funcs[pf].num_chunks;
+                    if (c < nc) {
+                        claimed_cid = d_par_funcs[pf].chunk_base + c;
+                        if (c + 1u >= nc) atomicAnd(&d_par_sched[PAR_SCHED_MASK_OFF + w], ~(1u << b));
+                        break;
+                    } else {
+                        atomicAnd(&d_par_sched[PAR_SCHED_MASK_OFF + w], ~(1u << b));
+                    }
+                }
+                if (claimed_cid != UINT32_MAX) {
+                    run_par_chunk(claimed_cid);
+                    continue;
+                }
+            }
+            if (n_solo_total > 0u && d_heavy_armed && *((volatile uint32_t*)&d_heavy_armed[3]) < n_solo_total) {
+                uint32_t si = atomicAdd(&d_heavy_armed[3], 1u);
+                if (si < n_solo_total) {
+                    run_solo_item(d_solo_ids[si]);
+                    continue;
+                }
+            }
+            if (*((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
+                (!d_heavy_armed || *((volatile uint32_t*)&d_heavy_armed[3]) >= n_solo_total)) {
+                uint32_t any_m = 0u;
+                for (uint32_t w = 0u; w < PAR_SCHED_MASK_WORDS; w++) any_m |= *((volatile uint32_t*)&d_par_sched[PAR_SCHED_MASK_OFF + w]);
+                if (!any_m) break;
+                continue;
+            }
+            __nanosleep(512u);
+        }
+        return;
+    }
+
+    // Phase 4 (Launch B): `(pch_id, tu_id)`-Tiled Bulk Stage with warp batching & persistent SMEM sym/field caches!
+    if (par_phase == 4u) {
+        bool has_icf_tail = (lpw & 0x80000000u) != 0u;
+        uint32_t raw_b = lpw & 0x7FFFFFFFu;
+        uint32_t batch_sz = (raw_b >= 1u && raw_b <= 32u) ? raw_b : 1u;
+        while (true) {
+            uint32_t base = atomicAdd(d_next_job, batch_sz);
+            if (base >= num_jobs) break;
+            uint32_t lim = (base + batch_sz < num_jobs) ? (base + batch_sz) : num_jobs;
+            bool hit_icf_tail = false;
+            for (uint32_t fslot = base; fslot < lim; fslot++) {
+                uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[fslot] : fslot;
+                if (d_job_par_id) {
+                    uint32_t pst = d_job_par_id[jid];
+                    if (has_icf_tail && pst == 0xFFFFFFFDu) { hit_icf_tail = true; break; }
+                    if (pst != UINT32_MAX) continue;
+                }
+                run_full_func(jid, nullptr);
+            }
+            if (hit_icf_tail) { atomicMax(d_next_job, num_jobs); break; }
         }
         return;
     }
@@ -1851,11 +2026,11 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
                 atomicAdd(&d_heavy_armed[0], 1u);
                 // ADAPTIVE SOLO-SM DRAIN: run top skeletons + top `drain_lim` unsplit heavy functions
                 // at 1 warp/SM (ZERO SM contention -> 4x faster per straggler!), then release SM back to bulk!
-                uint32_t skel_solo_cap = (n_par_funcs > 0u) ? ((n_par_funcs < (n_solo_cap >> 2)) ? n_par_funcs : (n_solo_cap >> 2)) : 0u;
+                uint32_t skel_solo_cap = (n_par_funcs > 0u) ? ((n_par_funcs < (n_solo_cap >> 1)) ? n_par_funcs : (n_solo_cap >> 1)) : 0u;
                 if (skel_solo_cap == 0u && n_par_funcs > 0u) skel_solo_cap = 1u;
                 if (h < skel_solo_cap) {
                     uint32_t ord_pf = atomicAdd(&d_par_sched[0u], 1u);
-                    if (ord_pf < n_par_funcs) run_skel(d_par_sched[32u + PAR_MAX_FUNCS + ord_pf]);
+                    if (ord_pf < n_par_funcs) run_skel(d_par_sched[PAR_SCHED_HDR + PAR_MAX_FUNCS + ord_pf]);
                 }
                 while (true) {
                     uint32_t si = atomicAdd(&d_heavy_armed[2], 1u);
@@ -1885,7 +2060,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
                 *((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
                 *((volatile uint32_t*)&d_heavy_armed[3]) >= rem_solo) {
                 uint32_t any_m = 0u;
-                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= *((volatile uint32_t*)&d_par_sched[2u + w]);
+                for (uint32_t w = 0u; w < PAR_SCHED_MASK_WORDS; w++) any_m |= *((volatile uint32_t*)&d_par_sched[PAR_SCHED_MASK_OFF + w]);
                 if (!any_m) break;
             }
             __nanosleep(4096u);
@@ -1895,7 +2070,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (n_par_funcs > 0u && *((volatile uint32_t*)&d_par_sched[0u]) < n_par_funcs) {
             uint32_t ord_pf = atomicAdd(&d_par_sched[0u], 1u);
             if (ord_pf < n_par_funcs) {
-                uint32_t pf = d_par_sched[32u + PAR_MAX_FUNCS + ord_pf];
+                uint32_t pf = d_par_sched[PAR_SCHED_HDR + PAR_MAX_FUNCS + ord_pf];
                 run_skel(pf);
                 continue;
             }
@@ -1903,19 +2078,19 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         // 2. Claim any ready parallel chunks from finished skeletons (~8 cycles check!)
         if (n_par_chunks > 0u) {
             uint32_t claimed_cid = UINT32_MAX;
-            for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) {
-                uint32_t m = *((volatile uint32_t*)&d_par_sched[2u + w]);
+            for (uint32_t w = 0u; w < PAR_SCHED_MASK_WORDS; w++) {
+                uint32_t m = *((volatile uint32_t*)&d_par_sched[PAR_SCHED_MASK_OFF + w]);
                 if (!m) continue;
                 uint32_t b = (uint32_t)(__ffs((int)m) - 1);
                 uint32_t pf = (w << 5) | b;
-                uint32_t c = atomicAdd(&d_par_sched[32u + pf], 1u);
+                uint32_t c = atomicAdd(&d_par_sched[PAR_SCHED_HDR + pf], 1u);
                 uint32_t nc = d_par_funcs[pf].num_chunks;
                 if (c < nc) {
                     claimed_cid = d_par_funcs[pf].chunk_base + c;
-                    if (c + 1u >= nc) atomicAnd(&d_par_sched[2u + w], ~(1u << b));
+                    if (c + 1u >= nc) atomicAnd(&d_par_sched[PAR_SCHED_MASK_OFF + w], ~(1u << b));
                     break;
                 } else {
-                    atomicAnd(&d_par_sched[2u + w], ~(1u << b));
+                    atomicAnd(&d_par_sched[PAR_SCHED_MASK_OFF + w], ~(1u << b));
                 }
             }
             if (claimed_cid != UINT32_MAX) {
@@ -1931,47 +2106,57 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
                 continue;
             }
         }
-        // 4. Bulk functions!
-        uint32_t fslot = atomicAdd(d_next_job, 1u);
-        if (fslot >= num_jobs) {
+        // 4. Bulk functions (warp-batched TU-contiguous claim when lpw > 1 & d_tu_order is supplied)!
+        uint32_t batch_sz = (!use_cas_claim && lpw > 1u && lpw <= 32u) ? lpw : 1u;
+        uint32_t fslot_base = atomicAdd(d_next_job, batch_sz);
+        if (fslot_base >= num_jobs) {
             // Check if all skeletons finished AND all ready chunks drained
             if (*((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
                 (!d_heavy_armed || *((volatile uint32_t*)&d_heavy_armed[3]) >= rem_solo)) {
                 uint32_t any_m = 0u;
-                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= *((volatile uint32_t*)&d_par_sched[2u + w]);
+                for (uint32_t w = 0u; w < PAR_SCHED_MASK_WORDS; w++) any_m |= *((volatile uint32_t*)&d_par_sched[PAR_SCHED_MASK_OFF + w]);
                 if (!any_m) break;
                 continue; // grab remaining chunk right away!
             }
             __nanosleep((num_jobs <= 64u) ? 256u : 2048u);
             continue;
         }
+        uint32_t fslot_lim = (fslot_base + batch_sz < num_jobs) ? (fslot_base + batch_sz) : num_jobs;
+        for (uint32_t fslot = fslot_base; fslot < fslot_lim; fslot++) {
+            bool is_first_arm = (first_primary && fslot < n_arm);
+            first_primary = false;
 
-        bool is_first_arm = (first_primary && fslot < n_arm);
-        first_primary = false;
-
-        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[fslot] : fslot;
-        if (d_job_par_id) {
-            if (use_cas_claim) {
-                if (*((volatile uint32_t*)&d_job_par_id[jid]) != UINT32_MAX ||
-                    atomicCAS(&d_job_par_id[jid], UINT32_MAX, 0xFFFFFFFBu) != UINT32_MAX) {
-                    if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
-                    continue;
+            uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[fslot] : fslot;
+            if (d_job_par_id) {
+                if (use_cas_claim) {
+                    if (*((volatile uint32_t*)&d_job_par_id[jid]) != UINT32_MAX ||
+                        atomicCAS(&d_job_par_id[jid], UINT32_MAX, 0xFFFFFFFBu) != UINT32_MAX) {
+                        if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
+                        continue;
+                    }
+                } else {
+                    uint32_t pst = d_job_par_id[jid];
+                    if (pst == 0xFFFFFFFDu && batch_sz > 1u) {
+                        atomicMax(d_next_job, num_jobs);
+                        break;
+                    }
+                    if (pst != UINT32_MAX) {
+                        if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
+                        continue;
+                    }
                 }
-            } else if (d_job_par_id[jid] != UINT32_MAX) {
-                if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
-                continue;
             }
-        }
-        FuncJob& fj = d_jobs[jid];
-        bool is_heavy = (is_sm_primary && d_sm_heavy != nullptr && total_top == 0u && fslot < 24u && fj.tok_len >= 4000u);
-        if (is_heavy) {
-            atomicAdd(&d_sm_heavy[smid], 1u);
-            __threadfence();
-        }
-        if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
+            FuncJob& fj = d_jobs[jid];
+            bool is_heavy = (is_sm_primary && d_sm_heavy != nullptr && total_top == 0u && fslot < 24u && fj.tok_len >= 4000u);
+            if (is_heavy) {
+                atomicAdd(&d_sm_heavy[smid], 1u);
+                __threadfence();
+            }
+            if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
 
-        run_full_func(jid, nullptr);
-        if (is_heavy) atomicSub(&d_sm_heavy[smid], 1u);
+            run_full_func(jid, nullptr);
+            if (is_heavy) atomicSub(&d_sm_heavy[smid], 1u);
+        }
     }
 }
 
@@ -2031,8 +2216,10 @@ __global__ void k_post_ir_scan(
     const IrFuncMeta* __restrict__ d_meta,
     const uint32_t* __restrict__ d_icf_canon,
     const uint8_t* __restrict__ d_icf_ok,
-    uint32_t total_funcs)
+    uint32_t total_funcs,
+    const uint32_t* __restrict__ d_gate = nullptr)
 {
+    if (d_gate != nullptr && *d_gate == 0u) return;
     uint32_t wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t stride = (gridDim.x * blockDim.x) >> 5;
@@ -2043,14 +2230,21 @@ __global__ void k_post_ir_scan(
         TuEnv& env = d_envs[tu];
         uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
         bool need_remap = false;
-        uint32_t can_tu = tu, pch_ns = 0u;
+        uint32_t can_tu = tu, remap_min_sid = 0u;
         if ((fl & 512u) && d_icf_canon && d_icf_ok) {
             uint32_t cid = d_icf_canon[jid];
-            if (cid < total_funcs && d_icf_ok[cid] == 2u) {
-                need_remap = true;
-                can_tu = d_jobs[cid].tu_id;
-                int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[tu] : -1;
-                pch_ns = (pid >= 0) ? d_pch_envs[pid].num_syms : 0u;
+            if (cid < total_funcs) {
+                uint8_t ok = d_icf_ok[cid];
+                if (ok == 2u || ok == 3u) {
+                    int32_t dup_pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[tu] : -1;
+                    int32_t can_pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[d_jobs[cid].tu_id] : -1;
+                    bool same_pch = (dup_pid >= 0 && dup_pid == can_pid);
+                    if (ok == 3u || !same_pch) {
+                        need_remap = true;
+                        can_tu = d_jobs[cid].tu_id;
+                        remap_min_sid = same_pch ? d_pch_envs[dup_pid].num_syms : 0u;
+                    }
+                }
             }
         }
         const IrFuncMeta fm = d_meta[jid];
@@ -2062,7 +2256,7 @@ __global__ void k_post_ir_scan(
             if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 uint32_t tsid = (uint32_t)o.imm;
-                if (need_remap && tsid >= pch_ns) {
+                if (need_remap && tsid >= remap_min_sid) {
                     int32_t dsid = icf_remap_sym(d_envs[can_tu], env, d_src, tsid);
                     if (dsid < 0) continue;
                     tsid = (uint32_t)dsid;
@@ -2083,8 +2277,10 @@ __global__ void k_post_ir_mark(
     const TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_jobs,
     uint32_t total_funcs,
-    uint32_t* __restrict__ d_changed)
+    uint32_t* __restrict__ d_changed,
+    const uint32_t* __restrict__ d_gate = nullptr)
 {
+    if (d_gate != nullptr && *d_gate == 0u) return;
     uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
     if (jid >= total_funcs) return;
     FuncJob& fj = d_jobs[jid];
@@ -2204,6 +2400,22 @@ void launch_par_plan_splits(
         d_par_funcs, d_par_chunks, max_par_chunks, d_job_par_id, d_solo_ids, d_solo_toks, d_par_toks, d_par_ctrl);
 }
 
+void launch_par_sort_sched(
+    uint32_t* d_skel_order, uint32_t* d_solo_ids, const uint32_t* d_solo_toks,
+    const uint32_t* d_par_ctrl)
+{
+    k_par_sort_sched<<<2, 512>>>(d_skel_order, d_solo_ids, d_solo_toks, d_par_ctrl);
+}
+
+void launch_build_tu_order(
+    const FuncJob* d_jobs, const int8_t* d_tu_pch_id, const uint32_t* d_job_par_id,
+    uint32_t total_funcs, uint32_t* d_keys_in, uint32_t* d_vals_in)
+{
+    if (total_funcs == 0u) return;
+    k_build_tu_order<<<(total_funcs + 255u) / 256u, 256>>>(
+        d_jobs, d_tu_pch_id, d_job_par_id, total_funcs, d_keys_in, d_vals_in);
+}
+
 void launch_parse_to_ir(
     bool kern_model,
     uint32_t grid_n, uint32_t bdim,
@@ -2272,17 +2484,19 @@ void launch_post_ir_scan(
     const char* d_src, TuEnv* d_envs, const TuEnv* d_pch_envs,
     const int8_t* d_tu_pch_id, FuncJob* d_jobs,
     const IrOp* d_ir_arena, const IrFuncMeta* d_meta,
-    const uint32_t* d_icf_canon, const uint8_t* d_icf_ok, uint32_t total_funcs)
+    const uint32_t* d_icf_canon, const uint8_t* d_icf_ok, uint32_t total_funcs,
+    const uint32_t* d_gate)
 {
     k_post_ir_scan<<<warp_blocks, 128>>>(
-        d_src, d_envs, d_pch_envs, d_tu_pch_id, d_jobs, d_ir_arena, d_meta, d_icf_canon, d_icf_ok, total_funcs);
+        d_src, d_envs, d_pch_envs, d_tu_pch_id, d_jobs, d_ir_arena, d_meta, d_icf_canon, d_icf_ok, total_funcs, d_gate);
 }
 
 void launch_post_ir_mark(
-    const TuEnv* d_envs, FuncJob* d_jobs, uint32_t total_funcs, uint32_t* d_changed)
+    const TuEnv* d_envs, FuncJob* d_jobs, uint32_t total_funcs, uint32_t* d_changed,
+    const uint32_t* d_gate)
 {
     if (total_funcs == 0u) return;
-    k_post_ir_mark<<<(total_funcs + 255u) / 256u, 256>>>(d_envs, d_jobs, total_funcs, d_changed);
+    k_post_ir_mark<<<(total_funcs + 255u) / 256u, 256>>>(d_envs, d_jobs, total_funcs, d_changed, d_gate);
 }
 
 void launch_post_ir_finalize(

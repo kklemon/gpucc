@@ -12,7 +12,7 @@
 // at 32+ warps/SM with ZERO ABI call-spill overhead in the hot loop.
 // On ANY unsupported construct it sets `bail = true` with ZERO side effects!
 
-static constexpr uint32_t LEAN_MAX_IR_OPS  = 3072u;
+static constexpr uint32_t LEAN_MAX_IR_OPS  = 1536u;
 static constexpr uint32_t LEAN_MAX_LOCALS  = 96u;
 static constexpr uint32_t LEAN_MAX_SCOPES  = 24u;
 static constexpr uint32_t LEAN_MAX_PATCHES = 64u;
@@ -257,7 +257,7 @@ struct LeanCompiler {
         }
         FieldRec f{}; uint32_t ex = 0u;
         if (!tu_find_field(*env, wave_src, stid, nh, nm, nl, f, ex) ||
-            f.bit_width != 0 || f.const_mask != 0 || f.type_id >= env->max_types) return false;
+            f.bit_width != 0 || f.type_id >= env->max_types) return false;
         out_tid = f.type_id;
         out_off = f.offset + ex;
         fc.key = key; fc.epoch = ep; fc.type_id = out_tid; fc.off = out_off;
@@ -314,16 +314,27 @@ struct LeanCompiler {
     __device__ __forceinline__ void emit_cast(LeanType from, LeanType to) {
         if (from.ptr == to.ptr && from.tid == to.tid) return;
         if (to.ptr > 0u) {
-            if (from.ptr == 0u && !env->types[from.tid].is_unsigned && env->types[from.tid].size == 4u) a.movsxd_rr(RAX, RAX);
+            if (from.ptr == 0u && env->types[from.tid].size == 4u) {
+                if (env->types[from.tid].is_unsigned) a.mov_rr32(RAX, RAX);
+                else a.movsxd_rr(RAX, RAX);
+            }
             return;
         }
         const TypeRec& dt = env->types[to.tid];
         if (dt.kind == TY_VOID) return;
-        if (dt.kind == TY_BOOL) { a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX); return; }
+        if (dt.kind == TY_BOOL) {
+            if (from.ptr == 0u && env->types[from.tid].size <= 4u) a.test_rr32(RAX, RAX);
+            else a.test_rr64(RAX, RAX);
+            a.setcc(CC_NE, RAX);
+            return;
+        }
         if (dt.size == 1u) { if (dt.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
         else if (dt.size == 2u) { if (dt.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
         else if (dt.size == 4u) { if (dt.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
-        else if (dt.size == 8u && from.ptr == 0u && !env->types[from.tid].is_unsigned && env->types[from.tid].size == 4u) a.movsxd_rr(RAX, RAX);
+        else if (dt.size == 8u && from.ptr == 0u && env->types[from.tid].size == 4u) {
+            if (env->types[from.tid].is_unsigned) a.mov_rr32(RAX, RAX);
+            else a.movsxd_rr(RAX, RAX);
+        }
     }
 
     __device__ __forceinline__ uint32_t emit_branch_cond(LeanType t, bool jump_if_zero) {
@@ -441,12 +452,12 @@ struct LeanCompiler {
     }
 
     __device__ __forceinline__ uint32_t lit_tid(uint64_t val, uint16_t fl) const {
-        bool is_u = (fl & 1u) != 0;
-        bool is_l = (fl & 6u) != 0;
+        bool is_u = (fl & TF_UNSIGNED) != 0;
+        bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
         if (is_l) return (is_u || val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64;
         if (is_u) return (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
         if (val <= 0x7FFFFFFFULL) return TID_I32;
-        if (val <= 0xFFFFFFFFULL && (fl & 8u)) return TID_U32;
+        if (val <= 0xFFFFFFFFULL && (fl & TF_HEX)) return TID_U32;
         return (val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64;
     }
 
@@ -624,6 +635,11 @@ struct LeanCompiler {
             a.mov_ri64(RAX, v);
             return {{TID_I32, 0}, false, 0};
         }
+        if (k == TK_TRUE || k == TK_FALSE) {
+            pos++;
+            a.mov_ri64(RAX, (k == TK_TRUE) ? 1ULL : 0ULL);
+            return {{TID_BOOL, 0}, false, 0};
+        }
         if (k == TK_STR) {
             uint32_t roff = emit_str_rodata();
             if (bail) return {{TID_I8, 1}, false, 0};
@@ -671,6 +687,39 @@ struct LeanCompiler {
                     if (!bail && sz > 0u) {
                         pos += 2u;
                         a.mov_ri64(RAX, sz);
+                        return {{TID_U64, 0}, false, 0};
+                    }
+                }
+            }
+            fail(9u);
+            return {{TID_U64, 0}, false, 0};
+        }
+        if (k == TK_BUILTIN_OFFSETOF) {
+            pos++;
+            expect(TK_LPAREN);
+            if (!bail && is_type_start()) {
+                LeanType st = parse_base_type(true);
+                if (!bail && st.ptr == 0u && st.tid < env->max_types && ty_is_agg(env->types[st.tid]) &&
+                    match_tk(TK_COMMA) && kind() == TK_IDENT) {
+                    uint32_t cur_tid = st.tid;
+                    uint32_t tot_off = 0u;
+                    bool ok_off = true;
+                    while (true) {
+                        if (kind() != TK_IDENT || cur_tid >= env->max_types || !ty_is_agg(env->types[cur_tid])) {
+                            ok_off = false; break;
+                        }
+                        uint32_t ftid = 0u, foff = 0u;
+                        if (!find_field_cached(cur_tid, __ldg(vals + pos), src + __ldg(offs + pos), __ldg(lens + pos), ftid, foff)) {
+                            ok_off = false; break;
+                        }
+                        pos++;
+                        tot_off += foff;
+                        cur_tid = ftid;
+                        if (match_tk(TK_DOT)) continue;
+                        break;
+                    }
+                    if (ok_off && match_tk(TK_RPAREN)) {
+                        a.mov_ri64(RAX, tot_off);
                         return {{TID_U64, 0}, false, 0};
                     }
                 }
@@ -762,7 +811,7 @@ struct LeanCompiler {
             }
             if (sr.kind == SYM_VAR) {
                 rt_ops++;
-                if (sr.const_mask != 0 || sr.section == SEC_RODATA || sr.type_id >= env->max_types) { fail(10u); return {{TID_I32, 0}, false, 0}; }
+                if (sr.type_id >= env->max_types) { fail(10u); return {{TID_I32, 0}, false, 0}; }
                 const TypeRec& vt = env->types[sr.type_id];
                 if (vt.addr_space != 0) { fail(10u); return {{TID_I32, 0}, false, 0}; }
                 emit_sym_addr(RAX, (uint32_t)sid);
@@ -1003,8 +1052,14 @@ struct LeanCompiler {
             emit_load(v.ty, RCX, 0);
             int32_t step = (v.ty.ptr > 0u) ? (int32_t)elem_size(v.ty) : 1;
             if (k == TK_INC) a.add_ri64(RAX, step); else a.sub_ri64(RAX, step);
+            if (v.ty.ptr == 0u) {
+                const TypeRec& dt = env->types[v.ty.tid];
+                if (dt.kind == TY_BOOL) { a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX); }
+                else if (dt.size == 1u) { if (dt.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
+                else if (dt.size == 2u) { if (dt.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
+                else if (dt.size == 4u) { if (dt.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
+            }
             emit_store(v.ty, RCX, 0);
-            emit_cast(v.ty, v.ty);
             return {v.ty, false, 0};
         }
         return gen_postfix(depth);
@@ -1075,8 +1130,8 @@ struct LeanCompiler {
         bool is64 = (type_size(ct) == 8u);
         bool isu  = is_unsigned(ct);
         if (is64) {
-            if (!is_unsigned(lt) && type_size(lt) < 8u) a.movsxd_rr(RCX, RCX);
-            if (!is_unsigned(rt) && type_size(rt) < 8u) a.movsxd_rr(RAX, RAX);
+            if (type_size(lt) < 8u) { if (is_unsigned(lt)) a.mov_rr32(RCX, RCX); else a.movsxd_rr(RCX, RCX); }
+            if (type_size(rt) < 8u) { if (is_unsigned(rt)) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
         }
         if (op == TK_PLUS) {
             if (is64) a.add_rr64(RAX, RCX); else { a.add_rr32(RAX, RCX); if (!isu) a.movsxd_rr(RAX, RAX); }
@@ -1129,7 +1184,13 @@ struct LeanCompiler {
     __device__ LeanVal gen_binop(int min_prec, int depth) {
         if (bail || depth > 24 || a.pos + 64u >= a.cap) { fail(8u); return {{TID_I32, 0}, false, 0}; }
         uint32_t rt0 = rt_ops;
+        uint32_t ir_l0 = a.pos;
         LeanVal lhs = gen_unary(depth);
+        bool lhs_is_const_zero = false;
+        if (is_kern && rt_ops == rt0) {
+            int64_t lv = 1;
+            if (a.try_get_single_imm(ir_l0, lv) && lv == 0) lhs_is_const_zero = true;
+        }
         while (!bail && pos < end) {
             uint8_t op = kind();
             int prec = binop_prec(op);
@@ -1139,8 +1200,9 @@ struct LeanCompiler {
                 pos++;
                 bool is_and = (op == TK_LAND);
                 uint32_t j_sc = emit_branch_cond(lhs.ty, is_and);
+                uint32_t rt_r0 = rt_ops;
                 LeanVal rhs = gen_binop(prec + 1, depth + 1);
-                if (bail || !is_scalar(rhs.ty)) { fail(15u); return lhs; }
+                if (bail || !is_scalar(rhs.ty) || (is_kern && rt_ops == rt_r0)) { fail(15u); return lhs; }
                 uint32_t j_sc2 = emit_branch_cond(rhs.ty, is_and);
                 a.mov_ri32(RAX, is_and ? 1u : 0u);
                 uint32_t j_end = a.jmp_rel32();
@@ -1149,15 +1211,24 @@ struct LeanCompiler {
                 a.mov_ri32(RAX, is_and ? 0u : 1u);
                 a.patch_branch(j_end, a.pos);
                 lhs = {{TID_I32, 0}, false, 0};
+                lhs_is_const_zero = false;
                 continue;
             }
+            if (is_kern && op == TK_AMP && lhs_is_const_zero) { fail(15u); return lhs; }
             pos++;
             a.push(RAX);
+            uint32_t rt_r0 = rt_ops;
+            uint32_t ir_r0 = a.pos;
             LeanVal rhs = gen_binop(prec + 1, depth + 1);
             if (bail) return lhs;
+            if (is_kern && op == TK_AMP && rt_ops == rt_r0) {
+                int64_t rv = 1;
+                if (a.try_get_single_imm(ir_r0, rv) && rv == 0) { fail(15u); return lhs; }
+            }
             a.pop(RCX);
             LeanType rty = emit_binop(op, lhs.ty, rhs.ty);
             lhs = {rty, false, 0};
+            lhs_is_const_zero = false;
         }
         return lhs;
     }
@@ -1427,9 +1498,11 @@ struct LeanCompiler {
             pos++;
             expect(TK_LPAREN);
             uint32_t top = a.pos;
+            uint32_t rt0 = rt_ops;
             LeanVal cv = gen_expr(depth + 1);
             expect(TK_RPAREN);
             if (bail || !is_scalar(cv.ty) || ldep >= LEAN_MAX_LOOPS) { fail(8u); return; }
+            if (is_kern && rt_ops == rt0) { fail(15u); return; }
             uint32_t jf = emit_branch_cond(cv.ty, true);
             uint32_t bs = nbrk, cs = ncnt;
             wb->loops[ldep++] = {bs, cs, 0u};
@@ -1598,7 +1671,7 @@ struct LeanCompiler {
         expect(TK_SEMI);
     }
 
-    __device__ bool compile(const FuncJob& fj) {
+    __device__ bool compile(const FuncJob& fj, bool reuse_tu_cache = false) {
         const TypeRec& ft = env->types[fj.type_id];
         if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > LEAN_MAX_ARGS) { fail(1u); return false; }
         if (ft.members_start + ft.members_count > env->max_params) { fail(1u); return false; }
@@ -1642,10 +1715,12 @@ struct LeanCompiler {
             uint32_t* lh32 = reinterpret_cast<uint32_t*>(wb->local_hash);
             for (int b = 0; b < 16; b++) lh32[b] = 0xFFFFFFFFu;
         }
-        wb->cache_epoch++;
-        if (wb->cache_epoch == 0u) {
-            for (int c = 0; c < 32; c++) { wb->sym_cache[c].epoch = 0u; wb->field_cache[c].epoch = 0u; }
-            wb->cache_epoch = 1u;
+        if (!reuse_tu_cache) {
+            wb->cache_epoch++;
+            if (wb->cache_epoch == 0u) {
+                for (int c = 0; c < 32; c++) { wb->sym_cache[c].epoch = 0u; wb->field_cache[c].epoch = 0u; }
+                wb->cache_epoch = 1u;
+            }
         }
 
         a.push(RBP);
@@ -1705,15 +1780,15 @@ struct LeanCompiler {
 
 __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
     return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC ||
-            k == TK_CONST || k == TK_REGISTER || k == TK_INVALID ||
+            k == TK_REGISTER || k == TK_INVALID ||
             k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE ||
             k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 ||
             k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_CONSTANT_P ||
-            k == TK_BUILTIN_CHOOSE_EXPR || k == TK_BUILTIN_OFFSETOF || k == TK_BUILTIN_VA_START ||
+            k == TK_BUILTIN_CHOOSE_EXPR || k == TK_BUILTIN_VA_START ||
             k == TK_BUILTIN_VA_ARG || k == TK_BUILTIN_VA_LIST || k == TK_BUILTIN_TYPES_COMPAT ||
             k == TK_BUILTIN_MEMCPY || k == TK_BUILTIN_MEMSET || k == TK_BUILTIN_ALLOCA ||
             k == TK_ATOMIC || k == TK_TYPEOF_UNQUAL || k == TK_NULLPTR ||
-            k == TK_CONSTEXPR || k == TK_TRUE || k == TK_FALSE ||
+            k == TK_CONSTEXPR ||
             k == TK_THREAD || k == TK_STATIC_ASSERT || k == TK_AUTO ||
             k == TK_ALIGNAS || k == TK_ALIGNOF);
 }
@@ -1773,13 +1848,17 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
     }
     __syncwarp();
 
+    // dual_mode: 0 = serial pre-pass (arbitrary order), 1 = concurrent dual-stream, 2 = serial pre-pass on compacted d_tu_order!
+    bool is_dual = (dual_mode == 1u);
+    bool has_icf_tail = (dual_mode == 2u);
     if (lpw <= 1u) {
         LeanWarpBuf* my_wb = &d_lean_bufs[wid];
+        uint32_t prev_tu = UINT32_MAX;
         while (true) {
             uint32_t slot = UINT32_MAX;
             if (lane == 0u) {
                 uint32_t r = atomicAdd(d_next_lean, 1u);
-                if (dual_mode) {
+                if (is_dual) {
                     uint32_t fnow = d_front_cursor ? *((volatile uint32_t*)d_front_cursor) : 0u;
                     if (r < num_jobs && fnow + r < num_jobs + 64u) slot = num_jobs - 1u - r;
                 } else {
@@ -1791,11 +1870,17 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
 
             uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
             uint32_t par_st = __shfl_sync(0xFFFFFFFFu, (lane == 0u) ? *((volatile uint32_t*)&d_job_par_id[jid]) : 0u, 0);
-            if (par_st != UINT32_MAX) continue;
+            if (par_st != UINT32_MAX) {
+                if (has_icf_tail && par_st == 0xFFFFFFFDu) {
+                    if (lane == 0u) atomicMax(d_next_lean, num_jobs);
+                    break;
+                }
+                continue;
+            }
 
             const FuncJob fj_ro = d_jobs[jid];
             if (fj_ro.tok_len > max_toks) {
-                if (dual_mode) break; // sorted descending: all earlier slots are even larger!
+                if (is_dual) break; // sorted descending: all earlier slots are even larger!
                 continue;
             }
             if (fj_ro.tok_len < 4u) continue;
@@ -1808,11 +1893,6 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                     else {
                         const TypeRec& ft = e.types[fj_ro.type_id];
                         if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > LEAN_MAX_ARGS) sig_ok = 0u;
-                        else {
-                            for (uint32_t pi = 0u; pi < ft.members_count && ft.members_start + pi < e.max_params; pi++) {
-                                if (e.params[ft.members_start + pi].const_mask != 0u) { sig_ok = 0u; break; }
-                            }
-                        }
                     }
                 }
                 if (!__shfl_sync(0xFFFFFFFFu, sig_ok, 0)) continue;
@@ -1829,7 +1909,7 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
             }
             if (__any_sync(0xFFFFFFFFu, my_bad != 0u)) continue;
 
-            if (dual_mode) {
+            if (is_dual) {
                 uint32_t won = 0u;
                 if (lane == 0u) won = (atomicCAS(&d_job_par_id[jid], UINT32_MAX, 0xFFFFFFFCu) == UINT32_MAX) ? 1u : 0u;
                 if (!__shfl_sync(0xFFFFFFFFu, won, 0)) continue;
@@ -1857,7 +1937,9 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                 lc.bail     = false;
                 lc.bail_reason = 0u;
 
-                if (lc.compile(fj_ro)) {
+                bool reuse_c = (fj_ro.tu_id == prev_tu);
+                prev_tu = fj_ro.tu_id;
+                if (lc.compile(fj_ro, reuse_c)) {
                     uint32_t n = lc.a.pos;
                     uint32_t off = atomicAdd(d_ir_bump, n);
                     if (off + n <= ir_arena_cap) {
@@ -1865,14 +1947,14 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                         ir_off = off;
                         d_meta[jid] = {off, n, 0, 0};
                         d_jobs[jid].error_code = 0;
-                        if (!dual_mode) d_job_par_id[jid] = 0xFFFFFFFCu;
+                        if (!is_dual) d_job_par_id[jid] = 0xFFFFFFFCu;
                         if (d_lean_stats) atomicAdd(&d_lean_stats[0], 1u);
-                    } else if (dual_mode && d_lean_bail && d_lean_bail_cnt) {
+                    } else if (is_dual && d_lean_bail && d_lean_bail_cnt) {
                         uint32_t bi = atomicAdd(d_lean_bail_cnt, 1u);
                         d_lean_bail[bi] = jid;
                     }
                 } else {
-                    if (dual_mode && d_lean_bail && d_lean_bail_cnt) {
+                    if (is_dual && d_lean_bail && d_lean_bail_cnt) {
                         uint32_t bi = atomicAdd(d_lean_bail_cnt, 1u);
                         d_lean_bail[bi] = jid;
                     }
@@ -1890,24 +1972,39 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
         return;
     }
 
-    // Multi-lane-per-warp (Ampere ITS): `lpw` independent active threads per warp!
+    // Multi-lane-per-warp (Ampere ITS): `lpw` active lanes per warp with WARP-BATCHED work claiming!
+    // Lane 0 claims `lpw` consecutive identical-tok_len jobs from `d_sorted_job_idx` -> 16x less atomic contention & SIMT lockstep!
     if (lane >= lpw) return;
     LeanWarpBuf* my_wb = &d_lean_bufs[wid * lpw + lane];
+    uint32_t prev_tu = UINT32_MAX;
+    uint32_t active_mask = (lpw >= 32u) ? 0xFFFFFFFFu : ((1u << lpw) - 1u);
     while (true) {
-        uint32_t r = atomicAdd(d_next_lean, 1u);
+        uint32_t base_r = 0u;
+        if (lane == 0u) base_r = atomicAdd(d_next_lean, lpw);
+        base_r = __shfl_sync(active_mask, base_r, 0);
+        uint32_t r = base_r + lane;
         uint32_t slot = r;
-        if (dual_mode) {
+        bool valid = true;
+        if (is_dual) {
             uint32_t fnow = d_front_cursor ? *((volatile uint32_t*)d_front_cursor) : 0u;
-            if (r >= num_jobs || fnow + r >= num_jobs + 64u) break;
-            slot = num_jobs - 1u - r;
+            if (base_r >= num_jobs || fnow + base_r >= num_jobs + 64u) break;
+            if (r >= num_jobs) valid = false;
+            else slot = num_jobs - 1u - r;
         } else {
-            if (r >= num_jobs) break;
+            if (base_r >= num_jobs) break;
+            if (r >= num_jobs) valid = false;
         }
+        if (!valid) continue;
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        if (*((volatile uint32_t*)&d_job_par_id[jid]) != UINT32_MAX) continue;
+        uint32_t pst = *((volatile uint32_t*)&d_job_par_id[jid]);
+        if (pst != UINT32_MAX) {
+            if (has_icf_tail && pst == 0xFFFFFFFDu && lane == 0u) {
+                atomicMax(d_next_lean, num_jobs);
+            }
+            continue;
+        }
         const FuncJob fj_ro = d_jobs[jid];
         if (fj_ro.tok_len > max_toks) {
-            if (dual_mode) break;
             continue;
         }
         if (fj_ro.tok_len < 4u) continue;
@@ -1916,11 +2013,6 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
             if (tu_is_strict_c99(e) || fj_ro.type_id >= e.max_types) continue;
             const TypeRec& ft = e.types[fj_ro.type_id];
             if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > LEAN_MAX_ARGS) continue;
-            bool has_cp = false;
-            for (uint32_t pi = 0u; pi < ft.members_count && ft.members_start + pi < e.max_params; pi++) {
-                if (e.params[ft.members_start + pi].const_mask != 0u) { has_cp = true; break; }
-            }
-            if (has_cp) continue;
         }
 
         bool in_pch = ((fj_ro.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
@@ -1934,7 +2026,7 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
         }
         if (bad) continue;
 
-        if (dual_mode) {
+        if (is_dual) {
             if (atomicCAS(&d_job_par_id[jid], UINT32_MAX, 0xFFFFFFFCu) != UINT32_MAX) continue;
         }
 
@@ -1956,7 +2048,9 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
         lc.bail     = false;
         lc.bail_reason = 0u;
 
-        if (lc.compile(fj_ro)) {
+        bool reuse_c = (fj_ro.tu_id == prev_tu);
+        prev_tu = fj_ro.tu_id;
+        if (lc.compile(fj_ro, reuse_c)) {
             uint32_t n = lc.a.pos;
             uint32_t off = atomicAdd(d_ir_bump, n);
             if (off + n <= ir_arena_cap) {
@@ -1965,14 +2059,14 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                 for (uint32_t i = 0; i < n; i++) dst[i] = src_ops[i];
                 d_meta[jid] = {off, n, 0, 0};
                 d_jobs[jid].error_code = 0;
-                if (!dual_mode) d_job_par_id[jid] = 0xFFFFFFFCu;
+                if (!is_dual) d_job_par_id[jid] = 0xFFFFFFFCu;
                 if (d_lean_stats) atomicAdd(&d_lean_stats[0], 1u);
-            } else if (dual_mode && d_lean_bail && d_lean_bail_cnt) {
+            } else if (is_dual && d_lean_bail && d_lean_bail_cnt) {
                 uint32_t bi = atomicAdd(d_lean_bail_cnt, 1u);
                 d_lean_bail[bi] = jid;
             }
         } else {
-            if (dual_mode && d_lean_bail && d_lean_bail_cnt) {
+            if (is_dual && d_lean_bail && d_lean_bail_cnt) {
                 uint32_t bi = atomicAdd(d_lean_bail_cnt, 1u);
                 d_lean_bail[bi] = jid;
             }

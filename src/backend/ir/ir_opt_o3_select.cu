@@ -9,7 +9,6 @@ static constexpr uint32_t MAX_POST_RA_COMPACT = 4096u;
 static constexpr uint32_t MAX_CFG_BBS         = 256u;
 static constexpr uint32_t SLOT_HT_CAP         = 256u;
 static constexpr uint32_t MAX_CLEAN_SLOTS     = 192u;
-static constexpr uint32_t NUM_WORK_WARPS      = 328u;
 static constexpr uint32_t WARPS_PER_BLOCK     = 4u;
 static constexpr uint32_t BLOCK_THREADS       = WARPS_PER_BLOCK * 32u;
 
@@ -1958,7 +1957,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cmov_select(
     uint32_t lane    = threadIdx.x & 31u;
     uint32_t wid_blk = threadIdx.x >> 5;
     uint32_t g_wid   = blockIdx.x * WARPS_PER_BLOCK + wid_blk;
-    if (g_wid >= NUM_WORK_WARPS) return;
 
     CmovWarpSmem& sm       = s_smem[wid_blk];
     CmovWorkerScratch& wsc = d_wscratch[g_wid];
@@ -4590,7 +4588,10 @@ void launch_ir_opt_cmov_select(
 {
     if (num_jobs == 0u) return;
 
-    uint32_t active_warps = (num_jobs < NUM_WORK_WARPS) ? num_jobs : NUM_WORK_WARPS;
+    uint32_t sm_cnt = (uint32_t)gpu_dev_info().sm_count;
+    uint32_t max_work_warps = sm_cnt * WARPS_PER_BLOCK;
+    if (max_work_warps < 32u) max_work_warps = 32u;
+    uint32_t active_warps = (num_jobs < max_work_warps) ? num_jobs : max_work_warps;
     if (active_warps < 1u) active_warps = 1u;
     uint32_t work_blocks = (active_warps + WARPS_PER_BLOCK - 1u) / WARPS_PER_BLOCK;
     if (warp_blocks > 0u && work_blocks > warp_blocks) work_blocks = warp_blocks;
@@ -4631,7 +4632,11 @@ void launch_ir_opt_post_ra_finish(
     if (blocks < 1u) blocks = 1u;
 
     static std::once_flag s_postra_once;
-    std::call_once(s_postra_once, []() { gpu_prefer_max_l1(k_ir_opt_post_ra_finish); });
+    std::call_once(s_postra_once, []() {
+        if (gpu_dev_info().cc_major >= 7) {
+            cudaFuncSetAttribute(k_ir_opt_post_ra_finish, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        }
+    });
     k_ir_opt_post_ra_finish<<<blocks, BLOCK_THREADS>>>(
         d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ir_arena, d_meta);
 

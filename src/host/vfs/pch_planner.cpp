@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -18,7 +20,7 @@ struct PchCand {
 
 struct PchPlannerCtx {
     const std::vector<VfsFileEntry>& files;
-    const std::vector<std::vector<int32_t>>& file_direct_incs;
+    const std::vector<std::vector<int32_t>>& inc_edges;
     uint32_t nf;
     uint32_t nt;
     uint32_t W;
@@ -32,7 +34,7 @@ struct PchPlannerCtx {
             uint64_t mask = 1ULL << ((uint32_t)u & 63u);
             if (out_bs[(uint32_t)u >> 6] & mask) continue;
             out_bs[(uint32_t)u >> 6] |= mask;
-            for (int32_t v : file_direct_incs[u]) {
+            for (int32_t v : inc_edges[u]) {
                 if (v >= 0 && (uint32_t)v < nf &&
                     !(out_bs[(uint32_t)v >> 6] & (1ULL << ((uint32_t)v & 63u))))
                     stk.push_back(v);
@@ -87,9 +89,9 @@ std::vector<PchCand> select_pch_candidates(
     bool has_force_fids)
 {
     const uint32_t min_df = (ctx.nt >= 256) ? 4u : 3u;
-    const uint64_t min_cb = has_force_fids ? 65536ULL : 24576ULL;
+    const uint64_t min_cb = has_force_fids ? 16384ULL : 12288ULL;
     std::vector<PchCand> raw_cands;
-    raw_cands.reserve(512);
+    raw_cands.reserve(1024);
     for (uint32_t h = 0; h < ctx.nf; h++) {
         if (direct_freq[h] < min_df) continue;
         if (forced_bs[h >> 6] & (1ULL << (h & 63u))) continue;
@@ -136,14 +138,34 @@ std::vector<PchCand> select_pch_candidates(
         if (!dup) {
             bs_buckets[rc.bs_hash].push_back(cands.size());
             cands.push_back(rc);
-            if (cands.size() >= 512) break;
+            if (cands.size() >= 1024) break;
         }
     }
     return cands;
 }
 
+struct PchTune {
+    uint32_t max_anchors = 20u;
+    uint64_t max_bytes   = 14ULL * 1024 * 1024;
+    uint64_t min_add_b   = 16384ULL;
+};
+
+PchTune get_pch_tune() {
+    PchTune t;
+    if (const char* s = getenv("GPUCC_PCH_MAX_MB")) {
+        int v = atoi(s);
+        if (v >= 4 && v <= 48) t.max_bytes = (uint64_t)v * 1024ULL * 1024ULL;
+    }
+    if (const char* s = getenv("GPUCC_PCH_MAX_ANCHORS")) {
+        int v = atoi(s);
+        if (v >= 2 && v <= 64) t.max_anchors = (uint32_t)v;
+    }
+    return t;
+}
+
 void evaluate_pch_extensions(
     const PchPlannerCtx& ctx,
+    const PchTune& tune,
     const std::vector<PchCand>& cands,
     const std::vector<uint64_t>& tu_pre_bs,
     const std::vector<uint64_t>& tu_saved,
@@ -161,46 +183,52 @@ void evaluate_pch_extensions(
         if (pid >= 0 && (uint32_t)pid < np) owners[(uint32_t)pid].push_back(t);
     }
 
-    struct ExtTask { uint32_t p; size_t ci; };
-    std::vector<ExtTask> tasks;
-    tasks.reserve(np * 32);
-    for (uint32_t p = 0; p < np; p++) {
-        if (owners[p].size() < 12 || plan.anchor_groups[p].size() >= 6) continue;
-        if (pch_bytes_list[p] >= (9ULL * 1024 * 1024)) continue;
+    struct ExtTask { uint32_t p; size_t ci; uint64_t add_b; };
+    std::vector<std::vector<ExtTask>> per_p_tasks(np);
+    global_vfs_pool().parallel_for(np, [&](size_t pi) {
+        uint32_t p = (uint32_t)pi;
+        if (owners[p].size() < 6 || plan.anchor_groups[p].size() >= tune.max_anchors) return;
+        if (pch_bytes_list[p] + tune.min_add_b > tune.max_bytes) return;
         const uint64_t* pbs = pch_bs_list[p].data();
-        std::vector<std::pair<uint32_t, size_t>> top_c;
+        std::vector<std::pair<uint64_t, std::pair<size_t, uint64_t>>> top_c;
         top_c.reserve(64);
         for (size_t ci = 0; ci < cands.size(); ci++) {
             int32_t hf = cands[ci].fid;
             uint32_t aw = (uint32_t)hf >> 6;
             uint64_t am = 1ULL << ((uint32_t)hf & 63u);
             if (pbs[aw] & am) continue;
+            uint64_t add_b = ctx.delta_bytes(cands[ci].bs, pbs);
+            if (add_b < tune.min_add_b || pch_bytes_list[p] + add_b > tune.max_bytes) continue;
             uint32_t cnt = 0;
             for (uint32_t t : owners[p]) {
                 if (tu_pre_bs[(size_t)t * ctx.W + aw] & am) cnt++;
             }
-            if (cnt >= 8u) top_c.push_back({cnt, ci});
+            if (cnt >= 4u) top_c.push_back({(uint64_t)cnt * add_b, {ci, add_b}});
         }
-        if (top_c.size() > 24) {
-            std::partial_sort(top_c.begin(), top_c.begin() + 24, top_c.end(),
+        if (top_c.size() > 48) {
+            std::partial_sort(top_c.begin(), top_c.begin() + 48, top_c.end(),
                               [](const auto& a, const auto& b) { return a.first > b.first; });
-            top_c.resize(24);
+            top_c.resize(48);
         }
-        for (const auto& tc : top_c) tasks.push_back({p, tc.second});
+        auto& out = per_p_tasks[p];
+        out.reserve(top_c.size());
+        for (const auto& tc : top_c) out.push_back({p, tc.second.first, tc.second.second});
+    }, 1);
+
+    std::vector<ExtTask> tasks;
+    for (uint32_t p = 0; p < np; p++) {
+        tasks.insert(tasks.end(), per_p_tasks[p].begin(), per_p_tasks[p].end());
     }
     if (tasks.empty()) return;
 
     std::vector<uint64_t> task_gains(tasks.size(), 0);
     global_vfs_pool().parallel_for(tasks.size(), [&](size_t ti) {
-        uint32_t p = tasks[ti].p;
-        size_t ci  = tasks[ti].ci;
-        const uint64_t* pbs = pch_bs_list[p].data();
-        uint64_t add_b = ctx.delta_bytes(cands[ci].bs, pbs);
-        if (add_b < 65536ULL) return;
-        uint64_t ub = pch_bytes_list[p] + add_b;
-        if (ub > (10ULL * 1024 * 1024)) return;
-        uint32_t aw = (uint32_t)cands[ci].fid >> 6;
-        uint64_t am = 1ULL << ((uint32_t)cands[ci].fid & 63u);
+        uint32_t p     = tasks[ti].p;
+        size_t ci      = tasks[ti].ci;
+        uint64_t add_b = tasks[ti].add_b;
+        uint64_t ub    = pch_bytes_list[p] + add_b;
+        uint32_t aw    = (uint32_t)cands[ci].fid >> 6;
+        uint64_t am    = 1ULL << ((uint32_t)cands[ci].fid & 63u);
         const uint64_t* cbs = cands[ci].bs;
         uint64_t g = 0;
         uint32_t cnt = 0;
@@ -213,7 +241,7 @@ void evaluate_pch_extensions(
                 cnt++;
             }
         }
-        if (cnt >= 8u) task_gains[ti] = g;
+        if (cnt >= 4u) task_gains[ti] = g;
     }, 8);
 
     for (size_t ti = 0; ti < tasks.size(); ti++) {
@@ -227,6 +255,7 @@ void evaluate_pch_extensions(
 
 void augment_composite_pch(
     const PchPlannerCtx& ctx,
+    const PchTune& tune,
     const std::vector<PchCand>& cands,
     const std::vector<uint64_t>& tu_pre_bs,
     const std::vector<uint64_t>& tu_saved,
@@ -237,16 +266,16 @@ void augment_composite_pch(
     uint64_t& comp_gain,
     std::vector<uint32_t>& match_tus)
 {
-    while (comp_fids.size() < 6 && comp_bytes < (9ULL * 1024 * 1024)) {
+    while (comp_fids.size() < tune.max_anchors && comp_bytes + tune.min_add_b <= tune.max_bytes) {
         global_vfs_pool().parallel_for(cands.size(), [&](size_t ci) {
             int32_t hf = cands[ci].fid;
             uint32_t aw = (uint32_t)hf >> 6;
             uint64_t am = 1ULL << ((uint32_t)hf & 63u);
             if (comp_bs[aw] & am) { cand_gains[ci] = 0; return; }
             uint64_t add_b = ctx.delta_bytes(cands[ci].bs, comp_bs.data());
-            if (add_b < 65536ULL) { cand_gains[ci] = 0; return; }
+            if (add_b < tune.min_add_b) { cand_gains[ci] = 0; return; }
             uint64_t ub = comp_bytes + add_b;
-            if (ub > (10ULL * 1024 * 1024)) { cand_gains[ci] = 0; return; }
+            if (ub > tune.max_bytes) { cand_gains[ci] = 0; return; }
             uint64_t ug = 0;
             uint32_t ucnt = 0;
             const uint64_t* cbs = cands[ci].bs;
@@ -259,7 +288,7 @@ void augment_composite_pch(
                     ucnt++;
                 }
             }
-            cand_gains[ci] = (ucnt >= 6u) ? ug : 0ULL;
+            cand_gains[ci] = (ucnt >= 4u) ? ug : 0ULL;
         }, 8);
 
         int aug_ci = -1;
@@ -270,7 +299,7 @@ void augment_composite_pch(
                 aug_ci = (int)ci;
             }
         }
-        if (aug_ci < 0 || aug_gain < comp_gain + (comp_gain >> 6) + 524288ULL) break;
+        if (aug_ci < 0 || aug_gain < comp_gain + (comp_gain >> 8) + 131072ULL) break;
 
         int32_t hf = cands[aug_ci].fid;
         uint64_t add_b = ctx.delta_bytes(cands[aug_ci].bs, comp_bs.data());
@@ -289,13 +318,597 @@ void augment_composite_pch(
             if ((tbs[aw] & am) && ctx.is_subset(cbs, tbs)) next_tus.push_back(t);
         }
         match_tus.swap(next_tus);
-        if (match_tus.size() < 8) break;
+        if (match_tus.size() < 4) break;
     }
+}
+
+// Build exact set of unconditionally-defined command-line & forced-include macros
+// (e.g. __KERNEL__, CONFIG_64BIT, CONFIG_SMP, CONFIG_X86_64, ...) from predefs + force_fids closure.
+void collect_known_forced_macros(
+    const std::string& predefs,
+    const std::vector<VfsFileEntry>& files,
+    const std::vector<HostVfsBuilder::FilePayload>& payloads,
+    const std::vector<std::vector<int32_t>>& file_direct_incs,
+    const std::vector<int32_t>& force_fids,
+    std::unordered_set<std::string>& out_defined,
+    std::unordered_set<std::string>* out_possible = nullptr)
+{
+    auto scan_defs = [&](const char* s, size_t n, bool only_top_level) {
+        int if_d = 0;
+        bool at_bol = true;
+        size_t i = 0;
+        while (i < n) {
+            char c = s[i];
+            if (c == '\n') { at_bol = true; i++; continue; }
+            if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
+            if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+                i += 2; while (i < n && s[i] != '\n') i++; continue;
+            }
+            if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) {
+                    if (s[i] == '\n') at_bol = true;
+                    i++;
+                }
+                if (i + 1 < n) i += 2;
+                continue;
+            }
+            if (at_bol && c == '#') {
+                at_bol = false;
+                size_t p = i + 1;
+                while (p < n && (s[p] == ' ' || s[p] == '\t')) p++;
+                size_t ks = p;
+                while (p < n && ((s[p] >= 'a' && s[p] <= 'z') || s[p] == '_')) p++;
+                size_t kl = p - ks;
+                if ((kl == 2 && memcmp(s + ks, "if", 2) == 0) ||
+                    (kl == 5 && memcmp(s + ks, "ifdef", 5) == 0) ||
+                    (kl == 6 && memcmp(s + ks, "ifndef", 6) == 0)) {
+                    if_d++;
+                } else if (kl == 5 && memcmp(s + ks, "endif", 5) == 0) {
+                    if (if_d > 0) if_d--;
+                } else if (kl == 6 && memcmp(s + ks, "define", 6) == 0) {
+                    while (p < n && (s[p] == ' ' || s[p] == '\t')) p++;
+                    size_t ms = p;
+                    while (p < n && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') ||
+                                     (s[p] >= '0' && s[p] <= '9') || s[p] == '_')) p++;
+                    if (p > ms) {
+                        if (out_possible) out_possible->emplace(s + ms, p - ms);
+                        if (!only_top_level || if_d <= 1) out_defined.emplace(s + ms, p - ms);
+                    }
+                } else if (kl == 5 && memcmp(s + ks, "undef", 5) == 0) {
+                    while (p < n && (s[p] == ' ' || s[p] == '\t')) p++;
+                    size_t ms = p;
+                    while (p < n && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') ||
+                                     (s[p] >= '0' && s[p] <= '9') || s[p] == '_')) p++;
+                    if (p > ms) out_defined.erase(std::string(s + ms, p - ms));
+                }
+                i = p;
+                while (i < n) {
+                    if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\n') { i += 2; continue; }
+                    if (s[i] == '\n') { at_bol = true; i++; break; }
+                    i++;
+                }
+                continue;
+            }
+            at_bol = false;
+            i++;
+        }
+    };
+
+    scan_defs(predefs.data(), predefs.size(), false);
+    if (force_fids.empty()) return;
+
+    // BFS over forced includes to pick up generated/autoconf.h CONFIG_* defines
+    const uint32_t nf = (uint32_t)files.size();
+    std::vector<uint8_t> vis(nf, 0);
+    std::vector<int32_t> stk = force_fids;
+    while (!stk.empty()) {
+        int32_t u = stk.back(); stk.pop_back();
+        if (u < 0 || (uint32_t)u >= nf || vis[u]) continue;
+        vis[u] = 1;
+        if ((size_t)u < payloads.size() && payloads[u].ptr) {
+            scan_defs(payloads[u].ptr, payloads[u].len, true);
+        }
+        for (int32_t v : file_direct_incs[u]) {
+            if (v >= 0 && (uint32_t)v < nf && !vis[v]) stk.push_back(v);
+        }
+    }
+}
+
+// Evaluate simple preprocessor conditionals against forced-include/CLI macro set.
+// Returns: +1 = proven TRUE, -1 = proven FALSE, 0 = UNKNOWN (sound under-approximation treats 0 as FALSE).
+int eval_known_cond(
+    const char* s, size_t len, bool is_ifdef, bool is_ifndef,
+    const std::unordered_set<std::string>& known_def, bool has_kconfig)
+{
+    auto is_id = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    auto trim = [&](size_t& a, size_t& b) {
+        while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) a++;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) b--;
+    };
+    auto lookup = [&](const char* nm, size_t nl) -> int {
+        if (nl == 0) return 0;
+        std::string key(nm, nl);
+        if (known_def.count(key)) return 1;
+        if (has_kconfig && nl > 7 && memcmp(nm, "CONFIG_", 7) == 0) return -1;
+        if (key == "__ASSEMBLY__" || key == "__clang__" || key == "__cplusplus" || key == "_WIN32") return -1;
+        return 0;
+    };
+
+    size_t a = 0, b = len;
+    trim(a, b);
+    // Strip trailing // or /* comment on same line
+    for (size_t i = a; i + 1 < b; i++) {
+        if (s[i] == '/' && (s[i + 1] == '/' || s[i + 1] == '*')) { b = i; break; }
+    }
+    trim(a, b);
+    if (a >= b) return 0;
+
+    if (is_ifdef || is_ifndef) {
+        size_t p = a;
+        while (p < b && is_id(s[p])) p++;
+        int v = lookup(s + a, p - a);
+        return is_ifndef ? -v : v;
+    }
+
+    // #if / #elif simple patterns:
+    // 1. Linux tracepoint header guard: `#if !defined(_TRACE_...) || defined(TRACE_HEADER_MULTI_READ)`
+    if (b - a > 30) {
+        std::string_view sv(s + a, b - a);
+        if (sv.find("TRACE_HEADER_MULTI_READ") != std::string_view::npos &&
+            sv.find("!defined(") != std::string_view::npos) {
+            return 1;
+        }
+    }
+    // Strip outer parens
+    while (b > a + 2 && s[a] == '(' && s[b - 1] == ')') {
+        int d = 0; bool ok = true;
+        for (size_t i = a; i < b - 1; i++) {
+            if (s[i] == '(') d++;
+            else if (s[i] == ')') { if (--d == 0) { ok = false; break; } }
+        }
+        if (!ok) break;
+        a++; b--; trim(a, b);
+    }
+
+    // Compound top-level `||` and `&&` (e.g. `#if defined(__KERNEL__) || defined(...)`, `#if defined(CONFIG_X) && ...`)
+    {
+        int d = 0;
+        for (size_t i = a; i + 1 < b; i++) {
+            if (s[i] == '(') d++;
+            else if (s[i] == ')') { if (d > 0) d--; }
+            else if (d == 0 && s[i] == '|' && s[i + 1] == '|') {
+                int lv = eval_known_cond(s + a, i - a, false, false, known_def, has_kconfig);
+                if (lv == 1) return 1;
+                int rv = eval_known_cond(s + i + 2, b - (i + 2), false, false, known_def, has_kconfig);
+                if (rv == 1) return 1;
+                return (lv == -1 && rv == -1) ? -1 : 0;
+            }
+        }
+        d = 0;
+        for (size_t i = a; i + 1 < b; i++) {
+            if (s[i] == '(') d++;
+            else if (s[i] == ')') { if (d > 0) d--; }
+            else if (d == 0 && s[i] == '&' && s[i + 1] == '&') {
+                int lv = eval_known_cond(s + a, i - a, false, false, known_def, has_kconfig);
+                if (lv == -1) return -1;
+                int rv = eval_known_cond(s + i + 2, b - (i + 2), false, false, known_def, has_kconfig);
+                if (rv == -1) return -1;
+                return (lv == 1 && rv == 1) ? 1 : 0;
+            }
+        }
+    }
+
+    bool neg = false;
+    if (a < b && s[a] == '!') { neg = true; a++; trim(a, b); }
+    auto apply_neg = [&](int v) { return neg ? -v : v; };
+
+    // 2. Single integer literal 0 or 1
+    if (b - a == 1 && (s[a] == '0' || s[a] == '1')) {
+        return apply_neg(s[a] == '1' ? 1 : -1);
+    }
+    // 3. defined(MACRO) or defined MACRO
+    if (b - a > 7 && memcmp(s + a, "defined", 7) == 0 && (s[a + 7] == ' ' || s[a + 7] == '\t' || s[a + 7] == '(')) {
+        size_t p = a + 7;
+        while (p < b && (s[p] == ' ' || s[p] == '\t')) p++;
+        bool hp = (p < b && s[p] == '(');
+        if (hp) { p++; while (p < b && (s[p] == ' ' || s[p] == '\t')) p++; }
+        size_t ms = p;
+        while (p < b && is_id(s[p])) p++;
+        size_t me = p;
+        while (p < b && (s[p] == ' ' || s[p] == '\t')) p++;
+        if (hp) { if (p >= b || s[p] != ')') return 0; p++; while (p < b && (s[p] == ' ' || s[p] == '\t')) p++; }
+        if (p == b) return apply_neg(lookup(s + ms, me - ms));
+    }
+    // 4. IS_ENABLED(CONFIG_X) / IS_BUILTIN(CONFIG_X)
+    if (has_kconfig && b - a > 12 &&
+        (memcmp(s + a, "IS_ENABLED(", 11) == 0 || memcmp(s + a, "IS_BUILTIN(", 11) == 0) &&
+        s[b - 1] == ')') {
+        size_t ms = a + 11, me = b - 1;
+        trim(ms, me);
+        size_t p = ms;
+        while (p < me && is_id(s[p])) p++;
+        if (p == me) return apply_neg(lookup(s + ms, me - ms));
+    }
+    return 0;
+}
+
+// Extract ONLY provably-active #include edges per header (respecting include guard + forced-include CONFIG_* macros)!
+// Prevents dead #ifdef branches (e.g. CONFIG_32BIT / CONFIG_PREEMPT_RT / CONFIG_FORTIFY_SOURCE)
+// from injecting >1.4MB of phantom headers into linux/module.h's closure, while still tracking
+// active CONFIG_64BIT / CONFIG_SMP / __KERNEL__ / tracepoint #include edges!
+std::vector<std::vector<int32_t>> build_uncond_inc_edges(
+    const std::vector<VfsFileEntry>& files,
+    const std::vector<HostVfsBuilder::FilePayload>& payloads,
+    const std::string& paths_buf,
+    const std::vector<std::vector<int32_t>>& file_direct_incs,
+    const std::unordered_set<std::string>& known_def,
+    bool has_kconfig)
+{
+    const uint32_t nf = (uint32_t)files.size();
+    std::vector<std::vector<int32_t>> out(nf);
+
+    struct IfFrame {
+        bool parent_active;
+        bool cur_active;
+        bool any_taken;
+        bool all_known;
+    };
+
+    global_vfs_pool().parallel_for(nf, [&](size_t ui) {
+        const auto& direct = file_direct_incs[ui];
+        if (direct.empty()) return;
+        const VfsFileEntry& fe = files[ui];
+        if (ui >= payloads.size() || !payloads[ui].ptr) { out[ui] = direct; return; }
+        const char* s = payloads[ui].ptr;
+        const size_t n = payloads[ui].len;
+        const bool has_guard = (fe.guard_hash != 0);
+
+        std::vector<std::pair<const char*, size_t>> active_names;
+        active_names.reserve(direct.size());
+        bool saw_skipped_inc = false;
+        IfFrame stk[64];
+        int sp = 0;
+        bool cur_active = true;
+        bool at_bol = true;
+        size_t i = 0;
+        while (i < n) {
+            char c = s[i];
+            if (c == '\n') { at_bol = true; i++; continue; }
+            if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
+            if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+                i += 2;
+                while (i < n && s[i] != '\n') i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) {
+                    if (s[i] == '\n') at_bol = true;
+                    i++;
+                }
+                if (i + 1 < n) i += 2;
+                continue;
+            }
+            if (at_bol && c == '#') {
+                at_bol = false;
+                size_t p = i + 1;
+                while (p < n && (s[p] == ' ' || s[p] == '\t')) p++;
+                size_t ks = p;
+                while (p < n && ((s[p] >= 'a' && s[p] <= 'z') || s[p] == '_')) p++;
+                size_t kl = p - ks;
+
+                // Find end of directive line (ignoring backslash continuations for simple #if)
+                size_t le = p;
+                while (le < n) {
+                    if (s[le] == '\\' && le + 1 < n && s[le + 1] == '\n') { le += 2; continue; }
+                    if (s[le] == '\n') break;
+                    le++;
+                }
+
+                bool is_if     = (kl == 2 && memcmp(s + ks, "if", 2) == 0);
+                bool is_ifdef  = (kl == 5 && memcmp(s + ks, "ifdef", 5) == 0);
+                bool is_ifndef = (kl == 6 && memcmp(s + ks, "ifndef", 6) == 0);
+                if (is_if || is_ifdef || is_ifndef) {
+                    int ev = 0;
+                    if (sp == 0 && has_guard && is_ifndef) {
+                        ev = 1; // outer include guard is always active on first include
+                    } else if (cur_active) {
+                        ev = eval_known_cond(s + p, le - p, is_ifdef, is_ifndef, known_def, has_kconfig);
+                    }
+                    bool taken = cur_active && (ev == 1);
+                    if (sp < 64) {
+                        stk[sp++] = {cur_active, taken, taken, ev != 0};
+                    }
+                    cur_active = taken;
+                } else if (kl == 4 && memcmp(s + ks, "elif", 4) == 0) {
+                    if (sp > 0) {
+                        auto& fr = stk[sp - 1];
+                        if (fr.parent_active && !fr.any_taken && fr.all_known) {
+                            int ev = eval_known_cond(s + p, le - p, false, false, known_def, has_kconfig);
+                            fr.cur_active = (ev == 1);
+                            if (fr.cur_active) fr.any_taken = true;
+                            if (ev == 0) fr.all_known = false;
+                        } else {
+                            fr.cur_active = false;
+                            if (!fr.any_taken) fr.all_known = false;
+                        }
+                        cur_active = fr.cur_active;
+                    }
+                } else if (kl == 4 && memcmp(s + ks, "else", 4) == 0) {
+                    if (sp > 0) {
+                        auto& fr = stk[sp - 1];
+                        fr.cur_active = (fr.parent_active && !fr.any_taken && fr.all_known);
+                        if (fr.cur_active) fr.any_taken = true;
+                        cur_active = fr.cur_active;
+                    }
+                } else if (kl == 5 && memcmp(s + ks, "endif", 5) == 0) {
+                    if (sp > 0) {
+                        sp--;
+                        cur_active = (sp > 0) ? stk[sp - 1].cur_active : true;
+                    }
+                } else if ((kl == 7 && memcmp(s + ks, "include", 7) == 0) ||
+                           (kl == 12 && memcmp(s + ks, "include_next", 12) == 0)) {
+                    size_t q = p;
+                    while (q < le && (s[q] == ' ' || s[q] == '\t')) q++;
+                    if (q < le && (s[q] == '<' || s[q] == '"')) {
+                        char close_ch = (s[q] == '<') ? '>' : '"';
+                        q++;
+                        size_t ns = q;
+                        while (q < le && s[q] != close_ch) q++;
+                        if (q < le && s[q] == close_ch && q > ns) {
+                            if (cur_active) active_names.push_back({s + ns, q - ns});
+                            else saw_skipped_inc = true;
+                        }
+                    }
+                }
+                i = (le < n) ? (le + 1) : n;
+                at_bol = true;
+                continue;
+            }
+            at_bol = false;
+            if (c == '"' || c == '\'') {
+                char q = c;
+                i++;
+                while (i < n && s[i] != q && s[i] != '\n') {
+                    if (s[i] == '\\' && i + 1 < n) i += 2;
+                    else i++;
+                }
+                if (i < n && s[i] == q) i++;
+                continue;
+            }
+            i++;
+        }
+
+        if (!saw_skipped_inc) {
+            out[ui] = direct;
+            return;
+        }
+        if (active_names.empty()) return;
+
+        auto& dst = out[ui];
+        dst.reserve(active_names.size());
+        for (const auto& un : active_names) {
+            const char* nm = un.first;
+            size_t nl = un.second;
+            while (nl >= 2 && nm[0] == '.' && nm[1] == '/') { nm += 2; nl -= 2; }
+            while (nl >= 3 && nm[0] == '.' && nm[1] == '.' && nm[2] == '/') { nm += 3; nl -= 3; }
+            if (nl == 0) continue;
+            for (int32_t v : direct) {
+                if (v < 0 || (uint32_t)v >= nf) continue;
+                const char* vp = paths_buf.data() + files[v].path_off;
+                size_t vl = files[v].path_len;
+                if (vl >= nl && memcmp(vp + vl - nl, nm, nl) == 0 &&
+                    (vl == nl || vp[vl - nl - 1] == '/')) {
+                    dst.push_back(v);
+                    break;
+                }
+            }
+        }
+    }, 32);
+    return out;
+}
+
+// Sound enhanced TU prefix scan for TUs whose fast vfs_scanner pre_def_incs was empty:
+// 1. Provable no-op `#undef M` (M not starting with '_', not unix/linux, never defined in CLI/forced headers).
+// 2. Provable `#if`/`#ifdef`/`#ifndef`/`#else`/`#endif` (e.g. `#ifndef __KERNEL__`, `#ifdef STATIC`).
+// 3. Optional single leading empty object-like `#define NAME` before includes (e.g. `#define EXPORT_ACPI_INTERFACES`),
+//    kept strictly isolated in `out_pre_macro` so it NEVER matches normal PCHs and only feeds dedicated pre-define PCHs!
+void scan_zero_pre_tu_prefix(
+    const char* s, size_t n,
+    const std::vector<int32_t>& direct,
+    const std::vector<VfsFileEntry>& files,
+    const std::string& paths_buf,
+    const std::unordered_set<std::string>& known_def,
+    const std::unordered_set<std::string>& possible_defs,
+    bool has_kconfig,
+    std::string& out_pre_macro,
+    std::vector<int32_t>& out_incs)
+{
+    out_pre_macro.clear();
+    out_incs.clear();
+    if (!s || n == 0 || direct.empty()) return;
+
+    auto is_id = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    auto is_provably_undef_top = [&](const std::string& name) -> bool {
+        if (name.empty() || name[0] == '_') return false;
+        if (name == "unix" || name == "linux") return false;
+        if (name == out_pre_macro) return false;
+        return possible_defs.count(name) == 0;
+    };
+
+    struct IfFr { bool parent_active, cur_active, any_taken, all_known; };
+    IfFr stk[32];
+    int sp = 0;
+    bool cur_active = true;
+    bool at_bol = true;
+    bool saw_inc = false;
+    std::vector<std::pair<const char*, size_t>> inc_names;
+    inc_names.reserve(16);
+
+    size_t i = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\n') { at_bol = true; i++; continue; }
+        if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+            i += 2; while (i < n && s[i] != '\n') i++; continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) {
+                if (s[i] == '\n') at_bol = true;
+                i++;
+            }
+            if (i + 1 < n) i += 2;
+            continue;
+        }
+        if (at_bol && c == '#') {
+            at_bol = false;
+            size_t p = i + 1;
+            while (p < n && (s[p] == ' ' || s[p] == '\t')) p++;
+            size_t ks = p;
+            while (p < n && ((s[p] >= 'a' && s[p] <= 'z') || s[p] == '_')) p++;
+            size_t kl = p - ks;
+            size_t le = p;
+            while (le < n) {
+                if (s[le] == '\\' && le + 1 < n && s[le + 1] == '\n') { le += 2; continue; }
+                if (s[le] == '\n') break;
+                le++;
+            }
+            bool is_if = (kl == 2 && memcmp(s + ks, "if", 2) == 0);
+            bool is_ifdef = (kl == 5 && memcmp(s + ks, "ifdef", 5) == 0);
+            bool is_ifndef = (kl == 6 && memcmp(s + ks, "ifndef", 6) == 0);
+            if (is_if || is_ifdef || is_ifndef) {
+                int ev = 0;
+                if (cur_active) {
+                    ev = eval_known_cond(s + p, le - p, is_ifdef, is_ifndef, known_def, has_kconfig);
+                    if (ev == 0 && (is_ifdef || is_ifndef) && !saw_inc) {
+                        size_t q = p;
+                        while (q < le && (s[q] == ' ' || s[q] == '\t')) q++;
+                        size_t ms = q;
+                        while (q < le && is_id(s[q])) q++;
+                        if (q > ms && is_provably_undef_top(std::string(s + ms, q - ms))) {
+                            ev = is_ifndef ? 1 : -1;
+                        }
+                    }
+                    if (ev == 0) break; // unknown condition in active branch -> stop conservatively!
+                }
+                bool taken = cur_active && (ev == 1);
+                if (sp >= 32) break;
+                stk[sp++] = {cur_active, taken, taken, ev != 0};
+                cur_active = taken;
+            } else if (kl == 4 && memcmp(s + ks, "elif", 4) == 0) {
+                if (sp <= 0) break;
+                auto& fr = stk[sp - 1];
+                if (fr.parent_active && !fr.any_taken && fr.all_known) {
+                    int ev = eval_known_cond(s + p, le - p, false, false, known_def, has_kconfig);
+                    if (ev == 0) break;
+                    fr.cur_active = (ev == 1);
+                    if (fr.cur_active) fr.any_taken = true;
+                } else {
+                    fr.cur_active = false;
+                }
+                cur_active = fr.cur_active;
+            } else if (kl == 4 && memcmp(s + ks, "else", 4) == 0) {
+                if (sp <= 0) break;
+                auto& fr = stk[sp - 1];
+                fr.cur_active = (fr.parent_active && !fr.any_taken && fr.all_known);
+                if (fr.cur_active) fr.any_taken = true;
+                cur_active = fr.cur_active;
+            } else if (kl == 5 && memcmp(s + ks, "endif", 5) == 0) {
+                if (sp <= 0) break;
+                sp--;
+                cur_active = (sp > 0) ? stk[sp - 1].cur_active : true;
+            } else if (cur_active) {
+                if (kl == 7 && memcmp(s + ks, "include", 7) == 0) {
+                    size_t q = p;
+                    while (q < le && (s[q] == ' ' || s[q] == '\t')) q++;
+                    if (q >= le || (s[q] != '<' && s[q] != '"')) break;
+                    char close_ch = (s[q] == '<') ? '>' : '"';
+                    q++;
+                    size_t ns = q;
+                    while (q < le && s[q] != close_ch) q++;
+                    if (q >= le || s[q] != close_ch || q == ns) break;
+                    inc_names.push_back({s + ns, q - ns});
+                    saw_inc = true;
+                } else if (kl == 6 && memcmp(s + ks, "define", 6) == 0) {
+                    size_t q = p;
+                    while (q < le && (s[q] == ' ' || s[q] == '\t')) q++;
+                    size_t ms = q;
+                    while (q < le && is_id(s[q])) q++;
+                    size_t ml = q - ms;
+                    if (ml == 6 && memcmp(s + ms, "pr_fmt", 6) == 0 && (q == le || s[q] == '(' || s[q] == ' ' || s[q] == '\t')) {
+                        // Benign pr_fmt definition (matches vfs_scanner.cpp)
+                    } else if (!saw_inc && out_pre_macro.empty() && sp == 0 && ml > 0 && (q == le || s[q] != '(')) {
+                        // Check empty body (ignoring whitespace & comments) for single leading feature flag #define
+                        size_t r = q;
+                        bool empty_body = true;
+                        while (r < le) {
+                            if (s[r] == ' ' || s[r] == '\t' || s[r] == '\r') { r++; continue; }
+                            if (r + 1 < le && s[r] == '/' && s[r + 1] == '/') break;
+                            if (r + 1 < le && s[r] == '/' && s[r + 1] == '*') {
+                                r += 2;
+                                while (r + 1 < le && !(s[r] == '*' && s[r + 1] == '/')) r++;
+                                if (r + 1 < le) { r += 2; continue; }
+                                empty_body = false; break;
+                            }
+                            empty_body = false; break;
+                        }
+                        if (!empty_body) break;
+                        out_pre_macro.assign(s + ms, ml);
+                    } else {
+                        break;
+                    }
+                } else if (kl == 5 && memcmp(s + ks, "undef", 5) == 0) {
+                    size_t q = p;
+                    while (q < le && (s[q] == ' ' || s[q] == '\t')) q++;
+                    size_t ms = q;
+                    while (q < le && is_id(s[q])) q++;
+                    if (saw_inc || q == ms || !is_provably_undef_top(std::string(s + ms, q - ms))) break;
+                } else {
+                    break;
+                }
+            }
+            i = (le < n) ? (le + 1) : n;
+            at_bol = true;
+            continue;
+        }
+        if (cur_active) break; // Non-directive C code in active branch -> stop prefix scan!
+        at_bol = false;
+        i++;
+    }
+
+    if (inc_names.empty()) { out_pre_macro.clear(); return; }
+    const uint32_t nf = (uint32_t)files.size();
+    out_incs.reserve(inc_names.size());
+    for (const auto& un : inc_names) {
+        const char* nm = un.first;
+        size_t nl = un.second;
+        while (nl >= 2 && nm[0] == '.' && nm[1] == '/') { nm += 2; nl -= 2; }
+        while (nl >= 3 && nm[0] == '.' && nm[1] == '.' && nm[2] == '/') { nm += 3; nl -= 3; }
+        if (nl == 0) continue;
+        for (int32_t v : direct) {
+            if (v < 0 || (uint32_t)v >= nf) continue;
+            const char* vp = paths_buf.data() + files[v].path_off;
+            size_t vl = files[v].path_len;
+            if (vl >= nl && memcmp(vp + vl - nl, nm, nl) == 0 &&
+                (vl == nl || vp[vl - nl - 1] == '/')) {
+                out_incs.push_back(v);
+                break;
+            }
+        }
+    }
+    if (out_incs.empty()) out_pre_macro.clear();
 }
 
 } // namespace
 
-// Ultra-Fast Parallel Memoized Strict-Subset Subsystem-Aware Composite Multi-PCH Discovery (<3ms)
+// Ultra-Fast Parallel Memoized Strict-Subset Subsystem-Aware Composite Multi-PCH Discovery (<5ms)
 void HostVfsBuilder::plan_multi_pch(
     const std::vector<int32_t>& tu_fids,
     const std::vector<int32_t>& force_fids,
@@ -311,19 +924,52 @@ void HostVfsBuilder::plan_multi_pch(
     const uint32_t nf = (uint32_t)files.size();
     const uint32_t nt = (uint32_t)tu_fids.size();
     const uint32_t W = (nf + 63u) / 64u;
-    PchPlannerCtx ctx{files, file_direct_incs, nf, nt, W};
+    std::unordered_set<std::string> known_def, possible_defs;
+    known_def.reserve(4096);
+    possible_defs.reserve(8192);
+    collect_known_forced_macros(predefs, files, payloads, file_direct_incs, force_fids, known_def, &possible_defs);
+    const bool has_kconfig = known_def.count("CONFIG_64BIT") || known_def.count("CONFIG_X86_64") ||
+                             known_def.count("CONFIG_X86") || !force_fids.empty();
+
+    std::vector<std::vector<int32_t>> uncond_edges =
+        build_uncond_inc_edges(files, payloads, paths_buf, file_direct_incs, known_def, has_kconfig);
+    PchPlannerCtx ctx{files, uncond_edges, nf, nt, W};
+    const PchTune tune = get_pch_tune();
 
     std::vector<uint64_t> forced_bs(W, 0);
     ctx.compute_closure(force_fids, forced_bs.data());
+
+    // Recover sound pre-def includes (and isolated single-flag pre-define groups) for zero_pre TUs
+    struct PreDefTu { uint32_t tu; std::vector<int32_t> incs; };
+    std::unordered_map<std::string, std::vector<PreDefTu>> predef_groups;
+    std::vector<std::vector<int32_t>> recovered_pre_incs(nt);
+    for (uint32_t t = 0; t < nt; t++) {
+        int32_t tfid = tu_fids[t];
+        if (!file_pre_def_incs[tfid].empty()) continue;
+        if (tfid < 0 || (size_t)tfid >= payloads.size() || !payloads[tfid].ptr) continue;
+        std::string pm;
+        std::vector<int32_t> incs;
+        scan_zero_pre_tu_prefix(payloads[tfid].ptr, payloads[tfid].len, file_direct_incs[tfid],
+                                files, paths_buf, known_def, possible_defs, has_kconfig, pm, incs);
+        if (incs.empty()) continue;
+        if (pm.empty()) {
+            recovered_pre_incs[t] = std::move(incs);
+        } else {
+            predef_groups[pm].push_back({t, std::move(incs)});
+        }
+    }
 
     std::vector<uint32_t> direct_freq(nf, 0);
     std::vector<uint64_t> direct_pos_sum(nf, 0);
     std::vector<int32_t> uniq_hdr_slot(nf, -1);
     std::vector<int32_t> uniq_hdrs;
     uniq_hdrs.reserve(1024);
+    auto get_tu_pre_incs = [&](uint32_t t) -> const std::vector<int32_t>& {
+        const auto& base = file_pre_def_incs[tu_fids[t]];
+        return base.empty() ? recovered_pre_incs[t] : base;
+    };
     for (uint32_t t = 0; t < nt; t++) {
-        int32_t tfid = tu_fids[t];
-        const auto& pin = file_pre_def_incs[tfid];
+        const auto& pin = get_tu_pre_incs(t);
         for (size_t pos = 0; pos < pin.size(); pos++) {
             int32_t h = pin[pos];
             if (h >= 0 && (uint32_t)h < nf) {
@@ -347,9 +993,8 @@ void HostVfsBuilder::plan_multi_pch(
 
     std::vector<uint64_t> tu_pre_bs((size_t)nt * W, 0);
     global_vfs_pool().parallel_for(nt, [&](size_t t) {
-        int32_t tfid = tu_fids[t];
         uint64_t* dst = tu_pre_bs.data() + t * W;
-        for (int32_t h : file_pre_def_incs[tfid]) {
+        for (int32_t h : get_tu_pre_incs((uint32_t)t)) {
             if (h >= 0 && (uint32_t)h < nf) {
                 int32_t sl = uniq_hdr_slot[h];
                 if (sl >= 0) {
@@ -366,6 +1011,84 @@ void HostVfsBuilder::plan_multi_pch(
     const bool allow_composite = (getenv("GPUCC_NO_COMP_PCH") == nullptr);
     const uint64_t min_pch_gain = (nt >= 256) ? (2ULL * 1024 * 1024) : (1ULL * 1024 * 1024);
 
+    // Prepare qualifying isolated pre-define PCHs (both multi-TU groups like EXPORT_ACPI_INTERFACES/PREBOOT
+    // AND critical-path single-TU header monsters like init/main.c -DDEBUG & cpu/common.c -DUSE_EARLY_PGTABLE_L5!)
+    struct PlannedPreDefPch {
+        std::string macro;
+        std::vector<int32_t> anchors;
+        std::vector<uint32_t> owners;
+        uint64_t bytes = 0;
+        uint64_t gain = 0;
+        uint64_t rank_score = 0;
+    };
+    std::vector<PlannedPreDefPch> predef_pchs;
+    if (allow_composite && !predef_groups.empty() && max_pchs > 4) {
+        std::vector<std::string> keys;
+        keys.reserve(predef_groups.size());
+        for (const auto& kv : predef_groups) {
+            if (!kv.second.empty()) keys.push_back(kv.first);
+        }
+        std::sort(keys.begin(), keys.end());
+        std::vector<PlannedPreDefPch> cand_pp;
+        for (const auto& mk : keys) {
+            const auto& grp = predef_groups[mk];
+            std::vector<uint64_t> common_bs(W, ~0ULL), tmp_bs(W, 0);
+            std::unordered_map<int32_t, uint32_t> hfreq;
+            for (const auto& ptu : grp) {
+                ctx.compute_closure(ptu.incs, tmp_bs.data());
+                for (uint32_t w = 0; w < W; w++) common_bs[w] &= (tmp_bs[w] & ~forced_bs[w]);
+                for (int32_t h : ptu.incs) {
+                    if (h >= 0 && (uint32_t)h < nf && files[h].guard_hash != 0) hfreq[h]++;
+                }
+            }
+            std::vector<int32_t> common_hdrs;
+            for (const auto& kv : hfreq) {
+                if (kv.second == grp.size()) common_hdrs.push_back(kv.first);
+            }
+            if (common_hdrs.empty()) continue;
+            // Preserve first-TU include order; allow up to 96 anchors so kitchen-sink TUs (e.g. init/main.c 97 hdrs) absorb fully!
+            std::vector<int32_t> ordered_hdrs;
+            std::vector<uint64_t> cov_bs(W, 0);
+            uint64_t cov_bytes = 0;
+            for (int32_t h : grp[0].incs) {
+                if (h < 0 || (uint32_t)h >= nf || files[h].guard_hash == 0) continue;
+                if (hfreq[h] != grp.size()) continue;
+                if (cov_bs[(uint32_t)h >> 6] & (1ULL << ((uint32_t)h & 63u))) continue;
+                ctx.compute_closure({h}, tmp_bs.data());
+                for (uint32_t w = 0; w < W; w++) tmp_bs[w] &= ~forced_bs[w];
+                if (!ctx.is_subset(tmp_bs.data(), common_bs.data())) continue;
+                uint64_t add_b = ctx.delta_bytes(tmp_bs.data(), cov_bs.data());
+                if (add_b >= 2048ULL && cov_bytes + add_b <= tune.max_bytes && ordered_hdrs.size() < 96u) {
+                    for (uint32_t w = 0; w < W; w++) cov_bs[w] |= tmp_bs[w];
+                    cov_bytes += add_b;
+                    ordered_hdrs.push_back(h);
+                }
+            }
+            uint64_t gain = cov_bytes * (uint64_t)grp.size();
+            // Weight single-TU critical-path tails (cov_bytes >= 512KB) heavily because Decl 3A is critical-path bounded!
+            if (!ordered_hdrs.empty() && (gain >= min_pch_gain || cov_bytes >= 512ULL * 1024ULL)) {
+                PlannedPreDefPch pp;
+                pp.macro = mk;
+                pp.anchors = std::move(ordered_hdrs);
+                pp.bytes = cov_bytes;
+                pp.gain = gain;
+                pp.rank_score = std::max<uint64_t>(gain, cov_bytes * 4u);
+                for (const auto& ptu : grp) pp.owners.push_back(ptu.tu);
+                cand_pp.push_back(std::move(pp));
+            }
+        }
+        std::stable_sort(cand_pp.begin(), cand_pp.end(), [](const PlannedPreDefPch& a, const PlannedPreDefPch& b) {
+            return a.rank_score > b.rank_score;
+        });
+        size_t max_pp = (max_pchs >= 32u) ? 8u : 4u;
+        if (cand_pp.size() > max_pp) cand_pp.resize(max_pp);
+        predef_pchs = std::move(cand_pp);
+    }
+
+    const uint32_t tail_reserve = (allow_composite && nt >= 400u && max_pchs >= 28u) ? 8u : 0u;
+    const uint32_t avail_after_pp = (max_pchs > predef_pchs.size()) ? (max_pchs - (uint32_t)predef_pchs.size()) : 0u;
+    const uint32_t normal_max_pchs = (avail_after_pp > tail_reserve) ? (avail_after_pp - tail_reserve) : avail_after_pp;
+
     std::vector<uint64_t> tu_saved(nt, 0);
     std::vector<bool> used_seed(cands.size(), false);
     std::vector<uint64_t> cand_gains(cands.size(), 0);
@@ -373,15 +1096,18 @@ void HostVfsBuilder::plan_multi_pch(
 
     std::vector<std::vector<uint64_t>> pch_bs_list;
     std::vector<uint64_t>              pch_bytes_list;
-    pch_bs_list.reserve(max_pchs);
-    pch_bytes_list.reserve(max_pchs);
+    std::vector<uint64_t>              pch_gain_list;
+    pch_bs_list.reserve(normal_max_pchs);
+    pch_bytes_list.reserve(normal_max_pchs);
+    pch_gain_list.reserve(normal_max_pchs);
 
-    for (uint32_t k = 0; k < max_pchs; k++) {
+    for (uint32_t k = 0; k < normal_max_pchs; k++) {
         // 1. Evaluate all single-header seeds in parallel
         global_vfs_pool().parallel_for(cands.size(), [&](size_t ci) {
             if (used_seed[ci]) { cand_gains[ci] = 0; return; }
             uint64_t gain = 0;
             uint64_t cb = cands[ci].cbytes;
+            if (cb > tune.max_bytes) { cand_gains[ci] = 0; return; }
             const uint64_t* cbs = cands[ci].bs;
             uint32_t aw = (uint32_t)cands[ci].fid >> 6;
             uint64_t am = 1ULL << ((uint32_t)cands[ci].fid & 63u);
@@ -406,7 +1132,7 @@ void HostVfsBuilder::plan_multi_pch(
 
         // 2. Hierarchical Existing-PCH Extension
         if (allow_composite && !pch_bs_list.empty()) {
-            evaluate_pch_extensions(ctx, cands, tu_pre_bs, tu_saved, plan, pch_bs_list, pch_bytes_list,
+            evaluate_pch_extensions(ctx, tune, cands, tu_pre_bs, tu_saved, plan, pch_bs_list, pch_bytes_list,
                                     best_ci, best_base_p, best_gain);
         }
 
@@ -443,35 +1169,178 @@ void HostVfsBuilder::plan_multi_pch(
         for (uint32_t t : match_tus) comp_gain += (comp_bytes - tu_saved[t]);
 
         // 4. Greedily augment with additional pure-guarded headers
-        if (allow_composite && match_tus.size() >= 8) {
-            augment_composite_pch(ctx, cands, tu_pre_bs, tu_saved, cand_gains,
+        if (allow_composite && match_tus.size() >= 4) {
+            augment_composite_pch(ctx, tune, cands, tu_pre_bs, tu_saved, cand_gains,
                                   comp_fids, comp_bs, comp_bytes, comp_gain, match_tus);
         }
 
         if (best_base_p < 0 && comp_fids.size() == 1) used_seed[best_ci] = true;
-
-        if (comp_fids.size() > 1) {
-            std::sort(comp_fids.begin(), comp_fids.end(), [&](int32_t a, int32_t b) {
-                double pa = direct_freq[a] ? ((double)direct_pos_sum[a] / (double)direct_freq[a]) : 1e9;
-                double pb = direct_freq[b] ? ((double)direct_pos_sum[b] / (double)direct_freq[b]) : 1e9;
-                return pa < pb;
-            });
-        }
 
         int8_t pid = (int8_t)plan.anchor_fids.size();
         plan.anchor_fids.push_back(comp_fids[0]);
         plan.anchor_groups.push_back(comp_fids);
         pch_bs_list.push_back(comp_bs);
         pch_bytes_list.push_back(comp_bytes);
+        pch_gain_list.push_back(comp_gain);
 
-        uint32_t cnt = 0;
         for (uint32_t t : match_tus) {
             if (comp_bytes <= tu_saved[t]) continue;
             tu_saved[t] = comp_bytes;
             plan.tu_pch_id[t] = pid;
-            cnt++;
         }
-        std::string vpath = "/__gpucc_pch_" + std::to_string((int)pid) + ".c";
+    }
+
+    // 5. Post-Assignment Free Common-Intersection Enrichment + Dead-PCH Pruning!
+    // Every TU assigned to PCH p unconditionally includes ALL headers in AND_{t in owners[p]} tu_pre_bs[t],
+    // so absorbing those guarded headers into PCH p loses ZERO TUs and is 100% sound!
+    uint32_t raw_np = (uint32_t)plan.anchor_groups.size();
+    std::vector<std::vector<uint32_t>> final_owners(raw_np);
+    for (uint32_t t = 0; t < nt; t++) {
+        int8_t pid = plan.tu_pch_id[t];
+        if (pid >= 0 && (uint32_t)pid < raw_np) final_owners[(uint32_t)pid].push_back(t);
+    }
+
+    if (allow_composite && raw_np > 0) {
+        global_vfs_pool().parallel_for(raw_np, [&](size_t pi) {
+            const auto& own = final_owners[pi];
+            if (own.empty()) return;
+            std::vector<uint64_t> common_bs(W);
+            memcpy(common_bs.data(), tu_pre_bs.data() + (size_t)own[0] * W, sizeof(uint64_t) * W);
+            for (size_t oi = 1; oi < own.size(); oi++) {
+                const uint64_t* tbs = tu_pre_bs.data() + (size_t)own[oi] * W;
+                for (uint32_t w = 0; w < W; w++) common_bs[w] &= tbs[w];
+            }
+            auto& fids = plan.anchor_groups[pi];
+            auto& pbs  = pch_bs_list[pi];
+            uint64_t& pbytes = pch_bytes_list[pi];
+            while (fids.size() < 48u && pbytes + 4096ULL <= tune.max_bytes) {
+                int best_c = -1;
+                uint64_t best_add = 0;
+                for (size_t ci = 0; ci < cands.size(); ci++) {
+                    int32_t hf = cands[ci].fid;
+                    uint32_t aw = (uint32_t)hf >> 6;
+                    uint64_t am = 1ULL << ((uint32_t)hf & 63u);
+                    if (pbs[aw] & am) continue;
+                    if (!(common_bs[aw] & am)) continue;
+                    if (!ctx.is_subset(cands[ci].bs, common_bs.data())) continue;
+                    uint64_t add_b = ctx.delta_bytes(cands[ci].bs, pbs.data());
+                    if (add_b >= 4096ULL && pbytes + add_b <= tune.max_bytes && add_b > best_add) {
+                        best_add = add_b;
+                        best_c = (int)ci;
+                    }
+                }
+                if (best_c < 0) break;
+                for (uint32_t w = 0; w < W; w++) pbs[w] |= cands[best_c].bs[w];
+                pbytes += best_add;
+                pch_gain_list[pi] += best_add * (uint64_t)own.size();
+                fids.push_back(cands[best_c].fid);
+            }
+        }, 1);
+        for (uint32_t p = 0; p < raw_np; p++) {
+            for (uint32_t t : final_owners[p]) tu_saved[t] = pch_bytes_list[p];
+        }
+    }
+
+    // 6. Critical-Path Tail-Shaving PCHs!
+    // Decl 3A wall time is bounded by max_t(unabsorbed header tokens of TU t), NOT just mean tokens!
+    // Spend remaining spare PCH slots shaving the worst kitchen-sink outlier TUs (rem_pre >= 640 KB).
+    if (allow_composite && avail_after_pp > 0u) {
+        std::vector<uint64_t> tu_tot_pre(nt, 0);
+        for (uint32_t t = 0; t < nt; t++) {
+            tu_tot_pre[t] = ctx.bitset_bytes(tu_pre_bs.data() + (size_t)t * W);
+        }
+        while (plan.anchor_groups.size() < avail_after_pp) {
+            int worst_t = -1;
+            uint64_t worst_rem = 0;
+            for (uint32_t t = 0; t < nt; t++) {
+                if (get_tu_pre_incs(t).empty()) continue;
+                uint64_t rem = (tu_tot_pre[t] > tu_saved[t]) ? (tu_tot_pre[t] - tu_saved[t]) : 0ULL;
+                if (rem > worst_rem) {
+                    worst_rem = rem;
+                    worst_t = (int)t;
+                }
+            }
+            if (worst_t < 0 || worst_rem < 640ULL * 1024ULL) break;
+
+            const uint32_t wt = (uint32_t)worst_t;
+            const uint64_t* wt_bs = tu_pre_bs.data() + (size_t)wt * W;
+            std::vector<int32_t> tail_fids;
+            std::vector<uint64_t> tail_bs(W, 0);
+            uint64_t tail_bytes = 0;
+
+            // Walk wt's exact pre-define #include order from scratch (which is a strict superset
+            // of any base PCH assigned to wt and preserves wt's exact native header ordering!).
+            for (int32_t h : get_tu_pre_incs(wt)) {
+                if (h < 0 || (uint32_t)h >= nf || files[h].guard_hash == 0) continue;
+                if (tail_bs[(uint32_t)h >> 6] & (1ULL << ((uint32_t)h & 63u))) continue;
+                int32_t sl = uniq_hdr_slot[h];
+                if (sl < 0) continue;
+                const uint64_t* hbs = hdr_closures.data() + (size_t)sl * W;
+                if (!ctx.is_subset(hbs, wt_bs)) continue;
+                uint64_t add_b = ctx.delta_bytes(hbs, tail_bs.data());
+                if (add_b >= 2048ULL && tail_bytes + add_b <= tune.max_bytes && tail_fids.size() < 96u) {
+                    for (uint32_t w = 0; w < W; w++) tail_bs[w] |= hbs[w];
+                    tail_bytes += add_b;
+                    tail_fids.push_back(h);
+                }
+            }
+            if (tail_fids.empty() || tail_bytes <= tu_saved[wt] + 256ULL * 1024ULL) {
+                // Prevent re-picking wt if its remaining unabsorbed headers are unguarded
+                tu_tot_pre[wt] = tu_saved[wt];
+                continue;
+            }
+
+            int8_t new_pid = (int8_t)plan.anchor_fids.size();
+            uint64_t tail_gain = 0;
+            for (uint32_t t = 0; t < nt; t++) {
+                if (tail_bytes <= tu_saved[t]) continue;
+                const uint64_t* tbs = tu_pre_bs.data() + (size_t)t * W;
+                bool ok = true;
+                for (int32_t hf : tail_fids) {
+                    if (!(tbs[(uint32_t)hf >> 6] & (1ULL << ((uint32_t)hf & 63u)))) { ok = false; break; }
+                }
+                if (ok && ctx.is_subset(tail_bs.data(), tbs)) {
+                    tail_gain += (tail_bytes - tu_saved[t]);
+                    tu_saved[t] = tail_bytes;
+                    plan.tu_pch_id[t] = new_pid;
+                }
+            }
+            plan.anchor_fids.push_back(tail_fids[0]);
+            plan.anchor_groups.push_back(std::move(tail_fids));
+            pch_bs_list.push_back(std::move(tail_bs));
+            pch_bytes_list.push_back(tail_bytes);
+            pch_gain_list.push_back(tail_gain);
+        }
+
+        // Recompute final_owners after tail-shaving assignments so dead base PCHs get pruned cleanly!
+        raw_np = (uint32_t)plan.anchor_groups.size();
+        final_owners.assign(raw_np, {});
+        for (uint32_t t = 0; t < nt; t++) {
+            int8_t pid = plan.tu_pch_id[t];
+            if (pid >= 0 && (uint32_t)pid < raw_np) final_owners[(uint32_t)pid].push_back(t);
+        }
+    }
+
+    // Prune any dead PCHs (0 final owners) & emit virtual PCH source files in deterministic order
+    std::vector<int32_t> new_anchor_fids;
+    std::vector<std::vector<int32_t>> new_anchor_groups;
+    std::vector<int32_t> old_to_new(raw_np, -1);
+    for (uint32_t p = 0; p < raw_np; p++) {
+        if (final_owners[p].empty()) continue;
+        auto& comp_fids = plan.anchor_groups[p];
+        if (comp_fids.size() > 1 && final_owners[p].size() > 1) {
+            std::sort(comp_fids.begin(), comp_fids.end(), [&](int32_t a, int32_t b) {
+                double pa = direct_freq[a] ? ((double)direct_pos_sum[a] / (double)direct_freq[a]) : 1e9;
+                double pb = direct_freq[b] ? ((double)direct_pos_sum[b] / (double)direct_freq[b]) : 1e9;
+                return pa < pb;
+            });
+        }
+        int32_t npid = (int32_t)new_anchor_fids.size();
+        old_to_new[p] = npid;
+        new_anchor_fids.push_back(comp_fids[0]);
+        new_anchor_groups.push_back(comp_fids);
+
+        std::string vpath = "/__gpucc_pch_" + std::to_string(npid) + ".c";
         std::string vsrc;
         std::string trace_names;
         for (size_t hi = 0; hi < comp_fids.size(); hi++) {
@@ -487,8 +1356,72 @@ void HostVfsBuilder::plan_multi_pch(
         int32_t sfid = add_virtual_file(vpath, vsrc);
         plan.synth_fids.push_back(sfid);
         if (getenv("GPUCC_TRACE")) {
-            fprintf(stderr, "[TRACE-PCH] PCH %2d: [%s] (%.0fKB -> +%.1fMB, %u TUs)\n",
-                    (int)pid, trace_names.c_str(), comp_bytes / 1024.0, comp_gain / 1048576.0, cnt);
+            fprintf(stderr, "[TRACE-PCH] PCH %2d: [%s] (%.0fKB -> +%.1fMB, %zu TUs, %zu hdrs)\n",
+                    npid, trace_names.c_str(), pch_bytes_list[p] / 1024.0, pch_gain_list[p] / 1048576.0,
+                    final_owners[p].size(), comp_fids.size());
         }
+    }
+    plan.anchor_fids.swap(new_anchor_fids);
+    plan.anchor_groups.swap(new_anchor_groups);
+    for (uint32_t t = 0; t < nt; t++) {
+        int8_t old_pid = plan.tu_pch_id[t];
+        if (old_pid >= 0 && (uint32_t)old_pid < raw_np) {
+            plan.tu_pch_id[t] = (int8_t)old_to_new[(uint32_t)old_pid];
+            if (plan.tu_pch_id[t] >= 0) tu_saved[t] = pch_bytes_list[(uint32_t)old_pid];
+        }
+    }
+
+    // Emit isolated pre-define PCHs (virtual #define header FIRST so cache sig is unique!)
+    for (const auto& pp : predef_pchs) {
+        int32_t npid = (int32_t)plan.anchor_fids.size();
+        if (npid >= (int32_t)max_pchs || npid >= 120) break;
+        std::string ph_path = "/__gpucc_predef_" + pp.macro + ".h";
+        int32_t ph_fid = add_virtual_file(ph_path, "#define " + pp.macro + "\n");
+        std::vector<int32_t> grp_fids;
+        grp_fids.reserve(1 + pp.anchors.size());
+        grp_fids.push_back(ph_fid);
+        for (int32_t hf : pp.anchors) grp_fids.push_back(hf);
+
+        std::string vpath = "/__gpucc_pch_" + std::to_string(npid) + ".c";
+        std::string vsrc = "#include \"" + ph_path + "\"\n";
+        std::string trace_names = "-D" + pp.macro;
+        for (int32_t hf : pp.anchors) {
+            std::string apath(paths_buf.c_str() + files[hf].path_off, files[hf].path_len);
+            vsrc += "#include \"" + apath + "\"\n";
+            if (getenv("GPUCC_TRACE")) {
+                size_t sl = apath.rfind("/include/");
+                trace_names += " + ";
+                trace_names += (sl != std::string::npos) ? apath.substr(sl + 9) : apath;
+            }
+        }
+        int32_t sfid = add_virtual_file(vpath, vsrc);
+        plan.anchor_fids.push_back(pp.anchors[0]);
+        plan.anchor_groups.push_back(std::move(grp_fids));
+        plan.synth_fids.push_back(sfid);
+        for (uint32_t t : pp.owners) {
+            plan.tu_pch_id[t] = (int8_t)npid;
+            tu_saved[t] = pp.bytes;
+        }
+        if (getenv("GPUCC_TRACE")) {
+            fprintf(stderr, "[TRACE-PCH] PCH %2d: [%s] (%.0fKB -> +%.1fMB, %zu TUs, %zu hdrs)\n",
+                    npid, trace_names.c_str(), pp.bytes / 1024.0, pp.gain / 1048576.0,
+                    pp.owners.size(), pp.anchors.size());
+        }
+    }
+    if (getenv("GPUCC_TRACE")) {
+        uint64_t tot_pre = 0, tot_sav = 0;
+        uint32_t cov_tus = 0, zero_pre_tus = 0;
+        for (uint32_t t = 0; t < nt; t++) {
+            uint64_t pb = ctx.bitset_bytes(tu_pre_bs.data() + (size_t)t * W);
+            tot_pre += pb;
+            tot_sav += tu_saved[t];
+            if (plan.tu_pch_id[t] >= 0) cov_tus++;
+            if (pb == 0) zero_pre_tus++;
+        }
+        fprintf(stderr, "[TRACE-PCH-SUM] pchs=%zu cov=%u/%u (zero_pre=%u) pre=%.1fMB saved=%.1fMB (%.1f%%) rem_pre=%.1fMB\n",
+                plan.synth_fids.size(), cov_tus, nt, zero_pre_tus,
+                tot_pre / 1048576.0, tot_sav / 1048576.0,
+                tot_pre ? (100.0 * (double)tot_sav / (double)tot_pre) : 0.0,
+                (tot_pre > tot_sav ? (tot_pre - tot_sav) : 0ULL) / 1048576.0);
     }
 }
