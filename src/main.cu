@@ -173,6 +173,27 @@ static bool write_preprocessed(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t
     return fflush(out) == 0;
 }
 
+// Predefined macros of an -m option for an instruction set, separated by spaces; nullptr if `a` is no such option.
+// __SSE2__ is not predefined without an option: the intrinsics are calls, so the scalar variant of a program is faster.
+static const char* isa_macros(const std::string& a) {
+#define GPUCC_SSE2   "__MMX__ __SSE__ __SSE2__"
+#define GPUCC_SSE3   GPUCC_SSE2 " __SSE3__"
+#define GPUCC_SSSE3  GPUCC_SSE3 " __SSSE3__"
+#define GPUCC_SSE4_1 GPUCC_SSSE3 " __SSE4_1__"
+#define GPUCC_SSE4_2 GPUCC_SSE4_1 " __SSE4_2__ __POPCNT__ __CRC32__"
+    static constexpr const char* opts[][2] = {
+        {"-msse", "__MMX__ __SSE__"}, {"-msse2", GPUCC_SSE2}, {"-msse3", GPUCC_SSE3}, {"-mssse3", GPUCC_SSSE3},
+        {"-msse4.1", GPUCC_SSE4_1}, {"-msse4.2", GPUCC_SSE4_2}, {"-msse4", GPUCC_SSE4_2}, {"-march=x86-64-v2", GPUCC_SSE4_2},
+        {"-maes", GPUCC_SSE2 " __AES__"}, {"-mpclmul", GPUCC_SSE2 " __PCLMUL__"}, {"-mpopcnt", "__POPCNT__"}, {"-mcrc32", "__CRC32__"} };
+#undef GPUCC_SSE2
+#undef GPUCC_SSE3
+#undef GPUCC_SSSE3
+#undef GPUCC_SSE4_1
+#undef GPUCC_SSE4_2
+    for (const auto& o : opts) if (a == o[0]) return o[1];
+    return nullptr;
+}
+
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -198,6 +219,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
+        else if (const char* isa = isa_macros(a)) {
+            for (const char* p = isa; *p;) {  // names up to the next space
+                const char* e = strchrnul(p, ' ');
+                opt.defines.emplace_back(p, (size_t)(e - p));
+                p = *e ? e + 1 : e;
+            }
+        }
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
