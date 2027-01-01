@@ -192,7 +192,13 @@ struct TuElfCacheState {
         return slabs.back().get();
     }
 
-    bool load_pack_fd_unlocked(int fd, const std::string& fname, bool from_l2, const std::string& l2_path) {
+    bool load_pack_fd_unlocked(
+        int fd,
+        const std::string& fname,
+        bool from_l2,
+        const std::string& l2_path,
+        const std::unordered_set<TuDigest256, TuDigestHash>* wanted = nullptr)
+    {
         struct stat st{};
         TuPackFileHeader hdr{};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -214,15 +220,25 @@ struct TuElfCacheState {
             return false;
         }
 
-        // Check if at least one entry is not already in map
+        // Validate recs and check if at least one entry is new (and matches `wanted` when scanning L1 fallback packs!)
         bool any_new = false;
+        bool any_wanted = (wanted == nullptr);
         for (const auto& r : recs) {
             if ((uint64_t)r.slab_off + r.elf_size > hdr.data_bytes) return false;
-            if (map.find(r.digest) == map.end()) any_new = true;
+            if (map.find(r.digest) == map.end()) {
+                any_new = true;
+                if (wanted && wanted->find(r.digest) != wanted->end()) {
+                    any_wanted = true;
+                }
+            }
         }
         if (!any_new) {
             loaded_pack_files.insert(fname);
             return true;
+        }
+        if (!any_wanted) {
+            // Unrelated or stale-binary pack: skip without allocating VRAM or reading payload!
+            return false;
         }
 
         DualSlab* sl = alloc_slab_unlocked((size_t)hdr.data_bytes);
@@ -281,14 +297,21 @@ struct TuElfCacheState {
             }
         }
 
-        // 2. Partial/incremental fallback: scan any unloaded .gtup packs in L1 (/dev/shm/gpucc_cache)
+        // 2. Partial/incremental fallback: scan L1 (/dev/shm/gpucc_cache) headers ONLY and load packs matching missing digests!
+        std::unordered_set<TuDigest256, TuDigestHash> wanted;
+        wanted.reserve(digests.size() * 2u + 8u);
+        for (const auto& d : digests) {
+            if (map.find(d) == map.end()) wanted.insert(d);
+        }
+        if (wanted.empty()) return;
+
         std::string l1_dir = gpucc::cache::get_l1_cache_dir();
         if (l1_dir.empty()) return;
         DIR* dir = ::opendir(l1_dir.c_str());
         if (!dir) return;
         struct dirent* de = nullptr;
         size_t scanned = 0;
-        while ((de = ::readdir(dir)) != nullptr && scanned < 16u) {
+        while ((de = ::readdir(dir)) != nullptr && scanned < 256u) {
             if (std::strncmp(de->d_name, "tupack_", 7) != 0) continue;
             std::string fn(de->d_name);
             if (fn.size() < 12 || fn.substr(fn.size() - 5) != ".gtup") continue;
@@ -296,8 +319,15 @@ struct TuElfCacheState {
             scanned++;
             int fd = ::open((l1_dir + "/" + fn).c_str(), O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
-                load_pack_fd_unlocked(fd, fn, false, "");
+                bool loaded = load_pack_fd_unlocked(fd, fn, false, "", &wanted);
                 ::close(fd);
+                if (loaded) {
+                    bool all_hit = true;
+                    for (const auto& d : wanted) {
+                        if (map.find(d) == map.end()) { all_hit = false; break; }
+                    }
+                    if (all_hit) break;
+                }
             }
         }
         ::closedir(dir);

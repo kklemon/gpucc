@@ -5726,19 +5726,19 @@ __global__ void k_init_perm_inelig(
 
     uint32_t max_nonleaf = callee_max_ops_dev(cfl, sym, ccnt, true);
     uint32_t src_nsyms = src_env.num_syms;
-    bool has_reloc = false;
+    bool has_perm_reloc = false;
     for (uint32_t i = 3u; i < n - 2u; i++) {
         const IrOp o = ops[i];
         uint8_t op = o.op;
         if (op == IR_PROLOGUE_SUB_RSP || op == IR_INLINE_ASM || op == IR_ASM_BARRIER ||
             op == IR_RAW_BYTES || op == IR_CALL_R64 ||
             (op == IR_LEA && o.r2 == 255u)) {
-            d_perm_inelig[jid] = 3u | (has_reloc ? 4u : 0u);
+            d_perm_inelig[jid] = 3u | (has_perm_reloc ? 4u : 0u);
             return;
         }
         if (op == IR_LEA_RIP_RELOC || op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S ||
-            op == IR_LEA_TLS || op == IR_CALL_SYM) {
-            has_reloc = true;
+            op == IR_LEA_TLS) {
+            has_perm_reloc = true;
             if (is_icf_dup && op == IR_LEA_RIP_RELOC && o.r2 != REL_SYM) {
                 d_perm_inelig[jid] = 7u;
                 return;
@@ -5751,15 +5751,23 @@ __global__ void k_init_perm_inelig(
                 d_perm_inelig[jid] = 7u;
                 return;
             }
+            // Only external undefined calls are permanently reloc-bearing before DAG inlining;
+            // intra-TU calls to static/inline helpers vanish once inlined bottom-up!
+            if (!is_lto_wave && !src_env.syms[csid].is_defined) {
+                has_perm_reloc = true;
+            }
         }
     }
     uint8_t bits = 0u;
-    if (has_reloc) bits |= 4u;
-    if (!is_global_o3 || has_reloc || is_icf_dup) bits |= 2u; // cannot be cross-TU LTO inlined
+    if (has_perm_reloc) bits |= 4u;
+    if (!is_global_o3 || has_perm_reloc || is_icf_dup) bits |= 2u; // cannot be cross-TU LTO inlined
     d_perm_inelig[jid] = bits;
 }
 
 __global__ void k_merge_perm_inelig(
+    const FuncJob* __restrict__ d_jobs,
+    const uint32_t* __restrict__ d_icf_canon,
+    const CalleeInfo* __restrict__ d_cinfo,
     uint32_t num_jobs,
     uint8_t* __restrict__ d_perm_inelig,
     uint8_t* __restrict__ d_perm_fail,
@@ -5778,6 +5786,20 @@ __global__ void k_merge_perm_inelig(
             uint8_t new_v = (uint8_t)(old_v | 3u | (pf & 4u));
             if (new_v != old_v) {
                 d_perm_inelig[jid] = new_v;
+                if (d_cur_chg) atomicAdd(d_cur_chg, 1u);
+            }
+        }
+    }
+    if (d_cinfo != nullptr && (d_cinfo[jid].eligible & 1u) != 0u && d_cinfo[jid].has_reloc != 0u) {
+        bool mod = (d_reclass[jid] != 0u);
+        if (!mod && d_icf_canon != nullptr && (d_jobs[jid].func_flags & 512u) != 0u) {
+            uint32_t cid = d_icf_canon[jid];
+            if (cid < num_jobs && d_reclass[cid] != 0u) mod = true;
+        }
+        if (!mod) {
+            uint8_t old_v = d_perm_inelig[jid];
+            if ((old_v & 4u) == 0u) {
+                d_perm_inelig[jid] = (uint8_t)(old_v | 4u);
                 if (d_cur_chg) atomicAdd(d_cur_chg, 1u);
             }
         }
@@ -6503,9 +6525,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 4) void k_inline_round(
                 (ops[2].imm & 15ULL) == 0ULL && ops[2].imm <= 0x20000000ULL)
             {
                 int32_t cur_frame = (int32_t)(uint32_t)ops[2].imm;
-                // Exact ICF canonical check: only block reloc-bearing callees if THIS job actually has ICF duplicates!
-                bool caller_is_icf_canon = (d_is_icf_canon != nullptr) ? (d_is_icf_canon[jid] != 0u)
-                                                                       : ((num_tus > 1u) && ((fj.func_flags & (1u | 256u)) != 0u));
+                // Exact ICF canonical check: only block reloc-bearing callees if ICF is active and THIS job has ICF duplicates!
+                bool caller_is_icf_canon = (d_is_icf_canon != nullptr) && (d_is_icf_canon[jid] != 0u);
 
                 CallSiteMatch* sites = wsc.sites;
                 uint32_t nsites = 0u;
@@ -7443,7 +7464,7 @@ void launch_ir_opt_inline_sroa(
                 d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_dirty, d_reclass, d_has_call,
                 d_call_cnt, d_perm_inelig, cur_chg, d_ctrl, prev_chg);
             k_merge_perm_inelig<<<(num_jobs + 255u) / 256u, 256u>>>(
-                num_jobs, d_perm_inelig, d_perm_fail, d_reclass, cur_chg, prev_chg);
+                d_jobs, d_icf_canon, d_cinfo, num_jobs, d_perm_inelig, d_perm_fail, d_reclass, cur_chg, prev_chg);
             k_sroa_clean<<<work_blocks, BLOCK_THREADS>>>(
                 d_jobs, d_sorted_job_idx, d_envs, num_jobs, sroa_cur,
                 d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_dirty, inter_sroa_lim, cur_chg, d_call_cnt,

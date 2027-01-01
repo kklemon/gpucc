@@ -389,6 +389,25 @@ __device__ inline bool icf_compute_key(
 
 static constexpr uint64_t ICF_PCH_REP_SENTINEL = 0xFFFFFFFFFFFFFFFEULL;
 
+__device__ inline bool icf_opt_skip_nonleaf_inline(
+    const TokenStreamSoA& cts, const TuEnv& env, const FuncJob& fj)
+{
+    uint32_t cfl = env.compile_flags;
+    if (cf_opt_level(cfl) < 2u || (cfl & (CF_KERNEL_MODEL | CF_NO_INLINE)) != 0u) return false;
+    if (fj.sym_id >= env.num_syms) return false;
+    const SymRec& sym = env.syms[fj.sym_id];
+    if ((sym.sym_flags & SYMF_INLINE) == 0u && (sym.pad_sym[0] & SYMF2_ALWAYS_INLINE) == 0u) return false;
+    if (!cts.d_kind || fj.body_start >= fj.body_end) return false;
+    uint32_t bs = fj.body_start, be = fj.body_end;
+    uint8_t prev = 0u;
+    for (uint32_t p = bs; p <= be; p++) {
+        uint8_t k = __ldg(cts.d_kind + p);
+        if (k == TK_LPAREN && (prev == TK_IDENT || prev == TK_RPAREN)) return true;
+        prev = k;
+    }
+    return false;
+}
+
 __device__ __forceinline__ uint32_t icf_ht_slot(uint64_t klo, uint64_t khi) {
     uint64_t x = (klo ^ (klo >> 32) ^ khi) * 0x9e3779b97f4a7c15ULL;
     return (uint32_t)((x ^ (x >> 32)) & (ICF_HT_CAP - 1u));
@@ -397,6 +416,7 @@ __device__ __forceinline__ uint32_t icf_ht_slot(uint64_t klo, uint64_t khi) {
 // Stage 1 (< 0.15ms): O(1) exact same-PCH deduplication by `(pid, body_start, body_end, compile_flags)`.
 // Eliminates 95%+ of redundant PCH hashing: ONLY 1 winner per unique `(pid, body_start)` proceeds to Stage 2!
 __global__ void k_icf_claim_stage1_pch(
+    TokenStreamSoA pch_ts,
     const TuEnv* __restrict__ d_envs,
     const TuEnv* __restrict__ d_pch_envs,
     const int8_t* __restrict__ d_tu_pch_id,
@@ -413,7 +433,8 @@ __global__ void k_icf_claim_stage1_pch(
         return;
     }
     int32_t pid = (int32_t)d_tu_pch_id[fj.tu_id];
-    if (pid < 0 || fj.tok_len < 4u || fj.tok_len > 4096u) {
+    if (pid < 0 || fj.tok_len < 4u || fj.tok_len > 4096u ||
+        icf_opt_skip_nonleaf_inline(pch_ts, d_envs[fj.tu_id], fj)) {
         d_job_keys[jid * 2u] = 0ULL;
         return;
     }
@@ -469,6 +490,10 @@ __global__ void k_icf_claim_stage2_cross(
     bool is_pch_rep = (d_job_keys[jid * 2u] == ICF_PCH_REP_SENTINEL);
     bool is_nonpch  = !(fj.func_flags & 256u) && ((fj.func_flags & 1u) != 0u);
     if (!is_pch_rep && !is_nonpch) return;
+    if (is_nonpch && icf_opt_skip_nonleaf_inline(ts, d_envs[fj.tu_id], fj)) {
+        d_job_keys[jid * 2u] = 0ULL;
+        return;
+    }
 
     uint32_t s1_slot = is_pch_rep ? (uint32_t)d_job_keys[jid * 2u + 1u] : UINT32_MAX;
     uint64_t klo = 0ULL, khi = 0ULL;
@@ -847,7 +872,7 @@ void launch_icf_claim(
     }
     uint32_t blks = (total_funcs + 255u) / 256u;
     k_icf_claim_stage1_pch<<<blks, 256>>>(
-        d_envs, d_pch_envs, d_tu_pch_id, d_jobs, total_funcs, d_ht, d_job_keys);
+        pch_ts, d_envs, d_pch_envs, d_tu_pch_id, d_jobs, total_funcs, d_ht, d_job_keys);
     k_icf_claim_stage2_cross<<<blks, 256>>>(
         ts, pch_ts, d_envs, d_pch_envs, d_tu_pch_id, d_pch_type_hash, pch_type_stride,
         d_jobs, total_funcs, d_ht, d_job_keys);
