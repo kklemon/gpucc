@@ -8,6 +8,7 @@
 #include "host/diag/diag_printer.hpp"
 #include "host/verify/ir_elf_verify.hpp"
 #include "host/vfs/vfs_builder.hpp"
+#include "host/vfs/persistent_cache.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -34,10 +35,36 @@ struct VfsSetupResult {
     std::vector<uint64_t> tu_tail_weights;
     bool vfs_tier1_hit = false;
     bool have_tracking = false;
+    uint64_t vfs_stat_hash = 0;
     uint64_t cur_pch_sig_lo = 0;
     uint64_t cur_pch_sig_hi = 0;
     double host_vfs_ms = 0.0;
 };
+
+uint64_t compute_vfs_stat_hash(
+    const std::vector<VfsTrackedFile>& files,
+    const std::vector<VfsTrackedDir>& dirs)
+{
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    mix((uint64_t)files.size());
+    for (const auto& f : files) {
+        mix((uint64_t)f.st_dev);
+        mix((uint64_t)f.st_ino);
+        mix((uint64_t)f.st_size);
+        mix((uint64_t)f.mtime_sec);
+        mix((uint64_t)f.mtime_nsec);
+    }
+    mix((uint64_t)dirs.size());
+    for (const auto& d : dirs) {
+        mix(d.exists ? 1ULL : 0ULL);
+        mix((uint64_t)d.st_dev);
+        mix((uint64_t)d.st_ino);
+        mix((uint64_t)d.mtime_sec);
+        mix((uint64_t)d.mtime_nsec);
+    }
+    return h ? h : 1ULL;
+}
 
 uint32_t compute_max_pchs(const CliOpts& opt, DaemonState* daemon, bool enable_pch) {
     if (!enable_pch) return 0u;
@@ -89,68 +116,163 @@ bool setup_vfs_and_snapshot(
 {
     auto t0 = Clock::now();
     std::string env_key, req_key;
+    build_daemon_keys(opt, enable_pch, max_pchs, env_key, req_key);
+    const uint64_t req_key_hash = fnv1a_hash(req_key.data(), (uint32_t)req_key.size());
     if (daemon) {
-        daemon->release_big_gpu_pools_if_low_vram(opt.inputs.size());
-        build_daemon_keys(opt, enable_pch, max_pchs, env_key, req_key);
+        daemon->release_big_gpu_pools_if_low_vram(opt.inputs.size(), req_key_hash);
     }
 
-    if (daemon && daemon->vfs_snap.valid && daemon->vfs_snap.req_key == req_key &&
-        daemon->vfs_snap.validate_disk_unchanged())
-    {
-        res.vfs_tier1_hit   = true;
-        res.vfs             = daemon->vfs_snap.cached_vfs;
-        res.all_tu_fids     = daemon->vfs_snap.cached_tu_fids;
-        res.tu_tail_weights = daemon->vfs_snap.cached_tu_weights;
-        res.pch_plan        = daemon->vfs_snap.cached_pch_plan;
-        res.cur_pch_sig_lo  = daemon->vfs_snap.pch_sig_lo;
-        res.cur_pch_sig_hi  = daemon->vfs_snap.pch_sig_hi;
-        if (getenv("GPUCC_TRACE")) {
-            fprintf(stderr, "[TRACE-VFS] Daemon Tier-1 VRAM VFS+Pass0 cache HIT (%zu files, %zu dirs validated)\n",
-                    daemon->vfs_snap.tracked_files.size(), daemon->vfs_snap.tracked_dirs.size());
-            fflush(stderr);
+    // Tier-1: Daemon 4-Slot LRU VRAM VFS+Pass0 Snapshot (1-us inotify + parallel fstatat fallback)
+    DaemonVfsSnapshot* target_slot = nullptr;
+    if (daemon) {
+        DaemonVfsSnapshot* hit_slot = daemon->find_vfs_slot(req_key_hash, req_key);
+        if (hit_slot) {
+            if (hit_slot->validate_disk_unchanged()) {
+                hit_slot->last_used = ++daemon->lru_clock;
+                if (daemon->active_pp_vfs_data != hit_slot->cached_vfs.d_data) {
+                    daemon->clear_active_pp();
+                }
+                res.vfs_tier1_hit   = true;
+                res.have_tracking   = true;
+                res.vfs_stat_hash   = hit_slot->vfs_stat_hash;
+                res.vfs             = hit_slot->cached_vfs;
+                res.all_tu_fids     = hit_slot->cached_tu_fids;
+                res.tu_tail_weights = hit_slot->cached_tu_weights;
+                res.pch_plan        = hit_slot->cached_pch_plan;
+                res.cur_pch_sig_lo  = hit_slot->pch_sig_lo;
+                res.cur_pch_sig_hi  = hit_slot->pch_sig_hi;
+                if (getenv("GPUCC_TRACE")) {
+                    fprintf(stderr, "[TRACE-VFS] Daemon Tier-1 VRAM VFS+Pass0 cache HIT (%zu files, %zu dirs validated)\n",
+                            hit_slot->tracked_files.size(), hit_slot->tracked_dirs.size());
+                    fflush(stderr);
+                }
+                auto t1 = Clock::now();
+                res.host_vfs_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                return true;
+            }
+            // Disk changed: reuse this slot's slab after invalidating
+            hit_slot->invalidate(false);
+            target_slot = hit_slot;
         }
-    } else {
-        if (daemon) daemon->vfs_snap.invalidate();
-        HostVfsBuilder vfs_b;
-        res.all_tu_fids = vfs_b.build_host(
-            opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
-            opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
-            enable_pch ? &res.pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr);
-        if (res.all_tu_fids.empty() && !opt.inputs.empty()) {
-            return false;
-        }
-        if (res.all_tu_fids.size() > opt.batch_size) {
-            vfs_b.compute_tu_tail_weights(res.all_tu_fids, res.tu_tail_weights);
-        }
+    }
 
-        // Join background CUDA init thread right before H2D upload
+    // Tier-2: Persistent Content-Addressed VFS Snapshot Cache (/dev/shm L1 + /var/tmp L2)
+    gpucc::cache::PersistentVfsHandle pvf_handle;
+    bool pvf_hit = gpucc::cache::try_open_and_validate_persistent_vfs(req_key, pvf_handle);
+    if (pvf_hit) {
         if (cuda_init_thr.joinable()) {
             cuda_init_thr.join();
             wall_t0 = Clock::now();
             t0 = wall_t0;
         }
-
-        std::vector<VfsTrackedFile> tracked_files;
-        std::vector<VfsTrackedDir>  tracked_dirs;
         if (daemon) {
-            gpu_frontend_invalidate_pp_cache();
-            res.have_tracking = vfs_b.collect_tracking_and_pch_sig(
-                env_key, res.pch_plan, tracked_files, tracked_dirs, res.cur_pch_sig_lo, res.cur_pch_sig_hi);
+            if (!target_slot) target_slot = daemon->pick_vfs_victim();
+            if (daemon->active_pp_vfs_data == target_slot->cached_vfs.d_data) {
+                gpu_frontend_invalidate_pp_cache();
+                daemon->clear_active_pp();
+            }
+            target_slot->invalidate(false);
         }
-        vfs_b.upload_to_gpu(res.vfs, daemon ? &daemon->vfs_slab : nullptr);
-        if (daemon && res.have_tracking) {
-            daemon->vfs_snap.req_key           = req_key;
-            daemon->vfs_snap.tracked_files     = std::move(tracked_files);
-            daemon->vfs_snap.tracked_dirs      = std::move(tracked_dirs);
-            daemon->vfs_snap.cached_vfs        = res.vfs;
-            daemon->vfs_snap.cached_tu_fids    = res.all_tu_fids;
-            daemon->vfs_snap.cached_tu_weights = res.tu_tail_weights;
-            daemon->vfs_snap.cached_pch_plan   = res.pch_plan;
-            daemon->vfs_snap.pch_sig_lo        = res.cur_pch_sig_lo;
-            daemon->vfs_snap.pch_sig_hi        = res.cur_pch_sig_hi;
-            daemon->vfs_snap.valid             = true;
+        if (gpucc::cache::upload_persistent_vfs(pvf_handle, res.vfs, target_slot ? &target_slot->slab : nullptr)) {
+            res.all_tu_fids     = std::move(pvf_handle.all_tu_fids);
+            res.tu_tail_weights = std::move(pvf_handle.tu_tail_weights);
+            res.pch_plan        = std::move(pvf_handle.pch_plan);
+            res.cur_pch_sig_lo  = pvf_handle.pch_sig_lo;
+            res.cur_pch_sig_hi  = pvf_handle.pch_sig_hi;
+            res.have_tracking   = true;
+            res.vfs_stat_hash   = compute_vfs_stat_hash(pvf_handle.tracked_files, pvf_handle.tracked_dirs);
+            if (daemon && target_slot) {
+                target_slot->req_key_hash      = req_key_hash;
+                target_slot->vfs_stat_hash     = res.vfs_stat_hash;
+                target_slot->req_key           = req_key;
+                target_slot->tracked_files     = std::move(pvf_handle.tracked_files);
+                target_slot->tracked_dirs      = std::move(pvf_handle.tracked_dirs);
+                target_slot->dir_file_order    = std::move(pvf_handle.dir_file_order);
+                target_slot->val_units         = std::move(pvf_handle.val_units);
+                target_slot->arm_inotify();
+                target_slot->cached_vfs        = res.vfs;
+                target_slot->cached_tu_fids    = res.all_tu_fids;
+                target_slot->cached_tu_weights = res.tu_tail_weights;
+                target_slot->cached_pch_plan   = res.pch_plan;
+                target_slot->pch_sig_lo        = res.cur_pch_sig_lo;
+                target_slot->pch_sig_hi        = res.cur_pch_sig_hi;
+                target_slot->last_used         = ++daemon->lru_clock;
+                target_slot->valid             = true;
+                gpu_frontend_invalidate_pp_cache();
+                daemon->clear_active_pp();
+            }
+            if (getenv("GPUCC_TRACE")) {
+                fprintf(stderr, "[TRACE-VFS] Persistent /dev/shm VFS cache HIT (%u files, %.2fMB WC-DMA)\n",
+                        res.vfs.num_files, pvf_handle.upload_total_bytes / 1048576.0);
+                fflush(stderr);
+            }
+            auto t1 = Clock::now();
+            res.host_vfs_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return true;
         }
+    }
+
+    // Cold Miss: full HostVfsBuilder scan + assembly + H2D upload
+    HostVfsBuilder vfs_b;
+    res.all_tu_fids = vfs_b.build_host(
+        opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
+        opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
+        enable_pch ? &res.pch_plan : nullptr, max_pchs,
+        daemon ? &daemon->vfs_cache : nullptr);
+    if (res.all_tu_fids.empty() && !opt.inputs.empty()) {
+        return false;
+    }
+    if (res.all_tu_fids.size() > opt.batch_size) {
+        vfs_b.compute_tu_tail_weights(res.all_tu_fids, res.tu_tail_weights);
+    }
+
+    // Collect file/dir tracking + content-addressed PCH signature (in BOTH daemon and standalone modes!)
+    std::vector<VfsTrackedFile> tracked_files;
+    std::vector<VfsTrackedDir>  tracked_dirs;
+    res.have_tracking = vfs_b.collect_tracking_and_pch_sig(
+        env_key, res.pch_plan, tracked_files, tracked_dirs, res.cur_pch_sig_lo, res.cur_pch_sig_hi);
+    if (res.have_tracking) {
+        res.vfs_stat_hash = compute_vfs_stat_hash(tracked_files, tracked_dirs);
+    }
+
+    // Join background CUDA init thread right before H2D upload
+    if (cuda_init_thr.joinable()) {
+        cuda_init_thr.join();
+        wall_t0 = Clock::now();
+        t0 = wall_t0;
+    }
+
+    if (daemon) {
+        if (!target_slot) target_slot = daemon->pick_vfs_victim();
+        target_slot->invalidate(false);
+        gpu_frontend_invalidate_pp_cache();
+        daemon->clear_active_pp();
+    }
+    vfs_b.upload_to_gpu(res.vfs, target_slot ? &target_slot->slab : nullptr);
+
+    if (res.have_tracking) {
+        // Persist VFS snapshot to /dev/shm (+ /var/tmp) for future cold processes / fresh daemons
+        gpucc::cache::save_persistent_vfs(
+            req_key, vfs_b, tracked_files, tracked_dirs,
+            res.all_tu_fids, res.tu_tail_weights, res.pch_plan,
+            res.cur_pch_sig_lo, res.cur_pch_sig_hi);
+    }
+
+    if (daemon && target_slot && res.have_tracking) {
+        target_slot->req_key_hash      = req_key_hash;
+        target_slot->vfs_stat_hash     = res.vfs_stat_hash;
+        target_slot->req_key           = req_key;
+        target_slot->tracked_files     = std::move(tracked_files);
+        target_slot->tracked_dirs      = std::move(tracked_dirs);
+        target_slot->build_validation_plan();
+        target_slot->cached_vfs        = res.vfs;
+        target_slot->cached_tu_fids    = res.all_tu_fids;
+        target_slot->cached_tu_weights = res.tu_tail_weights;
+        target_slot->cached_pch_plan   = res.pch_plan;
+        target_slot->pch_sig_lo        = res.cur_pch_sig_lo;
+        target_slot->pch_sig_hi        = res.cur_pch_sig_hi;
+        target_slot->last_used         = ++daemon->lru_clock;
+        target_slot->valid             = true;
     }
 
     auto t1 = Clock::now();
@@ -168,44 +290,120 @@ const GpuPchContext* setup_multi_pch(
 {
     pch_build_ms = 0.0;
     if (!enable_pch || vfs_res.pch_plan.synth_fids.empty()) return nullptr;
+    const uint32_t K = (uint32_t)vfs_res.pch_plan.synth_fids.size();
 
+    // Tier-1 / Tier-2: Daemon 4-Slot LRU VRAM Multi-PCH Cache
     if (daemon && (vfs_res.vfs_tier1_hit || vfs_res.have_tracking)) {
-        bool pch_sig_match = daemon->cached_pch_valid &&
-                             daemon->cached_pch.num_pchs == vfs_res.pch_plan.synth_fids.size() &&
-                             daemon->cached_pch_sig_lo == vfs_res.cur_pch_sig_lo &&
-                             daemon->cached_pch_sig_hi == vfs_res.cur_pch_sig_hi;
-        if (vfs_res.vfs_tier1_hit && pch_sig_match) {
-            if (getenv("GPUCC_TRACE")) {
-                fprintf(stderr, "[TRACE-PCH] Daemon Tier-1 VRAM PCH cache HIT (%u PCHs, 0.00ms!)\n",
-                        daemon->cached_pch.num_pchs);
-                fflush(stderr);
+        DaemonPchSlot* hit = daemon->find_pch_slot(K, opt.compile_flags, vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi);
+        if (hit) {
+            hit->last_used = ++daemon->lru_clock;
+            if (vfs_res.vfs_tier1_hit &&
+                daemon->active_pp_pch_matches(vfs_res.vfs.d_data, K, opt.compile_flags,
+                                              vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi)) {
+                if (getenv("GPUCC_TRACE")) {
+                    fprintf(stderr, "[TRACE-PCH] Daemon Tier-1 VRAM PCH cache HIT (%u PCHs, 0.00ms!)\n",
+                            hit->ctx.num_pchs);
+                    fflush(stderr);
+                }
+                return &hit->ctx;
             }
-            return &daemon->cached_pch;
-        }
-        if (pch_sig_match) {
-            gpu_pp_refresh_pch_states(vfs_res.vfs, vfs_res.pch_plan.synth_fids, pch_build_ms);
+            if (!pp_try_load_persistent_pass0_and_pchs(
+                    vfs_res.vfs, K, opt.compile_flags, vfs_res.vfs_stat_hash,
+                    vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi, pch_build_ms)) {
+                gpu_pp_refresh_pch_states(vfs_res.vfs, vfs_res.pch_plan.synth_fids, pch_build_ms);
+                pp_save_persistent_pass0_and_pchs(
+                    vfs_res.vfs, K, opt.compile_flags, vfs_res.vfs_stat_hash,
+                    vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi);
+            }
+            daemon->set_active_pp_pch(vfs_res.vfs.d_data, K, opt.compile_flags,
+                                      vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi);
             if (getenv("GPUCC_TRACE")) {
                 fprintf(stderr, "[TRACE-PCH] Daemon Tier-2 VRAM PCH cache HIT (%u PCHs, refresh=%.2fms!)\n",
-                        daemon->cached_pch.num_pchs, pch_build_ms);
+                        hit->ctx.num_pchs, pch_build_ms);
                 fflush(stderr);
             }
-            return &daemon->cached_pch;
+            return &hit->ctx;
         }
-        if (daemon->cached_pch_valid) {
-            gpu_release_multi_pch(daemon->cached_pch);
-            daemon->cached_pch_valid = false;
-        }
-        gpu_build_multi_pch(vfs_res.vfs, vfs_res.pch_plan.synth_fids, opt.compile_flags,
-                            daemon->cached_pch, pch_build_ms);
-        daemon->cached_pch_sig_lo = vfs_res.cur_pch_sig_lo;
-        daemon->cached_pch_sig_hi = vfs_res.cur_pch_sig_hi;
-        daemon->cached_pch_valid  = (daemon->cached_pch.num_pchs > 0);
-        return daemon->cached_pch_valid ? &daemon->cached_pch : nullptr;
     }
 
+    // Tier-3: Persistent Two-Tier (/dev/shm L1 + /var/tmp L2) Multi-PCH + Pass0 Cache with WC-DMA!
+    if (vfs_res.have_tracking && (vfs_res.cur_pch_sig_lo != 0 || vfs_res.cur_pch_sig_hi != 0)) {
+        auto tp0 = Clock::now();
+        DaemonPchSlot* slot = daemon ? daemon->pick_pch_victim() : nullptr;
+        GpuPchContext& target_ctx = slot ? slot->ctx : local_pch_ctx;
+        gpucc::cache::PersistentPchLoadJob load_job;
+        if (gpucc::cache::prepare_persistent_pch_load(
+                opt.compile_flags, K, vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi,
+                target_ctx, load_job)) {
+            double pp0_ms = 0.0;
+            bool pp0_hit = pp_try_load_persistent_pass0_and_pchs(
+                vfs_res.vfs, K, opt.compile_flags, vfs_res.vfs_stat_hash,
+                vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi, pp0_ms);
+            bool dma_ok = false;
+            if (pp0_hit) {
+                // Both Pass0+PpPch AND Multi-PCH hit /dev/shm -> pure WC-pinned DMA (~10-15ms total!)
+                dma_ok = gpucc::cache::execute_persistent_pch_dma(load_job);
+            } else {
+                // Overlap parallel WC-pinned H2D DMA on non-blocking streams with gpu_pp_refresh_pch_states on stream 0!
+                std::thread dma_thr([&]() {
+                    dma_ok = gpucc::cache::execute_persistent_pch_dma(load_job);
+                });
+                gpu_pp_refresh_pch_states(vfs_res.vfs, vfs_res.pch_plan.synth_fids, pp0_ms);
+                dma_thr.join();
+                if (dma_ok) {
+                    pp_save_persistent_pass0_and_pchs(
+                        vfs_res.vfs, K, opt.compile_flags, vfs_res.vfs_stat_hash,
+                        vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi);
+                }
+            }
+
+            if (dma_ok && target_ctx.num_pchs == K) {
+                pch_build_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                if (slot) {
+                    slot->compile_flags = opt.compile_flags;
+                    slot->sig_lo        = vfs_res.cur_pch_sig_lo;
+                    slot->sig_hi        = vfs_res.cur_pch_sig_hi;
+                    slot->last_used     = ++daemon->lru_clock;
+                    slot->valid         = true;
+                    daemon->set_active_pp_pch(vfs_res.vfs.d_data, K, opt.compile_flags,
+                                              vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi);
+                }
+                if (getenv("GPUCC_TRACE")) {
+                    fprintf(stderr, "[TRACE-PCH] Persistent /dev/shm Multi-PCH cache HIT (%u PCHs, total=%.2fms, pp0=%s %.2fms!)\n",
+                            K, pch_build_ms, pp0_hit ? "HIT" : "REFRESH", pp0_ms);
+                    fflush(stderr);
+                }
+                return &target_ctx;
+            }
+            gpu_release_multi_pch(target_ctx);
+        }
+    }
+
+    // Cold Miss: build Multi-PCH on GPU and persist to /dev/shm (+ /var/tmp)
+    DaemonPchSlot* slot = daemon ? daemon->pick_pch_victim() : nullptr;
+    GpuPchContext& target_ctx = slot ? slot->ctx : local_pch_ctx;
     gpu_build_multi_pch(vfs_res.vfs, vfs_res.pch_plan.synth_fids, opt.compile_flags,
-                        local_pch_ctx, pch_build_ms);
-    return (local_pch_ctx.num_pchs > 0) ? &local_pch_ctx : nullptr;
+                        target_ctx, pch_build_ms);
+    if (target_ctx.num_pchs > 0) {
+        if (vfs_res.have_tracking && (vfs_res.cur_pch_sig_lo != 0 || vfs_res.cur_pch_sig_hi != 0)) {
+            gpucc::cache::save_persistent_pch(
+                opt.compile_flags, vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi, target_ctx);
+            pp_save_persistent_pass0_and_pchs(
+                vfs_res.vfs, K, opt.compile_flags, vfs_res.vfs_stat_hash,
+                vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi);
+        }
+        if (slot) {
+            slot->compile_flags = opt.compile_flags;
+            slot->sig_lo        = vfs_res.cur_pch_sig_lo;
+            slot->sig_hi        = vfs_res.cur_pch_sig_hi;
+            slot->last_used     = ++daemon->lru_clock;
+            slot->valid         = true;
+            daemon->set_active_pp_pch(vfs_res.vfs.d_data, K, opt.compile_flags,
+                                      vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi);
+        }
+        return &target_ctx;
+    }
+    return nullptr;
 }
 
 // Tail-Wave Scheduling (multi-wave builds):
@@ -584,13 +782,14 @@ int run_compile_impl(
     stem_counts.reserve(opt.inputs.size() * 2 + 16);
     for (const auto& p : opt.inputs) stem_counts[fast_stem(p)]++;
 
-    // Cold-start overlap: initialize CUDA context in background in parallel with HostVfsBuilder
+    // Cold-start overlap: initialize CUDA context + WC-pinned DMA pool in background with HostVfsBuilder
     std::thread cuda_init_thr;
     if (!daemon) {
         cuda_init_thr = std::thread([]() {
             cudaFree(0);
             CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 57344));
             (void)gpu_dev_info();
+            gpucc::cache::warm_wc_h2d_pool();
         });
     }
 
@@ -639,7 +838,11 @@ int run_compile_impl(
         for (uint32_t pos = 0; pos < total_tus; pos++) {
             uint32_t orig_idx = wave_order[pos];
             bool dup = stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
-            if (total_tus == 1 && !opt.out_file.empty()) {
+            if (!opt.batch_out_files.empty() && orig_idx < opt.batch_out_files.size() &&
+                !opt.batch_out_files[orig_idx].empty()) {
+                all_out_paths[pos] = opt.batch_out_files[orig_idx];
+                all_rel_names[pos] = fast_stem(opt.batch_out_files[orig_idx]) + ".o";
+            } else if (total_tus == 1 && !opt.out_file.empty()) {
                 all_out_paths[pos] = opt.out_file;
                 all_rel_names[pos] = fast_stem(opt.out_file) + ".o";
             } else {
@@ -1132,7 +1335,7 @@ int run_compile_impl(
         } else {
         bool wave_precreated = precreator.wait_wave(w);
         OutputSink sink;
-        sink.dir_fd = (total_tus == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
+        sink.dir_fd = (!opt.batch_out_files.empty() || (total_tus == 1 && !opt.out_file.empty())) ? -1 : out_dir_fd;
         sink.archive_path = opt.emit_archive;
         sink.paths.resize(w_count);
         sink.rel_names.resize(w_count);
@@ -1242,6 +1445,12 @@ int run_compile_impl(
     }
     if (in_vram_mode) {
         CUDA_CHECK(cudaStreamSynchronize(0));
+    }
+    if (!vfs_res.vfs_tier1_hit && active_pch && active_pch->num_pchs > 0 &&
+        vfs_res.have_tracking && vfs_res.vfs.num_files >= 64u) {
+        pp_save_persistent_hdr_caches(
+            vfs_res.vfs, active_pch->num_pchs, opt.compile_flags,
+            vfs_res.vfs_stat_hash, vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi);
     }
 
     auto wall_t1 = Clock::now();

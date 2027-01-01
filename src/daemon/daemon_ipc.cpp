@@ -3,18 +3,23 @@
 #include "daemon/protocol.h"
 #include "driver/cli.hpp"
 #include "driver/wave_runner.hpp"
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <deque>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,6 +46,178 @@ int read_str_fd_timeout(int fd, std::string& out, int64_t deadline_ms) {
         if (r != 1) return r;
     }
     return 1;
+}
+
+void send_daemon_resp(int cfd, int rc, const std::string& out_s, const std::string& err_s) {
+    size_t resp_len = 12u + out_s.size() + err_s.size();
+    uint8_t stack_resp[16384];
+    std::vector<uint8_t> heap_resp;
+    uint8_t* rp = stack_resp;
+    if (resp_len > sizeof(stack_resp)) {
+        heap_resp.resize(resp_len);
+        rp = heap_resp.data();
+    }
+    auto put_u32 = [](uint8_t* p, uint32_t v) {
+        p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+        p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+    };
+    size_t off = 0;
+    put_u32(rp + off, (uint32_t)(int32_t)rc); off += 4;
+    put_u32(rp + off, (uint32_t)out_s.size()); off += 4;
+    if (!out_s.empty()) { memcpy(rp + off, out_s.data(), out_s.size()); off += out_s.size(); }
+    put_u32(rp + off, (uint32_t)err_s.size()); off += 4;
+    if (!err_s.empty()) { memcpy(rp + off, err_s.data(), err_s.size()); off += err_s.size(); }
+    gpucc_write_all_fd(cfd, rp, off);
+    ::close(cfd);
+}
+
+struct ReqBufReader {
+    int fd;
+    uint8_t buf[16384];
+    size_t pos = 0;
+    size_t len = 0;
+
+    bool fill() {
+        pos = 0;
+        len = 0;
+        for (;;) {
+            ssize_t r = ::read(fd, buf, sizeof(buf));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            len = (size_t)r;
+            return true;
+        }
+    }
+    bool read_exact(void* dst, size_t n) {
+        uint8_t* p = (uint8_t*)dst;
+        size_t got = 0;
+        while (got < n) {
+            if (pos == len && !fill()) return false;
+            size_t take = (n - got < len - pos) ? (n - got) : (len - pos);
+            memcpy(p + got, buf + pos, take);
+            pos += take;
+            got += take;
+        }
+        return true;
+    }
+    bool read_u32(uint32_t& out) {
+        uint8_t t[4];
+        if (!read_exact(t, 4)) return false;
+        out = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
+              ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+        return true;
+    }
+    bool read_str(std::string& out) {
+        uint32_t slen = 0;
+        if (!read_u32(slen) || slen > (64u << 20)) return false;
+        out.resize(slen);
+        return (slen == 0) || read_exact(&out[0], slen);
+    }
+};
+
+struct DaemonReq {
+    int cfd = -1;
+    uint32_t cmd = 0;
+    std::string cwd;
+    std::vector<std::pair<std::string, std::string>> envs;
+    std::vector<std::string> args;
+    CliOpts opt;
+    bool opt_parsed = false;
+    bool opt_ok = false;
+};
+
+bool accept_and_read_req(int srv, DaemonReq& req) {
+    for (;;) {
+        int cfd = ::accept(srv, nullptr, nullptr);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        ReqBufReader rr{};
+        rr.fd = cfd;
+        uint32_t magic = 0, cmd = 0;
+        if (!rr.read_u32(magic) || magic != GPUCC_DAEMON_MAGIC || !rr.read_u32(cmd)) {
+            ::close(cfd);
+            return false;
+        }
+        req = DaemonReq{};
+        req.cfd = cfd;
+        req.cmd = cmd;
+        if (cmd == GPUCC_DCMD_STOP) return true;
+        if (cmd != GPUCC_DCMD_COMPILE) {
+            ::close(cfd);
+            return false;
+        }
+        uint32_t nenv = 0, rargc = 0;
+        if (!rr.read_str(req.cwd) || !rr.read_u32(nenv)) { ::close(cfd); return false; }
+        req.envs.resize(nenv);
+        bool ok = true;
+        for (uint32_t i = 0; i < nenv && ok; i++) ok = rr.read_str(req.envs[i].first) && rr.read_str(req.envs[i].second);
+        if (ok) ok = rr.read_u32(rargc);
+        req.args.resize(rargc);
+        for (uint32_t i = 0; i < rargc && ok; i++) ok = rr.read_str(req.args[i]);
+        if (!ok) { ::close(cfd); return false; }
+        if (req.envs.size() > 1) {
+            std::sort(req.envs.begin(), req.envs.end());
+        }
+        return true;
+    }
+}
+
+void ensure_req_parsed(DaemonReq& req) {
+    if (req.opt_parsed) return;
+    req.opt_parsed = true;
+    std::vector<char*> cargv(req.args.size());
+    for (size_t i = 0; i < req.args.size(); i++) cargv[i] = &req.args[i][0];
+    req.opt = CliOpts{};
+    req.opt_ok = parse_cli_opts((int)req.args.size(), cargv.data(), req.opt);
+}
+
+bool is_batchable_compile(const CliOpts& o) {
+    return o.compile_only &&
+           o.inputs.size() == 1 &&
+           !o.dump_pp && !o.dump_tokens && !o.dump_ir &&
+           !o.show_help && !o.profile &&
+           o.emit_archive.empty() &&
+           !o.has_link_payload_items() &&
+           (o.compile_flags & CF_SYNTAX_ONLY) == 0u;
+}
+
+bool batch_opts_compatible(const CliOpts& a, const CliOpts& b) {
+    return a.compile_flags == b.compile_flags &&
+           a.is_c11 == b.is_c11 &&
+           a.nostdinc == b.nostdinc &&
+           a.builtin_inc == b.builtin_inc &&
+           a.inc_dirs == b.inc_dirs &&
+           a.defines == b.defines &&
+           a.force_includes == b.force_includes &&
+           a.out_dir == b.out_dir &&
+           a.verify_ir == b.verify_ir &&
+           a.verify_elf == b.verify_elf &&
+           a.verify_braces == b.verify_braces;
+}
+
+std::string resolve_single_out_path(const CliOpts& o) {
+    if (!o.out_file.empty()) return o.out_file;
+    std::string full, rel;
+    make_obj_names(o.inputs[0], o.out_dir, 0, false, full, rel);
+    return full;
+}
+
+bool poll_fd_readable_us(int fd, int64_t wait_us) {
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    struct timespec ts{};
+    if (wait_us > 0) {
+        ts.tv_sec  = wait_us / 1000000LL;
+        ts.tv_nsec = (wait_us % 1000000LL) * 1000LL;
+    }
+    int r = ::ppoll(&pfd, 1, &ts, nullptr);
+    return (r > 0 && (pfd.revents & POLLIN) != 0);
 }
 
 } // namespace
@@ -165,7 +342,7 @@ int run_daemon_server(const std::string& sock_path) {
             ::close(pfd);
         }
     }
-    if (::listen(srv, 64) != 0) {
+    if (::listen(srv, 256) != 0) {
         perror("gpucc --daemon listen");
         ::close(srv);
         ::unlink(sock_path.c_str());
@@ -183,99 +360,35 @@ int run_daemon_server(const std::string& sock_path) {
     std::vector<std::string> prev_env_keys;
     for (size_t i = 0; i < GPUCC_DAEMON_ENV_KEY_COUNT; i++) ::unsetenv(GPUCC_DAEMON_ENV_KEYS[i]);
 
-    struct ReqBufReader {
-        int fd;
-        uint8_t buf[16384];
-        size_t pos = 0;
-        size_t len = 0;
-
-        bool fill() {
-            pos = 0;
-            len = 0;
-            for (;;) {
-                ssize_t r = ::read(fd, buf, sizeof(buf));
-                if (r < 0) {
-                    if (errno == EINTR) continue;
-                    return false;
-                }
-                if (r == 0) return false;
-                len = (size_t)r;
-                return true;
-            }
-        }
-        bool read_exact(void* dst, size_t n) {
-            uint8_t* p = (uint8_t*)dst;
-            size_t got = 0;
-            while (got < n) {
-                if (pos == len && !fill()) return false;
-                size_t take = (n - got < len - pos) ? (n - got) : (len - pos);
-                memcpy(p + got, buf + pos, take);
-                pos += take;
-                got += take;
-            }
-            return true;
-        }
-        bool read_u32(uint32_t& out) {
-            uint8_t t[4];
-            if (!read_exact(t, 4)) return false;
-            out = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
-                  ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
-            return true;
-        }
-        bool read_str(std::string& out) {
-            uint32_t slen = 0;
-            if (!read_u32(slen) || slen > (64u << 20)) return false;
-            out.resize(slen);
-            return (slen == 0) || read_exact(&out[0], slen);
-        }
-    };
-
     const bool daemon_debug = (getenv("GPUCC_DAEMON_DEBUG") != nullptr);
+    std::deque<DaemonReq> pending_reqs;
 
-    while (true) {
-        int cfd = ::accept(srv, nullptr, nullptr);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        ReqBufReader rr{};
-        rr.fd = cfd;
-        uint32_t magic = 0, cmd = 0;
-        if (!rr.read_u32(magic) || magic != GPUCC_DAEMON_MAGIC || !rr.read_u32(cmd)) {
-            ::close(cfd);
-            continue;
-        }
-        if (cmd == GPUCC_DCMD_STOP) {
-            uint8_t stop_resp[12] = {};
-            gpucc_write_all_fd(cfd, stop_resp, sizeof(stop_resp));
-            ::close(cfd);
-            break;
-        }
-        if (cmd != GPUCC_DCMD_COMPILE) { ::close(cfd); continue; }
-
-        std::string cwd;
-        uint32_t nenv = 0, rargc = 0;
-        if (!rr.read_str(cwd) || !rr.read_u32(nenv)) { ::close(cfd); continue; }
-        std::vector<std::pair<std::string, std::string>> envs(nenv);
-        bool ok = true;
-        for (uint32_t i = 0; i < nenv && ok; i++) ok = rr.read_str(envs[i].first) && rr.read_str(envs[i].second);
-        if (ok) ok = rr.read_u32(rargc);
-        std::vector<std::string> args(rargc);
-        for (uint32_t i = 0; i < rargc && ok; i++) ok = rr.read_str(args[i]);
-        if (!ok) { ::close(cfd); continue; }
-
-        // Apply client env & cwd (skip redundant unsetenv/chdir on steady-state daemon calls!)
+    auto apply_env_and_cwd = [&](const DaemonReq& r) {
         for (const auto& k : prev_env_keys) ::unsetenv(k.c_str());
         prev_env_keys.clear();
-        for (const auto& kv : envs) {
+        for (const auto& kv : r.envs) {
             ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
             prev_env_keys.push_back(kv.first);
         }
-        if (!cwd.empty() && cwd != last_cwd) {
-            if (::chdir(cwd.c_str()) == 0) last_cwd = cwd;
+        if (!r.cwd.empty() && r.cwd != last_cwd) {
+            if (::chdir(r.cwd.c_str()) == 0) last_cwd = r.cwd;
         }
+    };
 
-        // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds
+    auto read_memfd = [](int mfd, bool& dirty) -> std::string {
+        off_t sz = ::lseek(mfd, 0, SEEK_END);
+        std::string s;
+        if (sz > 0) {
+            dirty = true;
+            s.resize((size_t)sz);
+            ::lseek(mfd, 0, SEEK_SET);
+            gpucc_read_all_fd(mfd, &s[0], (size_t)sz);
+        }
+        return s;
+    };
+
+    auto run_captured = [&](const CliOpts& opt, bool opt_ok, int& out_rc,
+                            std::string& out_s, std::string& err_s, bool& fatal_cuda) {
         if (prev_out_dirty) {
             if (::ftruncate(mf_out, 0) != 0) {}
             ::lseek(mf_out, 0, SEEK_SET);
@@ -290,34 +403,19 @@ int run_daemon_server(const std::string& sock_path) {
         ::dup2(mf_out, STDOUT_FILENO);
         if (!daemon_debug) ::dup2(mf_err, STDERR_FILENO);
 
-        std::vector<char*> cargv(rargc);
-        for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
-        CliOpts opt;
-        int rc = 1;
-        if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
+        if (!opt_ok) {
             print_usage(opt.show_help ? stdout : stderr);
-            rc = opt.show_help ? 0 : 1;
+            out_rc = opt.show_help ? 0 : 1;
         } else {
-            rc = run_compile_and_link(opt, &daemon);
+            out_rc = run_compile_and_link(opt, &daemon);
         }
 
         fflush(stdout); fflush(stderr);
         ::dup2(orig_out, STDOUT_FILENO);
         ::dup2(orig_err, STDERR_FILENO);
 
-        auto read_memfd = [](int mfd, bool& dirty) -> std::string {
-            off_t sz = ::lseek(mfd, 0, SEEK_END);
-            std::string s;
-            if (sz > 0) {
-                dirty = true;
-                s.resize((size_t)sz);
-                ::lseek(mfd, 0, SEEK_SET);
-                gpucc_read_all_fd(mfd, &s[0], (size_t)sz);
-            }
-            return s;
-        };
-        std::string out_s = read_memfd(mf_out, prev_out_dirty);
-        std::string err_s = read_memfd(mf_err, prev_err_dirty);
+        out_s = read_memfd(mf_out, prev_out_dirty);
+        err_s = read_memfd(mf_err, prev_err_dirty);
 
         cudaError_t cerr = cudaGetLastError();
         if (cerr == cudaSuccess) {
@@ -325,44 +423,218 @@ int run_daemon_server(const std::string& sock_path) {
             if (qerr == cudaErrorNotReady) cerr = cudaDeviceSynchronize();
             else if (qerr != cudaSuccess) cerr = qerr;
         }
-        bool fatal_cuda = (cerr != cudaSuccess);
+        fatal_cuda = (cerr != cudaSuccess);
         if (fatal_cuda) {
             char fbuf[256];
             snprintf(fbuf, sizeof(fbuf), "[GPUCC_DAEMON_FATAL] Sticky CUDA error (%s); recycling daemon\n",
                      cudaGetErrorString(cerr));
             err_s.append(fbuf);
-            rc = 1;
+            out_rc = 1;
+        }
+    };
+
+    auto recycle_and_exit = [&]() {
+        while (!pending_reqs.empty()) {
+            send_daemon_resp(pending_reqs.front().cfd, 1, "", "[GPUCC_DAEMON_FATAL] Daemon recycling\n");
+            pending_reqs.pop_front();
+        }
+        ::close(srv);
+        ::unlink(sock_path.c_str());
+        ::unlink(pid_path.c_str());
+        _exit(1);
+    };
+
+    while (true) {
+        DaemonReq first;
+        if (!pending_reqs.empty()) {
+            first = std::move(pending_reqs.front());
+            pending_reqs.pop_front();
+        } else {
+            if (!accept_and_read_req(srv, first)) {
+                // Retry on malformed client; exit only if listening socket broke
+                struct pollfd spfd{srv, POLLERR | POLLNVAL, 0};
+                if (::poll(&spfd, 1, 0) > 0 && (spfd.revents & (POLLERR | POLLNVAL))) break;
+                continue;
+            }
         }
 
-        size_t resp_len = 12u + out_s.size() + err_s.size();
-        uint8_t stack_resp[16384];
-        std::vector<uint8_t> heap_resp;
-        uint8_t* rp = stack_resp;
-        if (resp_len > sizeof(stack_resp)) {
-            heap_resp.resize(resp_len);
-            rp = heap_resp.data();
+        if (first.cmd == GPUCC_DCMD_STOP) {
+            uint8_t stop_resp[12] = {};
+            gpucc_write_all_fd(first.cfd, stop_resp, sizeof(stop_resp));
+            ::close(first.cfd);
+            break;
         }
-        auto put_u32 = [](uint8_t* p, uint32_t v) {
-            p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
-            p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-        };
-        size_t off = 0;
-        put_u32(rp + off, (uint32_t)(int32_t)rc); off += 4;
-        put_u32(rp + off, (uint32_t)out_s.size()); off += 4;
-        if (!out_s.empty()) { memcpy(rp + off, out_s.data(), out_s.size()); off += out_s.size(); }
-        put_u32(rp + off, (uint32_t)err_s.size()); off += 4;
-        if (!err_s.empty()) { memcpy(rp + off, err_s.data(), err_s.size()); off += err_s.size(); }
-        gpucc_write_all_fd(cfd, rp, off);
-        ::close(cfd);
+
+        apply_env_and_cwd(first);
+        ensure_req_parsed(first);
+
+        const bool allow_microbatch =
+            first.opt_ok &&
+            is_batchable_compile(first.opt) &&
+            (getenv("GPUCC_NO_MICROBATCH") == nullptr);
+
+        if (!allow_microbatch) {
+            int rc = 1;
+            std::string out_s, err_s;
+            bool fatal_cuda = false;
+            run_captured(first.opt, first.opt_ok, rc, out_s, err_s, fatal_cuda);
+            send_daemon_resp(first.cfd, rc, out_s, err_s);
+            if (fatal_cuda) recycle_and_exit();
+            continue;
+        }
+
+        // gpuvmd-inspired Concurrent Request Micro-Batcher (coalesces make -jN into 1 GPU wave!)
+        static constexpr size_t  MAX_MICROBATCH  = 64u;
+        static constexpr int64_t INITIAL_WAIT_US = 750;  // 0.75 ms initial coalesce window
+        static constexpr int64_t SLIDING_WAIT_US = 1200; // 1.20 ms sliding window once in a make -j burst
+        static constexpr int64_t MAX_TOTAL_US    = 5000; // 5.00 ms hard ceiling
+
+        std::vector<DaemonReq> batch;
+        batch.reserve(MAX_MICROBATCH);
+        std::unordered_set<std::string> seen_outs;
+        seen_outs.reserve(MAX_MICROBATCH * 2u);
+        seen_outs.insert(resolve_single_out_path(first.opt));
+        batch.push_back(std::move(first));
+
+        // 1. First coalesce any compatible already-queued requests from pending_reqs
+        if (!pending_reqs.empty()) {
+            std::deque<DaemonReq> remaining;
+            while (!pending_reqs.empty()) {
+                DaemonReq cand = std::move(pending_reqs.front());
+                pending_reqs.pop_front();
+                if (batch.size() < MAX_MICROBATCH &&
+                    cand.cmd == GPUCC_DCMD_COMPILE &&
+                    cand.cwd == batch[0].cwd &&
+                    cand.envs == batch[0].envs) {
+                    ensure_req_parsed(cand);
+                    if (cand.opt_ok && is_batchable_compile(cand.opt) &&
+                        batch_opts_compatible(batch[0].opt, cand.opt)) {
+                        std::string co = resolve_single_out_path(cand.opt);
+                        if (seen_outs.insert(co).second) {
+                            batch.push_back(std::move(cand));
+                            continue;
+                        }
+                    }
+                }
+                remaining.push_back(std::move(cand));
+            }
+            pending_reqs = std::move(remaining);
+        }
+
+        // 2. Poll listening socket within micro-batch window for sibling make -jN connections
+        using SteadyClock = std::chrono::steady_clock;
+        auto batch_t0 = SteadyClock::now();
+        auto hard_end = batch_t0 + std::chrono::microseconds(MAX_TOTAL_US);
+        auto cur_end  = batch_t0 + std::chrono::microseconds(batch.size() > 1 ? SLIDING_WAIT_US : INITIAL_WAIT_US);
+        if (cur_end > hard_end) cur_end = hard_end;
+
+        while (batch.size() < MAX_MICROBATCH) {
+            // Fast non-blocking drain first, then bounded ppoll up to cur_end
+            bool ready = poll_fd_readable_us(srv, 0);
+            if (!ready) {
+                auto now = SteadyClock::now();
+                if (now >= cur_end) break;
+                int64_t rem_us = std::chrono::duration_cast<std::chrono::microseconds>(cur_end - now).count();
+                if (rem_us <= 0) break;
+                ready = poll_fd_readable_us(srv, rem_us);
+                if (!ready) break;
+            }
+            DaemonReq cand;
+            if (!accept_and_read_req(srv, cand)) continue;
+            if (cand.cmd == GPUCC_DCMD_COMPILE &&
+                cand.cwd == batch[0].cwd &&
+                cand.envs == batch[0].envs) {
+                ensure_req_parsed(cand);
+                if (cand.opt_ok && is_batchable_compile(cand.opt) &&
+                    batch_opts_compatible(batch[0].opt, cand.opt)) {
+                    std::string co = resolve_single_out_path(cand.opt);
+                    if (seen_outs.insert(co).second) {
+                        batch.push_back(std::move(cand));
+                        auto next_end = SteadyClock::now() + std::chrono::microseconds(SLIDING_WAIT_US);
+                        cur_end = (next_end < hard_end) ? next_end : hard_end;
+                        continue;
+                    }
+                }
+            }
+            // Non-matching request or STOP: preserve in pending_reqs and stop coalescing immediately
+            pending_reqs.push_back(std::move(cand));
+            break;
+        }
+
+        if (batch.size() == 1) {
+            int rc = 1;
+            std::string out_s, err_s;
+            bool fatal_cuda = false;
+            run_captured(batch[0].opt, true, rc, out_s, err_s, fatal_cuda);
+            send_daemon_resp(batch[0].cfd, rc, out_s, err_s);
+            if (fatal_cuda) recycle_and_exit();
+            continue;
+        }
+
+        // Canonicalize batch order by input filename so concurrent make -jN runs hit Tier-1 VFS+PCH LRU!
+        std::sort(batch.begin(), batch.end(), [](const DaemonReq& a, const DaemonReq& b) {
+            return a.opt.inputs[0] < b.opt.inputs[0];
+        });
+
+        // Coalesced Multi-TU Wave Execution!
+        CliOpts merged = batch[0].opt;
+        merged.out_file.clear();
+        merged.inputs.clear();
+        merged.inputs.reserve(batch.size());
+        merged.batch_out_files.clear();
+        merged.batch_out_files.reserve(batch.size());
+        for (const auto& r : batch) {
+            merged.inputs.push_back(r.opt.inputs[0]);
+            merged.batch_out_files.push_back(resolve_single_out_path(r.opt));
+        }
+        if (merged.batch_size < (uint32_t)merged.inputs.size()) {
+            merged.batch_size = (uint32_t)merged.inputs.size();
+        }
+
+        int rc = 1;
+        std::string out_s, err_s;
+        bool fatal_cuda = false;
+        run_captured(merged, true, rc, out_s, err_s, fatal_cuda);
 
         if (fatal_cuda) {
-            ::close(srv);
-            ::unlink(sock_path.c_str());
-            ::unlink(pid_path.c_str());
-            _exit(1);
+            for (const auto& r : batch) send_daemon_resp(r.cfd, 1, out_s, err_s);
+            recycle_and_exit();
+        }
+
+        const bool trace_on = (getenv("GPUCC_TRACE") != nullptr);
+        if (rc == 0 && out_s.empty() && (err_s.empty() || trace_on)) {
+            if (trace_on) {
+                char tbuf[128];
+                snprintf(tbuf, sizeof(tbuf), "[TRACE-BATCH] Coalesced %zu concurrent -c clients into 1 GPU wave!\n", batch.size());
+                err_s.insert(0, tbuf);
+            }
+            // Fast path: all B TUs succeeded cleanly -> reply to all B clients immediately!
+            for (size_t i = 0; i < batch.size(); i++) {
+                send_daemon_resp(batch[i].cfd, 0, "", (trace_on && i == 0) ? err_s : "");
+            }
+        } else {
+            // Soundness fallback: diagnostics/errors occurred -> replay individually so each
+            // client receives its exact own exit code and stdout/stderr with zero cross-bleed!
+            for (size_t i = 0; i < batch.size(); i++) {
+                int irc = 1;
+                std::string iout, ierr;
+                bool ifatal = false;
+                run_captured(batch[i].opt, true, irc, iout, ierr, ifatal);
+                send_daemon_resp(batch[i].cfd, irc, iout, ierr);
+                if (ifatal) {
+                    for (size_t j = i + 1; j < batch.size(); j++) {
+                        send_daemon_resp(batch[j].cfd, 1, "", ierr);
+                    }
+                    recycle_and_exit();
+                }
+            }
         }
     }
 
+    while (!pending_reqs.empty()) {
+        ::close(pending_reqs.front().cfd);
+        pending_reqs.pop_front();
+    }
     ::close(srv);
     ::unlink(sock_path.c_str());
     ::unlink(pid_path.c_str());

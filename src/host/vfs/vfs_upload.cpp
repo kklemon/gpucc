@@ -1,4 +1,5 @@
 #include "host/vfs/vfs_builder.hpp"
+#include "host/vfs/persistent_cache.hpp"
 #include "core/dev_utils.cuh"
 #include <algorithm>
 #include <cstdlib>
@@ -17,10 +18,17 @@ void HostVfsBuilder::upload_to_gpu(GpuVfs& out_vfs, PersistentVfsSlab* slab) {
     char* d_slab = nullptr;
     if (slab) {
         d_slab = slab->ensure(upload_total_bytes);
+        CUDA_CHECK(cudaMemcpy(d_slab, upload_ptr, upload_total_bytes, cudaMemcpyHostToDevice));
     } else {
         CUDA_CHECK(cudaMalloc(&d_slab, upload_total_bytes));
+        if (upload_total_bytes >= (4ULL * 1024 * 1024)) {
+            if (!gpucc::cache::mem_to_vram_parallel(upload_ptr, (uint8_t*)d_slab, upload_total_bytes)) {
+                CUDA_CHECK(cudaMemcpy(d_slab, upload_ptr, upload_total_bytes, cudaMemcpyHostToDevice));
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpy(d_slab, upload_ptr, upload_total_bytes, cudaMemcpyHostToDevice));
+        }
     }
-    CUDA_CHECK(cudaMemcpy(d_slab, upload_ptr, upload_total_bytes, cudaMemcpyHostToDevice));
 
     out_vfs.d_data    = d_slab;
     out_vfs.d_paths   = d_slab + off_paths;
@@ -125,16 +133,16 @@ bool HostVfsBuilder::collect_tracking_and_pch_sig(
     for (size_t i = 0; i < nf; i++) {
         const auto& pl = payloads[i];
         if (!pl.virt_bytes.empty()) continue;
-        if (!pl.cached) return false;
+        if (!pl.has_stat && !pl.cached) return false;
         std::string fpath(paths_buf.data() + files[i].path_off, files[i].path_len);
         if (is_immutable_sys_path(fpath, cached_builtin_inc_dir)) continue;
         VfsTrackedFile tf;
         tf.path       = std::move(fpath);
-        tf.st_dev     = pl.cached->st_dev;
-        tf.st_ino     = pl.cached->st_ino;
-        tf.st_size    = pl.cached->st_size;
-        tf.mtime_sec  = pl.cached->mtime_sec;
-        tf.mtime_nsec = pl.cached->mtime_nsec;
+        tf.st_dev     = pl.cached ? pl.cached->st_dev     : pl.st_dev;
+        tf.st_ino     = pl.cached ? pl.cached->st_ino     : pl.st_ino;
+        tf.st_size    = pl.cached ? pl.cached->st_size    : pl.st_size;
+        tf.mtime_sec  = pl.cached ? pl.cached->mtime_sec  : pl.mtime_sec;
+        tf.mtime_nsec = pl.cached ? pl.cached->mtime_nsec : pl.mtime_nsec;
         std::string pdir = dirname_of(tf.path);
         if (!is_immutable_sys_path(pdir, cached_builtin_inc_dir)) dir_set.insert(std::move(pdir));
         out_files.push_back(std::move(tf));
@@ -143,7 +151,7 @@ bool HostVfsBuilder::collect_tracking_and_pch_sig(
     out_dirs.reserve(dir_set.size());
     for (const auto& d : dir_set) {
         DirStatInfo dsi = get_dir_stat(d);
-        out_dirs.push_back({d, dsi.exists, dsi.mtime_sec, dsi.mtime_nsec});
+        out_dirs.push_back({d, dsi.exists, dsi.st_dev, dsi.st_ino, dsi.mtime_sec, dsi.mtime_nsec});
     }
     std::sort(out_dirs.begin(), out_dirs.end(), [](const VfsTrackedDir& a, const VfsTrackedDir& b) {
         return a.path < b.path;
@@ -227,6 +235,13 @@ bool HostVfsBuilder::collect_tracking_and_pch_sig(
                 mix_u64((uint64_t)cf.st_size);
                 mix_u64((uint64_t)cf.mtime_sec);
                 mix_u64((uint64_t)cf.mtime_nsec);
+            } else if (payloads[fid].has_stat) {
+                const auto& pl = payloads[fid];
+                mix_u64((uint64_t)pl.st_dev);
+                mix_u64((uint64_t)pl.st_ino);
+                mix_u64((uint64_t)pl.st_size);
+                mix_u64((uint64_t)pl.mtime_sec);
+                mix_u64((uint64_t)pl.mtime_nsec);
             } else {
                 mix_u64(files[fid].data_len);
             }

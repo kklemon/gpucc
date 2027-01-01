@@ -35,3 +35,28 @@ void run_gpu_pp_refresh_pch_states(
     const GpuVfs& vfs,
     TuDesc* d_pch_tus, uint32_t num_pchs,
     double& out_ms);
+
+bool pp_try_load_persistent_pass0_and_pchs(
+    const GpuVfs& vfs,
+    uint32_t num_pchs,
+    uint32_t compile_flags,
+    uint64_t vfs_stat_hash,
+    uint64_t pch_sig_lo,
+    uint64_t pch_sig_hi,
+    double& out_ms);
+
+void pp_save_persistent_pass0_and_pchs(
+    const GpuVfs& vfs,
+    uint32_t num_pchs,
+    uint32_t compile_flags,
+    uint64_t vfs_stat_hash,
+    uint64_t pch_sig_lo,
+    uint64_t pch_sig_hi);
+
+void pp_save_persistent_hdr_caches(
+    const GpuVfs& vfs,
+    uint32_t num_pchs,
+    uint32_t compile_flags,
+    uint64_t vfs_stat_hash,
+    uint64_t pch_sig_lo,
+    uint64_t pch_sig_hi);

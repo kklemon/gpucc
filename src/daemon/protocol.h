@@ -35,6 +35,10 @@ static const char *const GPUCC_DAEMON_ENV_KEYS[] = {
     "GPUCC_NO_PAR_SPLIT",
     "GPUCC_NO_ICF",
     "GPUCC_FORCE_HOST_LD",
+    "GPUCC_NO_CACHE",
+    "GPUCC_COLD_CACHE",
+    "GPUCC_CACHE_DIR",
+    "GPUCC_NO_MICROBATCH",
 };
 
 #define GPUCC_DAEMON_ENV_KEY_COUNT \

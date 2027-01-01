@@ -66,6 +66,8 @@ HostVfsBuilder::DirStatInfo HostVfsBuilder::get_dir_stat(const std::string& dir)
     struct stat st{};
     if (::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
         info.exists = true;
+        info.st_dev = st.st_dev;
+        info.st_ino = st.st_ino;
         info.mtime_sec = st.st_mtim.tv_sec;
         info.mtime_nsec = st.st_mtim.tv_nsec;
     }
@@ -472,6 +474,12 @@ HostVfsBuilder::RawFileBuf HostVfsBuilder::read_and_guard_file(
         rf.g_hash = g_hash;
         rf.g_name = std::move(g_name);
         rf.incs = std::move(incs);
+        rf.st_dev = st.st_dev;
+        rf.st_ino = st.st_ino;
+        rf.st_size = st.st_size;
+        rf.mtime_sec = st.st_mtim.tv_sec;
+        rf.mtime_nsec = st.st_mtim.tv_nsec;
+        rf.has_stat = true;
     }
     rf.ok = true;
     return rf;
@@ -527,12 +535,24 @@ int32_t HostVfsBuilder::commit_raw_file(RawFileBuf& rf, std::queue<int32_t>& bfs
         pl.ptr = pl.cached->data.data();
         pl.len = pl.cached->data.size();
         pl.incs_ptr = &pl.cached->incs;
+        pl.st_dev = pl.cached->st_dev;
+        pl.st_ino = pl.cached->st_ino;
+        pl.st_size = pl.cached->st_size;
+        pl.mtime_sec = pl.cached->mtime_sec;
+        pl.mtime_nsec = pl.cached->mtime_nsec;
+        pl.has_stat = true;
     } else {
         pl.owned_bytes = std::move(rf.data);
         pl.owned_incs  = std::move(rf.incs);
         pl.ptr = pl.owned_bytes.data();
         pl.len = pl.owned_bytes.size();
         pl.incs_ptr = nullptr;
+        pl.st_dev = rf.st_dev;
+        pl.st_ino = rf.st_ino;
+        pl.st_size = rf.st_size;
+        pl.mtime_sec = rf.mtime_sec;
+        pl.mtime_nsec = rf.mtime_nsec;
+        pl.has_stat = rf.has_stat;
     }
     payloads.push_back(std::move(pl));
 

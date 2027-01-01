@@ -23,9 +23,10 @@ struct VfsThreadPool {
     std::mutex mtx;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
-    std::function<void(size_t)> cur_fn;
+    std::function<void(size_t, size_t)> cur_range_fn;
     std::atomic<size_t> next_idx{0};
     size_t total_items = 0;
+    size_t chunk_size = 1;
     size_t gen = 0;
     size_t active_workers = 0;
     bool stop = false;
@@ -43,20 +44,24 @@ struct VfsThreadPool {
             workers.emplace_back([this]() {
                 size_t my_gen = 0;
                 while (true) {
-                    std::function<void(size_t)> fn;
+                    std::function<void(size_t, size_t)> fn;
                     size_t n = 0;
+                    size_t ch = 1;
                     {
                         std::unique_lock<std::mutex> lk(mtx);
                         cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
                         if (stop) return;
                         my_gen = gen;
-                        fn = cur_fn;
+                        fn = cur_range_fn;
                         n = total_items;
+                        ch = chunk_size;
                     }
                     while (true) {
-                        size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= n) break;
-                        fn(i);
+                        size_t lo = next_idx.fetch_add(ch, std::memory_order_relaxed);
+                        if (lo >= n) break;
+                        size_t hi = lo + ch;
+                        if (hi > n) hi = n;
+                        fn(lo, hi);
                     }
                     {
                         std::lock_guard<std::mutex> lk(mtx);
@@ -77,16 +82,18 @@ struct VfsThreadPool {
     }
 
     template <typename Fn>
-    void parallel_for(size_t n, Fn&& fn, size_t min_par = 8) {
+    void parallel_for_chunks(size_t n, size_t ch, Fn&& fn, size_t min_par = 8) {
         if (n == 0) return;
+        if (ch == 0) ch = 1;
         if (n < min_par || workers.size() <= 1) {
-            for (size_t i = 0; i < n; i++) fn(i);
+            fn(0, n);
             return;
         }
         {
             std::lock_guard<std::mutex> lk(mtx);
-            cur_fn = fn;
+            cur_range_fn = fn;
             total_items = n;
+            chunk_size = ch;
             next_idx.store(0, std::memory_order_relaxed);
             active_workers = workers.size();
             gen++;
@@ -94,7 +101,22 @@ struct VfsThreadPool {
         cv_work.notify_all();
         std::unique_lock<std::mutex> lk(mtx);
         cv_done.wait(lk, [&]() { return active_workers == 0; });
-        cur_fn = nullptr;
+        cur_range_fn = nullptr;
+    }
+
+    template <typename Fn>
+    void parallel_for(size_t n, Fn&& fn, size_t min_par = 8) {
+        if (n == 0) return;
+        if (n < min_par || workers.size() <= 1) {
+            for (size_t i = 0; i < n; i++) fn(i);
+            return;
+        }
+        size_t ch = n / (workers.size() * 8u);
+        if (ch < 1) ch = 1;
+        if (ch > 64) ch = 64;
+        parallel_for_chunks(n, ch, [&](size_t lo, size_t hi) {
+            for (size_t i = lo; i < hi; i++) fn(i);
+        }, min_par);
     }
 };
 
