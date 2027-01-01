@@ -2081,6 +2081,24 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
             if (cur_bbs + body_internal_j * 2u * trips > 200u) continue;
             uint32_t max_unr_body = (trips <= 4u) ? 1024u : 512u;
             if (trips * body_len > max_unr_body) continue;
+            // Preserve 256-bit AVX2 vectorization in `ir_opt_simd` on branchless >=8-trip non-RBP pointer-array
+            // loops (e.g. `XXH3_accumulate_512`), while still full-unrolling `trips <= 7` and any loop referencing
+            // an `[RBP - disp]` local array (`IR_LEA [RBP - ...]`) for downstream SROA scalarization!
+            if (trips >= 8u && body_internal_j == 0u && ld.step_val == 1ULL) {
+                bool has_non_rbp_mem_st = false;
+                bool has_rbp_lea = false;
+                for (uint32_t k = hdr; k < latch; k++) {
+                    uint8_t sw = 0u; bool sxmm = false;
+                    if (ops[k].op == IR_LEA && ops[k].r2 == RBP && (int32_t)(int64_t)ops[k].imm < 0) {
+                        has_rbp_lea = true;
+                    } else if (k >= ld.body_start && k < ld.step_start &&
+                               is_mem_store_op(ops[k].op, sw, sxmm) &&
+                               ops[k].r1 != RBP && ops[k].r1 != RSP && sw >= 4u) {
+                        has_non_rbp_mem_st = true;
+                    }
+                }
+                if (has_non_rbp_mem_st && !has_rbp_lea) continue;
+            }
 
             uint64_t final_iv = cur;
             uint32_t loop_span = latch - hdr + 1u;
