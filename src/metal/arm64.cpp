@@ -78,7 +78,7 @@ uint32_t ArmAttributes::parse(const TokenStreamSoA& ts, uint32_t at, uint32_t en
         } else if (key == "visibility" && arg && past == pos+3 && spelling(ts,pos+1) == "\"default\"") {
             hidden = false;
         } else if (key != "no_sanitize" && key != "malloc" && key != "deprecated" &&
-                   key != "swift_wrapper" && key != "objc_boxable" && key != "nothrow" && key != "swift_attr" && key != "swift_private" && key != "objc_bridge" &&
+                   key != "swift_newtype" && key != "swift_wrapper" && key != "objc_boxable" && key != "nothrow" && key != "swift_attr" && key != "swift_private" && key != "objc_bridge" &&
                    key != "objc_bridge_related" && key != "objc_bridge_mutable" && key != "availability" && key != "swift_name" &&
                    key != "pure" && key != "const" && key != "nodebug" &&
                    key != "unused" && key != "noinline" && key != "always_inline" &&
@@ -651,6 +651,8 @@ static uint16_t special_builtin(std::string_view key) {
     if (key.size() < 8 || key[0] != '_' || key[1] != '_') return 0;
     if (key.substr(0,10) == "__builtin_") {
         if (key == "__builtin_assume") return ARM_ASSUME;
+        if (key == "__builtin_os_log_format") return ARM_LOG_FORMAT;
+        if (key == "__builtin_os_log_format_buffer_size") return ARM_LOG_SIZE;
         if (key == "__builtin_infl" || key == "__builtin_huge_vall") return ARM_INFL;
         if (key == "__builtin_fabsf") return ARM_FABSF;
         if (key == "__builtin_fabs" || key == "__builtin_fabsl") return ARM_FABS;
@@ -2343,6 +2345,7 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
             if (auto builtin = special_builtin(key)) {
                 dest = {};
                 dest.result = builtin;
+                if (builtin == ARM_LOG_FORMAT || builtin == ARM_LOG_SIZE) log_format(ts,k,dest);
             } else if (!callbacks.empty() && !symbols.count(key)) {
                 // Only a typed local or global callback can satisfy this
                 // call. The GPU resolves the nearest lexical binding.

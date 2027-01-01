@@ -60,7 +60,12 @@ const NativeTarget& darwin_target(const string& standard) {
         env.macros +=
             "#define __has_include(x) 0\n#define __has_include_next(x) 0\n"
             "#define __has_feature(x) 0\n#define __has_extension(x) 0\n"
-            "#define __has_attribute(x) 0\n#define __has_builtin(x) 0\n"
+            "#define __has_attribute(x) 0\n"
+            "#define __gpucc_builtin___builtin_os_log_format ignored,1\n"
+            "#define __gpucc_builtin___builtin_os_log_format_buffer_size ignored,1\n"
+            "#define __gpucc_feature_pick(dummy,result,...) result\n"
+            "#define __gpucc_feature(...) __gpucc_feature_pick(__VA_ARGS__,0,0)\n"
+            "#define __has_builtin(x) __gpucc_feature(__gpucc_builtin_ ## x)\n"
             "#define __has_warning(x) 0\n#define __has_c_attribute(x) 0\n"
             "#define _Pragma(x)\n";
 #ifdef __APPLE__

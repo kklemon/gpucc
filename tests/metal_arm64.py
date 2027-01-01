@@ -4924,6 +4924,15 @@ with tempfile.TemporaryDirectory() as d:
     run("--check", "--native-pp", "-FFrameworks", "-j", "1", "-c", *inputs_fw)
     assert [o.read_bytes() for o in objects] == fw_reference
 
+    # A size query is unevaluated. The encoder must retain privacy flags.
+    (work / "log.i").write_text("""
+        int encode(unsigned char *p, int x){
+            unsigned long n=__builtin_os_log_format_buffer_size("%{private}d",x++);
+            return n==8 && __builtin_os_log_format(p,"%{private}d",x)==p;
+        }
+    """)
+    run("--check","log.i")
+
     # Unsupported syntax, ambiguous names, invalid constants and stack
     # limits must all decline before any object is published.
     for bad in ["", 'asm("not_an_instruction");',
@@ -5086,6 +5095,11 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(double); int f(a) int a; {return a;}",
                 "int f(float); int (*bad)()=f;",
                 "int f(void); int g(void){return f(2);}",
+                'void f(char *p){__builtin_os_log_format(p,"%s",p);}',
+                'void f(char *p){__builtin_os_log_format(p,"%{sensitive}d",42);}',
+                'void f(char *p){__builtin_os_log_format(p,"%ld",42);}',
+                'void f(char *p){__builtin_os_log_format(p,"%d");}',
+                'long f(char *p){return __builtin_os_log_format_buffer_size(p);}',
                 "int f(int *x){return __atomic_load_n(x,3);}",
                 "int f(double _Complex z){return z<0;}",
                 "int f(double _Complex z){return z&1;}",

@@ -126,9 +126,9 @@ build/metal/gpucc --target=arm64-darwin -std=c99 --native-pp --check tests/c99_t
 build/metal/c99
 ```
 
-On the M3 Ultra both preprocessing paths passed all 39 project C99 checks. The compatibility suite compiles one translation unit per header and checks the GPU object against the scalar writer. It covered all 24 C99 headers in C99 mode and 38 further system and framework headers in GNU17 mode. These header tests exercise inclusion and emitted helpers. They do not exercise every declaration.
+On the M3 Ultra both preprocessing paths passed all 39 project C99 checks. The compatibility suite compiles one translation unit per header and checks the GPU object against the scalar writer. It covered all 24 C99 headers in C99 mode and 42 further system and framework headers in GNU17 mode. These header tests exercise inclusion and emitted helpers. They do not exercise every declaration.
 
-Nine executable fixtures also matched independent Apple Clang builds per mode. They cover scoped typedefs and callbacks, multidimensional array designators, runtime matrix dimensions, complex arithmetic, libc and variadic calls, generic real and complex math, CoreFoundation strings, CoreGraphics geometry, Mach time, stat, pthreads and dispatch semaphores. The generic math sweep compares 224 result sizes and values at six decimal places across all 60 macros against Apple’s header. The matrix case checks 2,247 shapes, including the saved row stride after a bound changes. Linux runs the three freestanding compiler fixtures as cross-compilation tests.
+Thirteen executable fixtures also matched independent Apple Clang builds per mode. They cover scoped typedefs and callbacks, multidimensional array designators, runtime matrix dimensions, complex arithmetic, libc and variadic calls, generic real and complex math, CoreFoundation strings, CoreGraphics geometry, Mach time, stat, pthreads, dispatch semaphores, Accelerate vector addition and dot products, CoreVideo clock queries, CoreMedia time arithmetic and log object creation and type queries. The generic math sweep compares 224 result sizes and values at six decimal places across all 60 macros against Apple’s header. The matrix case checks 2,247 shapes, including the saved row stride after a bound changes. Linux runs the three freestanding compiler fixtures as cross-compilation tests.
 
 For an independent execution check, use the pinned [c-testsuite](https://github.com/c-testsuite/c-testsuite/tree/5c7275656d751de0e68b2d340a95b5681858ed07) inputs on Apple Silicon. This separate test compiles and runs third-party C programs. Use a trusted checkout.
 
@@ -140,11 +140,15 @@ python3 tests/metal_arm64_corpus.py build/metal/gpucc build/c-testsuite --report
 
 The runner verifies the content digest of all 220 sources, tags and expected outputs before execution. It runs Apple Clang first, then a checked Metal compilation with each preprocessor. Apple Clang links each object independently. Each program must exit successfully and reproduce the expected bytes. A reference failure fails the run and is reported separately. Use repeated `--case 00019` options to isolate cases or `--pp native` to select one path. The suite includes GNU extensions. Its 174 C89, 43 C99 and one untagged case use `-std=c99`, and the two C11 cases use `-std=gnu11`. These tests measure compatibility with these particular inputs, without certifying full standards conformance.
 
+Apple Clang passed all 220 programs on the M3 Ultra. Before these changes (`8c7efd8`), the Metal path passed 203 with native preprocessing and 206 with Clang preprocessing. After the C99 changes (`cd30bf6`), both passed 216, including all 43 cases tagged C99. Four inputs still failed at compile time. They exercise GNU attributes on function pointer casts (00210), labels inside statement expressions (00213), GNU empty records and extended aggregate initialization (00216), and qualified C11 generic selections (00219). The suite also caught a missing stack slot for a hidden return pointer when a function returned a large struct and needed no other local storage.
+
 The parser accepts old-style definitions with a separate declaration list for scalar, pointer and adjusted one-dimensional array parameters. It applies default argument promotions at the ABI boundary. An unprototyped call uses the ordinary register banks on Darwin. The mixed Clang/gpucc test exercises reordered declarations, narrow integer and float promotions, both register banks, stack arguments and callbacks.
 
 Local matrices and adjusted matrix parameters support a runtime column count calculated from earlier integer parameters or local variables using side-effect-free arithmetic. Each variable-length typedef in a declaration saves its own size. The 2,247-shape test changes the bound after the declaration and verifies indexing, pointer arithmetic and both forms of `sizeof`. More than one runtime inner dimension, calls and side effects in inner bounds, and saved pointer stride slots beyond the first 32 KiB of the frame remain unsupported.
 
-Transparent union arguments support pointer members with a common 8-byte representation. The native preprocessor searches top-level SDK framework headers. Nested subframeworks, Objective-C declarations, general Blocks support and Clang-specific builtins remain incomplete. A wider scan still failed for `os/log.h`, Accelerate, CoreVideo, CoreMedia and Metal. The tested SDK did not provide the C11 headers `threads.h` or `uchar.h`.
+Use `-Fdir` to add a framework root for Darwin compilation and linking. The native preprocessor searches the enclosing framework hierarchy for subframeworks, including in `__has_include` probes. A child found under one umbrella is never reused by name under another. On this SDK, Apple Clang rejected `Metal/Metal.h` as C because its imports require Objective-C. The C11 headers `threads.h` and `uchar.h` were absent. These three headers are outside the 66 C inclusion tests.
+
+The log fixture compares the bytes produced by `__builtin_os_log_format_buffer_size` and `__builtin_os_log_format` with Clang without emitting a log message. Support covers literal formats with escaped percent signs and up to five integer fields (`d i o u x X`, optional `l`, `ll` or `z` and public or private annotations). String, object and floating conversions and the full SDK logging macros remain unsupported. The compiler also lacks general Clang overload resolution, Objective-C and Blocks. Transparent union arguments support pointer members with a common 8-byte representation.
 
 ### Mach-O serialization
 
@@ -186,7 +190,7 @@ The Metal declaration pass runs in the same submission as lexing and delimiter m
 | Limit | Compact | Statement |
 | --- | ---: | ---: |
 | Input tokens per function | 48 | 131,072 |
-| Instructions per function | 96 | 32 + 3 per input token + 3 per thread-local reference, with extra space for 128-bit arithmetic |
+| Instructions per function | 96 | 32 + 3 per input token + 3 per thread-local reference + 8 per binding for functions with calls, with extra space for 128-bit arithmetic |
 | Named scalar parameters | 8 | 32 |
 | Call and data relocation sites | 1 tail call | Sized per function |
 

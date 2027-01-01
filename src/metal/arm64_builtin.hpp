@@ -240,6 +240,43 @@ __attribute__((noinline)) bool stack_builtin(uint32_t i, uint8_t op) {
     return true;
 }
 
+// Emit packed scalar log records. The 16-bit header contains flags
+// and count, followed by a descriptor and unaligned value per field.
+__attribute__((noinline)) bool log_argument(Mark m, ARM_THREAD bool& operand) {
+    ARM_DEVICE const auto& format = signatures[m.site];
+    if (p.depth <= m.base || !read(p.depth-1)) return false;
+    uint32_t n = p.depth-m.base;
+    if (n < format.arity+2u) {
+        if (!p.take(TK_COMMA)) return false;
+        operand = true;
+        return true;
+    }
+    if (n != format.arity+2u || !p.take(TK_RPAREN)) return false;
+    uint32_t t = p.values[m.base].type;
+    if (t != ARM_VOID+ARM_PTR && (t < ARM_PTR || !arm_char_array(arm_pointee(t)) ||
+                                  arm_size(arm_pointee(t)) != 1)) return false;
+    uint32_t dest = (8+m.base) << 5;
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i <= format.arity; ++i) {
+        uint32_t item = i ? format.args[i-1] : format.args[5];
+        if (!p.emit(0x52800010u | (item << 5)) ||
+            !p.emit(0x78000010u | (offset << 12) | dest)) return false; // sturh w16
+        offset += 2;
+        if (!i) continue;
+        uint32_t index = m.base+1+i, width = item >> 8;
+        auto value = arm_default_argument(p.values[index].type);
+        if (value >= ARM_VOID || arm_size(value) != width || !coerce(index,value)) return false;
+        if (!p.emit((width == 4 ? 0xb8000000u : 0xf8000000u) |
+                    (offset << 12) | dest | (8+index))) return false;
+        offset += width;
+    }
+    --p.top;
+    p.depth = m.base+1;
+    p.values[m.base] = {8+m.base,ARM_VOID+ARM_PTR};
+    operand = false;
+    return true;
+}
+
 bool special_value(Mark m) {
     uint32_t i = m.base;
     if (m.signature == ARM_LOCK_FREE) {

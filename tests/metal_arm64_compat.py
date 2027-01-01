@@ -16,7 +16,7 @@ sys/socket fcntl netinet/in arpa/inet dirent dlfcn sys/param sys/sysctl sys/even
 poll spawn regex glob sys/mount sys/resource sys/utsname sys/xattr mach/mach mach/mach_time
 mach-o/loader dispatch/dispatch CoreFoundation/CoreFoundation CoreGraphics/CoreGraphics
 CoreAudio/CoreAudio AudioToolbox/AudioToolbox Security/Security IOKit/IOKitLib
-Accelerate/Accelerate CoreVideo/CoreVideo CoreMedia/CoreMedia""".split()
+Accelerate/Accelerate CoreVideo/CoreVideo CoreMedia/CoreMedia os/log""".split()
 
 cases = {
     "dialect": (r"""
@@ -189,6 +189,34 @@ int main(void) {
     return !CGRectContainsPoint(b,p) || b.size.height != 12;
 }
 """, ["-framework","CoreGraphics"]),
+    "os_log": (r"""
+#include <os/log.h>
+#include <stdio.h>
+#if !__has_builtin(__builtin_os_log_format) || !__has_builtin(__builtin_os_log_format_buffer_size)
+#error missing log formatting support
+#endif
+#if __has_builtin(__gpucc_not_a_builtin)
+#error unexpected builtin
+#endif
+int main(void) {
+    os_log_t log = os_log_create("org.gpucc.test", "api");
+    if (!log) return 1;
+    volatile int enabled = os_log_type_enabled(log, OS_LOG_TYPE_DEFAULT);
+    if (enabled!=0 && enabled!=1) return 2;
+    unsigned char data[64];
+    unsigned long n = __builtin_os_log_format_buffer_size("100%%");
+    if (n != 2 || __builtin_os_log_format(data, "100%%") != data) return 3;
+    for (unsigned i=0; i<n; ++i) printf("%02x",data[i]);
+    int x = -42;
+    unsigned long y = 0x123456789abcdef0UL;
+    n = __builtin_os_log_format_buffer_size("%{private}d %{public}lu %x",x++,y,7u);
+    if (x != -42 || n!=24) return 4;
+    if (__builtin_os_log_format(data, "%{private}d %{public}lu %x",x++,y,7u) != data) return 5;
+    if (x != -41) return 6;
+    for (unsigned i=0; i<n; ++i) printf("%02x",data[i]);
+    return 0;
+}
+""", []),
     "accelerate": (r"""
 #include <Accelerate/Accelerate.h>
 int main(void) {

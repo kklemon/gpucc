@@ -968,7 +968,9 @@ struct ArmFlowParser {
                 }
                 if (group == builtin_op) {
                     auto m = marks[p.top-1];
-                    if (m.signature >= ARM_NEON) {
+                    if (m.signature == ARM_LOG_FORMAT) {
+                        if (!log_argument(m,operand)) return false;
+                    } else if (m.signature >= ARM_NEON) {
                         if (!neon_argument(m,operand)) return false;
                     } else if (m.signature >= ARM_ROL32 && m.signature <= ARM_ROR64 && p.depth == m.base+1) {
                         if (!p.take(TK_COMMA) || !read(m.base)) return false;
@@ -1166,7 +1168,14 @@ struct ArmFlowParser {
                             operand = false;
                             continue;
                         }
-                        marks[p.top] = Mark{result >= ARM_NEON ? sig : p.used,p.depth,result,p.out->calls};
+                        if (result == ARM_LOG_SIZE) {
+                            auto size = signatures[sig].args[6];
+                            if (!skip_to(p.pos+signatures[sig].args[7]) || !p.immediate(size,ARM_ULONG)) return false;
+                            operand = false;
+                            continue;
+                        }
+                        bool indexed = result >= ARM_NEON || result == ARM_LOG_FORMAT;
+                        marks[p.top] = Mark{indexed ? sig : p.used,p.depth,result,p.out->calls};
                         p.ops[p.top++] = builtin_op;
                         continue;
                     }

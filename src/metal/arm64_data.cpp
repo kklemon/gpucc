@@ -206,6 +206,65 @@ static uint32_t decode_string(ArmParser& p, uint32_t& type, Bytes* out = nullptr
     return length;
 }
 
+// Stage Darwin's scalar os_log descriptors from a literal. Reject
+// unsupported encodings before submitting a job, including privacy modes
+// whose payload layout differs from the ordinary integer representation.
+void ArmUnit::log_format(const TokenStreamSoA& ts, uint32_t id, ArmPrototype& sig) const {
+    ArmParser p{ts.d_src,ts.d_kind,ts.d_off,ts.d_len,nullptr};
+    p.pos = id+2;
+    p.end = ts.d_match[id+1];
+    p.plain_char = plain_char;
+    if (p.end <= p.pos || p.end-p.pos >= 65535) throw runtime_error("invalid os_log call");
+    sig.args[7] = p.end+1-p.pos;
+    auto skip_argument = [&] {
+        uint32_t start = p.pos;
+        while (p.pos < p.end && p.peek() != TK_COMMA) {
+            auto k = p.peek();
+            if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
+                auto end = ts.d_match[p.pos];
+                if (end <= p.pos || end >= p.end) throw runtime_error("invalid os_log argument");
+                p.pos = end;
+            }
+            ++p.pos;
+        }
+        if (p.pos == start) throw runtime_error("empty os_log argument");
+    };
+    if (sig.result == ARM_LOG_FORMAT) {
+        skip_argument();
+        if (!p.take(TK_COMMA)) throw runtime_error("missing os_log format");
+    }
+    if (p.peek() != TK_STR) throw runtime_error("expected literal os_log format");
+    Bytes text;
+    uint32_t type;
+    decode_string(p,type,&text);
+    if (arm_size(type) != 1) throw runtime_error("expected narrow os_log format");
+    std::string_view format(reinterpret_cast<const char*>(text.data()),text.size()-1);
+    uint32_t bytes = 2;
+    while (!format.empty()) {
+        auto pos = format.find('%');
+        if (pos == format.npos) break;
+        format.remove_prefix(pos+1);
+        if (!format.empty() && format[0] == '%') { format.remove_prefix(1); continue; }
+        uint32_t privacy = 0, width = 4;
+        if (format.substr(0,9) == "{private}") { privacy = 1; format.remove_prefix(9); }
+        else if (format.substr(0,8) == "{public}") { privacy = 2; format.remove_prefix(8); }
+        if (!format.empty() && (format[0] == 'l' || format[0] == 'z')) {
+            width = 8;
+            format.remove_prefix(format.substr(0,2) == "ll" ? 2 : 1);
+        }
+        if (format.empty() || std::string_view("diouxX").find(format.front()) == format.npos ||
+            sig.arity == 5 || !p.take(TK_COMMA)) throw runtime_error("unsupported os_log scalar format");
+        skip_argument();
+        format.remove_prefix(1);
+        sig.args[sig.arity++] = uint16_t((width << 8) | privacy);
+        if (privacy == 1) sig.args[5] = 1;
+        bytes += width+2;
+    }
+    if (p.pos != p.end) throw runtime_error("unexpected os_log argument");
+    sig.args[5] |= sig.arity << 8;
+    sig.args[6] = uint16_t(bytes);
+}
+
 // Constant extents and enumerators are part of file-scope type layout.
 // Keep their evaluation bounded, with explicit overflow checks before
 // converting an element count to a byte span.
@@ -534,9 +593,10 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
     p.pos = first+1;
     p.end = end;
     bool named = p.take(TK_IDENT);
-    if (named && p.take(TK_COLON)) {
-        p.take(TK_UNSIGNED);
-        if (!p.take(TK_INT_KW)) return;
+    uint32_t underlying = ARM_INT;
+    if (p.take(TK_COLON)) {
+        underlying = arm_specifier(p);
+        if (underlying >= ARM_VOID) return;
     }
     auto spelling = [&](uint32_t id) { return std::string_view(p.src+p.off[id], p.len[id]); };
     if (p.take(TK_LBRACE)) {
@@ -569,8 +629,13 @@ void ArmUnit::enumeration(const TokenStreamSoA& ts, uint32_t first, uint32_t end
         }
         if (named && nonnegative) unsigned_enums.insert(spelling(first+1));
     }
-    if (alias && p.pos+1 == end && p.peek() == TK_IDENT)
-        aliases.emplace(spelling(p.pos), ArmAlias{ARM_INT, p.pos});
+    if (alias && p.peek() == TK_IDENT) {
+        auto id = p.pos++;
+        ArmAttributes meta;
+        while (p.peek() == TK_ATTRIBUTE) p.pos = meta.parse(ts,p.pos,end);
+        if (p.pos == end && !meta.unsupported && !meta.descriptor && meta.section.empty() && meta.alias.empty())
+            aliases.emplace(spelling(id),ArmAlias{underlying,id,meta.align});
+    }
 }
 
 // Only instantiate layouts referenced by the translation unit. Darwin

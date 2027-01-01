@@ -841,6 +841,7 @@ struct ArmUnit {
     std::vector<uint32_t> call_tokens;
     std::unordered_map<std::string_view, uint32_t> global_names;
     void collect(const TokenStreamSoA&, const TuDesc&, const uint32_t* shapes, bool check);
+    void log_format(const TokenStreamSoA&, uint32_t, ArmPrototype&) const;
     void stage(const TokenStreamSoA&, ArmBatch&);
     Bytes object(const TokenStreamSoA&, const TuDesc&, const ArmBatch&, struct MachPacket*, bool check);
 private:
