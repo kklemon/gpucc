@@ -88,6 +88,27 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
             a.lea(RAX, RBP, s, 16);
             return sh_tid;
         }
+        // Fast-path: 128-bit +/- unsigned <=64-bit integer (ZERO 16B stack temp, ZERO PUSH/POP!)
+        if (l128 && !r128 && (op == TK_PLUS || op == TK_MINUS) &&
+            (rt.is_unsigned || rt.kind == TY_BOOL || rt.kind == TY_PTR)) {
+            emit_cast(rtid, TID_U64);
+            a.mov_rm64(R8, R10, 0);
+            a.mov_rm64(R9, R10, 8);
+            if (op == TK_PLUS) {
+                a.add_rr64(R8, RAX);
+                a.setcc(CC_B, RCX);
+                a.add_rr64(R9, RCX);
+            } else {
+                a.sub_rr64(R8, RAX);
+                a.setcc(CC_B, RCX);
+                a.sub_rr64(R9, RCX);
+            }
+            int32_t s = alloc_stack(16, 16);
+            a.mov_mr64(RBP, s, R8);
+            a.mov_mr64(RBP, s + 8, R9);
+            a.lea(RAX, RBP, s, 16);
+            return res128;
+        }
         // Normalize RHS into R11 = &rhs_128
         if (r128) {
             a.mov_rr64(R11, RAX);
@@ -670,6 +691,59 @@ __device__ __forceinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         }
         return false;
     }
+    // Fast constant-shift path for 128-bit integers (`x128 >> 64`, `x128 << 64`, any 0..127 -> branchless!)
+    if ((lt.kind == TY_I128 || lt.kind == TY_U128) && (op == TK_SHL || op == TK_SHR) &&
+        rval >= 0 && rval < 128) {
+        if (rval == 0) {
+            out_tid = (lt.kind == TY_U128) ? TID_U128 : TID_I128;
+            return true;
+        }
+        bool is_signed = (lt.kind == TY_I128);
+        uint8_t sh = (uint8_t)rval;
+        if (op == TK_SHR) {
+            if (sh == 64u) {
+                a.mov_rm64(R8, RAX, 8);
+                if (is_signed) { a.mov_rr64(R9, R8); a.sar_i64(R9, 63); }
+                else { a.xor_rr32(R9, R9); }
+            } else if (sh > 64u) {
+                uint8_t c = (uint8_t)(sh - 64u);
+                a.mov_rm64(R8, RAX, 8);
+                if (is_signed) { a.mov_rr64(R9, R8); a.sar_i64(R8, c); a.sar_i64(R9, 63); }
+                else { a.shr_i64(R8, c); a.xor_rr32(R9, R9); }
+            } else {
+                a.mov_rm64(R8, RAX, 0);
+                a.mov_rm64(R9, RAX, 8);
+                a.shr_i64(R8, sh);
+                a.mov_rr64(RCX, R9);
+                a.shl_i64(RCX, (uint8_t)(64u - sh));
+                a.or_rr64(R8, RCX);
+                if (is_signed) a.sar_i64(R9, sh); else a.shr_i64(R9, sh);
+            }
+        } else {
+            if (sh == 64u) {
+                a.mov_rm64(R9, RAX, 0);
+                a.xor_rr32(R8, R8);
+            } else if (sh > 64u) {
+                a.mov_rm64(R9, RAX, 0);
+                a.shl_i64(R9, (uint8_t)(sh - 64u));
+                a.xor_rr32(R8, R8);
+            } else {
+                a.mov_rm64(R8, RAX, 0);
+                a.mov_rm64(R9, RAX, 8);
+                a.shl_i64(R9, sh);
+                a.mov_rr64(RCX, R8);
+                a.shr_i64(RCX, (uint8_t)(64u - sh));
+                a.or_rr64(R9, RCX);
+                a.shl_i64(R8, sh);
+            }
+        }
+        int32_t s = alloc_stack(16, 16);
+        a.mov_mr64(RBP, s, R8);
+        a.mov_mr64(RBP, s + 8, R9);
+        a.lea(RAX, RBP, s, 16);
+        out_tid = is_signed ? TID_I128 : TID_U128;
+        return true;
+    }
     if (!ty_is_int(lt)) return false;
     if (op == TK_SHL || op == TK_SHR) {
         uint32_t pt = tu_strip_atomic(*env, ty_int_promote(*env, ltid));
@@ -1025,8 +1099,103 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     bool     cur_is_imm = false;
     int64_t  cur_imm    = 0;
     uint32_t cur_imm_ir = 0;
+    int32_t  lhs_loc_slot   = 0;
+    int32_t  lhs_loc_li     = -1;
+    uint32_t lhs_loc_ir_end = 0;
+
+    // Shared -O2+ per-BB fused constant div/mod helper (preserves R9; caches `q = v / C` when `%` follows in BB!)
+    auto try_emit_cached_const_divmod = [&](uint8_t dop, uint32_t d_ltid, int32_t v_slot, int32_t v_li,
+                                            int64_t d_rval, uint32_t d_rtid, uint32_t after_tok, uint32_t& d_out_tid) -> bool {
+        if (cf_opt_level(env->compile_flags) < 2u || a.overflow || v_slot >= 0 ||
+            (dop != TK_SLASH && dop != TK_PERCENT)) return false;
+        if (v_li >= 0 && (sc->local_vol_mask[v_li] & 1u) != 0u) return false;
+        const TypeRec& d_lt = env->types[d_ltid];
+        const TypeRec& d_rt = env->types[d_rtid];
+        if (!ty_is_int(d_lt) || !ty_is_int(d_rt)) return false;
+        uint32_t ctid = ty_usual_arith(*env, d_ltid, d_rtid);
+        bool is64 = (env->types[ctid].size == 8);
+        bool is_u = (env->types[ctid].is_unsigned != 0);
+        uint64_t urhs = fc_opt_arith::norm_int_val(d_rval, d_rt);
+        uint64_t uval = is64 ? urhs : (uint64_t)(uint32_t)urhs;
+        int64_t  sval = is64 ? (int64_t)uval : (int64_t)(int32_t)(uint32_t)uval;
+        if (uval == 0ULL) return false;
+        if (!is_u && sval == -1LL) return false;
+        uint64_t ad = is_u ? uval : ((sval < 0) ? (0ULL - (uint64_t)sval) : (uint64_t)sval);
+        // Only cache non-power-of-2 divisors >= 3 (pow2 div/mod is already 1 shift/mask)
+        if (ad < 3ULL || (ad & (ad - 1ULL)) == 0ULL) return false;
+        if (a.pos < 4u) return false;
+        uint32_t load_pos = a.pos - 1u;
+        uint32_t div_s    = a.pos;
+        if (!fc_opt_arith::emit_opt_const_divmod(a, TK_SLASH, d_lt, is64, is_u, uval, sval)) {
+            a.pos = div_s;
+            return false;
+        }
+        uint32_t div_e = a.pos;
+        int32_t  q_slot = 0;
+        int32_t  v_sz = d_lt.size ? (int32_t)d_lt.size : 4;
+        if (fc_opt_arith::find_bb_cached_div_quotient(
+                a, load_pos, div_s, div_e, v_slot, v_sz,
+                sc->cases, num_cases, sc->switches, switch_depth, sc->labels, num_labels, q_slot)) {
+            if (dop == TK_SLASH) {
+                a.pos = load_pos;
+                a.mov_rm64(RAX, RBP, q_slot);
+            } else {
+                a.pos = div_s;
+                fc_opt_arith::emit_rem_from_cached_q(a, d_lt, is64, is_u, uval, sval, q_slot);
+            }
+            d_out_tid = ctid;
+            return true;
+        }
+        // For even non-pow2 `ad = d_odd * 2^k` (e.g. 10 = 5*2, 12 = 3*4), check if `v / d_odd` is ALREADY cached!
+        if ((ad & 1ULL) == 0ULL) {
+            uint8_t k_sh = (uint8_t)(__ffsll((long long)ad) - 1);
+            uint64_t d_odd = ad >> k_sh;
+            if (d_odd >= 3ULL && k_sh >= 1u && k_sh <= 62u) {
+                a.pos = div_s;
+                if (fc_opt_arith::emit_opt_const_divmod(a, TK_SLASH, d_lt, is64, is_u, d_odd, (int64_t)d_odd)) {
+                    uint32_t odd_e = a.pos;
+                    int32_t  q_odd_slot = 0;
+                    if (fc_opt_arith::find_bb_cached_div_quotient(
+                            a, load_pos, div_s, odd_e, v_slot, v_sz,
+                            sc->cases, num_cases, sc->switches, switch_depth, sc->labels, num_labels, q_odd_slot)) {
+                        a.pos = (dop == TK_SLASH) ? load_pos : div_s;
+                        fc_opt_arith::emit_divmod_from_odd_q(
+                            a, dop == TK_PERCENT, d_lt, is64, is_u, ad, sval, k_sh, q_odd_slot);
+                        d_out_tid = ctid;
+                        return true;
+                    }
+                }
+                a.pos = div_s;
+                if (dop == TK_SLASH) {
+                    fc_opt_arith::emit_opt_const_divmod(a, TK_SLASH, d_lt, is64, is_u, uval, sval);
+                }
+            }
+        }
+        if (dop == TK_SLASH) {
+            // Scan past parenthesized subexpression `cur.end` using `cur.ts->total_tokens` so `(v / 3) + ...` sees `%` / `/` ahead!
+            bool has_reuse_ahead = false;
+            bool is_odd_d = ((ad & 1ULL) != 0ULL);
+            uint32_t max_tok = cur.ts ? cur.ts->total_tokens : cur.end;
+            uint32_t lim = (after_tok + 160u < max_tok) ? (after_tok + 160u) : max_tok;
+            for (uint32_t p = after_tok; p < lim; p++) {
+                uint8_t pk = __ldg(cur.kinds + p);
+                if (pk == TK_PERCENT || (is_odd_d && pk == TK_SLASH)) { has_reuse_ahead = true; break; }
+                if (pk == TK_RBRACE || pk == TK_EOF) break;
+            }
+            if (has_reuse_ahead && !a.overflow) {
+                int32_t new_qs = alloc_stack(8, 8);
+                a.mov_mr64(RBP, new_qs, RAX);
+            }
+            d_out_tid = ctid;
+            return true;
+        }
+        // dop == TK_PERCENT with no prior cached quotient: rewind & emit normal const modulo
+        a.pos = div_s;
+        return false;
+    };
 
 fetch_operand:
+    lhs_loc_slot = 0; lhs_loc_li = -1; lhs_loc_ir_end = 0;
     while (true) {
         uint32_t next_p = 0, tid_f = 0;
         int64_t  iv_f = 0;
@@ -1049,6 +1218,9 @@ fetch_operand:
             lhs = {tid_f, true, 0, 0, 0, 0, lcm, lfl, loc_tok};
             cur_is_imm = false;
             has_runtime_lhs = true;
+            lhs_loc_slot   = slot_f;
+            lhs_loc_li     = li_f;
+            lhs_loc_ir_end = a.pos;
             break;
         }
         // Fast-Path A: Unary `~`, `!`, `-`, `+` on immediate or local scalar leaf (e.g. `~(e)`, `-1`, `!x`!)
@@ -1303,16 +1475,145 @@ fetch_operand:
                     continue;
                 }
                 uint32_t imm_res_tid = 0;
-                if (cf_opt_level(env->compile_flags) >= 2u && f.op == TK_STAR &&
-                    ty_is_int(env->types[f.u0]) && ty_is_int(env->types[rtid]) &&
-                    try_emit_binary_op_imm_ni(TK_STAR, rtid, f.imm, f.u0, imm_res_tid)) {
-                    lhs = {imm_res_tid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
-                    cur_is_imm = false;
-                    has_runtime_lhs = true;
-                    continue;
+                if (cf_opt_level(env->compile_flags) >= 2u &&
+                    ty_is_int(env->types[f.u0]) && ty_is_int(env->types[rtid])) {
+                    // `0 - x` -> single `NEG` instruction! (e.g. `avail & (0u - avail)` in bitboard code!)
+                    if (f.op == TK_MINUS && f.imm == 0) {
+                        uint32_t ctid = ty_usual_arith(*env, f.u0, rtid);
+                        bool is64 = (env->types[ctid].size == 8);
+                        bool is_u = (env->types[ctid].is_unsigned != 0);
+                        const TypeRec& rt_n = env->types[rtid];
+                        if (is64 && !rt_n.is_unsigned && rt_n.size < 8) a.movsxd_rr(RAX, RAX);
+                        if (is64) a.neg64(RAX);
+                        else { a.neg32(RAX); if (!is_u) a.movsxd_rr(RAX, RAX); }
+                        lhs = {ctid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                        cur_is_imm = false;
+                        has_runtime_lhs = true;
+                        lhs_loc_slot = 0;
+                        continue;
+                    }
+                    uint8_t flip_op = 0u;
+                    if (f.op == TK_STAR || f.op == TK_PLUS || f.op == TK_AMP ||
+                        f.op == TK_PIPE || f.op == TK_CARET || f.op == TK_EQ || f.op == TK_NE) flip_op = f.op;
+                    else if (f.op == TK_LT) flip_op = TK_GT;
+                    else if (f.op == TK_LE) flip_op = TK_GE;
+                    else if (f.op == TK_GT) flip_op = TK_LT;
+                    else if (f.op == TK_GE) flip_op = TK_LE;
+                    if (flip_op != 0u && try_emit_binary_op_imm_ni(flip_op, rtid, f.imm, f.u0, imm_res_tid)) {
+                        lhs = {imm_res_tid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                        cur_is_imm = false;
+                        has_runtime_lhs = true;
+                        lhs_loc_slot = 0;
+                        continue;
+                    }
                 }
                 a.mov_ri64(RCX, (uint64_t)f.imm);
             } else {
+                // 1-instruction hardware 64x64->128 multiply (`IR_MUL64` / `IR_IMUL64`) when operands are <=64-bit casts or ints!
+                if (cf_opt_level(env->compile_flags) >= 2u && !lfloat && f.op == TK_STAR) {
+                    const TypeRec& flt = env->types[f.u0];
+                    const TypeRec& frt = env->types[rtid];
+                    bool fl128 = (flt.kind == TY_I128 || flt.kind == TY_U128);
+                    bool fr128 = (frt.kind == TY_I128 || frt.kind == TY_U128);
+                    if (fl128 || fr128) {
+                        uint8_t lw = f.pad_bf[1]; // 1=unboxed u64 on stack, 2=unboxed s64 on stack, 0=normal
+                        if (lw == 0u && !fl128 && ty_is_int(flt)) {
+                            lw = (flt.is_unsigned || flt.kind == TY_BOOL) ? 1u : 2u;
+                        }
+                        uint8_t rw = 0u;
+                        if (fr128) {
+                            fc_opt_arith::try_unbox_i128_cast(a, f.u2, rw);
+                        } else if (ty_is_int(frt)) {
+                            rw = (frt.is_unsigned || frt.kind == TY_BOOL) ? 1u : 2u;
+                        }
+                        uint32_t res128 = (flt.kind == TY_U128 || frt.kind == TY_U128) ? TID_U128 : TID_I128;
+                        if (lw != 0u && rw != 0u) {
+                            if (!fr128 && frt.size < 8) emit_cast(rtid, (rw == 1u) ? TID_U64 : TID_I64);
+                            a.pop(RCX);
+                            if (f.pad_bf[1] == 0u && !fl128 && flt.size < 8) {
+                                if (lw == 2u) a.movsxd_rr(RCX, RCX);
+                                else if (flt.size == 4) a.mov_rr32(RCX, RCX);
+                                else if (flt.size == 2) a.movzx_rr16(RCX, RCX);
+                                else if (flt.size == 1) a.movzx_rr8(RCX, RCX);
+                            }
+                            if (lw == 1u && rw == 1u) {
+                                a.mul64(RCX);
+                            } else if (lw == 2u && rw == 2u) {
+                                a.imul64(RCX);
+                            } else {
+                                if (lw == 2u) { a.mov_rr64(R8, RCX); a.mov_rr64(R9, RAX); }
+                                else          { a.mov_rr64(R8, RAX); a.mov_rr64(R9, RCX); }
+                                a.mul64(RCX);
+                                a.sar_i64(R8, 63);
+                                a.and_rr64(R8, R9);
+                                a.sub_rr64(RDX, R8);
+                            }
+                            int32_t s = alloc_stack(16, 16);
+                            a.mov_mr64(RBP, s, RAX);
+                            a.mov_mr64(RBP, s + 8, RDX);
+                            a.lea(RAX, RBP, s, 16);
+                            lhs = {res128, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                            cur_is_imm = false;
+                            has_runtime_lhs = true;
+                            lhs_loc_slot = 0;
+                            continue;
+                        }
+                        if (lw != 0u && rw == 0u && fr128) {
+                            a.pop(RCX);
+                            if (f.pad_bf[1] == 0u && !fl128 && flt.size < 8) {
+                                if (lw == 2u) a.movsxd_rr(RCX, RCX);
+                                else if (flt.size == 4) a.mov_rr32(RCX, RCX);
+                            }
+                            a.mov_rm64(R8, RAX, 0);
+                            a.mov_rm64(R9, RAX, 8);
+                            a.imul_rr64(R9, RCX);
+                            if (lw == 2u) {
+                                a.mov_rr64(R10, RCX);
+                                a.sar_i64(R10, 63);
+                                a.and_rr64(R10, R8);
+                                a.sub_rr64(R9, R10);
+                            }
+                            a.mov_rr64(RAX, R8);
+                            a.mul64(RCX);
+                            a.add_rr64(RDX, R9);
+                            int32_t s = alloc_stack(16, 16);
+                            a.mov_mr64(RBP, s, RAX);
+                            a.mov_mr64(RBP, s + 8, RDX);
+                            a.lea(RAX, RBP, s, 16);
+                            lhs = {res128, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                            cur_is_imm = false;
+                            has_runtime_lhs = true;
+                            lhs_loc_slot = 0;
+                            continue;
+                        }
+                        if (lw == 0u && rw != 0u && fl128) {
+                            if (!fr128 && frt.size < 8) emit_cast(rtid, (rw == 1u) ? TID_U64 : TID_I64);
+                            a.mov_rr64(RCX, RAX);
+                            a.pop(R10);
+                            a.mov_rm64(R8, R10, 0);
+                            a.mov_rm64(R9, R10, 8);
+                            a.imul_rr64(R9, RCX);
+                            if (rw == 2u) {
+                                a.mov_rr64(R11, RCX);
+                                a.sar_i64(R11, 63);
+                                a.and_rr64(R11, R8);
+                                a.sub_rr64(R9, R11);
+                            }
+                            a.mov_rr64(RAX, R8);
+                            a.mul64(RCX);
+                            a.add_rr64(RDX, R9);
+                            int32_t s = alloc_stack(16, 16);
+                            a.mov_mr64(RBP, s, RAX);
+                            a.mov_mr64(RBP, s + 8, RDX);
+                            a.lea(RAX, RBP, s, 16);
+                            lhs = {res128, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                            cur_is_imm = false;
+                            has_runtime_lhs = true;
+                            lhs_loc_slot = 0;
+                            continue;
+                        }
+                    }
+                }
                 uint32_t imm_res_tid = 0;
                 if (!lfloat && cur_is_imm && cur_imm_ir == f.u2 && a.num_relocs == f.u3 && !a.overflow) {
                     uint32_t save_p = a.pos;
@@ -1322,6 +1623,7 @@ fetch_operand:
                         lhs = {imm_res_tid, false, 0, 0, 0, 0, res_cm, 0, UINT32_MAX};
                         cur_is_imm = false;
                         has_runtime_lhs = true;
+                        lhs_loc_slot = 0;
                         continue;
                     }
                     a.pos = save_p;
@@ -1338,6 +1640,7 @@ fetch_operand:
             lhs = {res_tid, false, 0, 0, 0, 0, res_cm, 0, UINT32_MAX};
             cur_is_imm = false;
             has_runtime_lhs = true;
+            lhs_loc_slot = 0;
         }
 
         // Step 2B: Close opened parenthesized frame `kind == 1`
@@ -1541,14 +1844,25 @@ fetch_operand:
                         cur_imm = fv;
                         continue;
                     }
-                    if (check_binop_types(op, ltid, rtid, op_tok, (uint8_t)lhs.lval_flags, (rval == 0) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u) &&
-                        try_emit_binary_op_imm_ni(op, ltid, rval, rtid, ftid)) {
-                        cur.pos = imm_next;
-                        uint8_t res_cm = (env->types[ftid].kind == TY_PTR) ? (uint8_t)(lcm & ~1u) : 0u;
-                        lhs = {ftid, false, 0, 0, 0, 0, res_cm, 0, UINT32_MAX};
-                        cur_is_imm = false;
-                        has_runtime_lhs = true;
-                        continue;
+                    if (check_binop_types(op, ltid, rtid, op_tok, (uint8_t)lhs.lval_flags, (rval == 0) ? (uint8_t)LVF_NULL_CONST : (uint8_t)0u)) {
+                        if ((op == TK_SLASH || op == TK_PERCENT) && lhs_loc_slot < 0 && a.pos == lhs_loc_ir_end &&
+                            try_emit_cached_const_divmod(op, ltid, lhs_loc_slot, lhs_loc_li, rval, rtid, imm_next, ftid)) {
+                            cur.pos = imm_next;
+                            lhs = {ftid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                            cur_is_imm = false;
+                            has_runtime_lhs = true;
+                            lhs_loc_slot = 0;
+                            continue;
+                        }
+                        if (try_emit_binary_op_imm_ni(op, ltid, rval, rtid, ftid)) {
+                            cur.pos = imm_next;
+                            uint8_t res_cm = (env->types[ftid].kind == TY_PTR) ? (uint8_t)(lcm & ~1u) : 0u;
+                            lhs = {ftid, false, 0, 0, 0, 0, res_cm, 0, UINT32_MAX};
+                            cur_is_imm = false;
+                            has_runtime_lhs = true;
+                            lhs_loc_slot = 0;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1563,20 +1877,48 @@ fetch_operand:
                     uint32_t rtid = ty_decay(*env, loc_tid);
                     check_binop_types(op, ltid, rtid, op_tok, (uint8_t)lhs.lval_flags, 0u);
                     uint32_t imm_res_tid = 0;
-                    if (cf_opt_level(env->compile_flags) >= 2u && op == TK_STAR &&
+                    if (cf_opt_level(env->compile_flags) >= 2u &&
                         cur_is_imm && !a.overflow &&
                         ty_is_int(env->types[ltid]) && ty_is_int(env->types[rtid])) {
-                        a.pos = cur_imm_ir;
-                        emit_load(loc_tid, RBP, loc_slot);
-                        if (try_emit_binary_op_imm_ni(TK_STAR, rtid, cur_imm, ltid, imm_res_tid)) {
+                        // `0 - local` -> single `NEG` instruction! (e.g. `0u - avail` in bitboard code!)
+                        if (op == TK_MINUS && cur_imm == 0) {
+                            a.pos = cur_imm_ir;
+                            emit_load(loc_tid, RBP, loc_slot);
+                            uint32_t ctid = ty_usual_arith(*env, ltid, rtid);
+                            bool is64 = (env->types[ctid].size == 8);
+                            bool is_u = (env->types[ctid].is_unsigned != 0);
+                            const TypeRec& rt_n = env->types[rtid];
+                            if (is64 && !rt_n.is_unsigned && rt_n.size < 8) a.movsxd_rr(RAX, RAX);
+                            if (is64) a.neg64(RAX);
+                            else { a.neg32(RAX); if (!is_u) a.movsxd_rr(RAX, RAX); }
                             cur.pos = loc_next;
-                            lhs = {imm_res_tid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                            lhs = {ctid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
                             cur_is_imm = false;
                             has_runtime_lhs = true;
+                            lhs_loc_slot = 0;
                             continue;
                         }
-                        a.pos = cur_imm_ir;
-                        a.mov_ri64(RAX, (uint64_t)cur_imm);
+                        uint8_t flip_op = 0u;
+                        if (op == TK_STAR || op == TK_PLUS || op == TK_AMP ||
+                            op == TK_PIPE || op == TK_CARET || op == TK_EQ || op == TK_NE) flip_op = op;
+                        else if (op == TK_LT) flip_op = TK_GT;
+                        else if (op == TK_LE) flip_op = TK_GE;
+                        else if (op == TK_GT) flip_op = TK_LT;
+                        else if (op == TK_GE) flip_op = TK_LE;
+                        if (flip_op != 0u) {
+                            a.pos = cur_imm_ir;
+                            emit_load(loc_tid, RBP, loc_slot);
+                            if (try_emit_binary_op_imm_ni(flip_op, rtid, cur_imm, ltid, imm_res_tid)) {
+                                cur.pos = loc_next;
+                                lhs = {imm_res_tid, false, 0, 0, 0, 0, 0u, 0, UINT32_MAX};
+                                cur_is_imm = false;
+                                has_runtime_lhs = true;
+                                lhs_loc_slot = 0;
+                                continue;
+                            }
+                            a.pos = cur_imm_ir;
+                            a.mov_ri64(RAX, (uint64_t)cur_imm);
+                        }
                     }
                     a.mov_rr64(RCX, RAX);
                     emit_load(loc_tid, RBP, loc_slot);
@@ -1590,6 +1932,7 @@ fetch_operand:
                     lhs = {res_tid, false, 0, 0, 0, 0, res_cm, 0, UINT32_MAX};
                     cur_is_imm = false;
                     has_runtime_lhs = true;
+                    lhs_loc_slot = 0;
                     continue;
                 }
             }
@@ -1681,7 +2024,7 @@ fetch_operand:
             uint32_t save_cp = cur.pos, save_ce = cur.end;
             bool     matched_fp3 = false;
             bool     fp3_rhs_is_loc = false;
-            int32_t  fp3_slot = 0, fp3_rslot2 = 0;
+            int32_t  fp3_slot = 0, fp3_rslot2 = 0, fp3_li = -1;
             uint32_t fp3_loc_tid = 0, fp3_rtid2 = 0, fp3_op2_tok = 0, fp3_end_pos = 0;
             uint8_t  fp3_op2 = 0;
             int64_t  fp3_rval2 = 0;
@@ -1700,7 +2043,7 @@ fetch_operand:
                         }
                         cur.pos = in_s; cur.end = in_e;
                         uint32_t ln2 = 0, inm2 = 0;
-                        if (try_peek_local_scalar_leaf(ln2, fp3_slot, fp3_loc_tid) && ln2 + 1u < in_e) {
+                        if (try_peek_local_scalar_leaf(ln2, fp3_slot, fp3_loc_tid, &fp3_li) && ln2 + 1u < in_e) {
                             uint8_t cand_op2 = __ldg(cur.kinds + ln2);
                             if (binop_prec_of(cand_op2) >= 3) {
                                 cur.pos = ln2 + 1u;
@@ -1723,7 +2066,7 @@ fetch_operand:
                 }
             } else {
                 uint32_t ln2 = 0, inm2 = 0;
-                if (try_peek_local_scalar_leaf(ln2, fp3_slot, fp3_loc_tid) && ln2 + 1u < save_ce) {
+                if (try_peek_local_scalar_leaf(ln2, fp3_slot, fp3_loc_tid, &fp3_li) && ln2 + 1u < save_ce) {
                     uint8_t cand_op2 = __ldg(cur.kinds + ln2);
                     if (binop_prec_of(cand_op2) > prec) {
                         cur.pos = ln2 + 1u;
@@ -1775,7 +2118,10 @@ fetch_operand:
                 a.mov_rr64(R9, RAX);
                 emit_load(fp3_loc_tid, RBP, fp3_slot);
                 uint32_t rhs_res_tid = 0;
-                if (try_emit_binary_op_imm_ni(fp3_op2, r_ltid, fp3_rval2, r_rtid, rhs_res_tid) &&
+                bool fp3_ok = ((fp3_op2 == TK_SLASH || fp3_op2 == TK_PERCENT) &&
+                               try_emit_cached_const_divmod(fp3_op2, r_ltid, fp3_slot, fp3_li, fp3_rval2, r_rtid, fp3_end_pos, rhs_res_tid)) ||
+                              try_emit_binary_op_imm_ni(fp3_op2, r_ltid, fp3_rval2, r_rtid, rhs_res_tid);
+                if (fp3_ok &&
                     !ty_is_float(env->types[rhs_res_tid]) &&
                     env->types[rhs_res_tid].kind != TY_I128 && env->types[rhs_res_tid].kind != TY_U128) {
                     check_binop_types(fp3_op2, r_ltid, r_rtid, fp3_op2_tok, 0u,
@@ -1789,6 +2135,7 @@ fetch_operand:
                     lhs = {res_tid, false, 0, 0, 0, 0, res_cm, 0, UINT32_MAX};
                     cur_is_imm = false;
                     has_runtime_lhs = true;
+                    lhs_loc_slot = 0;
                     continue;
                 }
                 a.pos = save_ir3;
@@ -1803,12 +2150,17 @@ fetch_operand:
                 a.pos = cur_imm_ir;
                 stk[sp++] = {0, op, (uint8_t)prec, 2u, ltid, 0, 0, 0, op_tok, lcm, {(uint8_t)lhs.lval_flags, 0, 0}, cur_imm};
             } else {
+                uint8_t lhs_widen = 0u;
+                if (cf_opt_level(env->compile_flags) >= 2u && !lfloat && op == TK_STAR &&
+                    (env->types[ltid].kind == TY_I128 || env->types[ltid].kind == TY_U128)) {
+                    fc_opt_arith::try_unbox_i128_cast(a, lhs_ir_s, lhs_widen);
+                }
                 uint32_t push_ir = a.pos;
                 uint32_t push_rel = a.num_relocs;
                 if (lfloat) { a.sub_ri64(RSP, 8); a.movsd_mx(RSP, 0, XMM0); }
                 else a.push(RAX);
                 uint32_t after_push = a.pos;
-                stk[sp++] = {0, op, (uint8_t)prec, lfloat ? (uint8_t)1u : (uint8_t)0u, ltid, push_ir, after_push, push_rel, op_tok, lcm, {(uint8_t)lhs.lval_flags, 0, 0}, 0};
+                stk[sp++] = {0, op, (uint8_t)prec, lfloat ? (uint8_t)1u : (uint8_t)0u, ltid, push_ir, after_push, push_rel, op_tok, lcm, {(uint8_t)lhs.lval_flags, lhs_widen, 0}, 0};
                 has_runtime_lhs = true;
             }
             sc->bin_sp = sp_base + (uint32_t)sp;
@@ -2001,7 +2353,15 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                         }
                         uint32_t rtid = ty_decay(*env, rhs.type_id);
                         emit_cast(rtid, ltid);
-                        emit_store(ltid, RBP, slot);
+                        if (lt.kind == TY_I128 || lt.kind == TY_U128) {
+                            // Direct 2x64-bit move into local slot (NO REP MOVSB, NO LEA -> unlocks SROA & RegAlloc!)
+                            a.mov_rm64(R8, RAX, 0);
+                            a.mov_rm64(R9, RAX, 8);
+                            a.mov_mr64(RBP, slot, R8);
+                            a.mov_mr64(RBP, slot + 8, R9);
+                        } else {
+                            emit_store(ltid, RBP, slot);
+                        }
                         return {ltid, false, 0, 0};
                     }
                     // Compound assignment `x op= rhs` directly on [RBP + slot]!
@@ -2088,6 +2448,49 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                             a.pos = rhs_ir_s;
                             a.mov_ri64(RAX, (uint64_t)rcv_imm);
                         }
+                    }
+                    // Fast direct 128-bit compound assignment on stack local (`x += rhs`, `x -= rhs`, `x &= rhs`, `x |= rhs`, `x ^= rhs`)
+                    // Avoids LEA [RBP+slot] and REP MOVSB -> keeps 128-bit local promotable to registers!
+                    if ((lt.kind == TY_I128 || lt.kind == TY_U128) &&
+                        (binop == TK_PLUS || binop == TK_MINUS || binop == TK_AMP || binop == TK_PIPE || binop == TK_CARET)) {
+                        const TypeRec& rt_c = env->types[rtid];
+                        bool rhs_is_128 = (rt_c.kind == TY_I128 || rt_c.kind == TY_U128);
+                        if (rhs_is_128) {
+                            a.mov_rm64(R10, RAX, 0);
+                            a.mov_rm64(RDX, RAX, 8);
+                            a.mov_rr64(RAX, R10);
+                        } else {
+                            bool ru = (rt_c.is_unsigned != 0 || rt_c.kind == TY_BOOL || rt_c.kind == TY_PTR);
+                            emit_cast(rtid, ru ? TID_U64 : TID_I64);
+                            if (ru) a.xor_rr32(RDX, RDX);
+                            else a.cqo();
+                        }
+                        a.mov_rm64(R8, RBP, slot);
+                        a.mov_rm64(R9, RBP, slot + 8);
+                        if (binop == TK_PLUS) {
+                            a.add_rr64(R8, RAX);
+                            a.setcc(CC_B, RCX);
+                            a.add_rr64(R9, RDX);
+                            a.add_rr64(R9, RCX);
+                        } else if (binop == TK_MINUS) {
+                            a.sub_rr64(R8, RAX);
+                            a.setcc(CC_B, RCX);
+                            a.sub_rr64(R9, RDX);
+                            a.sub_rr64(R9, RCX);
+                        } else if (binop == TK_AMP) {
+                            a.and_rr64(R8, RAX);
+                            a.and_rr64(R9, RDX);
+                        } else if (binop == TK_PIPE) {
+                            a.or_rr64(R8, RAX);
+                            a.or_rr64(R9, RDX);
+                        } else {
+                            a.xor_rr64(R8, RAX);
+                            a.xor_rr64(R9, RDX);
+                        }
+                        a.mov_mr64(RBP, slot, R8);
+                        a.mov_mr64(RBP, slot + 8, R9);
+                        if (cur.kind() != TK_SEMI) a.lea(RAX, RBP, slot, 16);
+                        return {ltid, false, 0, 0};
                     }
                     if (!lfloat && !rfloat && lt.kind != TY_I128 && lt.kind != TY_U128 &&
                         env->types[rtid].kind != TY_I128 && env->types[rtid].kind != TY_U128) {

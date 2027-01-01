@@ -1,5 +1,6 @@
 #pragma once
 // Included by backend/codegen/func_compiler.cuh (out-of-class template members)
+#include "backend/codegen/fc_opt_arith.cuh"
 
 
 // ---- Expression Parser & Codegen (Precedence Climbing!) ----
@@ -93,6 +94,28 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     bool any_arg_expr_alloc = false;
 
     uint32_t lp_tok = cur.pos;
+    bool args_pure_no_se = false;
+    if (cf_opt_level(env->compile_flags) >= 2u && !is_var && nparams > 0u &&
+        cur.kind() == TK_LPAREN && cur.ts->d_match) {
+        uint32_t mrp = __ldg(cur.ts->d_match + cur.pos);
+        if (mrp != UINT32_MAX && mrp < cur.end && mrp > cur.pos + 1u && mrp - cur.pos <= 128u) {
+            bool pure = true;
+            for (uint32_t q = cur.pos + 1u; q < mrp; q++) {
+                uint8_t qk = __ldg(cur.kinds + q);
+                if (qk == TK_INC || qk == TK_DEC || (qk >= TK_ASSIGN && qk <= TK_OR_ASSIGN) ||
+                    qk == TK_LBRACE || qk == TK_ASM || qk == TK_AMP) {
+                    pure = false; break;
+                }
+                if (qk == TK_LPAREN && q > cur.pos + 1u) {
+                    uint8_t pk = __ldg(cur.kinds + q - 1u);
+                    if (pk == TK_IDENT || pk == TK_RPAREN || pk == TK_RBRACK) {
+                        pure = false; break;
+                    }
+                }
+            }
+            args_pure_no_se = pure;
+        }
+    }
     cur.match(TK_LPAREN);
     while (cur.pos < cur.end && cur.kind() != TK_RPAREN && cur.kind() != TK_EOF) {
         uint32_t arg_before = cur.pos;
@@ -101,6 +124,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         uint8_t ak0 = cur.kind();
         uint8_t ak1 = cur.kind(1);
         bool arg_fast = false;
+        int32_t direct_loc_slot = 0;
         if (ak1 == TK_COMMA || ak1 == TK_RPAREN) {
             if (ak0 == TK_INT) {
                 uint64_t val = cur.tok_val();
@@ -135,7 +159,15 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                         const TypeRec& lt = env->types[lv.type_id];
                         if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                             lt.kind != TY_I128 && lt.kind != TY_U128 && lt.kind != TY_VOID && lt.kind != TY_FUNC) {
-                            emit_load(lv.type_id, RBP, lv.rbp_off);
+                            // Pure-arg zero-copy forwarding: skip temp stack slot when exact-type 4B/8B non-volatile local!
+                            if (args_pure_no_se && nargs < (int)nparams && !lt.is_atomic &&
+                                (sc->local_vol_mask[li] & 1u) == 0u && lv.rbp_off < 0 &&
+                                (lt.size == 4u || lt.size == 8u) && lt.kind != TY_F80 &&
+                                env->params[ft.members_start + nargs].type_id == lv.type_id) {
+                                direct_loc_slot = lv.rbp_off;
+                            } else {
+                                emit_load(lv.type_id, RBP, lv.rbp_off);
+                            }
                             av = {lv.type_id, true, 0, 0, 0, 0, (uint8_t)(sc->local_const_mask[li] & 0x3Fu), sc->local_flags[li], arg_before};
                             cur.pos++; arg_fast = true;
                         }
@@ -155,7 +187,8 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             const FuncParamRec& fpar = env->params[ft.members_start + nargs];
             uint32_t ptid = fpar.type_id;
             check_assign_compat(ptid, fpar.const_mask, av, arg_before, false, true);
-            if (!ty_is_agg(env->types[ptid]) || env->types[ptid].kind == TY_I128 || env->types[ptid].kind == TY_U128) {
+            if (direct_loc_slot == 0 &&
+                (!ty_is_agg(env->types[ptid]) || env->types[ptid].kind == TY_I128 || env->types[ptid].kind == TY_U128)) {
                 emit_cast(atid, ptid);
                 atid = ptid;
             }
@@ -175,7 +208,10 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             as.tid = atid;
             as.cls_lo = as.cls_hi = as.n_eb = 0;
             as.flags = 0;
-            if (ty_is_agg(env->types[atid])) {
+            if (direct_loc_slot != 0) {
+                as.rbp_off = direct_loc_slot;
+                as.flags   = 4u; // direct local slot (load at exact type width)
+            } else if (ty_is_agg(env->types[atid])) {
                 uint32_t sz = env->types[atid].size;
                 as.rbp_off = alloc_stack(sz ? ((sz + 7u) & ~7u) : 8u, 8);
                 emit_store(atid, RBP, as.rbp_off);
@@ -290,12 +326,22 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     }
 
     // Dynamic 16/32/64-byte stack alignment + stack arg space!
+    // Skip dynamic alignment on loop-nested statement-level self-recursive calls where RSP is already 16B-aligned
+    // (preserves R11/RSP wrapper for non-recursive calls -> inliner & loop_depth==0 self-calls -> TCO!).
     int32_t stk_al = (int32_t)max_stk_align;
     int32_t stack_bytes = ((stack_qwords * 8 + stk_al - 1) & ~(stk_al - 1));
-    a.mov_rr64(R11, RSP);
-    a.sub_ri64(RSP, stk_al);
-    a.and_ri64(RSP, -stk_al);
-    a.mov_mr64(RSP, 0, R11); // saved original RSP at [rsp + stack_bytes]!
+    bool fast_self_rec_align =
+        (cf_opt_level(env->compile_flags) >= 2u &&
+         direct_sym >= 0 && direct_sym == (int32_t)func_sym_id &&
+         loop_depth > 0u && call_tok != UINT32_MAX && call_tok == discard_call_tok &&
+         sc->bin_sp == 0u && arg_base == 0u && stk_al == 16 &&
+         num_vla_sp == 0u && max_frame_align <= 16u && !par_in_chunk);
+    if (!fast_self_rec_align) {
+        a.mov_rr64(R11, RSP);
+        a.sub_ri64(RSP, stk_al);
+        a.and_ri64(RSP, -stk_al);
+        a.mov_mr64(RSP, 0, R11); // saved original RSP at [rsp + stack_bytes]!
+    }
     if (stack_bytes > 0) a.sub_ri64(RSP, stack_bytes);
 
     // Populate stack arguments at [rsp + off]
@@ -335,8 +381,17 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             }
             stk_off += 16;
         } else {
-            a.mov_rm64(RAX, RBP, args[i].rbp_off);
-            a.mov_mr64(RSP, stk_off, RAX);
+            if ((args[i].flags & 4u) && at.size == 4u && !ty_is_float(at)) {
+                if (at.is_unsigned) a.mov_rm32(RAX, RBP, args[i].rbp_off);
+                else a.movsxd_rm(RAX, RBP, args[i].rbp_off);
+                a.mov_mr64(RSP, stk_off, RAX);
+            } else if ((args[i].flags & 4u) && at.kind == TY_F32) {
+                a.movss_xm(XMM0, RBP, args[i].rbp_off);
+                a.movss_mx(RSP, stk_off, XMM0);
+            } else {
+                a.mov_rm64(RAX, RBP, args[i].rbp_off);
+                a.mov_mr64(RSP, stk_off, RAX);
+            }
             stk_off += 8;
         }
     }
@@ -361,7 +416,13 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
             if (at.kind == TY_F32) a.movss_xm((uint8_t)fp_idx++, RBP, args[i].rbp_off);
             else a.movsd_xm((uint8_t)fp_idx++, RBP, args[i].rbp_off);
         } else {
-            a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off);
+            uint8_t gr = GP_REGS[gp_idx++];
+            if ((args[i].flags & 4u) && at.size == 4u) {
+                if (at.is_unsigned) a.mov_rm32(gr, RBP, args[i].rbp_off);
+                else a.movsxd_rm(gr, RBP, args[i].rbp_off);
+            } else {
+                a.mov_rm64(gr, RBP, args[i].rbp_off);
+            }
         }
     }
     sc->call_arg_sp = arg_base;
@@ -380,7 +441,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 
     // Restore original RSP!
     if (stack_bytes > 0) a.add_ri64(RSP, stack_bytes);
-    a.mov_rm64(RSP, RSP, 0);
+    if (!fast_self_rec_align) a.mov_rm64(RSP, RSP, 0);
     // Reclaim dead call-argument & fn-ptr temp slots (cuts kernel stack frame sizes ~2-3x!)
     if (!any_arg_expr_alloc && frame_used > f_before_args) frame_used = f_before_args;
 
@@ -1339,6 +1400,7 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                             }
                         }
                     }
+                    uint32_t cast_un_ir_s = a.pos;
                     ExprVal v = gen_unary(depth + 1);
                     discard_call_tok = prev_disc;
                     uint32_t from = ty_decay(*env, v.type_id);
@@ -1368,7 +1430,13 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                         lf = LVF_NULL_CONST;
                     }
                     uint32_t res_tid = tu_strip_atomic(*env, tid);
-                    emit_cast(from, res_tid);
+                    if (cf_opt_level(env->compile_flags) >= 2u &&
+                        (src_t.kind == TY_I128 || src_t.kind == TY_U128) && ty_is_int(dst_t) &&
+                        fc_opt_arith::try_fold_i128_shr_to_scalar(a, cast_un_ir_s, src_t.kind == TY_U128)) {
+                        emit_cast((src_t.kind == TY_U128) ? TID_U64 : TID_I64, res_tid);
+                    } else {
+                        emit_cast(from, res_tid);
+                    }
                     return {res_tid, false, 0, 0, 0, 0, cast_cm, lf, UINT32_MAX};
                 }
                 cur.pos = save;
