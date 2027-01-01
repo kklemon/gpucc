@@ -910,6 +910,9 @@ __device__ __noinline__ void pp_ccache_store(
     ce.tag = cc->seq; ce._pad = 0u;
 }
 
+#define PP_COUNTER_NAME "__gpucc_ctr_"
+static constexpr uint32_t PP_COUNTER_LEN = 21;  // the name, 8 hex digits and _
+
 // Packed invariant context for pp_expand_buffer & pp_substitute_and_expand
 // (1 register instead of 28 ABI parameter registers -> slashes recursive stack spills!)
 struct PpExpCtx {
@@ -933,9 +936,14 @@ struct PpExpCtx {
     uint64_t           call_exp_bloom[4];
     uint32_t           counter = 0;
 
-    // __COUNTER__: unique, but not consecutive, as chunks of the text are expanded in parallel
-    __device__ __forceinline__ uint32_t next_counter(uint32_t line) {
-        return (((uint32_t)file_id & 0x3FFu) << 21) | ((line & 0x7FFFu) << 6) | (counter++ & 63u);
+    // __COUNTER__: a unique name, for which number_counters() inserts the number later, as chunks of the text are expanded
+    // in parallel. In #if and in the kernel it stays a number that is unique, but not consecutive.
+    __device__ __noinline__ void put_counter(PpOutBuf& out, uint32_t line) {
+        uint32_t id = (((uint32_t)file_id & 0x3FFu) << 21) | ((line & 0x7FFFu) << 6) | (counter++ & 63u);
+        if (for_if_expr || !vfs->has_counter) { out.put_uint(id); return; }
+        out.puts(PP_COUNTER_NAME, PP_COUNTER_LEN - 9u);
+        for (int s = 28; s >= 0; s -= 4) out.putc("0123456789abcdef"[(id >> s) & 15u]);
+        out.putc('_');
     }
 };
 
@@ -1926,7 +1934,7 @@ __device__ __noinline__ void pp_expand_buffer(
                 }
                 if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
                     ctx.used_dynamic_builtin = true;
-                    out.put_uint(ctx.next_counter(cur_line)); i = j; continue;
+                    ctx.put_counter(out, cur_line); i = j; continue;
                 }
             }
             if (ctx.for_if_expr && ilen == 7 && c == 'd' && dev_streq_cstr(id, 7, "defined")) {
@@ -2565,7 +2573,7 @@ __device__ __noinline__ bool pp_emit_special_builtin_ni(
     }
     if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
         ctx.used_dynamic_builtin = true;
-        out.put_uint(ctx.next_counter(cur_line));
+        ctx.put_counter(out, cur_line);
         return true;
     }
     return false;

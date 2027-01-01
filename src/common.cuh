@@ -502,6 +502,7 @@ struct GpuVfs {
     // CLI -include forced header file IDs (processed before every TU)
     int32_t        force_inc_fids[8];
     uint32_t       num_force_inc;
+    uint32_t       has_counter;     // a file contains __COUNTER__: its values are numbered after the expansion
 };
 
 // ============================================================

@@ -2,6 +2,8 @@
 #include "gpu_preprocess.cuh"
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
+#include <string>
+#include <unordered_map>
 
 // The preprocessor copies an active `#error`, or an `#include` that it cannot resolve, to its output,
 // at the start of a line; the lexer skips it.
@@ -45,6 +47,41 @@ bool gpu_find_error_directives(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t
     return any;
 }
 
+// Replaces the names that stand for __COUNTER__ by 0, 1, ... in the order of the text, for each file. The text keeps its length:
+// spaces follow after the identifier or string that contains the number.
+static void number_counters(TokenStreamSoA& ts, uint32_t first) {
+    std::vector<char> text(ts.src_size + 1u, 0);
+    CUDA_CHECK(cudaMemcpy(text.data(), ts.d_src, ts.src_size, cudaMemcpyDeviceToHost));
+    std::unordered_map<std::string, uint32_t> number;
+    bool changed = false;
+    char* const end = text.data() + ts.src_size;
+    for (char* p = text.data(); p < end;) {
+        char* eof = (char*)memchr(p, 0, (size_t)(end - p));
+        if (!eof) eof = end;
+        number.clear();
+        for (char* q; (q = (char*)memmem(p, (size_t)(eof - p), PP_COUNTER_NAME, PP_COUNTER_LEN - 9u)) != nullptr; p = q + 1) {
+            uint32_t n = number.emplace(std::string(q, PP_COUNTER_LEN), first + (uint32_t)number.size()).first->second;
+            char* rest = q + PP_COUNTER_LEN;  // of the identifier or string
+            char* stop = rest;
+            while (stop < eof && is_ident_cont_ch((unsigned char)*stop)) stop++;
+            bool in_str = false;
+            char* line = q;
+            while (line > text.data() && line[-1] != '\n' && line[-1] != 0) line--;
+            for (char* c = line; c < q; c++) { if (in_str && *c == '\\') c++; else if (*c == '"') in_str = !in_str; }
+            if (in_str) {
+                while (stop < eof && *stop != '"' && *stop != '\n') stop += (*stop == '\\' && stop + 1 < eof) ? 2 : 1;
+                if (stop < eof && *stop == '"') stop++;
+            }
+            int len = snprintf(q, PP_COUNTER_LEN, "%u", n);
+            memmove(q + len, rest, (size_t)(stop - rest));
+            memset(q + len + (stop - rest), ' ', PP_COUNTER_LEN - (size_t)len);
+            changed = true;
+        }
+        p = eof + 1;
+    }
+    if (changed) CUDA_CHECK(cudaMemcpy(ts.d_src, text.data(), ts.src_size, cudaMemcpyHostToDevice));
+}
+
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
@@ -56,6 +93,7 @@ void gpu_run_frontend(
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
     prof.total_pp_bytes = ts.src_size;
+    if (vfs.has_counter) number_counters(ts, 0u);
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
     run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, !(compile_flags & CF_UNSIGNED_CHAR), (compile_flags & CF_C23) != 0);
     if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
@@ -72,6 +110,7 @@ void gpu_run_frontend_pchs(
 {
     double m_pp = 0, m_dfa = 0, m_tok = 0, m_idx = 0;
     run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr);
+    if (vfs.has_counter) number_counters(pch_ts, 1000000u);  // not the numbers of the files that include it
     run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok, !(compile_flags & CF_UNSIGNED_CHAR), (compile_flags & CF_C23) != 0);
     run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
     out_ms = m_pp + m_dfa + m_tok + m_idx;

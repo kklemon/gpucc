@@ -168,6 +168,7 @@ struct DaemonCachedFile {
     uint64_t g_hash = 0;
     std::string g_name;
     bool     guard_checked = false;
+    bool     has_counter = false;  // contains __COUNTER__
     std::vector<VfsIncReq> incs;
 };
 
@@ -374,6 +375,7 @@ struct HostVfsBuilder {
         const std::vector<VfsIncReq>* incs_ptr = nullptr;
     };
     std::vector<FilePayload> payloads;
+    bool number_counter = false;  // not in the kernel, which has __COUNTER__ in every file, and needs unique numbers only
     uint32_t cur_data_off = 0;
 
     std::vector<std::vector<int32_t>> file_direct_incs;
@@ -1038,6 +1040,7 @@ struct HostVfsBuilder {
             cf->st_size = st.st_size;
             cf->mtime_sec = st.st_mtim.tv_sec;
             cf->mtime_nsec = st.st_mtim.tv_nsec;
+            cf->has_counter = memmem(buf.data(), rd, "__COUNTER__", 11) != nullptr;
             cf->data = std::move(buf);
             cf->rd_len = (uint32_t)rd;
             cf->g_hash = g_hash;
@@ -2129,6 +2132,8 @@ struct HostVfsBuilder {
             if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
         }
 
+        number_counter = !is_kernel;
+
         std::string pd;
         pd.reserve(4096);
         pd += "#define __STDC__ 1\n";
@@ -2375,6 +2380,10 @@ struct HostVfsBuilder {
         out_vfs.d_keys    = out_vfs.d_paths;
         out_vfs.num_force_inc = (uint32_t)(built_force_fids.size() < 8 ? built_force_fids.size() : 8);
         for (uint32_t k = 0; k < out_vfs.num_force_inc; k++) out_vfs.force_inc_fids[k] = built_force_fids[k];
+        for (const auto& pl : payloads) {
+            if (!number_counter || out_vfs.has_counter) break;
+            out_vfs.has_counter = pl.cached ? pl.cached->has_counter : (pl.ptr && memmem(pl.ptr, pl.len, "__COUNTER__", 11) != nullptr);
+        }
     }
 
     std::vector<int32_t> build_and_upload(
