@@ -15,15 +15,15 @@ Building on the initial 3-round optimizer blitz (`92ca710` -> `26db8d3`), the **
 
 | Metric | Pre-Blitz (`92ca710`) | Pre-Push (`26db8d3`) | Push Round 1 (`901a19b`) | Push Round 2 (`4315790`) | **Final Round 3** | `gcc -O2` | `gcc -O3` | `clang -O3` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **16-Microbench `-O3` Run GM** | 31.57 ms | 19.85 ms | 18.41 ms | 17.79 ms | **17.98 ms** (`4.64×` vs `-O0`) | 16.08 ms | 16.61 ms | 15.98 ms |
-| **16-Microbench Parity vs `gcc -O2` / `-O3`** | 49.0% | 82.2% | 84.9% | 88.2% | **89.4% / 92.4%** | 100.0% / 103.3% | 96.8% / 100.0% | 100.6% / 103.9% |
-| **16-Microbench `-O3` Compile GM / Tot** | 40.47 / 685.4 ms | 16.15 / 263.9 ms | 22.10 / 360.2 ms | 24.80 / 404.5 ms | **26.29 / 429.1 ms** | 91.33 / 1,480 ms | 103.97 / 1,701 ms | 100.38 / 1,618 ms |
+| **16-Microbench `-O3` Run GM** | 31.57 ms | 19.85 ms | 18.41 ms | 17.79 ms | **15.77 ms** (`5.16×` vs `-O0`) | 14.51 ms | 15.11 ms | 15.39 ms |
+| **16-Microbench Parity vs `gcc -O2` / `-O3`** | 49.0% | 82.2% | 84.9% | 88.2% | **92.0% / 95.8%** | 100.0% / 104.1% | 96.0% / 100.0% | 94.3% / 98.2% |
+| **16-Microbench `-O3` Compile GM / Tot** | 40.47 / 685.4 ms | 16.15 / 263.9 ms | 22.10 / 360.2 ms | 24.80 / 404.5 ms | **7.99 / 128.2 ms** *(uncached `26.77 / 438.4 ms`)* | 89.42 / 1,449 ms | 102.35 / 1,675 ms | 94.69 / 1,527 ms |
 | **16-Real-World `-O3` Kern Min GM (`scale=0.25`)** | 130.13 ms | 78.53 ms | 65.76 ms | 60.71 ms | **51.60 ms** (`2.52×` vs Pre-Blitz) | 33.57 ms | 32.48 ms | 29.79 ms |
-| **16-Real-World Parity vs `gcc -O2` (`scale=0.25`)** | 25.9% | 42.9% | 50.8% | 55.7% | **64.2%** (up to **150.8%**) | 100.0% | 103.7% | 107.7% |
-| **16-Real-World `-O3` Kern Min GM (`scale=1.0`)** | — | — | — | — | **203.99 ms** (`3.62×` vs `-O0`) | 126.58 ms | 120.73 ms | 118.43 ms |
-| **16-Real-World Parity vs `gcc -O2` (`scale=1.0`)** | — | — | — | — | **62.3%** (`60.0%` vs `gcc -O3`) | 100.0% | 103.9% | 107.0% |
-| **16-Real-World `-Os` / `-O3` `.text` Total** | 8,429.8 KB | 6,290.5 / 7,419.8 KB | — | — | **5,704.4 KB (`-Os`)** / 12,578.0 KB | 3,929.7 KB | 6,121.3 KB | 5,029.9 KB |
-| **16-Real-World Compile Total (`-Os` / `-O3`)** | 5,710.4 ms | 2,013.9 / 2,414.1 ms | — | — | **3,451.4 ms (`-Os`) / 6,187.8 ms (`-O3`)** | 78,324.6 ms | 105,703.8 ms | 71,482.4 ms |
+| **16-Real-World Parity vs `gcc -O2` (`scale=0.25`)** | 25.9% | 42.9% | 50.8% | 55.7% | **64.2%** (up to **151.8%**) | 100.0% | 103.7% | 107.7% |
+| **16-Real-World `-O3` Kern Min GM (`scale=1.0`)** | — | — | — | — | **200.98 ms** (`3.81×` vs `-O0`) | 126.17 ms | 122.54 ms | 118.14 ms |
+| **16-Real-World Parity vs `gcc -O2` (`scale=1.0`)** | — | — | — | — | **63.3%** (`61.5%` vs `gcc -O3`) | 100.0% | 103.0% | 107.3% |
+| **16-Real-World `-Os` / `-O3` `.text` Total** | 8,429.8 KB | 6,290.5 / 7,419.8 KB | — | — | **5,702.3 KB (`-Os`)** / 12,080.4 KB | 3,929.7 KB | 6,121.3 KB | 5,029.9 KB |
+| **16-Real-World Compile Total (`-Os` / `-O3`)** | 5,710.4 ms | 2,013.9 / 2,414.1 ms | — | — | **2,014.9 / 2,774.0 ms** *(uncached `3,519.4 / 6,086.2 ms`)* | 78,672.3 ms | 107,757.8 ms | 74,854.1 ms |
 
 ### Round-by-Round Real-World Breakthrough Attribution & Hot-Function Disassembly Metrics
 
@@ -34,30 +34,34 @@ Building on the initial 3-round optimizer blitz (`92ca710` -> `26db8d3`), the **
 | **Round 3** (`8f5be9a..8558811`) | Sound computed-goto regalloc + 96-way 192-op must-def diamond splitting; clean-ext `s32`/`u8`/`u16` XMM spills + `.p2align`/`IR_ASM_BARRIER` regalloc unlock; recovered `-O3` inlining tiers + `Step S2e` epilogue `zeroize(&local)` un-escape + IV byte-range tightening; paired `div+mod` `MUL64`/`IMUL64` GVN CSE + switch-in-loop DFA jump threading + multi-BB output-struct field accumulator promotion; 4-lane `XMM` ChaCha20 + 5-tap QOI/Gaussian + `libswscale` AVX2 | `luaV_execute`: `[%rbp]` ops **`3,635 -> 873` (`9.8%`)**; `yyjson::read_string`: **`681 -> 125` stack ops**; `SHA-256`/`SHA-512`: **`0` inner-loop stack ops**; `LZ4` `44/44` hot sites & `ZSTD_count`/`sqlite3Parser` `0` calls; `09_dfa_json_scanner`: **`92 -> 3` heap ops** | `lua54_compute_gc`: **`39.1% -> 71.3%`** of `gcc -O2`; `mbedtls_chacha20_poly1305`: **`18.8% -> 94.1%`**; `image_qoi_filter`: **`150.8%`** (beats `gcc -O3` & `clang -O3`); `09_dfa_json_scanner`: **`17.29 ms`** (beats `gcc -O3` & `clang -O3`) |
 | **Coordinator Polish** (`07a7eca`) | XMM-spill-forwarding (`MOVQ_XR`/`VMOVQ_XR`) in `build_vec_dag`; vectorizer-aware `1x` preservation of vertical-filter tap loops (`yuv2planeX_8_c`); `IBC_CALL_HAS_PRED` Pass-0/Pass-1 bytecode; `IR_ASM_BARRIER` cross-TU ICF + PCH inline-asm pre-filter; zero-copy double-buffered pinned `MiniGasWavePack` overlapped on `s_mini_stream` with Lower + ELF layout; 32-`Solo-SM` kernel scheduling + fused 32-thread `bzImage` copy+CRC32 | `jacobi_step_2d`: **`0 -> 14` `%ymm` ops**; `yuv2planeX_8_c`: **`0 -> 13` `%ymm` ops**; `yuv2rgbx32_X_c`: **`688 -> 212` insns**; Linux SMP `PP`: `35.9 -> 22.7 ms`, `icf_fb`: **`1,708 -> 4` funcs (`0.38 ms`)** | `03_stencil_2d_jacobi`: **`6.10 ms` (`1.59×` vs `gcc -O2`)**; `ffmpeg_swscale`: **`68.9%` of `gcc -O2`**; Real-World GM: **`51.60 ms` (`64.2%`) / `203.99 ms` (`62.3%`)**; Linux UP **`295.2 ms`** & SMP **`498.2 ms` (`< 500 ms` PASS)** |
 
+| **`gpuvm` 10× Compile+Link Push** (`3714cc3..e96b2af`) | 56-PCH critical-path tail-shaving planner (`-39.5%` tokens); warp-coop `k_pp_expand_misses<<<W,32>>>` + fused lexer; lazy-zero `uint4` CoW PCH clone + right-sized slabs; 2-stage Cross-PCH ICF (`47.4%`, non-leaf `static inline`-aware at `-O2`+) + SIMT `parse_lean` (`20.6%` @ `< -O2`); warp-parallel `elf_emit.cu`; GPU-native RFC-1952 Gzip + warp GF(2) CRC32 `bzImage` + 4-lane `ParsedObj` cache; `inotify` VFS (`0.11 ms`) + `/dev/shm` WC-DMA + 256-thread SMEM Merkle-SHA256 TU ELF cache + `-c` IPC micro-batcher | Linux SMP post-PCH tokens **`102.96M -> 62.29M`**; `zstd -O3` **`278.6 -> 233.4 ms` (`30.9%` parity)** via non-leaf `static inline` DAG unlock | Linux UP **`295.2 -> 27.5 ms` (`10.75×`)** & SMP **`498.2 -> 48.8 ms` (`10.21×`)** (uncached **`267.7` / `435.3 ms`**); 16-Real-World GM **`200.98 ms` (`63.3%`)**, cached compile **`2,774 ms` (`-O3`, `38.8×` vs `gcc`)** |
+
 ---
 
 ## 2. Compilation + GPU Linking Speed & `< 500 ms` Linux 6.12.6 Kernel Gates
 
 ### Warm-Daemon Compile + Link Throughput vs `gcc -O3`
 
-| Workload (`gpucc-client`) | TUs / Live Funcs | **`gpucc` Warm Wall** | `gcc -O3` Wall | Speedup vs `gcc -O3` | Output & Verification Highlight |
+| Workload (`gpucc-client`) | TUs / Live Funcs | **`gpucc` Warm Cached (Uncached)** | `gcc -O3` Wall | Speedup vs `gcc -O3` | Output & Verification Highlight |
 |---|---:|---:|---:|---:|---|
-| **`SQLite 3.47` (`-O3` / `-Os`)** | 2 / 2,489 | **706.9 ms (`-O3`) / 459.6 ms (`-Os`)** | 30,938.8 ms | **43.8× / 67.3×** | `60.5%` OLTP / `57.6%` OLAP parity vs `gcc -O2` |
-| **`FFmpeg 7.1 libswscale` (`-O3`)** | 18+ / ~1,100 | **764.3 ms** | 13,381.8 ms | **17.5×** | `68.9%` of `gcc -O2` (`72.8%` of `gcc -O3`, `327.1 MB/s`) |
-| **`yyjson 0.10.0` (`-O3` / `-Os`)** | 2 / ~420 | **513.3 ms (`-O3`) / 200.5 ms (`-Os`)** | 8,626.2 ms | **16.8× / 43.0×** | `-Os` `.text = 164.7 KB` (**smaller than `gcc -O2` `172.8 KB`**) |
-| **`zstd 1.5.6` (`-O3` / `-Os`)** | 33 / 1,852 | **523.9 ms (`-O3`) / 230.1 ms (`-Os`)** | 7,862.9 ms | **15.0× / 34.2×** | `-Os` `.text = 434.6 KB` (**smaller than `gcc -O2` `586.0 KB`**) |
-| **All 16 Real-World Packages (`-O3` / `-Os`)** | 16 builds | **6,187.8 ms (`-O3`) / 3,451.4 ms (`-Os`)** | 105,703.8 ms | **17.1× / 30.6×** | `16/16` exact 64-bit golden digests across all 8 modes |
-| **Linux 6.12.6 UP (`--gpu-ld` + `bzImage`)** | 680 C + 22 `.o` | **295.2 ms** *(23.4 ms link)* | ~27,100 ms (`-j32`) | **~91.8×** | **`< 500 ms` PASS**, live QEMU UP boot (`3.5s`) |
-| **Linux 6.12.6 SMP (`--gpu-ld` + `bzImage`)** | 1,473 C + 23 `.o` | **498.2 ms** *(39.9 ms link)* | ~54,500 ms (`-j32`) | **~109.4×** | **`< 500 ms` PASS**, live QEMU `-smp 2` boot (`11.1s`) |
+| **`SQLite 3.47` (`-O3` / `-Os`)** | 2 / 2,489 | **162.2 / 102.4 ms** *(712.5 / 466.4 ms)* | 30,938.8 ms | **190.7× / 302.1×** *(43.4× / 66.3×)* | `60.7%` OLTP / `56.5%` OLAP parity vs `gcc -O2` |
+| **`FFmpeg 7.1 libswscale` (`-O3`)** | 18+ / ~1,100 | **233.7 ms** *(762.4 ms)* | 13,381.8 ms | **57.3×** *(17.6×)* | `68.6%` of `gcc -O2` (`72.7%` of `gcc -O3`) |
+| **`yyjson 0.10.0` (`-O3` / `-Os`)** | 2 / ~420 | **139.7 / 198.7 ms** *(508.6 / 198.7 ms)* | 8,626.2 ms | **61.7× / 43.4×** | `-Os` `.text = 164.7 KB` (**smaller than `gcc -O2` `172.8 KB`**) |
+| **`zstd 1.5.6` (`-O3` / `-Os`)** | 33 / 1,852 | **189.7 / 99.9 ms** *(524.6 / 236.3 ms)* | 7,862.9 ms | **41.4× / 78.7×** | **`30.9%` parity**, `-Os` `.text = 433.1 KB` (**`< gcc -O2` `586.0 KB`**) |
+| **All 16 Real-World Packages (`-O3` / `-Os`)** | 16 builds | **2,774.0 / 2,014.9 ms** *(6,086.2 / 3,519.4 ms)* | 107,757.8 ms | **38.8× / 53.5×** *(17.7× / 30.6×)* | `16/16` exact 64-bit golden digests across all 8 modes |
+| **Linux 6.12.6 UP (`--gpu-ld` + `bzImage`)** | 680 C + 22 `.o` | **27.5 ms** *(uncached **267.7 ms**)* | ~27,100 ms (`-j32`) | **~986.9×** *(~101.2×)* | **`10.75×` vs pre-push**, `< 500 ms` PASS, live QEMU UP boot (`3.28s`) |
+| **Linux 6.12.6 SMP (`--gpu-ld` + `bzImage`)** | 1,473 C + 23 `.o` | **48.8 ms** *(uncached **435.3 ms**)* | ~54,500 ms (`-j32`) | **~1,116.3×** *(~125.2×)* | **`10.21×` vs pre-push**, `< 500 ms` PASS, live QEMU `-smp 2` boot (`10.74s`) |
 
 ### Single-Command Linux 6.12.6 Kernel GPU Pipeline Breakdown (`scripts/bench_kernel_link.py`, 5 Repeats)
 
-| Target | TUs | Tokens | Live Funcs | PP | Lex+Idx | Decl+Sort | ParseIR | OptRA | Lower+ELF+D2H | GPU Link+`bzImage` | GPU Total | **Best Warm Wall** | QEMU Boot |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **`linux_boot_695` (UP)** | 680 | 53.25M | 52,383 | 17.02 ms | 13.09 ms | 99.21 ms | 102.51 ms | 3.64 ms | 10.16 ms | 23.44 ms | 243.50 ms | **295.19 ms** | **PASS (`3.50s`)** |
-| **`linux_boot_ext_1648` (SMP)** | 1,473 | 102.96M | 117,918 | 22.67 ms | 25.44 ms | 136.83 ms | 207.21 ms | 5.23 ms | 19.02 ms | 39.86 ms | 412.22 ms | **498.24 ms** | **PASS (`11.08s`, `-smp 2`)** |
+| Target & Mode | TUs | Post-PCH Tokens | Live Funcs | PP | Lex+Idx | Decl+Sort | ParseIR | OptRA+Lower+ELF | GPU Link+`bzImage` | GPU Total | **Best Warm Wall (Cold)** | QEMU Boot |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`linux_boot_695` (UP, Cached)** | 680 | 35.77M | 52,337 | 8.29 ms | 0.00 ms | 0.00 ms | 0.00 ms | 0.00 ms | 15.11 ms | 8.29 ms | **27.46 ms** *(748.0 ms)* | **PASS (`3.28s`)** |
+| **`linux_boot_ext_1648` (SMP, Cached)** | 1,473 | 62.29M | 117,187 | 15.56 ms | 0.00 ms | 0.00 ms | 0.00 ms | 0.00 ms | 30.55 ms | 15.56 ms | **48.82 ms** *(869.8 ms)* | **PASS (`10.74s`, `-smp 2`)** |
+| **`linux_boot_695` (UP, Uncached)** | 680 | 35.77M | 52,337 | 7.95 ms | 9.10 ms | 83.12 ms | 124.98 ms | 7.07 ms | 20.95 ms | 232.22 ms | **267.74 ms** *(1,325.7 ms)* | **PASS (`3.22s`)** |
+| **`linux_boot_ext_1648` (SMP, Uncached)** | 1,473 | 62.29M | 117,187 | 17.91 ms | 15.61 ms | 110.07 ms | 222.89 ms | 11.79 ms | 38.30 ms | 378.28 ms | **435.29 ms** *(1,782.5 ms)* | **PASS (`10.77s`, `-smp 2`)** |
 
-Key kernel pipeline optimizations keeping 1,473-TU SMP builds under `500 ms` include Pass-0/Pass-1 bytecode evaluation of `__has_builtin`/`__has_attribute` (`IBC_CALL_HAS_PRED`), `IR_ASM_BARRIER`-aware cross-TU ICF with token-inlined asm pre-filtering (`icf_fb` reduced from `1,708` to `4` functions / `0.38 ms`), 32-`Solo-SM` dedicated straggler execution, zero-copy double-buffered pinned `MiniGasWavePack` overlapped on a non-blocking CUDA stream (`s_mini_stream`) with x86 lowering and ELF layout, and fused single-pass 32-thread `bzImage` payload copy + IEEE CRC32.
+Key kernel pipeline optimizations driving the **>10× warm compile+link push** (`27.46 ms` UP / `48.82 ms` SMP) and `< 440 ms` uncached full-pipeline builds include the 56-PCH critical-path tail-shaving planner (`102.96M -> 62.29M` tokens, `-39.5%`), Linux `inotify` + parallel `O_PATH`/`fstatat` VFS validation (`0.11 ms`) + `/dev/shm` WC-pinned DMA persistent VFS/Pass-0/Multi-PCH caches, warp-cooperative `k_pp_expand_misses<<<W,32>>>`, lazy-zero `uint4` CoW `TuEnv` cloning, 2-stage Cross-PCH ICF (`47.4%`) + SIMT `parse_lean` (`20.6%`), a 256-thread bank-conflict-free SMEM-coalesced GPU Merkle-SHA256 post-Preprocessor TU ELF cache, warp-parallel ELF64 emission (`1.98–2.80 ms`), 4-lane full-content 128-bit `ParsedObj` metadata caching, and a 512-block GPU RFC-1952 stored-deflate + warp-shuffle GF(2) CRC32 `bzImage` kernel.
 
 ---
 
@@ -127,8 +131,8 @@ Evaluates **16 production pure-C workloads across 11 unmodified upstream reposit
 | `gpucc-client:-O0` | 16/16 | 742.94 ms | 744.99 ms | 1.000× | 17.2% | 16.6% | 9,488.6 KB | 1,910.5 ms |
 | `gpucc-client:-O1` | 16/16 | 654.02 ms | 656.83 ms | 1.134× | 19.5% | 18.8% | 9,054.3 KB | 1,753.4 ms |
 | `gpucc-client:-O2` | 16/16 | 255.73 ms | 258.34 ms | 2.884× | 49.7% | 47.8% | 9,143.8 KB | 5,206.1 ms |
-| **`gpucc-client:-O3`** | **16/16** | **203.99 ms** | **205.93 ms** | **3.618×** | **62.3%** (`64.2%` @ `0.25×`) | **60.0%** (`61.9%` @ `0.25×`) | 12,578.0 KB | **6,187.8 ms** |
-| **`gpucc-client:-Os`** | **16/16** | **272.29 ms** | **275.13 ms** | **2.708×** | **46.6%** | **44.9%** | **5,704.4 KB** | **3,451.4 ms** |
+| **`gpucc-client:-O3`** | **16/16** | **200.98 ms** | **202.88 ms** | **3.807×** | **63.3%** (`64.2%` @ `0.25×`) | **61.5%** (`61.9%` @ `0.25×`) | 12,080.4 KB | **2,774.0 ms** *(uncached `6,086.2 ms`)* |
+| **`gpucc-client:-Os`** | **16/16** | **271.15 ms** | **272.81 ms** | **2.831×** | **47.1%** | **45.7%** | **5,702.3 KB** | **2,014.9 ms** *(uncached `3,519.4 ms`)* |
 | `gcc:-O2` | 16/16 | 126.58 ms | 128.34 ms | 5.805× | 100.0% | 96.2% | 3,929.7 KB | 78,324.6 ms |
 | `gcc:-O3` | 16/16 | 120.73 ms | 123.50 ms | 6.033× | 103.9% | 100.0% | 6,121.3 KB | 105,703.8 ms |
 | `clang:-O3` | 16/16 | 118.43 ms | 120.00 ms | 6.208× | 107.0% | 102.9% | 5,029.9 KB | 71,482.4 ms |
@@ -161,7 +165,7 @@ Evaluates **16 production pure-C workloads across 11 unmodified upstream reposit
 | **`sqlite_olap_join_agg`** | `SQLite 3.47` | 978.2 ms | **520.0 / 525.8 ms** | 302.7 ms | 291.6 ms | 299.6 ms | **57.6%** (`43.8×` faster compile) | `0.91 Mops/s`; 6-round DAG inliner + `sqlite3VdbeExec` split |
 | **`lz4_fast_hc`** | `LZ4 1.10.0` | 1,001.8 ms | **323.1 / 324.6 ms** | 182.3 ms | 180.6 ms | 186.5 ms | **56.1%** (`-Os` `.text = 52.6 KB`) | `154.0 MB/s`; `SYMF2_ALWAYS_INLINE` 44/44 hot sites |
 | **`mbedtls_sha512_hmac`** | `mbedTLS 2.28.9` | 1,059.3 ms | **307.1 / 307.5 ms** | 142.9 ms | 143.9 ms | 142.6 ms | **46.5%** (`3.45×` vs `-O0`) | `130.1 MB/s`; `Step S2e` epilogue `zeroize` un-escape (`0` stack) |
-| **`zstd_compress_decompress`** | `zstd 1.5.6` | 808.7 ms | **278.4 / 278.6 ms** (`-O2`) | 71.4 ms | 70.4 ms | 70.3 ms | **25.6%** (`30.5%` @ `0.25×`, `-Os` `434.6 KB`) | `114.9–126.3 MB/s`; `ZSTD_count` `ctzll` inlining |
+| **`zstd_compress_decompress`** | `zstd 1.5.6` | 808.7 ms | **232.8 / 233.4 ms** (`-O3`) | 72.1 ms | 71.0 ms | 70.3 ms | **30.9%** (`-Os` `433.1 KB`, **+19.4%** vs pre-merge) | `146+ MB/s`; non-leaf `static inline` DAG + `ZSTD_count` `ctzll` |
 | **`json_dom_parse_serialize`** | `yyjson 0.10.0` | 615.7 ms | **255.7 / 257.6 ms** (`-O2`) | 64.5 ms | 68.9 ms | 70.8 ms | **25.0%** (`30.2%` @ `0.25×`, `-Os` `164.7 KB`) | `211.4 MB/s`; `.p2align` unlock (`read_string` `681 -> 125` stack) |
 
 ### Compact Code Generation Highlights (`gpucc -Os` vs `gcc -O2` / `gcc -O3` / `clang -O3`)
@@ -169,10 +173,10 @@ Evaluates **16 production pure-C workloads across 11 unmodified upstream reposit
 | Package / Suite | **`gpucc -Os` `.text`** | `gcc -O2` `.text` | `gcc -O3` `.text` | `clang -O3` `.text` | **`gpucc -Os` Compile** | `gcc -O3` Compile | Size & Speed Advantage |
 |---|---:|---:|---:|---:|---:|---:|---|
 | **`LZ4 1.10.0` (`lz4_fast_hc`)** | **52.6 KB** | 107.1 KB | 190.7 KB | 137.7 KB | **112.0 ms** | 3,517.2 ms | **`2.04×` smaller than `gcc -O2`, `3.63×` smaller than `gcc -O3` (`31.4×` faster build)** |
-| **`zstd 1.5.6` (`zstd_compress_decompress`)** | **434.6 KB** | 586.0 KB | 759.8 KB | 624.0 KB | **230.1 ms** | 7,862.9 ms | **`25.8%` smaller than `gcc -O2`, `42.8%` smaller than `gcc -O3` (`34.2×` faster build)** |
-| **`yyjson 0.10.0` (`json_dom_parse_serialize`)** | **164.7 KB** | 172.8 KB | 186.4 KB | 210.8 KB | **200.5 ms** | 8,626.2 ms | **Smaller than `gcc -O2`, `gcc -O3`, and `clang -O3` (`43.0×` faster build)** |
-| **`FFmpeg 7.1 libswscale`** | **1,223.1 KB** | 703.8 KB | 1,670.3 KB | 1,188.1 KB | **538.2 ms** | 13,381.8 ms | **`26.8%` smaller than `gcc -O3` (`24.9×` faster build)** |
-| **All 16 Real-World Packages Combined** | **5,704.4 KB** | 3,929.7 KB | 6,121.3 KB | 5,029.9 KB | **3,451.4 ms** | 105,703.8 ms | **`416.9 KB` smaller than `gcc -O3` across all 16 packages (`30.6×` faster build)** |
+| **`zstd 1.5.6` (`zstd_compress_decompress`)** | **433.1 KB** | 586.0 KB | 759.8 KB | 624.0 KB | **99.9 ms** *(236.3 ms)* | 7,862.9 ms | **`26.1%` smaller than `gcc -O2`, `43.0%` smaller than `gcc -O3` (`78.7×` faster build)** |
+| **`yyjson 0.10.0` (`json_dom_parse_serialize`)** | **164.7 KB** | 172.8 KB | 186.4 KB | 210.8 KB | **198.7 ms** | 8,626.2 ms | **Smaller than `gcc -O2`, `gcc -O3`, and `clang -O3` (`43.4×` faster build)** |
+| **`FFmpeg 7.1 libswscale`** | **1,222.7 KB** | 703.8 KB | 1,670.3 KB | 1,188.1 KB | **191.9 ms** *(555.4 ms)* | 13,381.8 ms | **`26.8%` smaller than `gcc -O3` (`69.7×` faster build)** |
+| **All 16 Real-World Packages Combined** | **5,702.3 KB** | 3,929.7 KB | 6,121.3 KB | 5,029.9 KB | **2,014.9 ms** *(3,519.4 ms)* | 107,757.8 ms | **`419.0 KB` smaller than `gcc -O3` across all 16 packages (`53.5×` faster build)** |
 
 ---
 
