@@ -226,6 +226,29 @@ with tempfile.TemporaryDirectory() as d:
             assert int(stats["gpu_typed_operators"]) == sum(126+i for i in range(tree_count)), stats
             assert int(stats["gpu_parsed"]) == len(functions)
 
+    # A long definition activates the sparse dispatch even alongside
+    # many short, otherwise identical jobs. Exercise the last lane of
+    # partial groups, each change of width and both kinds of flow pass.
+    if metal:
+        small = ["unsigned s%d(unsigned x){ x+=%du; return x; }" % (i,i+1) for i in range(8192)]
+        for count in (2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193):
+            body = "x=x*3u+1u;"*48 if count % 2 else "x+=" + "x+"*148 + "1u;"
+            if count in (2049, 4097, 8193):
+                # A call within the operand prevents both tree and list splitting.
+                body = "x+=" + "x+"*148 + "mix(x);"
+            path = work / "grid.i"
+            path.write_text(helper + "unsigned long_job(unsigned x){" + body + "return x;}\n"
+                            + "\n".join(small[:count-1]))
+            stats = run("--metal", "--check", path)
+            assert int(stats["arm_flow"]) == int(stats["gpu_parsed"]) == count, stats
+            assert int(stats["gpu_parse_tokens"]) == int(stats["definition_tokens"]), stats
+            if count in (2049, 4097, 8193):
+                assert not int(stats["gpu_parallel_blocks"]), stats
+            elif count % 2:
+                assert int(stats["gpu_statement_lists"]), stats
+            else:
+                assert int(stats["gpu_expression_trees"]) == 1, stats
+
     # Unknown names, missing operands and duplicate labels must survive
     # speculative parsing as errors, even deep in a long prefix.
     for bad in ("x+=unknown;", "x=1+;", "if(x) x++; else else x--;",

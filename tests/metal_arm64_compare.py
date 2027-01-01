@@ -39,18 +39,24 @@ def compare(args, work, stack):
     builds = {"before": daemon("before", args.before), "after": daemon("after", args.after)}
     oracle = builds["before"]("--cpu")
     expected = [obj.read_bytes() for obj in objects]
-    builds["cpu"] = builds["after"]
+    builds["cpu"] = daemon("cpu", args.after)
     if args.trees:
         # All tree functions exceed the cutoff. Hybrid mode assigns
         # single functions to host workers, whereas --cpu groups 16.
-        builds["host"] = builds["after"]
+        builds["host"] = daemon("host", args.after)
     samples = {name: [] for name in builds}
     coverage = None
     splits = {}
-    # Check one untimed request per compiler, then reverse the order
-    # each round. File comparisons are outside the compiler timers.
+    # Check one untimed request per mode, then alternate the order of
+    # the two Metal builds. Keep the CPU runs after the pair so each
+    # compiler takes turns running first after a period of GPU idleness.
+    # Separate daemons avoid changing backend state between requests.
     for trial in range(args.requests + 1):
-        for name in (builds if trial % 2 else reversed(builds)):
+        order = list(builds)
+        if not trial % 2:
+            order[:2] = reversed(order[:2])
+            order[2:] = reversed(order[2:])
+        for name in order:
             if name in ("cpu", "host"):
                 flags = ["--cpu"] if name == "cpu" else ["--metal", "--arm-gpu-limit", "256"]
                 stats = builds[name](*flags)
