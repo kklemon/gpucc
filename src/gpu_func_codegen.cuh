@@ -3011,7 +3011,7 @@ struct FuncCompilerT {
         static const uint8_t GP_REGS[6] = {RDI, RSI, RDX, RCX, R8, R9};
         int gp_idx = ret_mem ? 1 : 0;
         int fp_idx = 0;
-        int stack_qwords = 0;
+        int stack_qwords = 0, stack_align = 16;
 
         for (int i = 0; i < nargs; i++) {
             args[i].on_stack = false;
@@ -3019,7 +3019,8 @@ struct FuncCompilerT {
             if (ty_is_agg(at)) {
                 if (args[i].is_agg_mem) {
                     args[i].on_stack = true;
-                    if (at.align >= 16) stack_qwords = (stack_qwords + 1) & ~1;
+                    if (at.align > stack_align) stack_align = at.align;
+                    if (at.align >= 16) stack_qwords = (stack_qwords + at.align / 8 - 1) & ~(at.align / 8 - 1);
                     stack_qwords += (int)((at.size + 7) / 8);
                 } else {
                     int need_gp = (args[i].cls_lo == SYSV_INT ? 1 : 0) + (args[i].n_eb == 2 && args[i].cls_hi == SYSV_INT ? 1 : 0);
@@ -3029,7 +3030,8 @@ struct FuncCompilerT {
                         fp_idx += need_fp;
                     } else {
                         args[i].on_stack = true;
-                        if (at.align >= 16) stack_qwords = (stack_qwords + 1) & ~1;
+                        if (at.align > stack_align) stack_align = at.align;
+                    if (at.align >= 16) stack_qwords = (stack_qwords + at.align / 8 - 1) & ~(at.align / 8 - 1);
                         stack_qwords += (int)((at.size + 7) / 8);
                     }
                 }
@@ -3042,11 +3044,11 @@ struct FuncCompilerT {
             }
         }
 
-        // Dynamic 16-byte stack alignment + stack arg space!
-        int32_t stack_bytes = ((stack_qwords * 8 + 15) & ~15);
+        // Dynamic stack alignment (16 bytes, or as the arguments need) + stack arg space!
+        int32_t stack_bytes = ((stack_qwords * 8 + stack_align - 1) & ~(stack_align - 1));
         a.mov_rr64(R11, RSP);
         a.sub_ri64(RSP, 16);
-        a.and_ri64(RSP, -16);
+        a.and_ri64(RSP, -stack_align);
         a.mov_mr64(RSP, 0, R11); // saved original RSP at [rsp + stack_bytes]!
         if (stack_bytes > 0) a.sub_ri64(RSP, stack_bytes);
 
@@ -3056,7 +3058,7 @@ struct FuncCompilerT {
             if (!args[i].on_stack) continue;
             const TypeRec& at = env->types[args[i].tid];
             if (ty_is_agg(at)) {
-                if (at.align >= 16) stk_off = (stk_off + 15) & ~15;
+                if (at.align >= 16) stk_off = (stk_off + at.align - 1) & ~(at.align - 1);
                 int nq = (int)((at.size + 7) / 8);
                 if (nq > 8) {
                     a.lea(RSI, RBP, args[i].rbp_off, at.size);
@@ -3789,7 +3791,7 @@ struct FuncCompilerT {
                 if (j_ovf_fp != UINT32_MAX) a.patch_branch(j_ovf_fp, a.pos);
                 uint32_t step = (vt.size + 7u) & ~7u;
                 a.mov_rm64(RAX, R10, 8);  // overflow_arg_area
-                if (vt.align >= 16) { a.add_ri64(RAX, 15); a.and_ri64(RAX, -16); }
+                if (vt.align >= 16) { a.add_ri64(RAX, vt.align - 1); a.and_ri64(RAX, -(int32_t)vt.align); }
                 a.lea(RCX, RAX, (int32_t)step);
                 a.mov_mr64(R10, 8, RCX);
                 if (j_done != UINT32_MAX) a.patch_branch(j_done, a.pos);
@@ -9386,7 +9388,7 @@ struct FuncCompilerT {
                         else if (pc.hi == SYSV_SSE) a.movsd_mx(RBP, slot + 8, (uint8_t)fp_idx++);
                     }
                 } else {
-                    if (pt.align >= 16) caller_stk_off = (caller_stk_off + 15) & ~15;
+                    if (pt.align >= 16) caller_stk_off = 16 + ((caller_stk_off - 16 + pt.align - 1) & ~(pt.align - 1));
                     int nq = (int)((pt.size + 7) / 8);
                     if (nq > 8) slot = caller_stk_off;  // use it where the caller put it
                     else for (int q = 0; q < nq; q++) {
