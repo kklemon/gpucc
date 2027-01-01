@@ -42,6 +42,7 @@ static void pp_release_pooled(DevBuf& b) {
 }
 
 GpuPpCache g_pp_cache;
+uint32_t   g_pp_max_seen_tus = 0;
 
 // Helper to build the device PpVfsShared descriptor from GpuPpCache
 PpVfsShared make_vfs_shared(const GpuPpCache& C, const GpuDiagArena* diag = nullptr, uint32_t compile_flags = 0) {
@@ -844,6 +845,7 @@ void pp_invalidate_cache() {
 void pp_release_cache() {
     g_pp_cache.last_num_tus = 0;
     g_pp_cache.last_total_chunks = 0;
+    g_pp_max_seen_tus = 0;
     g_pp_cache.release_all();
 }
 
@@ -1253,9 +1255,17 @@ void run_gpu_preprocessor(
         pp_release_pooled(C.rem_cids);
         pp_release_pooled(C.split_cnt);
         pp_release_pooled(C.split_off);
-        cudaMemPool_t pool = nullptr;
-        if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool) {
-            cudaMemPoolTrimTo(pool, 0);
+        if (num_tus > g_pp_max_seen_tus) {
+            g_pp_max_seen_tus = num_tus;
+            size_t mfree = 0, mtotal = 0;
+            if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess && mfree < (4096ULL << 20)) {
+                cudaMemPool_t pool = nullptr;
+                if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool) {
+                    uint64_t used = 0;
+                    cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used);
+                    cudaMemPoolTrimTo(pool, (size_t)(used + (1024ULL << 20)));
+                }
+            }
         }
     }
     if (tr) {
