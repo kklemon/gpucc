@@ -8927,6 +8927,34 @@ struct FuncCompilerT {
         stmt_terminated = false;
     }
 
+    // The tags and enumerators that the parameter list declares are visible in the body, too
+    __device__ __noinline__ void declare_param_types() {
+        uint64_t h = env->syms[func_sym_id].name_hash;
+        const uint8_t* kinds = cur.kinds;
+        uint32_t p = cur.pos;
+        while (p > 0 && !(kinds[p] == TK_IDENT && cur.vals[p] == h && kinds[p + 1] == TK_LPAREN)) {
+            p--;
+            if (kinds[p] == TK_RBRACE && cur.ts->d_match[p] < p) p = cur.ts->d_match[p];
+            else if (kinds[p] == TK_EOF) return;
+        }
+        int pd = 0;
+        for (p++; p < cur.pos; p++) {
+            uint8_t k = kinds[p];
+            if (k == TK_LPAREN) pd++;
+            else if (k == TK_RPAREN) { if (--pd == 0) return; }
+            else if (pd == 1 && (k == TK_ENUM || k == TK_STRUCT || k == TK_UNION)) {
+                uint32_t b = p + 1;
+                while (kinds[b] == TK_IDENT || kinds[b] == TK_ATTRIBUTE || kinds[b] == TK_LPAREN || kinds[b] == TK_RPAREN) b++;
+                if (b >= cur.pos || kinds[b] != TK_LBRACE) continue;  // not a definition
+                TokCursor c{cur.ts, p, cur.pos, cur.dscr};
+                uint16_t flags = 0, align = 0;
+                LocalTypedefTable lt = get_ltabs();
+                parse_type_specifiers(c, *env, flags, align, 0, &lt);
+                p = c.pos - 1;
+            }
+        }
+    }
+
     // ---- Top-Level Function Compilation Entry ----
     __device__ __noinline__ void compile_function() {
         const TypeRec& ft = env->types[func_type_id];
@@ -9067,6 +9095,8 @@ struct FuncCompilerT {
         va_gp_start = (uint32_t)(gp_idx * 8);
         va_fp_start = (uint32_t)(48 + fp_idx * 16);
         va_overflow_off = caller_stk_off;
+
+        if (env->has_param_scope) declare_param_types();
 
         // Parse and compile function body `{ ... }`!
         const uint32_t fn_tok_s = cur.pos, fn_tok_e = cur.end;

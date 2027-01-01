@@ -257,7 +257,7 @@ struct LocalTypedefTable {
     int16_t*        new_hash = nullptr;
     uint32_t*       num_locals = nullptr;
     uint32_t        max_locals = 0;
-    uint32_t        scope_start = 0;  // first local of the innermost scope
+    mutable uint32_t scope_start = 0; // first local of the innermost scope
     uint32_t        func_start = 0;   // first local of the function (an inlined one does not see the tags of its caller)
     uint32_t        off_tag = 0;      // or'ed to name offsets in the PCH source
 
@@ -270,6 +270,20 @@ struct LocalTypedefTable {
             if (locals[i].kind == 5 && locals[i].name_hash == h && locals[i].name_len == len) return i;
         }
         return -1;
+    }
+    // Prototype scope: what a parameter list declares ends with it (C11 6.2.1p4). Returns the start of the outer scope.
+    __device__ __forceinline__ uint32_t enter_params() const {
+        uint32_t outer = scope_start;
+        if (new_locals) scope_start = *num_locals;
+        return outer;
+    }
+    __device__ __noinline__ void leave_params(uint32_t outer) const {
+        if (!new_locals) return;
+        while (*num_locals > scope_start) {
+            const LocalVar& lv = new_locals[--*num_locals];
+            new_hash[(uint32_t)(lv.name_hash & 255u)] = lv.prev_local;
+        }
+        scope_start = outer;
     }
     __device__ __noinline__ bool declare(uint64_t h, uint32_t off, uint32_t len, uint32_t tid, uint8_t kind, int64_t val = 0) const {
         if (!new_locals || *num_locals >= max_locals) return false;
@@ -3477,7 +3491,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
 
     // Defer top-level struct/union definitions (including anonymous nested structs/unions & builtin sizeof!) to parallel Phase 3B-Struct!
     DeclScratchHdr* ds = (DeclScratchHdr*)cur.dscr;
-    if (depth <= 1 && env.single_threaded && ds && ds->deferred_structs && ds->deferred_struct_cnt &&
+    if (!ltabs && depth <= 1 && env.single_threaded && ds && ds->deferred_structs && ds->deferred_struct_cnt &&
         !env.types[tid].is_complete && env.types[tid].base == 0) {
         uint32_t lb = cur.pos;
         uint32_t rb = (cur.ts->d_match && cur.ts->d_match[lb] != UINT32_MAX && cur.ts->d_match[lb] < cur.end)
@@ -4000,12 +4014,44 @@ struct DeclSuffix {
     uint32_t data;   // for array: array_len; for func: pstart
 };
 
+// Does a parameter list of the declarator at file scope define a struct or an enum?
+__device__ __forceinline__ bool params_define_types(const TokCursor& cur) {
+    int pd = 0;
+    for (uint32_t p = cur.pos; p < cur.end; p++) {
+        uint8_t k = __ldg(cur.kinds + p);
+        if (k == TK_LPAREN) pd++;
+        else if (k == TK_RPAREN) { if (--pd < 0) return false; }
+        else if (k == TK_LBRACE) return pd > 0;
+        else if (k == TK_SEMI || k == TK_EOF || (pd == 0 && (k == TK_ASSIGN || k == TK_COMMA))) return false;
+    }
+    return false;
+}
+static __device__ __noinline__ uint32_t parse_declarator_with_scope(
+    TokCursor& cur, TuEnv& env, uint32_t base_tid, uint32_t& out_name_tok, bool allow_abstract,
+    uint16_t* io_flags, uint16_t* io_align, DeclAttrInfo* io_attr)
+{
+    LocalVar locals[24];
+    int16_t  hash[256];
+    uint32_t num_locals = 0;
+    for (int i = 0; i < 256; i++) hash[i] = -1;
+    LocalTypedefTable lt{nullptr, 0, locals, hash};
+    lt.new_locals = locals;
+    lt.new_hash   = hash;
+    lt.num_locals = &num_locals;
+    lt.max_locals = 24;
+    env.has_param_scope = 1;
+    return parse_declarator(cur, env, base_tid, out_name_tok, allow_abstract, 1, &lt, io_flags, io_align, io_attr);
+}
+
 static __device__ __noinline__ uint32_t parse_declarator(
     TokCursor& cur, TuEnv& env, uint32_t base_tid, uint32_t& out_name_tok, bool allow_abstract, int depth,
     const LocalTypedefTable* ltabs,
     uint16_t* io_flags, uint16_t* io_align, DeclAttrInfo* io_attr)
 {
     if (depth > 24) return base_tid;
+    if (!ltabs && depth == 0 && params_define_types(cur)) {
+        return parse_declarator_with_scope(cur, env, base_tid, out_name_tok, allow_abstract, io_flags, io_align, io_attr);
+    }
     uint16_t df = 0, da = 0;
     uint16_t& rf = io_flags ? *io_flags : df;
     uint16_t& ra = io_align ? *io_align : da;
@@ -4100,6 +4146,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
             if (ds) ds->param_sp = pmark + max_lp;
             int np = 0;
             bool variadic = false;
+            uint32_t outer_scope = ltabs ? ltabs->enter_params() : 0u;
 
             if (cur.kind() == TK_VOID && cur.kind(1) == TK_RPAREN) {
                 cur.pos += 2; // (void) -> 0 params
@@ -4229,6 +4276,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
                 }
                 cur.match(TK_RPAREN);
             }
+            if (ltabs) ltabs->leave_params(outer_scope);
             uint32_t pstart = env.single_threaded ? (env.num_params += (uint32_t)np, env.num_params - (uint32_t)np)
                                                   : atomicAdd(&env.num_params, (uint32_t)np);
             for (int k = 0; k < np; k++) {

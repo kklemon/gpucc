@@ -251,6 +251,7 @@ struct TuEnv {
     uint32_t        top_asm_lens[64];
     uint32_t        num_top_asms;
     uint32_t        has_real_asm;
+    uint32_t        has_param_scope;  // a parameter list declares tags or enumerators, which the scans of function bodies miss
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_arch_d_decl_pass!
     const char*     wave_src;       // always points to current wave's ts.d_src!
     const char*     pch_src;        // points to shared Multi-PCH pch_ts.d_src (for 0x40000000u offsets!)

@@ -1543,7 +1543,7 @@ struct LeanCompiler {
 
     __device__ bool compile(const FuncJob& fj) {
         const TypeRec& ft = env->types[fj.type_id];
-        if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > LEAN_MAX_ARGS) { fail(1u); return false; }
+        if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > LEAN_MAX_ARGS || env->has_param_scope) { fail(1u); return false; }
         if (ft.members_start + ft.members_count > env->max_params) { fail(1u); return false; }
 
         ret_ty = norm_tid(ft.base);

@@ -255,6 +255,7 @@ __global__ void k_clone_pch_envs(
             dst.top_asm_lens[i] = src.top_asm_lens[i];
         }
         dst.has_real_asm    = src.has_real_asm;
+        dst.has_param_scope = src.has_param_scope;
         dst.pack_align      = src.pack_align;
         dst.pack_sp         = src.pack_sp;
         for (int i = 0; i < 8; i++) dst.pack_stk[i] = src.pack_stk[i];
@@ -1146,7 +1147,7 @@ __global__ void k_classify_trivial(
 
     TuEnv& env = d_envs[fj.tu_id];
     uint32_t sid = fj.sym_id;
-    if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0) return;
+    if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0 || env.has_param_scope) return;
 
     bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
     const uint8_t*  f_kind = in_pch ? pch_ts.d_kind : ts.d_kind;
@@ -1352,7 +1353,7 @@ __global__ void k_classify_filter(
 
     TuEnv& env = d_envs[fj.tu_id];
     uint32_t sid = fj.sym_id;
-    if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0) return;
+    if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0 || env.has_param_scope) return;
 
     bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
     const uint8_t*  f_kind = in_pch ? pch_ts.d_kind : ts.d_kind;
@@ -1811,7 +1812,7 @@ __global__ void k_classify_const_eval(
         const FuncJob& fj = d_flat_raw[jid];
         TuEnv& env = d_envs[fj.tu_id];
         uint32_t sid = fj.sym_id;
-        if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0) continue;
+        if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0 || env.has_param_scope) continue;
 
         uint64_t t0 = d_slow_trace ? clock64() : 0ULL;
         bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
@@ -1917,7 +1918,7 @@ __global__ void k_classify_inline4(
     TuEnv& env = d_envs[fj.tu_id];
     uint32_t sid = fj.sym_id;
     uint32_t decl_tid = fj.type_id;
-    if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0 || decl_tid >= env.max_types) return;
+    if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0 || env.has_param_scope || decl_tid >= env.max_types) return;
     const TypeRec& dt = env.types[decl_tid];
     if (dt.kind != TY_FUNC || dt.is_variadic || ty_is_agg(env.types[dt.base]) ||
         dt.members_count == 0 || dt.members_count > 8) return;
@@ -2341,7 +2342,7 @@ __device__ inline bool icf_compute_key(
 
     // Case 2: Non-PCH `static inline` function -> 128-bit deep signature + token + symbol fingerprint!
     // Supports post-PCH external/static function calls & global variables via zero-copy code + reloc remapping!
-    if (!(fj.func_flags & 1u) || fj.tok_len < 4u || fj.tok_len > 2048u) return false;
+    if (!(fj.func_flags & 1u) || fj.tok_len < 4u || fj.tok_len > 2048u || env.has_param_scope) return false;
     if (fj.type_id >= env.max_types) return false;
     const TypeRec& ft = env.types[fj.type_id];
     if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > 12u) return false;
