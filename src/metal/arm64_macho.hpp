@@ -55,6 +55,7 @@ struct MachImage {
         bool local;
         uint16_t descriptor;
         bool raw = false, hidden = false;
+        uint32_t size = 0;
     };
     std::vector<Section> sections = {
         {"__text", "__TEXT", 0x80000400, 2},
@@ -68,6 +69,8 @@ struct MachImage {
     };
     std::vector<Symbol> symbols;
     uint32_t content = 0;
+    bool linux_abi = false;
+    Bytes elf(const std::vector<Bytes>& payloads, const std::string& assembly) const;
 
     static uint32_t checked(uint64_t n) {
         if (n > UINT32_MAX) throw std::runtime_error("Mach-O object exceeds 32-bit file offsets");
@@ -78,6 +81,21 @@ struct MachImage {
     // segment of the ordinary code or data it replaces.
     uint32_t custom(std::string_view spec, bool code, uint32_t base) {
         if (spec.empty()) return base;
+        if (linux_abi) {
+            if (spec.find_first_of(", \t\r\n\\\"") != spec.npos)
+                throw std::runtime_error("invalid ELF section name");
+            auto segment = sections[base].segment;
+            auto flags = code ? 0x80000400u : 0u;
+            for (uint32_t i = 0; i < sections.size(); ++i) {
+                auto& sec = sections[i];
+                if (spec != sec.section) continue;
+                if (sec.flags != flags || sec.segment != segment)
+                    throw std::runtime_error("conflicting ARM64 ELF section attributes");
+                return i;
+            }
+            sections.push_back({spec,segment,flags,code ? 2u : 0u});
+            return uint32_t(sections.size()-1);
+        }
         auto comma = spec.find(',');
         auto segment = comma == spec.npos ? sections[base].segment : spec.substr(0,comma);
         auto name = comma == spec.npos ? spec : spec.substr(comma+1);

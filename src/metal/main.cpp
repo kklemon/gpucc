@@ -39,22 +39,26 @@ namespace fs = std::filesystem;
 constexpr auto close_file = [](FILE* f){ fclose(f); };
 using File = std::unique_ptr<FILE, decltype(close_file)>;
 
-// Ask the installed toolchain for the Darwin target environment once
+// Ask the installed toolchain for the ARM64 target environment once
 // per language mode. The query has no source input. Subsequent native requests
 // resolve includes and expand macros without spawning a process per TU.
-const NativeTarget& darwin_target(const string& standard) {
+template<bool Linux> const NativeTarget& arm_target(const string& standard) {
     auto discover = [&] {
         NativeTarget env;
         string diagnostics;
         std::vector<string> options{"-dM",standard};
 #ifdef __APPLE__
-        options.emplace_back("-v");
+        options.emplace_back(Linux ? "-nostdinc" : "-v");
 #else
         // A Linux host's system headers do not implement the Darwin ABI.
         options.emplace_back("-nostdinc");
 #endif
-        env.macros = clang_input("/dev/null",options,diagnostics,true);
-        if (env.macros.find("#define __arm64__ 1") == string::npos ||
+        env.macros = clang_input("/dev/null",options,diagnostics,true,false,Linux);
+        if (Linux) {
+            if (env.macros.find("#define __aarch64__ 1") == string::npos ||
+                env.macros.find("#define __linux__ 1") == string::npos)
+                throw runtime_error("expected AArch64 Linux predefined macros");
+        } else if (env.macros.find("#define __arm64__ 1") == string::npos ||
             env.macros.find("#define __APPLE__ 1") == string::npos)
             throw runtime_error("expected ARM64 Darwin predefined macros");
         // Feature tests must describe this compiler's implementation.
@@ -70,6 +74,7 @@ const NativeTarget& darwin_target(const string& standard) {
             "#define __has_warning(x) 0\n#define __has_c_attribute(x) 0\n"
             "#define _Pragma(x)\n";
 #ifdef __APPLE__
+        if (Linux) return env;
         std::istringstream lines(diagnostics);
         string line;
         while (std::getline(lines,line) && line != "#include <...> search starts here:") {}
@@ -233,7 +238,7 @@ struct BuildRequest {
 #else
     bool metal = false;
 #endif
-    bool codegen = false, lower = false, arm64 = false;
+    bool codegen = false, lower = false, arm64 = false, arm_linux = false;
     std::vector<string> cpp;
     string standard = "-std=gnu99";
     std::vector<Bytes> objects;
@@ -336,7 +341,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
         if (use_native && !cache_started) {
             cache_started = true;
             size_t budget = session.daemon && plan_mib > 0 ? size_t(plan_mib) << 20 : 0;
-            cache.begin(cpp, kernel_root, profile, check, budget, arm64 ? &darwin_target(standard) : nullptr);
+            cache.begin(cpp, kernel_root, profile, check, budget, arm_linux ? &arm_target<true>(standard) : arm64 ? &arm_target<false>(standard) : nullptr);
             if (!manifest.empty()) {
                 size_t mib = token_mib < 0 ? 512 : token_mib;
                 session.declarations.begin(session.daemon ? mib << 20 : 0,
@@ -386,7 +391,7 @@ void BuildRequest::load(Input& in, string& diagnostics) {
                         p.replay = prefix.get();
                         in.replay[i] = std::move(prefix);
                     }
-                } else sources[i] = clang_input(files[i], cpp, messages[k], arm64);
+                } else sources[i] = clang_input(files[i], cpp, messages[k], arm64, false, arm_linux);
                 sizes[i] = sources[i].size();
             } catch (...) {
                 failures[k] = std::current_exception();
@@ -613,6 +618,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
             if (!pass && !device) times.arm_cpu_units += n;
             per_unit([&](size_t i){
                 auto& u = units[i];
+                u.linux_abi = arm_linux;
                 if (flags & CF_UNSIGNED_CHAR) u.plain_char = ARM_UCHAR;
                 u.collect(b.ts, b.units[i], gpu.arm_shapes, check && !pass);
                 for (auto& def : u.definitions) {
@@ -741,7 +747,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
             if (parse_workers > unit_workers) workers.reserve(unit_workers);
             arm_emitted = Clock::now();
             std::vector<MachPacket> packets;
-            if (device && !host_macho && !arm_auto) packets.resize(n);
+            if (device && !arm_linux && !host_macho && !arm_auto) packets.resize(n);
             per_unit([&](size_t i){
                 objects[in.first+i] = units[i].object(b.ts,b.units[i],arm,
                     packets.empty() ? nullptr : &packets[i],check && !pass);
@@ -997,8 +1003,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else if (arg == "-j") jobs = number();
         else if (arg == "--cpu") metal = false;
         else if (arg == "--metal") metal = true;
-        else if (arg == "--target=arm64-darwin") arm64 = true;
-        else if (arg == "--target=x86_64-linux") arm64 = false;
+        else if (arg == "--target=arm64-darwin") { arm64 = true; arm_linux = false; }
+        else if (arg == "--target=arm64-linux" || arg == "--target=aarch64-linux") arm_linux = arm64 = true;
+        else if (arg == "--target=x86_64-linux") arm_linux = arm64 = false;
         else if (arg == "-std=c99" || arg == "-std=gnu99" || arg == "-std=gnu11" || arg == "-std=gnu17") standard = arg;
         else if (arg == "--arm-auto") arm_auto = true;
         else if (arg == "--arm-gpu-limit") arm_limit = number(48);
@@ -1028,7 +1035,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
                          "      [--check] [--lex-only|--index-only] [--bench N [--copies N] | --pipeline-mib N]\n"
                          "gpucc --kernel-manifest FILE [--kernel-root DIR] [--kernel-batch N] [--kernel-token-mib N] [--kernel-plan-mib N] [--kernel-state-mib N] [-j N] [--check]\n"
                          "gpucc --daemon [--daemon-sock PATH]  (use gpucc-client to submit or stop)\n"
-                         "Default --target=x86_64-linux (ELF). --target=arm64-darwin emits native Mach-O objects.\n"
+                         "Default --target=x86_64-linux (ELF). --target=arm64-linux emits freestanding AArch64 ELF. --target=arm64-darwin emits native Mach-O objects.\n"
                          "Darwin .s and .S inputs use Clang's assembler. Uppercase .S also runs its preprocessor.\n"
                          "On macOS, use -o PROGRAM or --link with arm64-darwin for an executable. -c or -o FILE.o emits objects.\n"
                          "Darwin linking accepts .o, .a, .dylib, -l, -L, -framework, -F, -pthread and -Wl,-dead_strip.\n"
@@ -1041,20 +1048,21 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         else files.push_back(arg);
     }
     if (standard != "-std=gnu99") {
-        if (!arm64) throw runtime_error("this preprocessing dialect requires arm64-darwin");
+        if (!arm64) throw runtime_error("this preprocessing dialect requires ARM64");
         cpp.push_back(standard);
     }
-    if (host_macho && (!arm64 || lex_only || index_only)) throw runtime_error("--host-macho requires ARM64 object output");
+    if (arm_linux) flags |= CF_UNSIGNED_CHAR;
+    if (host_macho && (arm_linux || !arm64 || lex_only || index_only)) throw runtime_error("--host-macho requires ARM64 Darwin object output");
 #ifndef __APPLE__
     if (arm_auto) throw runtime_error("--arm-auto requires Metal on macOS");
 #endif
     if (arm_auto && (!metal || !arm64 || arm_limit || host_codegen || lex_only || index_only))
         throw runtime_error("--arm-auto requires Metal ARM64 object output without --arm-gpu-limit or --host-codegen");
     if (arm_limit && (!arm64 || arm_limit > ARM_BODY_TOKENS || lex_only || index_only))
-        throw runtime_error("--arm-gpu-limit requires arm64-darwin object compilation and at most " +
+        throw runtime_error("--arm-gpu-limit requires ARM64 object compilation and at most " +
                             std::to_string(ARM_BODY_TOKENS) + " tokens");
     if (arm64 && (!manifest.empty() || (flags & (CF_KERNEL_MODEL | CF_NO_SSE))))
-        throw runtime_error("arm64-darwin does not support kernel options or -mno-sse");
+        throw runtime_error("ARM64 does not accept the x86 kernel manifest, -mcmodel=kernel or -mno-sse");
     if (!manifest.empty()) {
         if (!files.empty() || !out.empty() || repeat || lex_only || index_only || kernel_batch > 512)
             throw runtime_error("--kernel-manifest requires object build, no other inputs or -o, batch <= 512");
@@ -1075,11 +1083,11 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
 #endif
     for (auto& opt : cpp) {
         if (opt.rfind("-F",0) != 0) continue;
-        if (!arm64 || opt.size() == 2) throw runtime_error("-F requires a framework path and arm64-darwin");
+        if (arm_linux || !arm64 || opt.size() == 2) throw runtime_error("-F requires a framework path and arm64-darwin");
         if (linking) link.options.push_back(opt);
     }
     if (linking) {
-        if (!arm64 || compile_only || !codegen || repeat || !archive.empty())
+        if (arm_linux || !arm64 || compile_only || !codegen || repeat || !archive.empty())
             throw runtime_error("linking requires arm64-darwin without -c, --emit-archive or a stopping stage");
         link.prepare(files,out.empty() ? "a.out" : out);
         out.clear();
@@ -1295,11 +1303,15 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         workers.run(assembly.size(), [&](size_t j) {
             try {
                 const auto& file = assembly[j];
-                auto data = clang_input(file.name,cpp,messages[j],true,true);
+                auto data = clang_input(file.name,cpp,messages[j],true,true,arm_linux);
                 auto& object = objects[file.index];
                 object.assign(data.begin(),data.end());
                 MachReader reader{object};
-                if (reader.word(0) != 0xfeedfacf || reader.word(4) != 0x0100000c || reader.word(12) != 1)
+                if (arm_linux) {
+                    if (reader.word(0) != 0x464c457f || reader.word(4) != 0x00010102 ||
+                        reader.word(16) != 0x00b70001)
+                        throw runtime_error("expected AArch64 ELF object for " + file.name);
+                } else if (reader.word(0) != 0xfeedfacf || reader.word(4) != 0x0100000c || reader.word(12) != 1)
                     throw runtime_error("expected ARM64 Mach-O object for " + file.name);
             } catch (...) {
                 failures[j] = std::current_exception();
@@ -1316,7 +1328,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
     if (linking) {
         link.publish(objects,diagnostics);
     } else if (!archive.empty()) {
-        publish_archive(archive, outputs, objects, arm64);
+        publish_archive(archive, outputs, objects, arm64 && !arm_linux);
     } else if (codegen && !repeat) {
         // Only publish after all codegen and verification have succeeded.
         // Exclusive creation prevents aliases on case-insensitive volumes
@@ -1361,7 +1373,7 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         snprintf(line, sizeof(line), " asm_inputs=%zu asm_ms=%.3f", assembly.size(), asm_ms);
         result.insert(result.size()-1, line);
     }
-    if (arm64) result.insert(result.size()-1, " target=arm64-darwin gpu_parsed=" +
+    if (arm64) result.insert(result.size()-1, string(arm_linux ? " target=arm64-linux" : " target=arm64-darwin") + " gpu_parsed=" +
                              std::to_string(times.gpu_parsed) +
                              " gpu_macho_objects=" + std::to_string(times.gpu_macho_objects) +
                              " gpu_macho_bytes=" + std::to_string(times.gpu_macho_bytes) +

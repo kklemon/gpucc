@@ -300,6 +300,7 @@ bool literal_element(bool last) {
 // passes ordinary small aggregates as one or two 8-byte words. Homogeneous
 // FP aggregates keep their element alignment, including on the stack.
 uint32_t record_location(uint32_t t, ARM_THREAD Placement& loc, bool unnamed = false) const {
+    if (loc.aapcs) unnamed = false;
     if (by_address(t)) return loc.next(ARM_LONG,unnamed);
     ARM_DEVICE const auto& rec = records[t-ARM_RECORD];
     uint32_t align = rec.hfa && !unnamed ? arm_hfa_width(rec.hfa) : 8u;
@@ -308,13 +309,14 @@ uint32_t record_location(uint32_t t, ARM_THREAD Placement& loc, bool unnamed = f
     if (rec.align > align) align = rec.align;
     if (!unnamed) {
         uint32_t first = rec.hfa ? loc.floating : loc.integer;
+        if (loc.aapcs && !rec.hfa && align >= 16) first = (first+1) & ~1u;
         bool fits = first+count <= 8;
         if (rec.hfa) loc.floating = fits ? first+count : 8u;
         else loc.integer = fits ? first+count : 8u;
         if (fits) return first;
     }
     uint32_t offset = (loc.bytes+align-1) & ~(align-1);
-    loc.bytes = offset+bytes;
+    loc.bytes = offset+(loc.aapcs ? (bytes+7)&~7u : bytes);
     return offset+8;
 }
 

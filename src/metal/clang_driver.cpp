@@ -85,7 +85,7 @@ static string run_clang(const std::vector<const char*>& args, string& diagnostic
 }
 
 string clang_input(const string& name, const std::vector<string>& cpp, string& diagnostics,
-                   bool arm64, bool assembly) {
+                   bool arm64, bool assembly, bool arm_linux) {
     // Clang only preprocesses C. Standalone assembler sources use the
     // integrated assembler, with preprocessing for uppercase .S.
     // Never pass filenames through a shell.
@@ -93,15 +93,15 @@ string clang_input(const string& name, const std::vector<string>& cpp, string& d
     // tests otherwise enable unsupported glibc binary128 declarations and
     // __atomic_* builtins in libraries such as SQLite. Clang also
     // advertises SIMD intrinsics that gpucc's scalar front end lacks.
-    std::vector<const char*> args{"clang", "-target", arm64 ? "arm64-apple-macos11" : "x86_64-unknown-linux-gnu"};
+    std::vector<const char*> args{"clang", "-target", arm_linux ? "aarch64-linux-gnu" : arm64 ? "arm64-apple-macos11" : "x86_64-unknown-linux-gnu"};
     if (assembly) {
-        args.insert(args.end(), {"-c", "-fPIC", "-Qunused-arguments", "-x",
+        args.insert(args.end(), {"-c", arm_linux ? "-fno-pic" : "-fPIC", "-Qunused-arguments", "-x",
             fs::path(name).extension() == ".S" ? "assembler-with-cpp" : "assembler", "-o", "-"});
     } else args.insert(args.end(), {"-E", "-P", "-std=gnu99", "-x", "c"});
 #ifdef __APPLE__
     // Use the same resource directory for Clang preprocessing and native
     // SDK path discovery (-v). Explicit user -I directories take precedence.
-    if (arm64 && !assembly) {
+    if (arm64 && !arm_linux && !assembly) {
         static const string headers = [] {
             uint32_t size = 0;
             _NSGetExecutablePath(nullptr,&size);
@@ -112,6 +112,7 @@ string clang_input(const string& name, const std::vector<string>& cpp, string& d
         if (!headers.empty()) args.insert(args.end(),{"-isystem",headers.c_str()});
     }
 #endif
+    if (arm_linux && !assembly) args.insert(args.end(), {"-ffreestanding","-fshort-wchar","-mgeneral-regs-only","-fno-pic"});
     if (!arm64) args.insert(args.end(), {"-Wno-builtin-macro-redefined",
         "-U__GNUC__", "-U__clang__", "-U__clang_major__", "-U__has_extension",
         "-U__has_builtin", "-U__SSE2__", "-U__SSE__", "-U__MMX__"});

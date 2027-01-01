@@ -5,7 +5,7 @@
 namespace gpucc {
 
 std::string clang_input(const std::string& name, const std::vector<std::string>& cpp,
-                        std::string& diagnostics, bool arm64, bool assembly = false);
+                        std::string& diagnostics, bool arm64, bool assembly = false, bool arm_linux = false);
 void write_object(const std::filesystem::path& path, const Bytes& obj, bool exclusive);
 
 struct DarwinLink {

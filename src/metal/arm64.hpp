@@ -399,7 +399,8 @@ struct ArmEmitter {
             auto tmp = a; a = b; b = tmp;
         }
         uint32_t elem = arm_pointee(a.type);
-        uint32_t size = arm_record(elem) ? layouts[elem-ARM_RECORD].size : arm_size(elem);
+        // GNU C permits byte-wise arithmetic on void pointers.
+        uint32_t size = elem == ARM_VOID ? 1u : arm_record(elem) ? layouts[elem-ARM_RECORD].size : arm_size(elem);
         bool variable = Output::typed && (a.bits & ARM_SAVED_STRIDE);
         if (variable) {
             uint32_t offset = a.bits & ~ARM_SAVED_STRIDE;
@@ -814,7 +815,7 @@ kernel void arm_leaf(device const char* src [[buffer(0)]],
 #else
 static_assert(sizeof(ArmRecord) == 28 && sizeof(ArmField) == 24);
 static_assert(sizeof(ArmCode) == 400 && sizeof(ArmJob) == 8);
-static_assert(sizeof(ArmFlowCode) == 20 && sizeof(ArmFlowJob) == 68 && sizeof(ArmCall) == 8);
+static_assert(sizeof(ArmFlowCode) == 20 && sizeof(ArmFlowJob) == 72 && sizeof(ArmCall) == 8);
 ArmNumber arm_real(std::string_view spelling);
 ArmNumber arm_imaginary(std::string_view spelling);
 struct ArmSignature {
@@ -899,9 +900,11 @@ struct ArmAttributes {
     uint32_t align = 0;
     uint16_t descriptor = 0;
     bool overloadable = false, unsupported = false, tls = false, hidden = false, terminal = false, read_only = false;
-    uint32_t parse(const TokenStreamSoA&, uint32_t, uint32_t);
+    uint32_t parse(const TokenStreamSoA&, uint32_t, uint32_t, const ArmUnit&);
 };
 struct ArmUnit {
+    friend struct ArmAttributes;
+    bool linux_abi = false;
     uint32_t plain_char = ARM_CHAR;
     struct Definition {
         ArmJob range;

@@ -11,7 +11,7 @@ struct ArmFlowJob {
     uint32_t first_target, first_ref, first_word, capacity;
     uint32_t first_callback, callbacks;
     uint32_t first_record, records, plain_char, extra_sites;
-    uint32_t first_block = 0, blocks = 0, scratch = 0;
+    uint32_t first_block = 0, blocks = 0, scratch = 0, linux_abi = 0;
 };
 inline uint32_t arm_memory_word(bool write, uint32_t t, uint32_t reg, uint32_t addr, uint32_t offset) {
     uint32_t size = arm_size(t);
@@ -418,15 +418,17 @@ struct ArmFlowParser {
     // natural alignment. Unnamed arguments occupy consecutive 8-byte slots.
     struct Placement {
         uint32_t integer, floating, bytes;
+        bool aapcs;
         // 0..7 selects a register in the corresponding bank. All other
         // locations are represented by the stack offset plus eight.
         uint32_t next(uint32_t t, bool unnamed = false) {
+            if (aapcs) unnamed = false;
             if (!unnamed) {
                 if (arm_fp(t)) {
                     if (floating < 8) return floating++;
                 } else if (integer < 8) return integer++;
             }
-            uint32_t width = unnamed ? 8u : arm_size(t);
+            uint32_t width = aapcs || unnamed ? 8u : arm_size(t);
             uint32_t pos = (bytes+width-1) & ~(width-1);
             bytes = pos+width;
             return pos+8;
@@ -497,7 +499,7 @@ struct ArmFlowParser {
         for (uint32_t i = 0; i < result; ++i)
             if (!memory(true, ARM_LONG, 8+i, 19, spill+i*8)) return false;
         uint32_t outgoing = 0;
-        Placement loc{};
+        Placement loc{0,0,0,job->linux_abi != 0};
         if (stack_call) {
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t t = pending[mark.first+i].type;
@@ -507,7 +509,7 @@ struct ArmFlowParser {
             outgoing = (loc.bytes+15) & ~15u;
             if (outgoing >= 4096) return false;
             if (outgoing && !p.emit(0xd10003ffu | (outgoing << 10))) return false;
-            loc = Placement{};
+            loc = Placement{0,0,0,job->linux_abi != 0};
             for (uint32_t i = 0; i < count; ++i) {
                 auto arg = pending[mark.first+i];
                 uint32_t t = arg.type;
@@ -516,7 +518,7 @@ struct ArmFlowParser {
                     if (!frame_address(15,from) || !transfer_record(t,15,loc,false,type.variadic == ARM_ELLIPSIS && i >= type.arity)) return false;
                     continue;
                 }
-                if (type.variadic == ARM_ELLIPSIS && i >= type.arity) t = ARM_LONG;
+                if (!job->linux_abi && type.variadic == ARM_ELLIPSIS && i >= type.arity) t = ARM_LONG;
                 uint32_t dst = loc.next(t, type.variadic == ARM_ELLIPSIS && i >= type.arity);
                 uint32_t reg = dst < 8 && !arm_fp(t) ? dst : 16u;
                 if (!memory(false, ARM_LONG, reg, 19, from)) return false;
@@ -616,6 +618,7 @@ struct ArmFlowParser {
 
     // Darwin va_list is a pointer to the next stack argument.
     __attribute__((noinline)) bool varargs(uint8_t op) {
+        if (job->linux_abi) return false;
         if (!p.take(TK_LPAREN) || p.peek() != TK_IDENT || p.depth == 8) return false;
         uint32_t i = lookup(p.pos++);
         if (i == live || locals[i].type != ARM_VOID+ARM_PTR || locals[i].count) return false;
@@ -1539,6 +1542,17 @@ struct ArmFlowParser {
             } else if (op == TK_QUEST || op == TK_LAND || op == TK_LOR) {
                 if (p.depth <= base || !read(p.depth-1) || !truth(p.depth-1)) return false;
                 uint32_t known = known_truth(p.depth-1);
+                // GNU omitted middle operand. Keep the evaluated value in
+                // its register on the taken path, including side effects.
+                if (op == TK_QUEST && p.peek() == TK_COLON) {
+                    auto t = p.values[p.depth-1].type;
+                    if (arm_fp(t) || arm_record(t)) return false;
+                    marks[p.top] = Mark{p.used,p.depth-1,known,p.out->calls};
+                    if (!p.emit((arm_wide(t) ? 0xb4000000u : 0x34000000u) | (7+p.depth))) return false;
+                    p.ops[p.top++] = op;
+                    operand = false;
+                    continue;
+                }
                 if (!coerce(p.depth-1, ARM_ULONG)) return false;
                 marks[p.top] = Mark{p.used, --p.depth, known, p.out->calls};
                 if (!p.emit((op == TK_LOR ? 0xb5000000u : 0xb4000000u) | (8+p.depth)))
@@ -2548,7 +2562,7 @@ struct ArmFlowParser {
             high = 8;
             if (!memory(true, ARM_LONG, 8, 19)) return false;
         }
-        Placement incoming{};
+        Placement incoming{0,0,0,job->linux_abi != 0};
         for (uint32_t i = 0; i < p.nargs; ++i) {
             auto t = p.proto.args[i];
             if (arm_record(t)) {
