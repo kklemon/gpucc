@@ -1243,13 +1243,129 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
 
     std::atomic<bool> parse_failed{false};
     std::string parse_err;
+
+    struct CachedParsedMeta {
+        uintptr_t data_addr = 0;
+        size_t    size = 0;
+        bool      collect_ksym = false;
+        uint64_t  sig_lo = 0;
+        uint64_t  sig_hi = 0;
+        const elf64::Shdr* shdrs = nullptr;
+        uint32_t shnum = 0;
+        const char* shstrtab = nullptr;
+        size_t shstrtab_sz = 0;
+        const elf64::Sym* syms = nullptr;
+        uint32_t nsyms = 0;
+        uint32_t sym_sh_info = 0;
+        const char* strtab = nullptr;
+        size_t strtab_sz = 0;
+        std::vector<ObjDefSym> global_defs;
+        std::vector<ObjKsymCand> ksym_cands;
+        std::vector<ObjRela> relas;
+        std::vector<uint32_t> ref_global_sym_indices;
+    };
+    struct ParsedMetaShard {
+        std::mutex mtx;
+        std::unordered_map<uint64_t, std::shared_ptr<const CachedParsedMeta>> map;
+    };
+    static ParsedMetaShard s_parse_shards[32];
+
+    auto spot_hash_elf = [](const uint8_t* p, size_t sz, uint64_t& lo, uint64_t& hi) {
+        uint64_t h0 = 14695981039346656037ULL ^ sz;
+        uint64_t h1 = 0x9e3779b97f4a7c15ULL ^ (sz << 1);
+        auto mix_span = [&](size_t off, size_t n) {
+            for (size_t k = 0; k < n; k += 8) {
+                uint64_t v = 0;
+                size_t rem = std::min<size_t>(8u, n - k);
+                std::memcpy(&v, p + off + k, rem);
+                h0 = (h0 ^ v) * 1099511628211ULL;
+                h1 = (h1 ^ (v + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
+            }
+        };
+        if (sz <= 128u) {
+            mix_span(0, sz);
+        } else {
+            mix_span(0, 48u);
+            mix_span((sz >> 1) - 16u, 32u);
+            mix_span(sz - 48u, 48u);
+        }
+        lo = h0;
+        hi = h1;
+    };
+
+    const bool use_parse_cache = (std::getenv("GPUCC_NO_KLINK_PARSE_CACHE") == nullptr);
     parallel_for(tasks.size(), opts.num_threads, [&](size_t b, size_t e, int) {
         for (size_t i = b; i < e; ++i) {
             if (parse_failed.load(std::memory_order_relaxed)) return;
+            ParsedObj& o = objs[i];
+            const bool can_cache = use_parse_cache && (tasks[i].inline_data != nullptr) && (o.data != nullptr) && (o.size >= 64u);
+            uint64_t key = 0, slo = 0, shi = 0;
+            size_t shard_idx = 0;
+            if (can_cache) {
+                spot_hash_elf(o.data, o.size, slo, shi);
+                uintptr_t addr = reinterpret_cast<uintptr_t>(o.data);
+                key = (uint64_t)addr ^ ((uint64_t)o.size * 0x9e3779b97f4a7c15ULL) ^ (opts.enable_kallsyms ? 0xA5A5A5A5ULL : 0ULL);
+                shard_idx = (size_t)((key >> 4) & 31u);
+                std::shared_ptr<const CachedParsedMeta> hit;
+                {
+                    std::lock_guard<std::mutex> lk(s_parse_shards[shard_idx].mtx);
+                    auto it = s_parse_shards[shard_idx].map.find(key);
+                    if (it != s_parse_shards[shard_idx].map.end() &&
+                        it->second->data_addr == addr &&
+                        it->second->size == o.size &&
+                        it->second->collect_ksym == opts.enable_kallsyms &&
+                        it->second->sig_lo == slo &&
+                        it->second->sig_hi == shi) {
+                        hit = it->second;
+                    }
+                }
+                if (hit) {
+                    o.shdrs                  = hit->shdrs;
+                    o.shnum                  = hit->shnum;
+                    o.shstrtab               = hit->shstrtab;
+                    o.shstrtab_sz            = hit->shstrtab_sz;
+                    o.syms                   = hit->syms;
+                    o.nsyms                  = hit->nsyms;
+                    o.sym_sh_info            = hit->sym_sh_info;
+                    o.strtab                 = hit->strtab;
+                    o.strtab_sz              = hit->strtab_sz;
+                    o.global_defs            = hit->global_defs;
+                    o.ksym_cands             = hit->ksym_cands;
+                    o.relas                  = hit->relas;
+                    o.ref_global_sym_indices = hit->ref_global_sym_indices;
+                    continue;
+                }
+            }
             std::string lerr;
-            if (!parse_elf_object(objs[i], opts.enable_kallsyms, lerr)) {
+            if (!parse_elf_object(o, opts.enable_kallsyms, lerr)) {
                 if (!parse_failed.exchange(true)) parse_err = lerr;
                 return;
+            }
+            if (can_cache) {
+                auto cm = std::make_shared<CachedParsedMeta>();
+                cm->data_addr              = reinterpret_cast<uintptr_t>(o.data);
+                cm->size                   = o.size;
+                cm->collect_ksym           = opts.enable_kallsyms;
+                cm->sig_lo                 = slo;
+                cm->sig_hi                 = shi;
+                cm->shdrs                  = o.shdrs;
+                cm->shnum                  = o.shnum;
+                cm->shstrtab               = o.shstrtab;
+                cm->shstrtab_sz            = o.shstrtab_sz;
+                cm->syms                   = o.syms;
+                cm->nsyms                  = o.nsyms;
+                cm->sym_sh_info            = o.sym_sh_info;
+                cm->strtab                 = o.strtab;
+                cm->strtab_sz              = o.strtab_sz;
+                cm->global_defs            = o.global_defs;
+                cm->ksym_cands             = o.ksym_cands;
+                cm->relas                  = o.relas;
+                cm->ref_global_sym_indices = o.ref_global_sym_indices;
+                std::lock_guard<std::mutex> lk(s_parse_shards[shard_idx].mtx);
+                if (s_parse_shards[shard_idx].map.size() >= 512u) {
+                    s_parse_shards[shard_idx].map.clear();
+                }
+                s_parse_shards[shard_idx].map[key] = std::move(cm);
             }
         }
     });

@@ -518,6 +518,8 @@ std::string get_l2_cache_dir() {
     const char* d = std::getenv("GPUCC_CACHE_DIR");
     if (d && d[0] != '\0') return std::string();
     if (is_cold_cache()) return std::string();
+    const char* l2 = std::getenv("GPUCC_ENABLE_L2_CACHE");
+    if (!l2 || l2[0] == '\0' || std::strcmp(l2, "0") == 0) return std::string();
     return "/var/tmp/gpucc_cache";
 }
 

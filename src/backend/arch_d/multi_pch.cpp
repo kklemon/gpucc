@@ -1,4 +1,5 @@
 #include "core/compiler_api.hpp"
+#include "core/dev_utils.cuh"
 #include "core/macros.hpp"
 #include "backend/arch_d/arch_d_pool.hpp"
 #include "backend/decl/decl_pass.hpp"
@@ -38,16 +39,16 @@ void gpu_build_multi_pch(
     uint32_t avg_pch_toks = out_pch.pch_ts.total_tokens / (K ? K : 1u);
     bool small_pch = (avg_pch_toks < 60000u);
     bool wide_pch  = (!small_pch && K >= 8u);
-    const uint32_t P_TYPES  = small_pch ? 8192  : (wide_pch ? 26624 : 49152);
-    const uint32_t P_FIELDS = small_pch ? 16384 : (wide_pch ? 24576 : 98304);
-    const uint32_t P_PARAMS = small_pch ? 16384 : (wide_pch ? 36864 : 98304);
-    const uint32_t P_SYMS   = small_pch ? 8192  : (wide_pch ? 32768 : 49152);
-    const uint32_t P_RODATA = small_pch ? (64 * 1024) : (wide_pch ? (48 * 1024) : (256 * 1024));
+    const uint32_t P_TYPES  = small_pch ? 8192  : (wide_pch ? 40960 : 49152);
+    const uint32_t P_FIELDS = small_pch ? 16384 : (wide_pch ? 49152 : 98304);
+    const uint32_t P_PARAMS = small_pch ? 16384 : (wide_pch ? 57344 : 98304);
+    const uint32_t P_SYMS   = small_pch ? 8192  : (wide_pch ? 45056 : 49152);
+    const uint32_t P_RODATA = small_pch ? (64 * 1024) : (wide_pch ? (64 * 1024) : (256 * 1024));
     const uint32_t P_DATA   = small_pch ? (64 * 1024) : (wide_pch ? (128 * 1024) : (256 * 1024));
     const uint32_t P_DRELOC = small_pch ? 2048  : (wide_pch ? 4096 : 8192);
-    const uint32_t P_SYNTH  = small_pch ? (16 * 1024) : (wide_pch ? (24 * 1024) : (64 * 1024));
-    const uint32_t P_ASMTXT = small_pch ? (16 * 1024) : (wide_pch ? (32 * 1024) : (64 * 1024));
-    const uint32_t P_JOBS   = small_pch ? 4096  : (wide_pch ? 14336 : 24576);
+    const uint32_t P_SYNTH  = small_pch ? (16 * 1024) : (wide_pch ? (32 * 1024) : (64 * 1024));
+    const uint32_t P_ASMTXT = small_pch ? (16 * 1024) : (wide_pch ? (48 * 1024) : (64 * 1024));
+    const uint32_t P_JOBS   = small_pch ? 4096  : (wide_pch ? 20480 : 24576);
 
     auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
     size_t off_types   = 0;
@@ -126,10 +127,10 @@ void gpu_build_multi_pch(
     DeclScratch* d_dscr = P.decl_scratches.ensure<DeclScratch>(p_scr_cnt);
     uint32_t* d_next = P.bumps.ensure<uint32_t>(32);
     uint32_t max_pch_def = (out_pch.pch_ts.total_tokens / 8u) + 8192u;
-    if (max_pch_def > 512u * 1024u) max_pch_def = 512u * 1024u;
+    if (max_pch_def > 1024u * 1024u) max_pch_def = 1024u * 1024u;
     DeferredFuncDecl* d_pch_def = P.deferred_decls.ensure<DeferredFuncDecl>(max_pch_def);
     uint32_t max_pch_dstr = (out_pch.pch_ts.total_tokens / 16u) + 4096u;
-    if (max_pch_dstr > 131072u) max_pch_dstr = 131072u;
+    if (max_pch_dstr > 262144u) max_pch_dstr = 262144u;
     DeferredStructDef* d_pch_dstr = P.deferred_structs.ensure<DeferredStructDef>(max_pch_dstr);
     uint32_t* d_pch_pa = P.pend_a.ensure<uint32_t>(max_pch_dstr);
     uint32_t* d_pch_pb = P.pend_b.ensure<uint32_t>(max_pch_dstr);
@@ -144,6 +145,7 @@ void gpu_build_multi_pch(
         CUDA_CHECK(cudaEventCreate(&pe2)); CUDA_CHECK(cudaEventCreate(&pe3));
         CUDA_CHECK(cudaEventRecord(pe0));
     }
+    ensure_cuda_stack_size(GPUCC_DECL_STACK_SIZE);
     arch_d::launch_decl_pass(
         K, out_pch.pch_ts, d_ptus, nullptr, K, d_next + 8,
         (TuEnv*)out_pch.d_pch_envs, (FuncJob*)out_pch.d_pch_raw_jobs, P_JOBS,

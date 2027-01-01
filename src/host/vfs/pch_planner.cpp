@@ -1011,21 +1011,25 @@ void HostVfsBuilder::plan_multi_pch(
     const bool allow_composite = (getenv("GPUCC_NO_COMP_PCH") == nullptr);
     const uint64_t min_pch_gain = (nt >= 256) ? (2ULL * 1024 * 1024) : (1ULL * 1024 * 1024);
 
-    // Prepare qualifying isolated pre-define PCHs (e.g. #define EXPORT_ACPI_INTERFACES across 18 ACPI TUs)
+    // Prepare qualifying isolated pre-define PCHs (both multi-TU groups like EXPORT_ACPI_INTERFACES/PREBOOT
+    // AND critical-path single-TU header monsters like init/main.c -DDEBUG & cpu/common.c -DUSE_EARLY_PGTABLE_L5!)
     struct PlannedPreDefPch {
         std::string macro;
         std::vector<int32_t> anchors;
         std::vector<uint32_t> owners;
         uint64_t bytes = 0;
         uint64_t gain = 0;
+        uint64_t rank_score = 0;
     };
     std::vector<PlannedPreDefPch> predef_pchs;
     if (allow_composite && !predef_groups.empty() && max_pchs > 4) {
         std::vector<std::string> keys;
+        keys.reserve(predef_groups.size());
         for (const auto& kv : predef_groups) {
-            if (kv.second.size() >= 4) keys.push_back(kv.first);
+            if (!kv.second.empty()) keys.push_back(kv.first);
         }
         std::sort(keys.begin(), keys.end());
+        std::vector<PlannedPreDefPch> cand_pp;
         for (const auto& mk : keys) {
             const auto& grp = predef_groups[mk];
             std::vector<uint64_t> common_bs(W, ~0ULL), tmp_bs(W, 0);
@@ -1037,13 +1041,12 @@ void HostVfsBuilder::plan_multi_pch(
                     if (h >= 0 && (uint32_t)h < nf && files[h].guard_hash != 0) hfreq[h]++;
                 }
             }
-            // Pick guarded direct headers common to all TUs in the group that add bytes
             std::vector<int32_t> common_hdrs;
             for (const auto& kv : hfreq) {
                 if (kv.second == grp.size()) common_hdrs.push_back(kv.first);
             }
             if (common_hdrs.empty()) continue;
-            // Preserve first-TU include order
+            // Preserve first-TU include order; allow up to 96 anchors so kitchen-sink TUs (e.g. init/main.c 97 hdrs) absorb fully!
             std::vector<int32_t> ordered_hdrs;
             std::vector<uint64_t> cov_bs(W, 0);
             uint64_t cov_bytes = 0;
@@ -1055,27 +1058,36 @@ void HostVfsBuilder::plan_multi_pch(
                 for (uint32_t w = 0; w < W; w++) tmp_bs[w] &= ~forced_bs[w];
                 if (!ctx.is_subset(tmp_bs.data(), common_bs.data())) continue;
                 uint64_t add_b = ctx.delta_bytes(tmp_bs.data(), cov_bs.data());
-                if (add_b >= 4096ULL && cov_bytes + add_b <= tune.max_bytes && ordered_hdrs.size() < tune.max_anchors) {
+                if (add_b >= 2048ULL && cov_bytes + add_b <= tune.max_bytes && ordered_hdrs.size() < 96u) {
                     for (uint32_t w = 0; w < W; w++) cov_bs[w] |= tmp_bs[w];
                     cov_bytes += add_b;
                     ordered_hdrs.push_back(h);
                 }
             }
             uint64_t gain = cov_bytes * (uint64_t)grp.size();
-            if (!ordered_hdrs.empty() && gain >= min_pch_gain) {
+            // Weight single-TU critical-path tails (cov_bytes >= 512KB) heavily because Decl 3A is critical-path bounded!
+            if (!ordered_hdrs.empty() && (gain >= min_pch_gain || cov_bytes >= 512ULL * 1024ULL)) {
                 PlannedPreDefPch pp;
                 pp.macro = mk;
                 pp.anchors = std::move(ordered_hdrs);
                 pp.bytes = cov_bytes;
                 pp.gain = gain;
+                pp.rank_score = std::max<uint64_t>(gain, cov_bytes * 4u);
                 for (const auto& ptu : grp) pp.owners.push_back(ptu.tu);
-                predef_pchs.push_back(std::move(pp));
-                if (predef_pchs.size() >= 4) break;
+                cand_pp.push_back(std::move(pp));
             }
         }
+        std::stable_sort(cand_pp.begin(), cand_pp.end(), [](const PlannedPreDefPch& a, const PlannedPreDefPch& b) {
+            return a.rank_score > b.rank_score;
+        });
+        size_t max_pp = (max_pchs >= 32u) ? 8u : 4u;
+        if (cand_pp.size() > max_pp) cand_pp.resize(max_pp);
+        predef_pchs = std::move(cand_pp);
     }
 
-    const uint32_t normal_max_pchs = (max_pchs > predef_pchs.size()) ? (max_pchs - (uint32_t)predef_pchs.size()) : 0u;
+    const uint32_t tail_reserve = (allow_composite && nt >= 400u && max_pchs >= 28u) ? 8u : 0u;
+    const uint32_t avail_after_pp = (max_pchs > predef_pchs.size()) ? (max_pchs - (uint32_t)predef_pchs.size()) : 0u;
+    const uint32_t normal_max_pchs = (avail_after_pp > tail_reserve) ? (avail_after_pp - tail_reserve) : avail_after_pp;
 
     std::vector<uint64_t> tu_saved(nt, 0);
     std::vector<bool> used_seed(cands.size(), false);
@@ -1201,7 +1213,7 @@ void HostVfsBuilder::plan_multi_pch(
             auto& fids = plan.anchor_groups[pi];
             auto& pbs  = pch_bs_list[pi];
             uint64_t& pbytes = pch_bytes_list[pi];
-            while (fids.size() < tune.max_anchors && pbytes + 8192ULL <= tune.max_bytes) {
+            while (fids.size() < 48u && pbytes + 4096ULL <= tune.max_bytes) {
                 int best_c = -1;
                 uint64_t best_add = 0;
                 for (size_t ci = 0; ci < cands.size(); ci++) {
@@ -1212,7 +1224,7 @@ void HostVfsBuilder::plan_multi_pch(
                     if (!(common_bs[aw] & am)) continue;
                     if (!ctx.is_subset(cands[ci].bs, common_bs.data())) continue;
                     uint64_t add_b = ctx.delta_bytes(cands[ci].bs, pbs.data());
-                    if (add_b >= 8192ULL && pbytes + add_b <= tune.max_bytes && add_b > best_add) {
+                    if (add_b >= 4096ULL && pbytes + add_b <= tune.max_bytes && add_b > best_add) {
                         best_add = add_b;
                         best_c = (int)ci;
                     }
@@ -1224,6 +1236,89 @@ void HostVfsBuilder::plan_multi_pch(
                 fids.push_back(cands[best_c].fid);
             }
         }, 1);
+        for (uint32_t p = 0; p < raw_np; p++) {
+            for (uint32_t t : final_owners[p]) tu_saved[t] = pch_bytes_list[p];
+        }
+    }
+
+    // 6. Critical-Path Tail-Shaving PCHs!
+    // Decl 3A wall time is bounded by max_t(unabsorbed header tokens of TU t), NOT just mean tokens!
+    // Spend remaining spare PCH slots shaving the worst kitchen-sink outlier TUs (rem_pre >= 640 KB).
+    if (allow_composite && avail_after_pp > 0u) {
+        std::vector<uint64_t> tu_tot_pre(nt, 0);
+        for (uint32_t t = 0; t < nt; t++) {
+            tu_tot_pre[t] = ctx.bitset_bytes(tu_pre_bs.data() + (size_t)t * W);
+        }
+        while (plan.anchor_groups.size() < avail_after_pp) {
+            int worst_t = -1;
+            uint64_t worst_rem = 0;
+            for (uint32_t t = 0; t < nt; t++) {
+                if (get_tu_pre_incs(t).empty()) continue;
+                uint64_t rem = (tu_tot_pre[t] > tu_saved[t]) ? (tu_tot_pre[t] - tu_saved[t]) : 0ULL;
+                if (rem > worst_rem) {
+                    worst_rem = rem;
+                    worst_t = (int)t;
+                }
+            }
+            if (worst_t < 0 || worst_rem < 640ULL * 1024ULL) break;
+
+            const uint32_t wt = (uint32_t)worst_t;
+            const uint64_t* wt_bs = tu_pre_bs.data() + (size_t)wt * W;
+            std::vector<int32_t> tail_fids;
+            std::vector<uint64_t> tail_bs(W, 0);
+            uint64_t tail_bytes = 0;
+
+            // Walk wt's exact pre-define #include order from scratch (which is a strict superset
+            // of any base PCH assigned to wt and preserves wt's exact native header ordering!).
+            for (int32_t h : get_tu_pre_incs(wt)) {
+                if (h < 0 || (uint32_t)h >= nf || files[h].guard_hash == 0) continue;
+                if (tail_bs[(uint32_t)h >> 6] & (1ULL << ((uint32_t)h & 63u))) continue;
+                int32_t sl = uniq_hdr_slot[h];
+                if (sl < 0) continue;
+                const uint64_t* hbs = hdr_closures.data() + (size_t)sl * W;
+                if (!ctx.is_subset(hbs, wt_bs)) continue;
+                uint64_t add_b = ctx.delta_bytes(hbs, tail_bs.data());
+                if (add_b >= 2048ULL && tail_bytes + add_b <= tune.max_bytes && tail_fids.size() < 96u) {
+                    for (uint32_t w = 0; w < W; w++) tail_bs[w] |= hbs[w];
+                    tail_bytes += add_b;
+                    tail_fids.push_back(h);
+                }
+            }
+            if (tail_fids.empty() || tail_bytes <= tu_saved[wt] + 256ULL * 1024ULL) {
+                // Prevent re-picking wt if its remaining unabsorbed headers are unguarded
+                tu_tot_pre[wt] = tu_saved[wt];
+                continue;
+            }
+
+            int8_t new_pid = (int8_t)plan.anchor_fids.size();
+            uint64_t tail_gain = 0;
+            for (uint32_t t = 0; t < nt; t++) {
+                if (tail_bytes <= tu_saved[t]) continue;
+                const uint64_t* tbs = tu_pre_bs.data() + (size_t)t * W;
+                bool ok = true;
+                for (int32_t hf : tail_fids) {
+                    if (!(tbs[(uint32_t)hf >> 6] & (1ULL << ((uint32_t)hf & 63u)))) { ok = false; break; }
+                }
+                if (ok && ctx.is_subset(tail_bs.data(), tbs)) {
+                    tail_gain += (tail_bytes - tu_saved[t]);
+                    tu_saved[t] = tail_bytes;
+                    plan.tu_pch_id[t] = new_pid;
+                }
+            }
+            plan.anchor_fids.push_back(tail_fids[0]);
+            plan.anchor_groups.push_back(std::move(tail_fids));
+            pch_bs_list.push_back(std::move(tail_bs));
+            pch_bytes_list.push_back(tail_bytes);
+            pch_gain_list.push_back(tail_gain);
+        }
+
+        // Recompute final_owners after tail-shaving assignments so dead base PCHs get pruned cleanly!
+        raw_np = (uint32_t)plan.anchor_groups.size();
+        final_owners.assign(raw_np, {});
+        for (uint32_t t = 0; t < nt; t++) {
+            int8_t pid = plan.tu_pch_id[t];
+            if (pid >= 0 && (uint32_t)pid < raw_np) final_owners[(uint32_t)pid].push_back(t);
+        }
     }
 
     // Prune any dead PCHs (0 final owners) & emit virtual PCH source files in deterministic order
@@ -1233,7 +1328,7 @@ void HostVfsBuilder::plan_multi_pch(
     for (uint32_t p = 0; p < raw_np; p++) {
         if (final_owners[p].empty()) continue;
         auto& comp_fids = plan.anchor_groups[p];
-        if (comp_fids.size() > 1) {
+        if (comp_fids.size() > 1 && final_owners[p].size() > 1) {
             std::sort(comp_fids.begin(), comp_fids.end(), [&](int32_t a, int32_t b) {
                 double pa = direct_freq[a] ? ((double)direct_pos_sum[a] / (double)direct_freq[a]) : 1e9;
                 double pb = direct_freq[b] ? ((double)direct_pos_sum[b] / (double)direct_freq[b]) : 1e9;

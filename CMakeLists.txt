@@ -72,6 +72,7 @@ add_library(gpucc_host OBJECT
     src/driver/cli.cpp
     src/driver/output_writer.cpp
     src/driver/linker.cpp
+    src/driver/tu_elf_cache.cpp
     src/driver/wave_runner.cpp
 )
 target_include_directories(gpucc_host PUBLIC "${CMAKE_SOURCE_DIR}/src")
@@ -88,6 +89,7 @@ set(GPUCC_FRONTEND_CUDA_SOURCES
     src/frontend/preprocess/pp_pass2.cu
     src/frontend/lexer.cu
     src/frontend/struct_index.cu
+    src/driver/tu_elf_cache_gpu.cu
 )
 set_source_files_properties(${GPUCC_FRONTEND_CUDA_SOURCES} PROPERTIES
     COMPILE_OPTIONS "-O3;--ptxas-options=-O3;--threads=4;--split-compile=4"

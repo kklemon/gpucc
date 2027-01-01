@@ -219,19 +219,19 @@ static void init_tu_envs(ArchDWaveState& S) {
                     (S.num_tus <= 8 && S.ts.total_tokens > 200000);
     bool single_giant = (S.num_tus <= 8 && S.ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (S.num_tus >= 200);
-    bool ultra_wide = heavy_tu && (S.num_tus >= 650);
+    bool ultra_wide = heavy_tu && (S.num_tus >= 256);
 
-    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (ultra_wide ? 24576 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192)));
-    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (ultra_wide ? 18432 : (wide_heavy ? 32768 : (heavy_tu ? 98304 : 16384)));
-    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (ultra_wide ? 31744 : (wide_heavy ? 40960 : (heavy_tu ? 98304 : 16384)));
-    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (ultra_wide ? 31744 : (wide_heavy ? 36864 : (heavy_tu ? 49152 : 8192)));
+    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (ultra_wide ? 45056 : (wide_heavy ? 45056 : (heavy_tu ? 49152 : 8192)));
+    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (ultra_wide ? 57344 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384)));
+    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (ultra_wide ? 65536 : (wide_heavy ? 65536 : (heavy_tu ? 98304 : 16384)));
+    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (ultra_wide ? 49152 : (wide_heavy ? 49152 : (heavy_tu ? 49152 : 8192)));
     const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (ultra_wide ? (96 * 1024) : (wide_heavy ? (128 * 1024) : (256 * 1024)));
     const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (ultra_wide ? (480 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
     const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (ultra_wide ? 3072 : (wide_heavy ? 8192 : (heavy_tu ? 16384 : 4096)));
     const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (ultra_wide ? (32 * 1024) : (wide_heavy ? (32 * 1024) : (64 * 1024)));
     const uint32_t MAX_ASM_TXT_TU = (S.compile_flags & CF_KERNEL_MODEL)
                                     ? (ultra_wide ? (192 * 1024) : (wide_heavy ? (256 * 1024) : (512 * 1024))) : (16 * 1024);
-    const uint32_t MAX_JOBS_TU    = ultra_wide ? 13312 : (wide_heavy ? 16384 : (heavy_tu ? 28672 : 4096));
+    const uint32_t MAX_JOBS_TU    = ultra_wide ? 20480 : (wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096));
 
     S.max_syms_tu = MAX_SYMS_TU;
     S.max_jobs_tu = MAX_JOBS_TU;
@@ -485,7 +485,7 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
     }
     if (S.tr) CUDA_CHECK(cudaEventRecord(de_3ss));
 
-    if (S.num_tus >= 650u) {
+    if (S.num_tus >= 256u) {
         ad_release_pooled(S.P.pre_items);
         ad_release_pooled(S.P.pre_cnts);
     }
@@ -660,7 +660,7 @@ static void run_d0_bfs_classify_sort(ArchDWaveState& S, CompileProfile& prof) {
         arch_d::launch_compact_and_seed_d(
             S.d_raw_jobs, S.d_fcnt, S.d_foff, S.num_tus, S.max_jobs_tu, S.max_syms_tu,
             S.d_tus, S.d_envs, S.d_flat_raw, S.d_sym_map, d_job_alive, S.d_bfs_queue, S.d_bumps + 6);
-        if (S.num_tus >= 650u) {
+        if (S.num_tus >= 256u) {
             ad_release_pooled(S.P.raw_jobs);
         }
         if (S.tr) CUDA_CHECK(cudaEventRecord(se_1));
@@ -1006,11 +1006,12 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
 
     CUDA_CHECK(cudaEventRecord(S.P.ev0));
     if (S.total_funcs > 0) {
+        ensure_cuda_stack_size(GPUCC_PARSE_STACK_SIZE);
         const TuEnv* d_pch_envs_ptr = S.use_pch ? (const TuEnv*)S.pch->d_pch_envs : nullptr;
 
         if (S.enable_icf) {
             uint32_t num_pchs = (S.use_pch && S.pch) ? S.pch->num_pchs : 0u;
-            uint32_t pch_type_stride = (num_pchs > 0u) ? 32768u : 0u;
+            uint32_t pch_type_stride = (num_pchs > 0u) ? 45056u : 0u;
             uint64_t* d_pch_type_hash = (num_pchs > 0u)
                 ? S.P.cub_tmp.ensure<uint64_t>((size_t)num_pchs * pch_type_stride) : nullptr;
             arch_d::launch_icf_claim(
@@ -2092,6 +2093,7 @@ void gpu_run_backend_arch_d(
     const int8_t* d_tu_pch_id,
     BackendOpts* bopt)
 {
+    ensure_cuda_stack_size(GPUCC_DECL_STACK_SIZE);
     arch_d::g_arch_d_pool.init_events();
 
     ArchDWaveState S{
@@ -2107,7 +2109,7 @@ void gpu_run_backend_arch_d(
     init_tu_envs(S);
     run_d0_decl_pass(S, prof, out);
     run_d0_bfs_classify_sort(S, prof);
-    if (S.num_tus >= 650u) {
+    if (S.num_tus >= 256u) {
         ad_release_pooled(S.P.raw_jobs);
         ad_release_pooled(S.P.deferred_decls);
         ad_release_pooled(S.P.deferred_structs);
@@ -2143,7 +2145,7 @@ void gpu_run_backend_arch_d(
         return;
     }
 
-    if (S.num_tus >= 650u) {
+    if (S.num_tus >= 256u) {
         if (cf_opt_level(S.compile_flags) < 2u) {
             ad_release_pooled(S.P.fields);
             ad_release_pooled(S.P.params);
@@ -2155,7 +2157,7 @@ void gpu_run_backend_arch_d(
         ad_release_pooled(S.P.icf_ht);
     }
     run_d2_opt_regalloc(S, prof);
-    if (S.num_tus >= 650u && cf_opt_level(S.compile_flags) >= 2u) {
+    if (S.num_tus >= 256u && cf_opt_level(S.compile_flags) >= 2u) {
         ad_release_pooled(S.P.fields);
         ad_release_pooled(S.P.params);
         S.P.opt_scratch.release();
@@ -2187,7 +2189,7 @@ void gpu_run_backend_arch_d(
         // GPU-side stream wait (0 CPU stall!): ensure k_mini_gas_pack finished reading d_envs & asm_text
         // before elf_layout_tus resets env.syms[sym_id].section or asm_text is freed on stream 0.
         CUDA_CHECK(cudaStreamWaitEvent(0, mp_st.ev_pack_done, 0));
-        if (S.num_tus >= 650u) ad_release_pooled(S.P.asm_text);
+        if (S.num_tus >= 256u) ad_release_pooled(S.P.asm_text);
 
         run_d4_emit_elf_and_d2h(S, prof, out, mini_pack, full_asm_inputs, lazy_pch_src,
                                 nullptr, bopt, mp_st.ev_d2h_done, &keep_elf_buf_in_vram);
@@ -2196,7 +2198,7 @@ void gpu_run_backend_arch_d(
 
     // On wide single/dual waves (>= 650 TUs), release large ephemeral codegen/ELF arenas after D2H
     // so the next warm-daemon wave's PP transient scratch fits cleanly without OOM on 24 GB GPUs.
-    if (S.num_tus >= 650u) {
+    if (S.num_tus >= 256u) {
         ad_release_pooled(S.P.ir_arena);
         ad_release_pooled(S.P.ir_to_byte);
         ad_release_pooled(S.P.code_arena);

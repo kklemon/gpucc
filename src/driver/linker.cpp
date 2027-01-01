@@ -482,7 +482,13 @@ bool build_link_invocation_spec(
     out_spec.lib_dirs             = opt.lib_dirs;
     out_spec.z_options            = opt.z_options;
     out_spec.extra_wl_flags       = opt.extra_wl_flags;
-    out_spec.exclude_matcher.populate(opt);
+    bool any_archive = false;
+    for (const auto& item : opt.link_items) {
+        if (item.kind == LinkInputKind::ArchiveFile) { any_archive = true; break; }
+    }
+    if (any_archive || !opt.exclude_archive_objs.empty()) {
+        out_spec.exclude_matcher.populate(opt);
+    }
 
     out_spec.resolved_inputs.reserve(opt.link_items.size());
     for (const auto& item : opt.link_items) {

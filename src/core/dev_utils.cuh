@@ -14,6 +14,22 @@
     } \
 } while (0)
 
+static constexpr size_t GPUCC_FE_STACK_SIZE    = 10240u;
+static constexpr size_t GPUCC_DECL_STACK_SIZE  = 20480u;
+static constexpr size_t GPUCC_PARSE_STACK_SIZE = 36864u;
+
+inline void ensure_cuda_stack_size(size_t min_bytes) {
+    if (const char* s = getenv("GPUCC_STACK_SIZE"); s && s[0]) {
+        unsigned long v = strtoul(s, nullptr, 10);
+        if (v >= 4096ul && v <= 131072ul) min_bytes = (size_t)v;
+    }
+    size_t cur = 0;
+    if (cudaDeviceGetLimit(&cur, cudaLimitStackSize) == cudaSuccess && cur >= min_bytes) {
+        return;
+    }
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, min_bytes));
+}
+
 struct GpuDevInfo {
     int    sm_count;
     int    cc_major;

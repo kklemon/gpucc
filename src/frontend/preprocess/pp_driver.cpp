@@ -919,9 +919,9 @@ void run_gpu_preprocessor(
     if (tr) cudaEventRecord(et0);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
-    const uint32_t max_macros_per_tu = (linux_hdrs && num_tus >= 650u) ? 32768u : (linux_hdrs ? 49152u : 16384u);
+    const uint32_t max_macros_per_tu = (linux_hdrs && num_tus >= 256u) ? 32768u : (linux_hdrs ? 49152u : 16384u);
     const uint32_t once_words        = C.tmpl_once_words;
-    const uint32_t max_chunks_per_tu = (num_tus <= 16u) ? 65536u : ((linux_hdrs && num_tus >= 650u) ? 8192u : (linux_hdrs ? 16384u : 8192u));
+    const uint32_t max_chunks_per_tu = (num_tus <= 16u) ? 65536u : ((linux_hdrs && num_tus >= 256u) ? 8192u : (linux_hdrs ? 16384u : 8192u));
     const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;
     const uint32_t max_w2            = sm_cnt * 2u;
     const uint32_t max_w16           = sm_cnt * 16u;
@@ -1241,7 +1241,7 @@ void run_gpu_preprocessor(
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, C.e0, C.e1));
     // Reclaim large PP-only transient scratch buffers asynchronously via CUDA mempool (zero OS page teardown!)
-    if (!save_as_pchs && num_tus >= 650u) {
+    if (!save_as_pchs && num_tus >= 256u) {
         pp_release_pooled(C.all_macros);
         pp_release_pooled(C.all_hash);
         pp_release_pooled(C.raw_chunks);
