@@ -1447,16 +1447,38 @@ struct ArmFlowParser {
     }
     // Preserve the fixed frame in x19 while SP tracks the most recent
     // variable-length allocation and outgoing call arguments.
-    // Evaluate the identifier bound once, before the body or allocation.
-    // The saved byte stride survives assignment to the bound variable.
-    bool save_stride(uint32_t row, uint32_t token, uint32_t offset, uint32_t limit) {
-        if (token >= p.end || p.kind[token] != TK_IDENT) return false;
-        uint32_t index = lookup(token);
-        if (index >= limit || index >= live || locals[index].count || locals[index].type >= ARM_VOID)
-            return false;
+    // Evaluate the bound once, before the body or allocation. An outer
+    // count in x8 stays live while the expression parser computes x9.
+    __attribute__((noinline)) bool save_stride(uint32_t row, uint32_t token, uint32_t offset,
+                                               uint32_t limit, bool outer = false) {
+        if (token+1 >= p.end) return false;
         uint32_t bytes = size_of(fields[records[row-ARM_RECORD].first_field].type);
-        if (!bytes || bytes > 65535 || !memory(false,locals[index].type,16,19,locals[index].offset))
-            return false;
+        if (!bytes || bytes > 65535) return false;
+        if (p.kind[token] == TK_IDENT && p.kind[token+1] == TK_RBRACK) {
+            uint32_t index = lookup(token);
+            if (index >= limit || index >= live || locals[index].count || locals[index].type >= ARM_VOID ||
+                !memory(false,locals[index].type,16,19,locals[index].offset)) return false;
+        } else {
+            // Header layout scanning permits arithmetic without side
+            // effects. Only earlier integral parameters and locals may
+            // supply runtime values, never a later declaration.
+            bool dynamic = false;
+            for (uint32_t at = token; at < p.end && p.kind[at] != TK_RBRACK; ++at) {
+                if (p.kind[at] != TK_IDENT) continue;
+                auto i = lookup(at);
+                dynamic = true;
+                if (i >= limit || i >= live || locals[i].count || locals[i].type >= ARM_VOID) return false;
+            }
+            if (!dynamic) return false;
+            auto resume = p.pos;
+            p.pos = token;
+            uint32_t base = uint32_t(outer);
+            p.depth = base;
+            if (!expression() || p.peek() != TK_RBRACK || p.values[base].type >= ARM_VOID ||
+                !coerce(base,ARM_ULONG) || !p.emit(0xaa0003f0u | ((8+base) << 16))) return false;
+            p.depth = 0;
+            p.pos = resume;
+        }
         if (bytes != 1 && (!p.emit(0xd2800011u | (bytes << 5)) || !p.emit(0x9b117e10u))) return false;
         return memory(true,ARM_LONG,16,19,offset);
     }
@@ -1476,7 +1498,7 @@ struct ArmFlowParser {
         p.words[p.capacity+1] = offset+8;
         locals[live-1].count = p.capacity;
         if (variable_row(t)) {
-            if (!save_stride(t,bound,offset+24,live-1) || !p.emit(0x9b107d08u)) return false;
+            if (!save_stride(t,bound,offset+24,live-1,true) || !p.emit(0x9b107d08u)) return false;
         } else if (!byte_count && (size == 2 || size == 4 || size == 8)) {
             uint32_t shift = size == 8 ? 3 : size == 4 ? 2 : 1;
             if (!p.emit(0x8b0803e8u | (shift << 10))) return false;
@@ -2437,9 +2459,14 @@ struct ArmFlowParser {
                     refs[binding].index != ARM_EVAL) return false;
                 auto decl = refs[binding++];
                 p.pos = decl.upper;
-                if (k == TK_TYPEDEF && decl.type) {
-                    if (!variable_alias(decl.type) || !bind(no_site,saved_bound | decl.type,0) ||
-                        !save_stride(decl.type,p.pos-2,locals[live-1].offset,live-1)) return false;
+                if (k == TK_TYPEDEF) {
+                    for (uint32_t i = 0; i < decl.type; ++i) {
+                        if (binding == job->bindings) return false;
+                        auto item = refs[binding++];
+                        if (item.index != ARM_EVAL || item.upper > p.pos || !variable_alias(item.type) ||
+                            !bind(no_site,saved_bound | item.type,0) ||
+                            !save_stride(item.type,item.token,locals[live-1].offset,live-1)) return false;
+                    }
                 }
                 if (!p.take(TK_SEMI)) return false;
             } else if (p.take(TK_BUILTIN_TRAP) || p.take(TK_BUILTIN_UNREACHABLE)) {

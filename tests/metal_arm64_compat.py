@@ -53,8 +53,17 @@ int sample(int n,int m,int a[n][m]) {
     m = 1;
     return sizeof a[0] + a[n-1][last] + *(*(a+1)+2);
 }
+int padded(int n, int m, int a[n][2*(m+1)]) {
+    int col = 2*m+1;
+    m = 0;
+    return a[n-1][col] + sizeof a[0];
+}
 int check(int n, int m) {
-    typedef int Row[m];
+    typedef int Row[m], Extra[m + 1], *Pointer, Small[2], Third[(m+2)*2];
+    int d[n][2*(m+1)], e[2][m+n];
+    d[n-1][2*m+1] = 35;
+    e[1][m+n-1] = 91;
+    if (padded(n,m,d) != 35+8*(m+1)) return 9;
     int a[n][m];
     int b[n][4];
     int c[3][m];
@@ -69,6 +78,16 @@ int check(int n, int m) {
     if (sizeof a != 4*n*m || sizeof a[1] != 4*m || sizeof b != 16*n) return 2;
     m = 1;
     Row row;
+    Extra extra;
+    Third third;
+    Small pair = {2,3};
+    Pointer ptr = &pair[1];
+    extra[last+1] = 47;
+    third[2*(last+3)-1] = 19;
+    if (sizeof extra!=4*(last+2) || sizeof(Third)!=8*(last+3) || *ptr!=3 ||
+        extra[last+1]!=47 || third[2*(last+3)-1]!=19) return 10;
+    if (d[n-1][2*last+3]!=35 || sizeof d!=8*n*(last+2) ||
+        sizeof e!=8*(last+1+n) || e[1][last+n]!=91) return 11;
     row[last] = 33;
     if (sizeof(Row) != 4*(last+1) || sizeof row != sizeof(Row) || row[last] != 33) return 7;
     switch (n) case 0: return 8;

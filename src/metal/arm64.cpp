@@ -1463,7 +1463,8 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                         if (t == ARM_INVALID) t = arm_specifier(decl);
                     }
                     const uint32_t base = t;
-                    uint32_t variable = 0;
+                    auto directive = refs.size();
+                    refs.push_back({k,ARM_EVAL,0,0});
                     do {
                         uint32_t name = UINT32_MAX;
                         auto item = attr;
@@ -1479,15 +1480,16 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                             bounds.end = j;
                             t = row_type(bounds,t,0,false,true);
                             if (arm_record(t) && records.at(t-ARM_RECORD).numeric == ARM_VARIABLE_ROW) {
-                                if (variable || bounds.pos >= j || ts.d_kind[bounds.pos] != TK_SEMI ||
-                                    ts.d_kind[bounds.pos-2] != TK_IDENT || records.size() >= ARM_RECORD_LIMIT)
+                                if (bounds.pos >= j || records.size() >= ARM_RECORD_LIMIT)
                                     throw runtime_error("unsupported ARM64 variable array typedef");
                                 // Each typedef evaluates its bound at the declaration,
                                 // even for another alias of the same element type.
                                 auto shape = records.at(t-ARM_RECORD);
                                 shape.numeric = ARM_VARIABLE_TYPEDEF;
-                                variable = t = ARM_RECORD+uint32_t(records.size());
+                                t = ARM_RECORD+uint32_t(records.size());
                                 records.push_back(shape);
+                                ++refs[directive].type;
+                                refs.push_back({decl.pos,ARM_EVAL,t,bounds.pos});
                             }
                             decl.pos = bounds.pos;
                         }
@@ -1500,7 +1502,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                             throw runtime_error("unsupported ARM64 local typedef at byte " + std::to_string(ts.d_off[k]));
                         local_aliases.push_back({spelling(ts,name),t,ts.d_match[scope],item.align});
                     } while (decl.take(TK_COMMA));
-                    refs.push_back({k,ARM_EVAL,variable,decl.pos});
+                    refs[directive].upper = decl.pos;
                     k = decl.pos-1;
                     flow = true;
                     continue;

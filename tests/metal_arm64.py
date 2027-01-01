@@ -4930,6 +4930,9 @@ with tempfile.TemporaryDirectory() as d:
                 "int f(int n,int a[n][missing]){return a[0][0];}",
                 "int f(int n,int a[n][*]){return a[0][0];}",
                 "int f(int n){typedef int A[bad];A a;return sizeof a;}",
+                "int f(int n){typedef int A[n+1],B[bad+1]; A a;return sizeof a;}",
+                "int f(int n){int a[n][n++];return sizeof a;}",
+                "int f(int n){int a[n][1/0];return sizeof a;}",
                 "int f(int n){int a[n][bad];return sizeof a;}",
                 "typedef union {int *p;} U __attribute__((transparent_union));"
                 "extern void g(U);void f(double *d){g(d);}",

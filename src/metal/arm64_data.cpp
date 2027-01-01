@@ -596,16 +596,20 @@ uint32_t ArmUnit::row_type(ArmParser& p, uint32_t type, unsigned depth, bool all
     // decays to its element pointer only after the outer subscript.
     uint64_t columns = 0;
     bool incomplete = allow_incomplete && p.peek() == TK_RBRACK;
-    if (variable && p.pos+1 < p.end && p.kind[p.pos+1] == TK_RBRACK &&
-        (p.peek() == TK_STAR || (p.peek() == TK_IDENT &&
-         !enumerators.count({p.src+p.off[p.pos],p.len[p.pos]})))) {
-        // The runtime stride belongs to the declarator, never to the
-        // shared row type. A prototype may use [*] for the same row.
-        ++p.pos;
+    if (depth >= 16) return ARM_INVALID;
+    uint32_t first = p.pos;
+    if (incomplete || integer_expr(p,columns)) {
+        if ((!incomplete && !columns) || !p.take(TK_RBRACK)) return ARM_INVALID;
+        variable = false;
+    } else if (variable) {
+        // Only the element layout is interned. Each declarator evaluates
+        // its own stride. The parameter parser also permits [*] prototypes.
+        p.pos = first;
+        columns = 0;
+        if (p.peek() == TK_STAR && p.pos+1 < p.end && p.kind[p.pos+1] == TK_RBRACK) p.pos += 2;
+        else if (p.peek() == TK_RBRACK || !p.parameter_bound()) return ARM_INVALID;
         incomplete = true;
-    } else variable = false;
-    if (depth >= 16 || (!incomplete && (!integer_expr(p,columns) || !columns)) ||
-        !p.take(TK_RBRACK)) return ARM_INVALID;
+    } else return ARM_INVALID;
     if (p.take(TK_LBRACK)) {
         if (variable) return ARM_INVALID;
         type = row_type(p,type,depth+1);
