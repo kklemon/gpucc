@@ -9,7 +9,7 @@ static constexpr uint32_t MAX_SIMD_BBS     = 256u;
 static constexpr uint32_t MAX_DAG_NODES    = 256u;
 static constexpr uint32_t MAX_PTR_GROUPS   = 12u;
 static constexpr uint32_t MAX_VEC_STORES   = 8u;
-static constexpr uint32_t MAX_VEC_LOOPS    = 4u;
+static constexpr uint32_t MAX_VEC_LOOPS    = 8u;
 static constexpr uint32_t NUM_WORK_WARPS   = 328u;
 static constexpr uint32_t WARPS_PER_BLOCK  = 4u;
 static constexpr uint32_t BLOCK_THREADS    = WARPS_PER_BLOCK * 32u;
@@ -266,6 +266,8 @@ enum DagKind : uint8_t {
     DK_UNK = 0,
     DK_INV_GP,       // r1 = gp_reg
     DK_INV_XMM,      // r1 = xmm_reg (scalar fp64/fp32)
+    DK_INV_XMM_GP64, // r1 = xmm_reg (64-bit GP pointer/scalar spilled to XMM via MOVQ_RX)
+    DK_INV_XMM_GP32, // r1 = xmm_reg (32-bit GP scalar spilled to XMM via MOVD_RX)
     DK_INV_RBP_64,   // imm = disp (pointer or i64 loaded from [rbp+disp])
     DK_INV_RBP_32,   // imm = disp (i32 loaded from [rbp+disp])
     DK_INV_RBP_F64,  // imm = disp (double loaded from [rbp+disp])
@@ -278,21 +280,24 @@ enum DagKind : uint8_t {
     DK_CONST,        // imm = uint64_t integer constant
     DK_CONST_FP,     // imm = uint64_t bit-pattern, et = ET_F64 or ET_F32
     DK_IV,           // induction variable iv
-    DK_SCALED_IV,    // iv << disp (disp in 1..3)
+    DK_SCALED_IV,    // (iv << r1) + disp (r1 in 1..3)
     DK_AFFINE_IDX,   // r1 = inv_gp_reg (or NO_REG), disp = const_off (iv + inv_gp + const_off)
+    DK_BOUND_OFF,    // disp = const_off (bound_reg + const_off, e.g. w - 1)
     DK_ADDR,         // r1 = ptr_group_idx, disp = byte_disp, imm = scale_shift (0..3)
-    DK_VEC_LOAD,     // r1 = ptr_group_idx, disp = byte_disp, imm = LoadKind (0..4), et = elem type
+    DK_VEC_LOAD,     // r1 = ptr_group_idx, disp = byte_disp, imm = LoadKind (0..6), et = elem type
     DK_VEC_OP,       // r1 = vop_kind, lhs = node1, rhs = node2 (or INVALID_NODE), disp = imm_shift/const, et = elem type
     DK_VEC_SDIV_POW2,// lhs = i32_node, disp = shift_k (1..30), et = ET_I32
     DK_RED_IN        // r1 = gp_reg (initial reduction accumulator)
 };
 
 enum LoadKind : uint8_t {
-    LD_NORM = 0,
-    LD_ZX8  = 1,
-    LD_SX8  = 2,
-    LD_ZX16 = 3,
-    LD_SX16 = 4
+    LD_NORM      = 0,
+    LD_ZX8       = 1,
+    LD_SX8       = 2,
+    LD_ZX16      = 3,
+    LD_SX16      = 4,
+    LD_PAIR32_LO = 5,
+    LD_PAIR32_HI = 6
 };
 
 enum VecOpKind : uint8_t {
@@ -318,7 +323,8 @@ enum VecOpKind : uint8_t {
 enum BaseKind : uint8_t {
     PB_GP      = 0,  // GP register holding pointer
     PB_RBP_MEM = 1,  // [rbp + base_disp] holding pointer
-    PB_RBP_LEA = 2   // &[rbp + base_disp] (stack array)
+    PB_RBP_LEA = 2,  // &[rbp + base_disp] (stack array)
+    PB_XMM_PTR = 3   // XMM register holding spilled 64-bit pointer (hoisted via VMOVQ_RX)
 };
 
 struct PtrGroup {
@@ -377,6 +383,7 @@ struct LoopDesc {
     uint8_t  is_inclusive; // 1 if CC_G / CC_A (bound_excl = bound + 1)
     uint8_t  bound_kind;   // 0=imm, 1=gp_reg, 2=rbp32, 3=rbp64
     uint8_t  bound_reg;
+    int32_t  bound_off;    // constant offset added to bound (e.g. -1 for `x < w - 1`)
     int64_t  bound_imm;    // immediate bound OR rbp disp
 };
 
@@ -524,7 +531,7 @@ __device__ __noinline__ bool match_1x_counted_loop(
 {
     if (ops[B].op != IR_JMP) return false;
     uint32_t H = (uint32_t)ops[B].imm;
-    if (H >= B || B - H < 6u || B - H > 360u || B + 1u >= n) return false;
+    if (H >= B || B - H < 6u || B - H > 440u || B + 1u >= n) return false;
     // Prevent re-vectorizing a scalar tail already preceded by AVX2/VEX ops (with or without VZEROUPPER)
     for (int32_t k = (int32_t)H - 1; k >= 0 && k >= (int32_t)H - 16; k--) {
         if (ops[k].op >= IR_VZEROUPPER) return false;
@@ -636,41 +643,63 @@ __device__ __noinline__ bool match_1x_counted_loop(
     else if (cc == CC_A)  { is_unsigned = 1u; is_inclusive = 1u; }
     else return false;
 
-    // Track copies inside [H .. jcc_idx - 2]
+    // Track copies & constant offsets inside [H .. jcc_idx - 2] (e.g. `x < w - 1`)
     uint8_t copy_of[16];
     int32_t rbp_src[16];
     uint8_t rbp_w[16];
-    for (uint8_t r = 0u; r < 16u; r++) { copy_of[r] = r; rbp_src[r] = 0; rbp_w[r] = 0u; }
+    int32_t reg_off[16];
+    for (uint8_t r = 0u; r < 16u; r++) { copy_of[r] = r; rbp_src[r] = 0; rbp_w[r] = 0u; reg_off[r] = 0; }
     for (uint32_t k = H; k + 1u < jcc_idx; k++) {
         const IrOp& o = ops[k];
+        if (o.op == IR_NOP) continue;
         if ((o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32 || o.op == IR_MOVSXD_RR) && o.r1 < 16u && o.r2 < 16u) {
             copy_of[o.r1] = copy_of[o.r2];
             rbp_w[o.r1]   = rbp_w[o.r2];
             rbp_src[o.r1] = rbp_src[o.r2];
+            reg_off[o.r1] = reg_off[o.r2];
         } else if ((o.op == IR_MOVSXD_RM || o.op == IR_MOV_RM32) && o.r2 == RBP && o.r1 < 16u) {
             copy_of[o.r1] = NO_REG;
             rbp_w[o.r1]   = 4u;
             rbp_src[o.r1] = (int32_t)(int64_t)o.imm;
+            reg_off[o.r1] = 0;
         } else if (o.op == IR_MOV_RM64 && o.r2 == RBP && o.r1 < 16u) {
             copy_of[o.r1] = NO_REG;
             rbp_w[o.r1]   = 8u;
             rbp_src[o.r1] = (int32_t)(int64_t)o.imm;
+            reg_off[o.r1] = 0;
+        } else if ((o.op == IR_ADD_RI32 || o.op == IR_SUB_RI32 || o.op == IR_ADD_RI64 || o.op == IR_SUB_RI64) &&
+                   o.r1 < 16u && o.r1 != iv_reg && copy_of[o.r1] != iv_reg) {
+            int64_t d = (int64_t)(int32_t)(int64_t)o.imm;
+            if (o.op == IR_SUB_RI32 || o.op == IR_SUB_RI64) d = -d;
+            int64_t no = (int64_t)reg_off[o.r1] + d;
+            if (no < -64LL || no > 64LL) return false;
+            reg_off[o.r1] = (int32_t)no;
+        } else if (o.op == IR_LEA && o.r1 < 16u && o.r2 < 16u && o.r2 != RBP && copy_of[o.r2] != iv_reg) {
+            int64_t no = (int64_t)reg_off[o.r2] + (int64_t)(int32_t)(int64_t)o.imm;
+            if (no < -64LL || no > 64LL) return false;
+            copy_of[o.r1] = copy_of[o.r2];
+            rbp_w[o.r1]   = rbp_w[o.r2];
+            rbp_src[o.r1] = rbp_src[o.r2];
+            reg_off[o.r1] = (int32_t)no;
         } else {
             return false;
         }
     }
 
     uint8_t bound_kind = 0u, bound_reg = NO_REG;
+    int32_t bound_off = 0;
     int64_t bound_imm = 0;
     if (cmp_op.op == IR_CMP_RI32 || cmp_op.op == IR_CMP_RI64) {
         is_32bit = (cmp_op.op == IR_CMP_RI32) ? 1u : 0u;
-        if (cmp_op.r1 >= 16u || copy_of[cmp_op.r1] != iv_reg) return false;
+        if (cmp_op.r1 >= 16u || copy_of[cmp_op.r1] != iv_reg || reg_off[cmp_op.r1] != 0) return false;
         bound_kind = 0u;
         bound_imm  = (int64_t)(int32_t)(int64_t)cmp_op.imm;
     } else if (cmp_op.op == IR_CMP_RR32 || cmp_op.op == IR_CMP_RR64) {
         is_32bit = (cmp_op.op == IR_CMP_RR32) ? 1u : 0u;
         if (cmp_op.r1 >= 16u || cmp_op.r2 >= 16u) return false;
-        if (copy_of[cmp_op.r1] != iv_reg) return false;
+        if (copy_of[cmp_op.r1] != iv_reg || reg_off[cmp_op.r1] != 0) return false;
+        if (reg_off[cmp_op.r2] != 0 && is_unsigned) return false;
+        bound_off = reg_off[cmp_op.r2];
         if (copy_of[cmp_op.r2] < 16u && copy_of[cmp_op.r2] != iv_reg &&
             copy_of[cmp_op.r2] != RSP && copy_of[cmp_op.r2] != RBP) {
             bound_kind = 1u;
@@ -718,6 +747,7 @@ __device__ __noinline__ bool match_1x_counted_loop(
     ld.is_inclusive  = is_inclusive;
     ld.bound_kind    = bound_kind;
     ld.bound_reg     = bound_reg;
+    ld.bound_off     = bound_off;
     ld.bound_imm     = bound_imm;
 
     // 4. Optional Case B: check if ops[jcc_u] (H-1 or skipping a <=5-op multi-acc merge!) is an unrolled main loop (stride 2 or 4)
@@ -771,29 +801,30 @@ __device__ __noinline__ bool match_1x_counted_loop(
                 }
             }
             if (ok && (stride == 2u || stride == 4u)) {
-                // Verify store counts match stride * tail_store_count (or store-free FP64/int32 reduction matches!)
+                // Verify non-RBP store counts match stride * tail_store_count (ignore local [RBP-d] spills in 4x body!)
                 uint32_t tail_st[6] = {}, unr_st[6] = {};
-                auto st_bucket = [](uint8_t op) -> int {
-                    if (op == IR_MOVSD_MX) return 0;
-                    if (op == IR_MOVSS_MX) return 1;
-                    if (op == IR_MOV_MR32) return 2;
-                    if (op == IR_MOV_MR64) return 3;
-                    if (op == IR_MOV_MR16) return 4;
-                    if (op == IR_MOV_MR8)  return 5;
+                auto st_bucket = [](const IrOp& o) -> int {
+                    if (o.r1 == RBP) return -1;
+                    if (o.op == IR_MOVSD_MX) return 0;
+                    if (o.op == IR_MOVSS_MX) return 1;
+                    if (o.op == IR_MOV_MR32) return 2;
+                    if (o.op == IR_MOV_MR64) return 3;
+                    if (o.op == IR_MOV_MR16) return 4;
+                    if (o.op == IR_MOV_MR8)  return 5;
                     return -1;
                 };
                 uint32_t tail_tot_st = 0u, unr_tot_st = 0u;
                 uint32_t tail_mulsd = 0u, tail_addsd = 0u, unr_mulsd = 0u, unr_addsd = 0u;
                 uint32_t tail_imul = 0u, unr_imul = 0u;
                 for (uint32_t k = ld.body_start; k < ld.step_start; k++) {
-                    int b = st_bucket(ops[k].op);
+                    int b = st_bucket(ops[k]);
                     if (b >= 0) { tail_st[b]++; tail_tot_st++; }
                     if (ops[k].op == IR_MULSD) tail_mulsd++;
                     if (ops[k].op == IR_ADDSD) tail_addsd++;
                     if (ops[k].op == IR_IMUL_RR32 || ops[k].op == IR_IMUL_RR64) tail_imul++;
                 }
                 for (uint32_t k = uhdr; k < jcc_u; k++) {
-                    int b = st_bucket(ops[k].op);
+                    int b = st_bucket(ops[k]);
                     if (b >= 0) { unr_st[b]++; unr_tot_st++; }
                     if (ops[k].op == IR_MULSD) unr_mulsd++;
                     if (ops[k].op == IR_ADDSD) unr_addsd++;
@@ -839,6 +870,9 @@ struct VecAnalysis {
     uint8_t  is_pure_u8;   // 1 if pure 32-byte/iter uint8 bitwise/add/sub loop
     uint8_t  has_narrow_u8;  // 1 if any store has store_w == 1 (when !is_pure_u8)
     uint8_t  has_narrow_u16; // 1 if any store has store_w == 2
+    uint8_t  clamp_lo;       // minimum iv for interior clamped-index vectorization (e.g. 2 for x-2)
+    uint8_t  clamp_hi;       // margin before bound_excl for interior clamped-index vectorization (e.g. 2 for x+2)
+    uint8_t  has_pair32_load;// 1 if any stride-8 u32 pair load (LD_PAIR32_LO / LD_PAIR32_HI)
     uint16_t red_val_node;
     uint16_t body_gp_def;
     uint16_t body_xmm_def;
@@ -939,14 +973,17 @@ __device__ __noinline__ bool build_vec_dag(
     auto add_node = [&](uint8_t kind, uint8_t et = ET_NONE, uint8_t r1 = 0u,
                         uint16_t lhs = INVALID_NODE, uint16_t rhs = INVALID_NODE,
                         int32_t disp = 0, uint64_t imm = 0ULL) -> uint16_t {
-        // Simple CSE for constants and invariant loads
+        // Simple CSE for constants, invariant loads, and store-free vector loads
         if (kind == DK_CONST || kind == DK_CONST_FP ||
             kind == DK_INV_GP || kind == DK_INV_XMM ||
+            kind == DK_INV_XMM_GP64 || kind == DK_INV_XMM_GP32 ||
             kind == DK_INV_RBP_64 || kind == DK_INV_RBP_32 ||
             kind == DK_INV_RBP_F64 || kind == DK_INV_RBP_F32 ||
             kind == DK_INV_RBP_ZX8 || kind == DK_INV_RBP_SX8 ||
             kind == DK_INV_RBP_ZX16 || kind == DK_INV_RBP_SX16 ||
-            kind == DK_INV_LEA_RBP || kind == DK_IV || kind == DK_SCALED_IV) {
+            kind == DK_INV_LEA_RBP || kind == DK_IV || kind == DK_SCALED_IV ||
+            kind == DK_AFFINE_IDX || kind == DK_BOUND_OFF ||
+            (kind == DK_VEC_LOAD && r1 < va.n_pgs && sc.pgs[r1].has_store == 0u)) {
             for (uint16_t i = 0u; i < va.n_nodes; i++) {
                 const DagNode& d = sc.dag[i];
                 if (d.kind == kind && d.et == et && d.r1 == r1 && d.disp == disp && d.imm == imm) return i;
@@ -1032,13 +1069,14 @@ __device__ __noinline__ bool build_vec_dag(
             return d.kind == DK_INV_XMM || d.kind == DK_INV_RBP_F32 || (d.kind == DK_CONST_FP && d.et == ET_F32);
         }
         if (req_et == ET_I32) {
-            return d.kind == DK_INV_GP || d.kind == DK_INV_RBP_32 ||
+            return d.kind == DK_INV_GP || d.kind == DK_INV_XMM_GP32 || d.kind == DK_INV_XMM_GP64 ||
+                   d.kind == DK_INV_RBP_32 ||
                    d.kind == DK_INV_RBP_ZX8 || d.kind == DK_INV_RBP_SX8 ||
                    d.kind == DK_INV_RBP_ZX16 || d.kind == DK_INV_RBP_SX16 ||
                    d.kind == DK_CONST;
         }
         if (req_et == ET_I64) {
-            return d.kind == DK_INV_GP || d.kind == DK_INV_RBP_64 || d.kind == DK_CONST;
+            return d.kind == DK_INV_GP || d.kind == DK_INV_XMM_GP64 || d.kind == DK_INV_RBP_64 || d.kind == DK_CONST;
         }
         return false;
     };
@@ -1055,28 +1093,30 @@ __device__ __noinline__ bool build_vec_dag(
         const DagNode& bn = sc.dag[base_n];
         uint8_t bk = 0u, breg = NO_REG;
         int32_t bdisp = 0;
-        if (bn.kind == DK_INV_GP)           { bk = PB_GP;      breg = bn.r1; }
-        else if (bn.kind == DK_INV_RBP_64)  { bk = PB_RBP_MEM; bdisp = (int32_t)bn.imm; }
-        else if (bn.kind == DK_INV_LEA_RBP) { bk = PB_RBP_LEA; bdisp = (int32_t)bn.imm; }
+        if (bn.kind == DK_INV_GP)             { bk = PB_GP;      breg = bn.r1; }
+        else if (bn.kind == DK_INV_XMM_GP64)  { bk = PB_XMM_PTR; breg = bn.r1; }
+        else if (bn.kind == DK_INV_RBP_64)    { bk = PB_RBP_MEM; bdisp = (int32_t)bn.imm; }
+        else if (bn.kind == DK_INV_LEA_RBP)   { bk = PB_RBP_LEA; bdisp = (int32_t)bn.imm; }
         else return INVALID_NODE;
 
         const DagNode& in = sc.dag[idx_n];
         uint8_t eff_sc = sc_sh;
         uint8_t inv_idx = NO_REG;
         int32_t elem_off = 0;
+        int32_t extra_byte_off = 0;
         if (in.kind == DK_IV) {
             inv_idx = NO_REG; elem_off = 0;
         } else if (in.kind == DK_SCALED_IV) {
-            if (sc_sh != 0u || in.disp < 1 || in.disp > 3) return INVALID_NODE;
-            eff_sc = (uint8_t)in.disp;
-            inv_idx = NO_REG; elem_off = 0;
+            if (sc_sh != 0u || in.r1 < 1u || in.r1 > 3u) return INVALID_NODE;
+            eff_sc = in.r1;
+            inv_idx = NO_REG; elem_off = 0; extra_byte_off = in.disp;
         } else if (in.kind == DK_AFFINE_IDX) {
             if (in.r1 != NO_REG && wrapv && ld.is_32bit) return INVALID_NODE;
             inv_idx = in.r1; elem_off = in.disp;
         } else {
             return INVALID_NODE;
         }
-        int64_t tot_disp = (int64_t)disp + ((int64_t)elem_off << eff_sc);
+        int64_t tot_disp = (int64_t)disp + (int64_t)extra_byte_off + ((int64_t)elem_off << eff_sc);
         if (tot_disp < -32768LL || tot_disp > 32767LL) return INVALID_NODE;
         uint8_t pg = get_or_add_pg(bk, breg, bdisp, inv_idx, eff_sc);
         if (pg == NO_REG) return INVALID_NODE;
@@ -1114,6 +1154,7 @@ __device__ __noinline__ bool build_vec_dag(
                 op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
                 op == IR_MOVZX_RM8 || op == IR_MOVSX_RM8 || op == IR_MOVZX_RM16 || op == IR_MOVSX_RM16 ||
                 op == IR_MOV_MR64 || op == IR_MOV_MR32 || op == IR_MOV_MR16 || op == IR_MOV_MR8 ||
+                op == IR_MOVQ_RX || op == IR_MOVD_RX ||
                 op == IR_LEA || op == IR_LEA_SIB || op == IR_NOT32 || op == IR_NOT64 ||
                 op == IR_CMOVCC32 || op == IR_CMOVCC64 ||
                 op == IR_CMP_RI32 || op == IR_CMP_RR32;
@@ -1191,18 +1232,41 @@ __device__ __noinline__ bool build_vec_dag(
                 } else {
                     mark_read_gp(o.r2);
                     uint16_t an = gp[o.r2];
-                    if (an == INVALID_NODE || sc.dag[an].kind != DK_ADDR || sc.dag[an].imm != req_sc) return false;
+                    if (an == INVALID_NODE || sc.dag[an].kind != DK_ADDR) return false;
                     int32_t tot_d = sc.dag[an].disp + (int32_t)(int64_t)o.imm;
                     uint8_t pg = sc.dag[an].r1;
                     PtrGroup& p = sc.pgs[pg];
-                    if (p.has_load && tot_d != p.min_disp) p.multi_disp = 1u;
-                    if (p.has_store && tot_d != p.first_store_disp) p.multi_disp = 1u;
-                    p.has_load = 1u;
-                    if (tot_d < p.min_disp) p.min_disp = tot_d;
-                    if (tot_d > p.max_disp) p.max_disp = tot_d;
-                    uint64_t lk = is8 ? (is_sx ? (uint64_t)LD_SX8 : (uint64_t)LD_ZX8)
-                                      : (is_sx ? (uint64_t)LD_SX16 : (uint64_t)LD_ZX16);
-                    gp[o.r1] = add_node(DK_VEC_LOAD, ET_I32, pg, INVALID_NODE, INVALID_NODE, tot_d, lk);
+                    if (sc.dag[an].imm == req_sc) {
+                        if (p.has_load && tot_d != p.min_disp) p.multi_disp = 1u;
+                        if (p.has_store && tot_d != p.first_store_disp) p.multi_disp = 1u;
+                        p.has_load = 1u;
+                        if (tot_d < p.min_disp) p.min_disp = tot_d;
+                        if (tot_d > p.max_disp) p.max_disp = tot_d;
+                        uint64_t lk = is8 ? (is_sx ? (uint64_t)LD_SX8 : (uint64_t)LD_ZX8)
+                                          : (is_sx ? (uint64_t)LD_SX16 : (uint64_t)LD_ZX16);
+                        gp[o.r1] = add_node(DK_VEC_LOAD, ET_I32, pg, INVALID_NODE, INVALID_NODE, tot_d, lk);
+                    } else if (o.op == IR_MOVZX_RM8 && sc.dag[an].imm == 2ULL) {
+                        // Stride-4 RGBA byte-channel load: load 8x u32 pixels and extract byte lane (tot_d & 3)!
+                        int32_t ch = tot_d & 3;
+                        int32_t pix_d = tot_d - ch;
+                        if (p.has_load && pix_d != p.min_disp) p.multi_disp = 1u;
+                        if (p.has_store && pix_d != p.first_store_disp) p.multi_disp = 1u;
+                        p.has_load = 1u;
+                        if (pix_d < p.min_disp) p.min_disp = pix_d;
+                        if (pix_d > p.max_disp) p.max_disp = pix_d;
+                        uint16_t px = add_node(DK_VEC_LOAD, ET_I32, pg, INVALID_NODE, INVALID_NODE, pix_d, (uint64_t)LD_NORM);
+                        if (px == INVALID_NODE) return false;
+                        uint16_t res = px;
+                        if (ch > 0) res = add_node(DK_VEC_OP, ET_I32, VOP_SHR_I, res, INVALID_NODE, ch * 8);
+                        if (ch < 3) {
+                            uint16_t m255 = add_node(DK_CONST, ET_NONE, 0u, INVALID_NODE, INVALID_NODE, 0, 0xFFULL);
+                            res = add_node(DK_VEC_OP, ET_I32, VOP_AND, res, m255);
+                        }
+                        if (res == INVALID_NODE) return false;
+                        gp[o.r1] = res;
+                    } else {
+                        return false;
+                    }
                 }
                 sdiv_src[o.r1] = INVALID_NODE;
                 break;
@@ -1263,16 +1327,31 @@ __device__ __noinline__ bool build_vec_dag(
                 } else {
                     mark_read_gp(o.r2);
                     uint16_t an = gp[o.r2];
-                    if (an == INVALID_NODE || sc.dag[an].kind != DK_ADDR || sc.dag[an].imm != 2ULL) return false;
+                    if (an == INVALID_NODE || sc.dag[an].kind != DK_ADDR) return false;
                     int32_t tot_d = sc.dag[an].disp + (int32_t)(int64_t)o.imm;
                     uint8_t pg = sc.dag[an].r1;
                     PtrGroup& p = sc.pgs[pg];
-                    if (p.has_load && tot_d != p.min_disp) p.multi_disp = 1u;
-                    if (p.has_store && tot_d != p.first_store_disp) p.multi_disp = 1u;
-                    p.has_load = 1u;
-                    if (tot_d < p.min_disp) p.min_disp = tot_d;
-                    if (tot_d > p.max_disp) p.max_disp = tot_d;
-                    gp[o.r1] = add_node(DK_VEC_LOAD, ET_I32, pg, INVALID_NODE, INVALID_NODE, tot_d);
+                    if (sc.dag[an].imm == 2ULL) {
+                        if (p.has_load && tot_d != p.min_disp) p.multi_disp = 1u;
+                        if (p.has_store && tot_d != p.first_store_disp) p.multi_disp = 1u;
+                        p.has_load = 1u;
+                        if (tot_d < p.min_disp) p.min_disp = tot_d;
+                        if (tot_d > p.max_disp) p.max_disp = tot_d;
+                        gp[o.r1] = add_node(DK_VEC_LOAD, ET_I32, pg, INVALID_NODE, INVALID_NODE, tot_d);
+                    } else if (sc.dag[an].imm == 3ULL && (tot_d & 3) == 0) {
+                        // Stride-8 u32 pair load (e.g. FFmpeg rgb32ToUV_half_c: src[2*i] & src[2*i+1])!
+                        uint64_t lk = ((tot_d & 7) == 0) ? (uint64_t)LD_PAIR32_LO : (uint64_t)LD_PAIR32_HI;
+                        int32_t base_d = tot_d - (tot_d & 7);
+                        if (p.has_load && base_d != p.min_disp) p.multi_disp = 1u;
+                        if (p.has_store && base_d != p.first_store_disp) p.multi_disp = 1u;
+                        p.has_load = 1u;
+                        if (base_d < p.min_disp) p.min_disp = base_d;
+                        if (base_d > p.max_disp) p.max_disp = base_d;
+                        va.has_pair32_load = 1u;
+                        gp[o.r1] = add_node(DK_VEC_LOAD, ET_I32, pg, INVALID_NODE, INVALID_NODE, base_d, lk);
+                    } else {
+                        return false;
+                    }
                 }
                 sdiv_src[o.r1] = INVALID_NODE;
                 break;
@@ -1292,6 +1371,12 @@ __device__ __noinline__ bool build_vec_dag(
                     } else if (sn != INVALID_NODE && sc.dag[sn].kind == DK_AFFINE_IDX) {
                         gp[o.r1] = add_node(DK_AFFINE_IDX, sc.dag[sn].et, sc.dag[sn].r1, INVALID_NODE, INVALID_NODE,
                                             sc.dag[sn].disp + d);
+                    } else if (sn != INVALID_NODE && sc.dag[sn].kind == DK_SCALED_IV) {
+                        gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, sc.dag[sn].r1, INVALID_NODE, INVALID_NODE,
+                                            sc.dag[sn].disp + d);
+                    } else if (sn != INVALID_NODE && sc.dag[sn].kind == DK_INV_GP &&
+                               ld.bound_kind == 1u && sc.dag[sn].r1 == ld.bound_reg) {
+                        gp[o.r1] = add_node(DK_BOUND_OFF, ET_I32, 0u, INVALID_NODE, INVALID_NODE, d);
                     } else {
                         return false;
                     }
@@ -1379,7 +1464,8 @@ __device__ __noinline__ bool build_vec_dag(
             case IR_CMP_RI32: {
                 mark_read_gp(o.r1);
                 uint16_t sn = gp[o.r1];
-                if (sn != INVALID_NODE && is_vec_or_scalar_ok(sn, ET_I32)) {
+                if (sn != INVALID_NODE &&
+                    (is_vec_or_scalar_ok(sn, ET_I32) || (sc.dag[sn].kind == DK_AFFINE_IDX && sc.dag[sn].r1 == NO_REG))) {
                     cmp_valid = true;
                     cmp_lhs   = sn;
                     cmp_rhs   = add_node(DK_CONST, ET_NONE, 0u, INVALID_NODE, INVALID_NODE, 0,
@@ -1394,7 +1480,9 @@ __device__ __noinline__ bool build_vec_dag(
                 mark_read_gp(o.r2);
                 uint16_t n1 = gp[o.r1], n2 = gp[o.r2];
                 if (n1 != INVALID_NODE && n2 != INVALID_NODE &&
-                    is_vec_or_scalar_ok(n1, ET_I32) && is_vec_or_scalar_ok(n2, ET_I32)) {
+                    ((is_vec_or_scalar_ok(n1, ET_I32) && is_vec_or_scalar_ok(n2, ET_I32)) ||
+                     (sc.dag[n1].kind == DK_AFFINE_IDX && sc.dag[n1].r1 == NO_REG &&
+                      (sc.dag[n2].kind == DK_CONST || sc.dag[n2].kind == DK_INV_GP || sc.dag[n2].kind == DK_BOUND_OFF)))) {
                     cmp_valid = true;
                     cmp_lhs   = n1;
                     cmp_rhs   = n2;
@@ -1412,17 +1500,48 @@ __device__ __noinline__ bool build_vec_dag(
                 uint8_t cc = (uint8_t)o.aux;
                 if (dn == INVALID_NODE || sn == INVALID_NODE) return false;
                 uint16_t res = INVALID_NODE;
+                // Pattern 0: Clamped IV index for interior horizontal stencil vectorization!
+                //   Lower clamp: `max(0, iv + d)` (d < 0) -> valid for iv >= -d
+                //   Upper clamp: `min(bound - 1, iv + d)` (d > 0) -> valid for iv < bound - d
+                if (!ld.is_case_b && !ld.is_unsigned && !ld.is_inclusive &&
+                    sc.dag[cmp_lhs].kind == DK_AFFINE_IDX && sc.dag[cmp_lhs].r1 == NO_REG) {
+                    int32_t d = sc.dag[cmp_lhs].disp;
+                    if (d < 0 && d >= -8 && sc.dag[cmp_rhs].kind == DK_CONST && sc.dag[cmp_rhs].imm == 0ULL) {
+                        if ((dn == cmp_rhs && sn == cmp_lhs && (cc == CC_GE || cc == CC_G)) ||
+                            (dn == cmp_lhs && sn == cmp_rhs && (cc == CC_L || cc == CC_LE))) {
+                            if ((uint8_t)(-d) > va.clamp_lo) va.clamp_lo = (uint8_t)(-d);
+                            res = cmp_lhs;
+                        }
+                    } else if (d > 0 && d <= 8 && ld.bound_off == 0) {
+                        bool rhs_is_bnd =
+                            (ld.bound_kind == 1u && sc.dag[cmp_rhs].kind == DK_INV_GP && sc.dag[cmp_rhs].r1 == ld.bound_reg) ||
+                            (ld.bound_kind == 0u && sc.dag[cmp_rhs].kind == DK_CONST && (int64_t)(int32_t)sc.dag[cmp_rhs].imm == ld.bound_imm);
+                        if (rhs_is_bnd) {
+                            bool dn_bm1 = (sc.dag[dn].kind == DK_BOUND_OFF && sc.dag[dn].disp == -1) ||
+                                          (ld.bound_kind == 0u && sc.dag[dn].kind == DK_CONST && (int64_t)(int32_t)sc.dag[dn].imm == ld.bound_imm - 1LL);
+                            bool sn_bm1 = (sc.dag[sn].kind == DK_BOUND_OFF && sc.dag[sn].disp == -1) ||
+                                          (ld.bound_kind == 0u && sc.dag[sn].kind == DK_CONST && (int64_t)(int32_t)sc.dag[sn].imm == ld.bound_imm - 1LL);
+                            if ((dn_bm1 && sn == cmp_lhs && (cc == CC_L || cc == CC_LE)) ||
+                                (sn_bm1 && dn == cmp_lhs && (cc == CC_GE || cc == CC_G))) {
+                                if ((uint8_t)d > va.clamp_hi) va.clamp_hi = (uint8_t)d;
+                                res = cmp_lhs;
+                            }
+                        }
+                    }
+                }
                 // Pattern 1: min/max of {cmp_lhs, cmp_rhs}
-                if (dn == cmp_lhs && sn == cmp_rhs) {
-                    if (cc == CC_G || cc == CC_GE)      res = add_node(DK_VEC_OP, ET_I32, VOP_MIN_S32, cmp_lhs, cmp_rhs);
-                    else if (cc == CC_L || cc == CC_LE) res = add_node(DK_VEC_OP, ET_I32, VOP_MAX_S32, cmp_lhs, cmp_rhs);
-                    else if (cc == CC_A || cc == CC_AE) res = add_node(DK_VEC_OP, ET_I32, VOP_MIN_U32, cmp_lhs, cmp_rhs);
-                    else if (cc == CC_B || cc == CC_BE) res = add_node(DK_VEC_OP, ET_I32, VOP_MAX_U32, cmp_lhs, cmp_rhs);
-                } else if (dn == cmp_rhs && sn == cmp_lhs) {
-                    if (cc == CC_L || cc == CC_LE)      res = add_node(DK_VEC_OP, ET_I32, VOP_MIN_S32, cmp_lhs, cmp_rhs);
-                    else if (cc == CC_G || cc == CC_GE) res = add_node(DK_VEC_OP, ET_I32, VOP_MAX_S32, cmp_lhs, cmp_rhs);
-                    else if (cc == CC_B || cc == CC_BE) res = add_node(DK_VEC_OP, ET_I32, VOP_MIN_U32, cmp_lhs, cmp_rhs);
-                    else if (cc == CC_A || cc == CC_AE) res = add_node(DK_VEC_OP, ET_I32, VOP_MAX_U32, cmp_lhs, cmp_rhs);
+                if (res == INVALID_NODE && is_vec_or_scalar_ok(cmp_lhs, ET_I32) && is_vec_or_scalar_ok(cmp_rhs, ET_I32)) {
+                    if (dn == cmp_lhs && sn == cmp_rhs) {
+                        if (cc == CC_G || cc == CC_GE)      res = add_node(DK_VEC_OP, ET_I32, VOP_MIN_S32, cmp_lhs, cmp_rhs);
+                        else if (cc == CC_L || cc == CC_LE) res = add_node(DK_VEC_OP, ET_I32, VOP_MAX_S32, cmp_lhs, cmp_rhs);
+                        else if (cc == CC_A || cc == CC_AE) res = add_node(DK_VEC_OP, ET_I32, VOP_MIN_U32, cmp_lhs, cmp_rhs);
+                        else if (cc == CC_B || cc == CC_BE) res = add_node(DK_VEC_OP, ET_I32, VOP_MAX_U32, cmp_lhs, cmp_rhs);
+                    } else if (dn == cmp_rhs && sn == cmp_lhs) {
+                        if (cc == CC_L || cc == CC_LE)      res = add_node(DK_VEC_OP, ET_I32, VOP_MIN_S32, cmp_lhs, cmp_rhs);
+                        else if (cc == CC_G || cc == CC_GE) res = add_node(DK_VEC_OP, ET_I32, VOP_MAX_S32, cmp_lhs, cmp_rhs);
+                        else if (cc == CC_B || cc == CC_BE) res = add_node(DK_VEC_OP, ET_I32, VOP_MIN_U32, cmp_lhs, cmp_rhs);
+                        else if (cc == CC_A || cc == CC_AE) res = add_node(DK_VEC_OP, ET_I32, VOP_MAX_U32, cmp_lhs, cmp_rhs);
+                    }
                 }
                 // Pattern 2: abs(x): cmp x, 0; (d=x, s=0-x, CC_L/LE) or (d=0-x, s=x, CC_G/GE)
                 if (res == INVALID_NODE && sc.dag[cmp_rhs].kind == DK_CONST && sc.dag[cmp_rhs].imm == 0ULL &&
@@ -1457,6 +1576,12 @@ __device__ __noinline__ bool build_vec_dag(
                 } else if (sn != INVALID_NODE && sc.dag[sn].kind == DK_AFFINE_IDX) {
                     gp[o.r1] = add_node(DK_AFFINE_IDX, sc.dag[sn].et, sc.dag[sn].r1, INVALID_NODE, INVALID_NODE,
                                         sc.dag[sn].disp + d);
+                } else if (sn != INVALID_NODE && sc.dag[sn].kind == DK_SCALED_IV) {
+                    gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, sc.dag[sn].r1, INVALID_NODE, INVALID_NODE,
+                                        sc.dag[sn].disp + d);
+                } else if (sn != INVALID_NODE && sc.dag[sn].kind == DK_INV_GP &&
+                           ld.bound_kind == 1u && sc.dag[sn].r1 == ld.bound_reg) {
+                    gp[o.r1] = add_node(DK_BOUND_OFF, ET_I32, 0u, INVALID_NODE, INVALID_NODE, d);
                 } else if (sn != INVALID_NODE && sc.dag[sn].kind == DK_ADDR) {
                     gp[o.r1] = add_node(DK_ADDR, ET_NONE, sc.dag[sn].r1, INVALID_NODE, INVALID_NODE,
                                         sc.dag[sn].disp + d, sc.dag[sn].imm);
@@ -1478,12 +1603,25 @@ __device__ __noinline__ bool build_vec_dag(
                 mark_read_gp(o.r1);
                 uint16_t sn = gp[o.r1];
                 if (!is_vector_node(sn)) {
-                    // Scaled IV: `iv << sh` (sh in 1..3) for address calculation like `src[i * 4]`
-                    if ((o.op == IR_SHL_I32 || o.op == IR_SHL_I64) &&
-                        sc.dag[sn].kind == DK_IV && o.r2 >= 1u && o.r2 <= 3u) {
-                        gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, 0u, INVALID_NODE, INVALID_NODE, (int32_t)o.r2);
-                        sdiv_src[o.r1] = INVALID_NODE;
-                        break;
+                    // Scaled IV: `iv << sh`, `(iv + d) << sh`, or `((iv << sh0) + d0) << sh1`
+                    if ((o.op == IR_SHL_I32 || o.op == IR_SHL_I64) && o.r2 >= 1u && o.r2 <= 3u) {
+                        if (sc.dag[sn].kind == DK_IV) {
+                            gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, o.r2, INVALID_NODE, INVALID_NODE, 0);
+                            sdiv_src[o.r1] = INVALID_NODE;
+                            break;
+                        }
+                        if (sc.dag[sn].kind == DK_AFFINE_IDX && sc.dag[sn].r1 == NO_REG) {
+                            gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, o.r2, INVALID_NODE, INVALID_NODE,
+                                                sc.dag[sn].disp << o.r2);
+                            sdiv_src[o.r1] = INVALID_NODE;
+                            break;
+                        }
+                        if (sc.dag[sn].kind == DK_SCALED_IV && (uint32_t)sc.dag[sn].r1 + (uint32_t)o.r2 <= 3u) {
+                            gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, (uint8_t)(sc.dag[sn].r1 + o.r2),
+                                                INVALID_NODE, INVALID_NODE, sc.dag[sn].disp << o.r2);
+                            sdiv_src[o.r1] = INVALID_NODE;
+                            break;
+                        }
                     }
                     return false;
                 }
@@ -1528,8 +1666,20 @@ __device__ __noinline__ bool build_vec_dag(
                     }
                 }
 
-                // Affine index addition: `(iv + const) + inv_gp`
+                // Affine / Scaled index addition: `(iv + const) + inv_gp` or `(iv<<sh + d) + const`
                 if (o.op == IR_ADD_RR32 || o.op == IR_ADD_RR64) {
+                    if (sc.dag[n1].kind == DK_SCALED_IV && sc.dag[n2].kind == DK_CONST) {
+                        gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[n1].et, sc.dag[n1].r1, INVALID_NODE, INVALID_NODE,
+                                            sc.dag[n1].disp + (int32_t)sc.dag[n2].imm);
+                        sdiv_src[o.r1] = INVALID_NODE;
+                        break;
+                    }
+                    if (sc.dag[n2].kind == DK_SCALED_IV && sc.dag[n1].kind == DK_CONST) {
+                        gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[n2].et, sc.dag[n2].r1, INVALID_NODE, INVALID_NODE,
+                                            sc.dag[n2].disp + (int32_t)sc.dag[n1].imm);
+                        sdiv_src[o.r1] = INVALID_NODE;
+                        break;
+                    }
                     if ((sc.dag[n1].kind == DK_IV || (sc.dag[n1].kind == DK_AFFINE_IDX && sc.dag[n1].r1 == NO_REG)) &&
                         sc.dag[n2].kind == DK_INV_GP) {
                         int32_t off = (sc.dag[n1].kind == DK_AFFINE_IDX) ? sc.dag[n1].disp : 0;
@@ -1639,12 +1789,25 @@ __device__ __noinline__ bool build_vec_dag(
                     break;
                 }
                 if (!is_vector_node(sn)) {
-                    // Scaled IV: `iv << sh` (sh in 1..3) for address calculation like `src[i * 4]`
-                    if ((o.op == IR_SHL_I32 || o.op == IR_SHL_I64) &&
-                        sc.dag[sn].kind == DK_IV && o.r2 >= 1u && o.r2 <= 3u) {
-                        gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, 0u, INVALID_NODE, INVALID_NODE, (int32_t)o.r2);
-                        sdiv_src[o.r1] = INVALID_NODE;
-                        break;
+                    // Scaled IV: `iv << sh`, `(iv + d) << sh`, or `((iv << sh0) + d0) << sh1`
+                    if ((o.op == IR_SHL_I32 || o.op == IR_SHL_I64) && o.r2 >= 1u && o.r2 <= 3u) {
+                        if (sc.dag[sn].kind == DK_IV) {
+                            gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, o.r2, INVALID_NODE, INVALID_NODE, 0);
+                            sdiv_src[o.r1] = INVALID_NODE;
+                            break;
+                        }
+                        if (sc.dag[sn].kind == DK_AFFINE_IDX && sc.dag[sn].r1 == NO_REG) {
+                            gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, o.r2, INVALID_NODE, INVALID_NODE,
+                                                sc.dag[sn].disp << o.r2);
+                            sdiv_src[o.r1] = INVALID_NODE;
+                            break;
+                        }
+                        if (sc.dag[sn].kind == DK_SCALED_IV && (uint32_t)sc.dag[sn].r1 + (uint32_t)o.r2 <= 3u) {
+                            gp[o.r1] = add_node(DK_SCALED_IV, sc.dag[sn].et, (uint8_t)(sc.dag[sn].r1 + o.r2),
+                                                INVALID_NODE, INVALID_NODE, sc.dag[sn].disp << o.r2);
+                            sdiv_src[o.r1] = INVALID_NODE;
+                            break;
+                        }
                     }
                     return false;
                 }
@@ -1695,6 +1858,22 @@ __device__ __noinline__ bool build_vec_dag(
                 } else {
                     return false;
                 }
+                break;
+            }
+            case IR_MOVQ_RX: {
+                if (o.r1 >= 16u || o.r2 >= 16u) return false;
+                mark_read_xmm(o.r2);
+                if (xm[o.r2] == INVALID_NODE || sc.dag[xm[o.r2]].kind != DK_INV_XMM) return false;
+                gp[o.r1] = add_node(DK_INV_XMM_GP64, ET_I64, o.r2);
+                sdiv_src[o.r1] = INVALID_NODE;
+                break;
+            }
+            case IR_MOVD_RX: {
+                if (o.r1 >= 16u || o.r2 >= 16u) return false;
+                mark_read_xmm(o.r2);
+                if (xm[o.r2] == INVALID_NODE || sc.dag[xm[o.r2]].kind != DK_INV_XMM) return false;
+                gp[o.r1] = add_node(DK_INV_XMM_GP32, ET_I32, o.r2);
+                sdiv_src[o.r1] = INVALID_NODE;
                 break;
             }
             case IR_MOVSD_XM:
@@ -1800,7 +1979,8 @@ __device__ __noinline__ bool build_vec_dag(
                 mark_read_gp(o.r2);
                 uint64_t req_sc = (st_w == 8u) ? 3ULL : ((st_w == 4u) ? 2ULL : ((st_w == 2u) ? 1ULL : 0ULL));
                 uint16_t an = gp[o.r1], vn = gp[o.r2];
-                if (an == INVALID_NODE || sc.dag[an].kind != DK_ADDR || sc.dag[an].imm != req_sc) return false;
+                bool is_rgba_ch_st = (st_w == 1u && an != INVALID_NODE && sc.dag[an].kind == DK_ADDR && sc.dag[an].imm == 2ULL);
+                if (an == INVALID_NODE || sc.dag[an].kind != DK_ADDR || (!is_rgba_ch_st && sc.dag[an].imm != req_sc)) return false;
                 if (!is_vec_or_scalar_ok(vn, et)) return false;
                 // Unwrap redundant narrow sign/zero extension right before a narrow 8/16-bit store!
                 if (st_w == 1u && vn < va.n_nodes && sc.dag[vn].kind == DK_VEC_OP) {
@@ -1828,14 +2008,15 @@ __device__ __noinline__ bool build_vec_dag(
                 }
                 if (va.n_stores >= MAX_VEC_STORES) return false;
                 int32_t tot_d = sc.dag[an].disp + (int32_t)(int64_t)o.imm;
+                int32_t eff_d = is_rgba_ch_st ? (tot_d - (tot_d & 3)) : tot_d;
                 uint8_t pg = sc.dag[an].r1;
                 PtrGroup& p = sc.pgs[pg];
-                if (p.has_store && tot_d != p.first_store_disp) p.multi_disp = 1u;
-                if (p.has_load && (tot_d != p.min_disp || tot_d != p.max_disp)) p.multi_disp = 1u;
-                if (!p.has_store) p.first_store_disp = tot_d;
+                if (p.has_store && eff_d != p.first_store_disp) p.multi_disp = 1u;
+                if (p.has_load && (eff_d != p.min_disp || eff_d != p.max_disp)) p.multi_disp = 1u;
+                if (!p.has_store) p.first_store_disp = eff_d;
                 p.has_store = 1u;
-                if (tot_d < p.min_disp) p.min_disp = tot_d;
-                if (tot_d > p.max_disp) p.max_disp = tot_d;
+                if (eff_d < p.min_disp) p.min_disp = eff_d;
+                if (eff_d > p.max_disp) p.max_disp = eff_d;
                 sc.stores[va.n_stores++] = VecStoreRec{pg, et, st_w, tot_d, vn};
                 break;
             }
@@ -1846,6 +2027,70 @@ __device__ __noinline__ bool build_vec_dag(
 
     if (sp_depth != 0u) return false;
     if (va.n_stores == 0u && !va.has_red) return false;
+
+    // Coalesce stride-4 4-channel RGBA byte stores `(base+0, base+1, base+2, base+3)` into a single 32-bit RGBA store!
+    {
+        bool has_s4_byte_st = false;
+        for (uint8_t s = 0u; s < va.n_stores; s++) {
+            if (sc.stores[s].store_w == 1u && sc.pgs[sc.stores[s].ptr_group].scale_shift == 2u) {
+                has_s4_byte_st = true; break;
+            }
+        }
+        if (has_s4_byte_st) {
+            uint8_t used_st = 0u;
+            VecStoreRec coalesced[MAX_VEC_STORES];
+            uint8_t nc = 0u;
+            for (uint8_t s = 0u; s < va.n_stores; s++) {
+                if ((used_st & (1u << s)) != 0u) continue;
+                const VecStoreRec& sr = sc.stores[s];
+                if (sr.store_w == 1u && sc.pgs[sr.ptr_group].scale_shift == 2u) {
+                    int32_t base = sr.disp - (sr.disp & 3);
+                    uint16_t ch_v[4] = {INVALID_NODE, INVALID_NODE, INVALID_NODE, INVALID_NODE};
+                    for (uint8_t q = s; q < va.n_stores; q++) {
+                        if ((used_st & (1u << q)) != 0u) continue;
+                        const VecStoreRec& qr = sc.stores[q];
+                        if (qr.ptr_group == sr.ptr_group && qr.store_w == 1u &&
+                            qr.disp >= base && qr.disp < base + 4) {
+                            int32_t c = qr.disp - base;
+                            ch_v[c] = qr.val_node;
+                            used_st |= (uint8_t)(1u << q);
+                        }
+                    }
+                    if (ch_v[0] == INVALID_NODE || ch_v[1] == INVALID_NODE ||
+                        ch_v[2] == INVALID_NODE || ch_v[3] == INVALID_NODE) {
+                        return false;
+                    }
+                    uint16_t m255 = add_node(DK_CONST, ET_NONE, 0u, INVALID_NODE, INVALID_NODE, 0, 0xFFULL);
+                    auto pack_ch = [&](uint16_t vn, int sh) -> uint16_t {
+                        if (sc.dag[vn].kind == DK_CONST) {
+                            uint64_t val = (sc.dag[vn].imm & 0xFFULL) << sh;
+                            return add_node(DK_CONST, ET_NONE, 0u, INVALID_NODE, INVALID_NODE, 0, val);
+                        }
+                        uint16_t cur = vn;
+                        if (sh < 24) cur = add_node(DK_VEC_OP, ET_I32, VOP_AND, cur, m255);
+                        if (cur == INVALID_NODE) return INVALID_NODE;
+                        if (sh > 0) cur = add_node(DK_VEC_OP, ET_I32, VOP_SHL_I, cur, INVALID_NODE, sh);
+                        return cur;
+                    };
+                    uint16_t c0 = pack_ch(ch_v[0], 0);
+                    uint16_t c1 = pack_ch(ch_v[1], 8);
+                    uint16_t c2 = pack_ch(ch_v[2], 16);
+                    uint16_t c3 = pack_ch(ch_v[3], 24);
+                    if (c0 == INVALID_NODE || c1 == INVALID_NODE || c2 == INVALID_NODE || c3 == INVALID_NODE) return false;
+                    uint16_t p01 = add_node(DK_VEC_OP, ET_I32, VOP_OR, c0, c1);
+                    uint16_t p23 = add_node(DK_VEC_OP, ET_I32, VOP_OR, c2, c3);
+                    uint16_t pck = add_node(DK_VEC_OP, ET_I32, VOP_OR, p01, p23);
+                    if (pck == INVALID_NODE) return false;
+                    coalesced[nc++] = VecStoreRec{sr.ptr_group, ET_I32, 4u, base, pck};
+                } else {
+                    used_st |= (uint8_t)(1u << s);
+                    coalesced[nc++] = sr;
+                }
+            }
+            for (uint8_t s = 0u; s < nc; s++) sc.stores[s] = coalesced[s];
+            va.n_stores = nc;
+        }
+    }
 
     // Verify if a reduction exists, that it wasn't clobbered or used elsewhere, and no other modified reg is live-in
     if (va.has_red) {
@@ -2110,11 +2355,12 @@ __device__ __noinline__ bool emit_vectorized_loop(
     uint32_t n_avail_init = (uint32_t)__popc((uint32_t)avail_ymm);
     if (n_avail_init < 2u) return false;
 
-    // Pass A: hoist invariant scalars used in vector ops (DK_INV_GP, DK_INV_RBP_*)
+    // Pass A: hoist invariant scalars used in vector ops (DK_INV_GP, DK_INV_XMM_GP*, DK_INV_RBP_*)
     for (uint16_t i = 0u; i < va.n_nodes; i++) {
         DagNode& d = sc.dag[i];
         if (!d.is_needed) continue;
-        if (d.kind == DK_INV_GP || d.kind == DK_INV_RBP_32 || d.kind == DK_INV_RBP_64 ||
+        if (d.kind == DK_INV_GP || d.kind == DK_INV_XMM_GP64 || d.kind == DK_INV_XMM_GP32 ||
+            d.kind == DK_INV_RBP_32 || d.kind == DK_INV_RBP_64 ||
             d.kind == DK_INV_RBP_ZX8 || d.kind == DK_INV_RBP_SX8 ||
             d.kind == DK_INV_RBP_ZX16 || d.kind == DK_INV_RBP_SX16) {
             uint8_t r = alloc_ymm(avail_ymm);
@@ -2186,7 +2432,8 @@ __device__ __noinline__ bool emit_vectorized_loop(
 
     // Try allocating a second disjoint YMM register set for 2x-unrolled AVX2 main loop (2*VF/iter -> 2x ILP!)
     bool do_unroll2 = false;
-    if (!va.has_red && va.n_stores <= 2u && n_dyn_nodes >= 1u && n_dyn_nodes <= 10u) {
+    if (!va.has_red && !va.has_pair32_load && va.clamp_lo == 0u && va.clamp_hi == 0u &&
+        va.n_stores <= 2u && n_dyn_nodes >= 1u && n_dyn_nodes <= 10u) {
         uint16_t dyn_mask2 = (uint16_t)(avail_ymm & ~used_dyn_ymms);
         bool ok2 = (dyn_mask2 != 0u);
         for (uint16_t i = 0u; i < va.n_nodes && ok2; i++) {
@@ -2233,8 +2480,9 @@ __device__ __noinline__ bool emit_vectorized_loop(
     //   B. Check remaining = bound_excl - iv >= VF (and < 2^40) -> else jump to H_tail
     // --------------------------------------------------------
     auto emit_load_excl_bound = [&](uint8_t dst) -> bool {
+        int64_t adj = (ld.is_inclusive ? 1LL : 0LL) + (int64_t)ld.bound_off - (int64_t)va.clamp_hi;
         if (ld.bound_kind == 0u) {
-            int64_t b = ld.bound_imm + (ld.is_inclusive ? 1LL : 0LL);
+            int64_t b = ld.bound_imm + adj;
             if (emit(IR_MOV_RI64, dst, 0u, (uint64_t)b) == UINT32_MAX) return false;
         } else if (ld.bound_kind == 1u) {
             if (ld.is_32bit) {
@@ -2242,18 +2490,24 @@ __device__ __noinline__ bool emit_vectorized_loop(
             } else {
                 if (emit(IR_MOV_RR64, dst, ld.bound_reg) == UINT32_MAX) return false;
             }
-            if (ld.is_inclusive) {
-                if (emit(IR_ADD_RI64, dst, 0u, 1ULL) == UINT32_MAX) return false;
+            if (adj > 0) {
+                if (emit(IR_ADD_RI64, dst, 0u, (uint64_t)adj) == UINT32_MAX) return false;
+            } else if (adj < 0) {
+                if (emit(IR_SUB_RI64, dst, 0u, (uint64_t)(-adj)) == UINT32_MAX) return false;
             }
         } else if (ld.bound_kind == 2u) {
             if (emit(ld.is_unsigned ? IR_MOV_RM32 : IR_MOVSXD_RM, dst, RBP, (uint64_t)ld.bound_imm) == UINT32_MAX) return false;
-            if (ld.is_inclusive) {
-                if (emit(IR_ADD_RI64, dst, 0u, 1ULL) == UINT32_MAX) return false;
+            if (adj > 0) {
+                if (emit(IR_ADD_RI64, dst, 0u, (uint64_t)adj) == UINT32_MAX) return false;
+            } else if (adj < 0) {
+                if (emit(IR_SUB_RI64, dst, 0u, (uint64_t)(-adj)) == UINT32_MAX) return false;
             }
         } else {
             if (emit(IR_MOV_RM64, dst, RBP, (uint64_t)ld.bound_imm) == UINT32_MAX) return false;
-            if (ld.is_inclusive) {
-                if (emit(IR_ADD_RI64, dst, 0u, 1ULL) == UINT32_MAX) return false;
+            if (adj > 0) {
+                if (emit(IR_ADD_RI64, dst, 0u, (uint64_t)adj) == UINT32_MAX) return false;
+            } else if (adj < 0) {
+                if (emit(IR_SUB_RI64, dst, 0u, (uint64_t)(-adj)) == UINT32_MAX) return false;
             }
         }
         return true;
@@ -2264,6 +2518,10 @@ __device__ __noinline__ bool emit_vectorized_loop(
         if (emit(ld.is_unsigned ? IR_MOV_RR32 : IR_MOVSXD_RR, t1, ld.iv_reg) == UINT32_MAX) return false;
     } else {
         if (emit(IR_MOV_RR64, t1, ld.iv_reg) == UINT32_MAX) return false;
+    }
+    if (va.clamp_lo > 0u) {
+        if (emit(IR_CMP_RI64, t1, 0u, (uint64_t)va.clamp_lo) == UINT32_MAX) return false;
+        if (!emit_jcc_tail(CC_L)) return false;
     }
     if (!emit_load_excl_bound(t0)) return false;
 
@@ -2292,6 +2550,8 @@ __device__ __noinline__ bool emit_vectorized_loop(
         if (p.base_kind == PB_GP && p.inv_idx_reg == NO_REG) continue;
         if (p.base_kind == PB_GP) {
             if (emit(IR_MOV_RR64, p.hoist_gp, p.base_reg) == UINT32_MAX) return false;
+        } else if (p.base_kind == PB_XMM_PTR) {
+            if (emit(IR_VMOVQ_RX, p.hoist_gp, p.base_reg) == UINT32_MAX) return false;
         } else if (p.base_kind == PB_RBP_MEM) {
             if (emit(IR_MOV_RM64, p.hoist_gp, RBP, (uint64_t)(int64_t)p.base_disp) == UINT32_MAX) return false;
         } else {
@@ -2425,6 +2685,9 @@ __device__ __noinline__ bool emit_vectorized_loop(
                 if (emit(IR_VMOVD_XR, dst_vreg, d.r1) == UINT32_MAX) return false;
                 return emit(IR_VPBROADCASTB_YR, dst_vreg, dst_vreg, 0ULL, 0u) != UINT32_MAX;
             }
+            if (d.kind == DK_INV_XMM_GP32 || d.kind == DK_INV_XMM_GP64) {
+                return emit(IR_VPBROADCASTB_YR, dst_vreg, d.r1, 0ULL, 0u) != UINT32_MAX;
+            }
             if (d.kind == DK_INV_RBP_32 || d.kind == DK_INV_RBP_ZX8 || d.kind == DK_INV_RBP_SX8) {
                 uint8_t lop = (d.kind == DK_INV_RBP_32) ? IR_MOV_RM32 : IR_MOVZX_RM8;
                 if (emit(lop, t0, RBP, d.imm) == UINT32_MAX) return false;
@@ -2465,6 +2728,13 @@ __device__ __noinline__ bool emit_vectorized_loop(
             } else {
                 if (emit(IR_VMOVD_XR, dst_vreg, d.r1) == UINT32_MAX) return false;
                 return emit(IR_VPBROADCASTD_YR, dst_vreg, dst_vreg, 0ULL, aux128) != UINT32_MAX;
+            }
+        }
+        if (d.kind == DK_INV_XMM_GP32 || d.kind == DK_INV_XMM_GP64) {
+            if (et == ET_I64) {
+                return emit(IR_VPBROADCASTQ_YR, dst_vreg, d.r1, 0ULL, 0u) != UINT32_MAX;
+            } else {
+                return emit(IR_VPBROADCASTD_YR, dst_vreg, d.r1, 0ULL, aux128) != UINT32_MAX;
             }
         }
         if (d.kind == DK_CONST || d.kind == DK_CONST_FP) {
@@ -2531,7 +2801,7 @@ __device__ __noinline__ bool emit_vectorized_loop(
     int64_t lim_imm_val = 0;
     int64_t lim2_imm_val = 0;
     if (lim_is_imm) {
-        int64_t bexcl = ld.bound_imm + (ld.is_inclusive ? 1LL : 0LL);
+        int64_t bexcl = ld.bound_imm + (ld.is_inclusive ? 1LL : 0LL) + (int64_t)ld.bound_off - (int64_t)va.clamp_hi;
         lim_imm_val  = bexcl - (int64_t)va.vf;
         lim2_imm_val = bexcl - (int64_t)(2u * va.vf);
         if (lim_imm_val < INT32_MIN || lim_imm_val > INT32_MAX) lim_is_imm = false;
@@ -2571,22 +2841,39 @@ __device__ __noinline__ bool emit_vectorized_loop(
                 const PtrGroup& p = sc.pgs[d.r1];
                 int32_t off = d.disp + (sec ? (int32_t)((uint32_t)va.vf << p.scale_shift) : 0);
                 uint32_t maux = 0x8000u | mem128 | ((uint32_t)p.scale_shift << 8) | (uint32_t)ld.iv_reg;
-                uint8_t lop = IR_VMOVDQU_YM;
-                if (va.is_pure_u8) {
-                    lop = IR_VMOVDQU_YM;
-                } else if (d.imm == (uint64_t)LD_ZX8) {
-                    lop = IR_VPMOVZXBD_YM;
-                } else if (d.imm == (uint64_t)LD_SX8) {
-                    lop = IR_VPMOVSXBD_YM;
-                } else if (d.imm == (uint64_t)LD_ZX16) {
-                    lop = IR_VPMOVZXWD_YM;
-                } else if (d.imm == (uint64_t)LD_SX16) {
-                    lop = IR_VPMOVSXWD_YM;
+                if (d.imm == (uint64_t)LD_PAIR32_LO || d.imm == (uint64_t)LD_PAIR32_HI) {
+                    uint8_t shuf = (d.imm == (uint64_t)LD_PAIR32_LO) ? 0x88u : 0xDDu;
+                    uint32_t m256 = 0x8000u | ((uint32_t)p.scale_shift << 8) | (uint32_t)ld.iv_reg;
+                    if (va.vf == 8u) {
+                        if (emit(IR_VMOVDQU_YM, dv, p.hoist_gp, (uint64_t)(int64_t)off, m256) == UINT32_MAX) return false;
+                        if (emit(IR_VMOVDQU_YM, scratch_ymm, p.hoist_gp, (uint64_t)(int64_t)(off + 32), m256) == UINT32_MAX) return false;
+                        if (emit(IR_VPSHUFD_I, dv, dv, (uint64_t)shuf, 0u) == UINT32_MAX) return false;
+                        if (emit(IR_VPSHUFD_I, scratch_ymm, scratch_ymm, (uint64_t)shuf, 0u) == UINT32_MAX) return false;
+                        if (emit(IR_VPUNPCKLQDQ, dv, dv, 0ULL, (uint32_t)scratch_ymm) == UINT32_MAX) return false;
+                        if (emit(IR_VPERMQ_I, dv, dv, 0xD8ULL, 0u) == UINT32_MAX) return false;
+                    } else {
+                        if (emit(IR_VMOVDQU_YM, dv, p.hoist_gp, (uint64_t)(int64_t)off, m256) == UINT32_MAX) return false;
+                        if (emit(IR_VPSHUFD_I, dv, dv, (uint64_t)shuf, 0u) == UINT32_MAX) return false;
+                        if (emit(IR_VPERMQ_I, dv, dv, 0x08ULL, 0u) == UINT32_MAX) return false;
+                    }
                 } else {
-                    lop = (d.et == ET_F64) ? IR_VMOVUPD_YM :
-                          ((d.et == ET_F32) ? IR_VMOVUPS_YM : IR_VMOVDQU_YM);
+                    uint8_t lop = IR_VMOVDQU_YM;
+                    if (va.is_pure_u8) {
+                        lop = IR_VMOVDQU_YM;
+                    } else if (d.imm == (uint64_t)LD_ZX8) {
+                        lop = IR_VPMOVZXBD_YM;
+                    } else if (d.imm == (uint64_t)LD_SX8) {
+                        lop = IR_VPMOVSXBD_YM;
+                    } else if (d.imm == (uint64_t)LD_ZX16) {
+                        lop = IR_VPMOVZXWD_YM;
+                    } else if (d.imm == (uint64_t)LD_SX16) {
+                        lop = IR_VPMOVSXWD_YM;
+                    } else {
+                        lop = (d.et == ET_F64) ? IR_VMOVUPD_YM :
+                              ((d.et == ET_F32) ? IR_VMOVUPS_YM : IR_VMOVDQU_YM);
+                    }
+                    if (emit(lop, dv, p.hoist_gp, (uint64_t)(int64_t)off, maux) == UINT32_MAX) return false;
                 }
-                if (emit(lop, dv, p.hoist_gp, (uint64_t)(int64_t)off, maux) == UINT32_MAX) return false;
             } else if (d.kind == DK_VEC_SDIV_POW2) {
                 uint8_t s1 = NO_REG;
                 if (!resolve_opnd(d.lhs, ET_I32, s1)) return false;
@@ -4016,7 +4303,7 @@ __device__ __noinline__ bool try_vectorize_u16_sat_sub(
     if (B < 12u || B + 1u >= cur_n) return false;
     if (ops[B].op != IR_JCC || ops[B].r1 != CC_NE) return false;
     uint32_t H = (uint32_t)ops[B].imm;
-    if (H >= B || B - H < 10u || B - H > 40u) return false;
+    if (H >= B || B - H < 10u || B - H > 96u) return false;
 
     // Prevent re-vectorizing a scalar tail already preceded by AVX2 ops
     for (int32_t k = (int32_t)H - 1; k >= 0 && k >= (int32_t)H - 24; k--) {
@@ -4038,16 +4325,27 @@ __device__ __noinline__ bool try_vectorize_u16_sat_sub(
         }
     }
 
-    // Step 1: ptr -= 2 at H
+    auto skip_nops = [&](uint32_t& p, uint32_t lim) {
+        while (p < lim && ops[p].op == IR_NOP) p++;
+    };
+
+    // Step 1: ptr -= 2 at H (skipping any IR_NOPs left by regalloc!)
     uint32_t pc = H;
+    skip_nops(pc, B);
+    if (pc >= B) return false;
     uint8_t r_ptr = NO_REG, r_ptmp = NO_REG;
     if (ops[pc].op == IR_LEA && (int64_t)ops[pc].imm == -2 &&
-        ops[pc].r2 < 16u && ops[pc].r2 != RSP && ops[pc].r2 != RBP &&
-        pc + 1u < B && ops[pc + 1u].op == IR_MOV_RR64 &&
-        ops[pc + 1u].r1 == ops[pc].r2 && ops[pc + 1u].r2 == ops[pc].r1) {
-        r_ptr  = ops[pc].r2;
-        r_ptmp = ops[pc].r1;
-        pc += 2u;
+        ops[pc].r2 < 16u && ops[pc].r2 != RSP && ops[pc].r2 != RBP) {
+        uint32_t pc2 = pc + 1u;
+        skip_nops(pc2, B);
+        if (pc2 < B && ops[pc2].op == IR_MOV_RR64 &&
+            ops[pc2].r1 == ops[pc].r2 && ops[pc2].r2 == ops[pc].r1) {
+            r_ptr  = ops[pc].r2;
+            r_ptmp = ops[pc].r1;
+            pc = pc2 + 1u;
+        } else {
+            return false;
+        }
     } else if ((ops[pc].op == IR_ADD_RI64 && (int64_t)ops[pc].imm == -2) ||
                (ops[pc].op == IR_SUB_RI64 && (int64_t)ops[pc].imm == 2)) {
         r_ptr  = ops[pc].r1;
@@ -4059,94 +4357,158 @@ __device__ __noinline__ bool try_vectorize_u16_sat_sub(
     }
 
     // Step 2: m = *p (u16 zero-extending load, disp == 0)
+    skip_nops(pc, B);
     if (pc >= B || ops[pc].op != IR_MOVZX_RM16 || (int64_t)ops[pc].imm != 0) return false;
     if (ops[pc].r2 != r_ptmp && ops[pc].r2 != r_ptr) return false;
     uint8_t r_m = ops[pc].r1;
     if (r_m >= 16u || r_m == r_ptr || r_m == RSP || r_m == RBP) return false;
     pc++;
 
-    // Symbolic register aliases: 0..15 = original GP reg, 16 = VAL_M, 17 = VAL_DIFF, 255 = unknown
+    // Symbolic register aliases: 0..15 = original GP reg, 16 = VAL_M, 17 = VAL_DIFF, 18 = VAL_ZERO, 255 = unknown
     static constexpr uint8_t VAL_M    = 16u;
     static constexpr uint8_t VAL_DIFF = 17u;
+    static constexpr uint8_t VAL_ZERO = 18u;
     uint8_t alias[16];
     for (uint8_t r = 0u; r < 16u; r++) alias[r] = r;
-    alias[r_m] = VAL_M;
     if (r_ptmp != r_ptr) alias[r_ptmp] = r_ptr;
+    alias[r_m] = VAL_M;
 
-    // Step 3: optional push of r_ptr + register copies up to IR_CMP_RR32
+    // Step 3: optional push of r_ptr + register copies / pre-cmp sub/zero up to IR_CMP_RR32
     bool pushed_ptr = false;
+    uint8_t pre_sub_w = NO_REG;
     while (pc < B && ops[pc].op != IR_CMP_RR32) {
         const IrOp& o = ops[pc];
-        if (o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32) {
+        if (o.op == IR_NOP) {
+            pc++;
+        } else if (o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32) {
             if (o.r1 >= 16u || o.r2 >= 16u || o.r1 == r_ptr || o.r1 == RSP || o.r1 == RBP) return false;
             alias[o.r1] = alias[o.r2];
             pc++;
         } else if (o.op == IR_PUSH && !pushed_ptr && o.r1 < 16u && alias[o.r1] == r_ptr) {
             pushed_ptr = true;
             pc++;
+        } else if (o.op == IR_SUB_RR32 && o.r1 < 16u && o.r2 < 16u &&
+                   alias[o.r1] == VAL_M && alias[o.r2] < 16u &&
+                   o.r1 != r_ptr && o.r1 != RSP && o.r1 != RBP) {
+            pre_sub_w = alias[o.r2];
+            alias[o.r1] = VAL_DIFF;
+            pc++;
+        } else if (((o.op == IR_XOR_RR32 || o.op == IR_XOR_RR64) && o.r1 == o.r2 && o.r1 < 16u) ||
+                   ((o.op == IR_MOV_RI32 || o.op == IR_MOV_RI64) && o.imm == 0ULL && o.r1 < 16u)) {
+            if (o.r1 == r_ptr || o.r1 == RSP || o.r1 == RBP) return false;
+            alias[o.r1] = VAL_ZERO;
+            pc++;
         } else {
             return false;
         }
     }
 
-    // Step 4: cmp m, wsize; jb zero_pc; ... m - wsize ...; jmp merge_pc; zero_pc: res = 0; merge_pc:
-    if (pc + 4u >= B || ops[pc].op != IR_CMP_RR32) return false;
+    // Step 4: cmp m, wsize -> either branchy `jb zero_pc; ... m - wsize; jmp merge_pc; zero_pc: 0; merge_pc:`
+    //         OR branchless `cmovb/cmovae` selecting between `VAL_DIFF` and `VAL_ZERO`!
+    if (pc + 2u >= B || ops[pc].op != IR_CMP_RR32) return false;
     uint8_t ca = ops[pc].r1, cb = ops[pc].r2;
     if (ca >= 16u || cb >= 16u) return false;
-    if (alias[ca] != VAL_M || alias[cb] >= 16u) return false;
-    uint8_t r_wsize = alias[cb];
+    bool cmp_rev = false;
+    uint8_t r_wsize = NO_REG;
+    if (alias[ca] == VAL_M && alias[cb] < 16u) {
+        r_wsize = alias[cb];
+    } else if (alias[cb] == VAL_M && alias[ca] < 16u) {
+        r_wsize = alias[ca];
+        cmp_rev = true;
+    } else {
+        return false;
+    }
     if (r_wsize == r_ptr || r_wsize == RSP || r_wsize == RBP) return false;
+    if (pre_sub_w != NO_REG && pre_sub_w != r_wsize) return false;
     pc++;
+    skip_nops(pc, B);
+    if (pc >= B) return false;
 
-    if (ops[pc].op != IR_JCC || ops[pc].r1 != CC_B) return false;
-    uint32_t zero_pc = (uint32_t)ops[pc].imm;
-    if (zero_pc <= pc + 1u || zero_pc >= B) return false;
-    pc++;
-
-    // True branch: [pc .. zero_pc - 1]
-    bool saw_sub = false;
-    uint32_t merge_pc = UINT32_MAX;
-    while (pc < zero_pc) {
-        const IrOp& o = ops[pc];
-        if (o.op == IR_MOV_RR32 || o.op == IR_MOV_RR64) {
-            if (o.r1 >= 16u || o.r2 >= 16u || o.r1 == r_ptr || o.r1 == r_wsize || o.r1 == RSP || o.r1 == RBP) return false;
-            alias[o.r1] = alias[o.r2];
-            pc++;
-        } else if (o.op == IR_SUB_RR32 && !saw_sub && o.r1 < 16u && o.r2 < 16u &&
-                   alias[o.r1] == VAL_M && alias[o.r2] == r_wsize &&
-                   o.r1 != r_ptr && o.r1 != r_wsize && o.r1 != RSP && o.r1 != RBP) {
-            alias[o.r1] = VAL_DIFF;
-            saw_sub = true;
-            pc++;
-        } else if (o.op == IR_JMP && pc + 1u == zero_pc) {
-            merge_pc = (uint32_t)o.imm;
-            pc++;
-        } else {
-            return false;
-        }
-    }
-    if (!saw_sub || merge_pc <= zero_pc || merge_pc >= B) return false;
-
-    // False branch: [zero_pc .. merge_pc - 1], must zero r_res where alias[r_res] == VAL_DIFF
     uint8_t r_res = NO_REG;
-    for (uint32_t k = zero_pc; k < merge_pc; k++) {
-        const IrOp& o = ops[k];
-        if ((o.op == IR_XOR_RR32 || o.op == IR_XOR_RR64) && o.r1 == o.r2 && o.r1 < 16u) {
-            r_res = o.r1;
-        } else if ((o.op == IR_MOV_RI32 || o.op == IR_MOV_RI64) && o.imm == 0ULL && o.r1 < 16u) {
-            r_res = o.r1;
-        } else {
-            return false;
-        }
-    }
-    if (r_res >= 16u || alias[r_res] != VAL_DIFF || r_res == r_ptr || r_res == r_wsize) return false;
+    if (!cmp_rev && ops[pc].op == IR_JCC && ops[pc].r1 == CC_B) {
+        uint32_t zero_pc = (uint32_t)ops[pc].imm;
+        if (zero_pc <= pc + 1u || zero_pc >= B) return false;
+        pc++;
 
-    // Step 5: merge_pc -> optional movzwl + optional pop + mov16 [p], res
-    pc = merge_pc;
+        // True branch: [pc .. zero_pc - 1]
+        bool saw_sub = (pre_sub_w == r_wsize);
+        uint32_t merge_pc = UINT32_MAX;
+        while (pc < zero_pc) {
+            const IrOp& o = ops[pc];
+            if (o.op == IR_NOP) {
+                pc++;
+            } else if (o.op == IR_MOV_RR32 || o.op == IR_MOV_RR64) {
+                if (o.r1 >= 16u || o.r2 >= 16u || o.r1 == r_ptr || o.r1 == r_wsize || o.r1 == RSP || o.r1 == RBP) return false;
+                alias[o.r1] = alias[o.r2];
+                pc++;
+            } else if (o.op == IR_SUB_RR32 && !saw_sub && o.r1 < 16u && o.r2 < 16u &&
+                       alias[o.r1] == VAL_M && alias[o.r2] == r_wsize &&
+                       o.r1 != r_ptr && o.r1 != r_wsize && o.r1 != RSP && o.r1 != RBP) {
+                alias[o.r1] = VAL_DIFF;
+                saw_sub = true;
+                pc++;
+            } else if (o.op == IR_JMP) {
+                uint32_t nxt = pc + 1u;
+                skip_nops(nxt, zero_pc);
+                if (nxt != zero_pc) return false;
+                merge_pc = (uint32_t)o.imm;
+                pc = zero_pc;
+            } else {
+                return false;
+            }
+        }
+        if (!saw_sub || merge_pc <= zero_pc || merge_pc >= B) return false;
+
+        // False branch: [zero_pc .. merge_pc - 1], must zero r_res where alias[r_res] == VAL_DIFF
+        for (uint32_t k = zero_pc; k < merge_pc; k++) {
+            const IrOp& o = ops[k];
+            if (o.op == IR_NOP) continue;
+            if ((o.op == IR_XOR_RR32 || o.op == IR_XOR_RR64) && o.r1 == o.r2 && o.r1 < 16u) {
+                r_res = o.r1;
+            } else if ((o.op == IR_MOV_RI32 || o.op == IR_MOV_RI64) && o.imm == 0ULL && o.r1 < 16u) {
+                r_res = o.r1;
+            } else {
+                return false;
+            }
+        }
+        if (r_res >= 16u || alias[r_res] != VAL_DIFF || r_res == r_ptr || r_res == r_wsize) return false;
+        pc = merge_pc;
+    } else {
+        // Branchless CMOV form: optional MOV/NOP, then IR_CMOVCC32/64!
+        while (pc < B) {
+            const IrOp& o = ops[pc];
+            if (o.op == IR_NOP) {
+                pc++;
+            } else if (o.op == IR_MOV_RR32 || o.op == IR_MOV_RR64) {
+                if (o.r1 >= 16u || o.r2 >= 16u || o.r1 == r_ptr || o.r1 == r_wsize || o.r1 == RSP || o.r1 == RBP) return false;
+                alias[o.r1] = alias[o.r2];
+                pc++;
+            } else if (o.op == IR_CMOVCC32 || o.op == IR_CMOVCC64) {
+                if (o.r1 >= 16u || o.r2 >= 16u || o.r1 == r_ptr || o.r1 == r_wsize || o.r1 == RSP || o.r1 == RBP) return false;
+                uint8_t cc = (uint8_t)o.aux;
+                uint8_t a1 = alias[o.r1], a2 = alias[o.r2];
+                bool ok_cmov = (!cmp_rev && ((a1 == VAL_DIFF && a2 == VAL_ZERO && cc == CC_B) ||
+                                             (a1 == VAL_ZERO && a2 == VAL_DIFF && cc == CC_AE))) ||
+                               (cmp_rev  && ((a1 == VAL_DIFF && a2 == VAL_ZERO && cc == CC_A) ||
+                                             (a1 == VAL_ZERO && a2 == VAL_DIFF && cc == CC_BE)));
+                if (!ok_cmov) return false;
+                r_res = o.r1;
+                pc++;
+                break;
+            } else {
+                return false;
+            }
+        }
+        if (r_res >= 16u) return false;
+    }
+
+    // Step 5: merge_pc -> optional movzwl + optional pop / ptr copy / res copy + mov16 [p], res
+    skip_nops(pc, B);
     if (pc < B && ops[pc].op == IR_MOVZX_RR16 && ops[pc].r2 == r_res &&
         ops[pc].r1 < 16u && ops[pc].r1 != r_ptr && ops[pc].r1 != r_wsize) {
         r_res = ops[pc].r1;
         pc++;
+        skip_nops(pc, B);
     }
     uint8_t r_st = r_ptr;
     if (pushed_ptr) {
@@ -4156,7 +4518,25 @@ __device__ __noinline__ bool try_vectorize_u16_sat_sub(
         }
         r_st = ops[pc].r1;
         pc++;
+    } else {
+        while (pc < B) {
+            const IrOp& o = ops[pc];
+            if (o.op == IR_NOP) {
+                pc++;
+            } else if (o.op == IR_MOV_RR64 && o.r2 == r_ptr &&
+                       o.r1 < 16u && o.r1 != r_res && o.r1 != r_wsize && o.r1 != RSP && o.r1 != RBP) {
+                r_st = o.r1;
+                pc++;
+            } else if ((o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32) && o.r2 == r_res &&
+                       o.r1 < 16u && o.r1 != r_ptr && o.r1 != r_st && o.r1 != r_wsize && o.r1 != RSP && o.r1 != RBP) {
+                r_res = o.r1;
+                pc++;
+            } else {
+                break;
+            }
+        }
     }
+    skip_nops(pc, B);
     if (pc >= B || ops[pc].op != IR_MOV_MR16 || (int64_t)ops[pc].imm != 0) return false;
     if (ops[pc].r1 != r_st || ops[pc].r2 != r_res) return false;
     pc++;
@@ -4166,7 +4546,9 @@ __device__ __noinline__ bool try_vectorize_u16_sat_sub(
     bool did_dec = false, did_test = false;
     while (pc < B) {
         const IrOp& o = ops[pc];
-        if (!did_dec && r_cnt == NO_REG && (o.op == IR_MOV_RR32 || o.op == IR_MOV_RR64) &&
+        if (o.op == IR_NOP) {
+            pc++;
+        } else if (!did_dec && r_cnt == NO_REG && (o.op == IR_MOV_RR32 || o.op == IR_MOV_RR64) &&
             o.r1 < 16u && o.r2 < 16u && o.r2 != r_ptr && o.r2 != r_wsize && o.r2 != RSP && o.r2 != RBP) {
             r_cnt = o.r2;
             r_ct  = o.r1;
@@ -4657,7 +5039,8 @@ __global__ void k_ir_opt_simd(
             if ((op == IR_JMP || op == IR_JCC) && (uint32_t)ops[i].imm < i) {
                 my_back = 1u;
             }
-            if (op >= IR_MOVSD_RR && op <= IR_CVTTSS2SI64) {
+            if ((op >= IR_MOVSD_RR && op <= IR_CVTTSS2SI64) ||
+                op == IR_MOVQ_XR || op == IR_MOVQ_RX || op == IR_MOVD_XR || op == IR_MOVD_RX) {
                 my_sse = 1u;
             }
             if ((op == IR_CMP_RI32 || op == IR_CMP_RI64) && i + 2u < n &&
@@ -4705,6 +5088,46 @@ __global__ void k_ir_opt_simd(
 
         uint32_t any_modified = 0u;
 
+        // Compact IR_NOPs left by ir_opt_regalloc so loop header/step matchers see dense IR!
+        {
+            uint32_t has_nop = 0u;
+            for (uint32_t i = lane; i < cur_n; i += 32u) {
+                if (sc.work[i].op == IR_NOP) { has_nop = 1u; break; }
+            }
+            if (__any_sync(0xFFFFFFFFu, has_nop != 0u) != 0) {
+                uint32_t comp_n = cur_n;
+                if (lane == 0u) {
+                    uint32_t w = 0u;
+                    for (uint32_t i = 0u; i < cur_n; i++) {
+                        sc.old_to_new[i] = (uint16_t)w;
+                        if (sc.work[i].op != IR_NOP) w++;
+                    }
+                    sc.old_to_new[cur_n] = (uint16_t)w;
+                    if (w >= 4u && w < cur_n) {
+                        uint32_t wp = 0u;
+                        for (uint32_t i = 0u; i < cur_n; i++) {
+                            if (sc.work[i].op != IR_NOP) {
+                                IrOp o = sc.work[i];
+                                if (o.op == IR_JMP || o.op == IR_JCC) {
+                                    uint32_t ot = (uint32_t)o.imm;
+                                    uint32_t nt = (ot <= cur_n) ? (uint32_t)sc.old_to_new[ot] : (w - 1u);
+                                    if (nt >= w) nt = w - 1u;
+                                    o.imm = (uint64_t)nt;
+                                }
+                                sc.work[wp++] = o;
+                            }
+                        }
+                        comp_n = wp;
+                    }
+                }
+                comp_n = __shfl_sync(0xFFFFFFFFu, comp_n, 0);
+                if (comp_n < cur_n) {
+                    cur_n = comp_n;
+                    refresh_branch_targets(sc.work, cur_n, lane);
+                }
+            }
+        }
+
         // Fold dead constant branches inside loops (e.g. FFmpeg swscale input_pixel compile-time flags)
         {
             uint32_t did_fold = 0u;
@@ -4736,7 +5159,7 @@ __global__ void k_ir_opt_simd(
                     // Check backward JCC CC_NE u16 saturating subtract loop (e.g. zlib slide_hash)
                     if (sc.work[B].op == IR_JCC && sc.work[B].r1 == CC_NE && (uint32_t)sc.work[B].imm < B) {
                         uint32_t H = (uint32_t)sc.work[B].imm;
-                        if (B - H >= 10u && B - H <= 40u && B + 1u < cur_n) {
+                        if (B - H >= 10u && B - H <= 96u && B + 1u < cur_n) {
                             if (!liv_ready) {
                                 liv_ok    = compute_bb_liveness(sc.work, cur_n, ret_gp, ret_xmm, sc, num_bbs);
                                 liv_ready = true;
@@ -4888,12 +5311,13 @@ __global__ void k_ir_opt_simd(
                         }
                         sc.old_to_new[cur_n] = (uint16_t)out_p;
 
+                        uint32_t tail_back_tgt = (dag_ok && va.clamp_lo > 0u) ? vec_prehdr_pos : tail_new_pos;
                         auto remap_range = [&](uint32_t s, uint32_t e) {
                             for (uint32_t i = s; i < e; i++) {
                                 uint8_t op = sc.out_buf[i].op;
                                 if (op == IR_JMP || op == IR_JCC) {
                                     if (i == tail_back_new) {
-                                        sc.out_buf[i].imm = (uint64_t)tail_new_pos;
+                                        sc.out_buf[i].imm = (uint64_t)tail_back_tgt;
                                     } else {
                                         uint32_t ot = (uint32_t)sc.out_buf[i].imm;
                                         uint32_t nt = (ot <= cur_n) ? (uint32_t)sc.old_to_new[ot] : (out_p - 1u);

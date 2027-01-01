@@ -1989,6 +1989,7 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
             // Find constant preheader initialization of `[RBP + iv_disp]` in the BB immediately preceding `hdr`!
             bool has_const_init = false;
             uint64_t init_val = 0ULL;
+            int32_t init_store_idx = -1;
             {
                 int32_t p = (int32_t)hdr - 1;
                 int32_t store_idx = -1;
@@ -2014,6 +2015,7 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
                     p--;
                 }
                 if (store_idx >= 3 && src_reg < 16u && !(ops[store_idx].flags & 1u)) {
+                    init_store_idx = store_idx;
                     int32_t q = store_idx - 1;
                     while (q >= 3) {
                         const IrOp qo = ops[q];
@@ -2098,6 +2100,7 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
                 wsc.idx_map[i] = (uint16_t)unroll_start;
             }
 
+            bool iv_load_left = false;
             for (uint32_t it = 0u; it < trips; it++) {
                 uint32_t iter_base = out_p;
                 uint64_t iv_v = sm.iter_vals[it];
@@ -2114,7 +2117,13 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
                             co = {IR_MOV_RI32, co.r1, 0u, 0u, 0u, (uint64_t)(uint32_t)iv_v};
                         } else if (co.op == IR_MOV_RM64) {
                             co = {IR_MOV_RI64, co.r1, 0u, 0u, 0u, iv_v};
+                        } else {
+                            uint8_t lw = 0u; bool lx = false;
+                            if (is_mem_load_op(co.op, lw, lx)) iv_load_left = true;
                         }
+                    } else if ((co.flags & 0x30u) == 0u && co.r2 == RBP && (int32_t)(int64_t)co.imm == ld.iv_disp) {
+                        uint8_t lw = 0u; bool lx = false;
+                        if (is_mem_load_op(co.op, lw, lx)) iv_load_left = true;
                     } else if (co.op == IR_JMP || co.op == IR_JCC) {
                         uint32_t orig_t = (uint32_t)co.imm;
                         co.imm = (uint64_t)(iter_base + (orig_t - ld.body_start));
@@ -2123,7 +2132,20 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
                 }
             }
 
-            if (trips > 0u) {
+            // Check if clean unescaped IV slot is completely dead outside [hdr .. latch]
+            bool iv_read_outside = false;
+            for (uint32_t k = 0u; k < n; k++) {
+                if (k >= hdr && k <= latch) continue;
+                const IrOp& ko = ops[k];
+                uint8_t lw = 0u; bool lx = false;
+                if ((ko.flags & 0x30u) == 0u && is_mem_load_op(ko.op, lw, lx) &&
+                    ko.r2 == RBP && (int32_t)(int64_t)ko.imm == ld.iv_disp) {
+                    iv_read_outside = true;
+                    break;
+                }
+            }
+
+            if (trips > 0u && (iv_read_outside || iv_load_left)) {
                 if (ld.iv_width == 4u) {
                     wsc.buf[out_p++] = {IR_MOV_RI64, RAX, 0u, 0u, 0u,
                                         ld.iv_signed_load ? (uint64_t)(int64_t)(int32_t)final_iv
@@ -2133,6 +2155,9 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
                     wsc.buf[out_p++] = {IR_MOV_RI64, RAX, 0u, 0u, 0u, final_iv};
                     wsc.buf[out_p++] = {IR_MOV_MR64, RBP, RAX, 0u, 0u, (uint64_t)(int64_t)ld.iv_disp};
                 }
+            } else if (!iv_read_outside && !iv_load_left && init_store_idx >= 3 && (uint32_t)init_store_idx < hdr) {
+                uint32_t is_out = (uint32_t)wsc.idx_map[init_store_idx];
+                wsc.buf[is_out] = {IR_NOP, 0u, 0u, (uint8_t)(wsc.buf[is_out].flags & 1u), 0u, 0ULL};
             }
 
             for (uint32_t i = latch + 1u; i < n; i++) {

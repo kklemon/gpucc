@@ -783,8 +783,8 @@ __device__ __noinline__ int32_t s3_peephole_p4d(
         } else if ((top == IR_MOV_RR32 || top == IR_MOVSXD_RR ||
                     top == IR_MOVZX_RR8 || top == IR_MOVSX_RR8 ||
                     top == IR_MOVZX_RR16 || top == IR_MOVSX_RR16 ||
-                    top == IR_IMUL_RRI32) && ot.r2 == rt &&
-                   (ot.r1 == rt || s3_gp_dead(ws, rt, (uint32_t)cur + 1u, c_s, shift, lane, live_out_gpxmm))) {
+                    top == IR_IMUL_RRI32 || top == IR_MOVD_XR) && ot.r2 == rt &&
+                   ((top != IR_MOVD_XR && ot.r1 == rt) || s3_gp_dead(ws, rt, (uint32_t)cur + 1u, c_s, shift, lane, live_out_gpxmm))) {
             ot.r2 = rs; folded = true;
         } else if (full64) {
             if ((is_comm_gp64(top) || top == IR_SUB_RR64 || top == IR_CMOVCC64) &&
@@ -802,6 +802,9 @@ __device__ __noinline__ int32_t s3_peephole_p4d(
                 if (ot.r1 == rt) ot.r1 = rs;
                 if (ot.r2 == rt) ot.r2 = rs;
                 folded = true;
+            } else if (top == IR_MOVQ_XR && ot.r2 == rt &&
+                       s3_gp_dead(ws, rt, (uint32_t)cur + 1u, c_s, shift, lane, live_out_gpxmm)) {
+                ot.r2 = rs; folded = true;
             } else if ((is_gp_load_any(top) || top == IR_LEA || top == IR_IMUL_RRI64 || top == IR_MOV_RR64) &&
                        ot.r2 == rt && (ot.r1 == rt || s3_gp_dead(ws, rt, (uint32_t)cur + 1u, c_s, shift, lane, live_out_gpxmm))) {
                 ot.r2 = rs; folded = true;
@@ -836,6 +839,15 @@ __device__ __noinline__ int32_t s3_peephole_xmm(
     #define xmm_d(R, S) s3_xmm_dead(ws, (R), (S), c_s, shift, lane, live_out_gpxmm)
     if ((op == IR_MOVSD_RR || op == IR_MOVSS_RR) && o1.op == op && o1.r1 == o0.r2 && o1.r2 == o0.r1) {
         ops[i1].op = IR_NOP; return -1;
+    }
+    if (op == IR_MOVQ_XR && o1.op == IR_MOVQ_RX && o1.r2 == o0.r1 && (o1.flags & 0x30u) == 0u) {
+        if (o1.r1 == o0.r2) ops[i1].op = IR_NOP;
+        else ops[i1] = {IR_MOV_RR64, o1.r1, o0.r2, o1.flags, 0, 0};
+        return i1;
+    }
+    if (op == IR_MOVD_XR && o1.op == IR_MOVD_RX && o1.r2 == o0.r1 && (o1.flags & 0x30u) == 0u) {
+        ops[i1] = {IR_MOV_RR32, o1.r1, o0.r2, o1.flags, 0, 0};
+        return i1;
     }
     if ((op == IR_MOVSD_RR || op == IR_MOVSS_RR) && o0.r1 == XMM0 && o0.r2 == XMM1) {
         const bool is_sd = (op == IR_MOVSD_RR);
@@ -1340,8 +1352,13 @@ __device__ __noinline__ void opt_regalloc_step3_o2(
                     ops[i].op = IR_NOP; my_chg = 1u;
                     continue;
                 }
+                if (func_has_xmm && (op == IR_MOVQ_XR || op == IR_MOVD_XR) && xmm_dead(o0.r1, i + 1u)) {
+                    ops[i].op = IR_NOP; my_chg = 1u;
+                    continue;
+                }
                 if ((op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSXD_RR ||
-                     op == IR_MOVZX_RR8 || op == IR_MOVSX_RR8 || op == IR_MOVZX_RR16 || op == IR_MOVSX_RR16) &&
+                     op == IR_MOVZX_RR8 || op == IR_MOVSX_RR8 || op == IR_MOVZX_RR16 || op == IR_MOVSX_RR16 ||
+                     op == IR_MOVQ_RX || op == IR_MOVD_RX) &&
                     (o0.r1 == RAX || o0.r1 == RCX) && gp_dead(o0.r1, i + 1u)) {
                     ops[i].op = IR_NOP; my_chg = 1u;
                     continue;
@@ -1864,6 +1881,34 @@ __device__ __noinline__ void opt_regalloc_step3_o2(
                                 ops[i].r1 = RAX; ops[i1].op = IR_NOP;
                                 ops[i2].r2 = o1.r2; my_chg = 1u;
                                 dirty_to = i2;
+                                break;
+                            }
+                        }
+                        // P3a-xmm: Fuse `MOV_RM64/32 RAX, [mem]; MOVQ_XR/MOVD_XR xmm, RAX` -> `MOVSD_XM/MOVSS_XM xmm, [mem]`
+                        //          and `MOVQ_RX/MOVD_RX RAX, xmm; MOV_MR64/32 [mem], RAX` -> `MOVSD_MX/MOVSS_MX [mem], xmm`
+                        if (func_has_xmm && o0.r1 == RAX && (o1.flags & 0x30u) == 0u) {
+                            if (op == IR_MOV_RM64 && o1.op == IR_MOVQ_XR && o1.r2 == RAX &&
+                                gp_dead(RAX, (uint32_t)i1 + 1u)) {
+                                ops[i] = {IR_MOVSD_XM, o1.r1, o0.r2, o0.flags, 0, o0.imm};
+                                ops[i1].op = IR_NOP; my_chg = 1u;
+                                break;
+                            }
+                            if (op == IR_MOV_RM32 && o1.op == IR_MOVD_XR && o1.r2 == RAX &&
+                                gp_dead(RAX, (uint32_t)i1 + 1u)) {
+                                ops[i] = {IR_MOVSS_XM, o1.r1, o0.r2, o0.flags, 0, o0.imm};
+                                ops[i1].op = IR_NOP; my_chg = 1u;
+                                break;
+                            }
+                            if (op == IR_MOVQ_RX && o1.op == IR_MOV_MR64 && o1.r2 == RAX && o1.r1 != RAX &&
+                                gp_dead(RAX, (uint32_t)i1 + 1u)) {
+                                ops[i] = {IR_MOVSD_MX, o1.r1, o0.r2, o0.flags, 0, o1.imm};
+                                ops[i1].op = IR_NOP; my_chg = 1u;
+                                break;
+                            }
+                            if (op == IR_MOVD_RX && o1.op == IR_MOV_MR32 && o1.r2 == RAX && o1.r1 != RAX &&
+                                gp_dead(RAX, (uint32_t)i1 + 1u)) {
+                                ops[i] = {IR_MOVSS_MX, o1.r1, o0.r2, o0.flags, 0, o1.imm};
+                                ops[i1].op = IR_NOP; my_chg = 1u;
                                 break;
                             }
                         }
@@ -3606,15 +3651,25 @@ __device__ inline void opt_regalloc_warp(
             __syncwarp();
 
             // Step 2C-O2b: Collect up to RA_CAND_MAX (512) valid GP/XMM/narrow/reused-scope candidates
+            // Also eliminate dead stores to clean unescaped write-only [RBP-d] slots (zero loads anywhere in function!)
             uint32_t ncand = 0u;
             uint32_t n_gp_cands = 0u, n_fp_cands = 0u, n_split_req = 0u;
+            uint32_t has_dead_wo = 0u;
             const bool allow_sse = ((env.compile_flags & CF_NO_SSE) == 0u);
             if (lane == 0u) {
+                static constexpr uint16_t RA_ACC_ALL_ST =
+                    RA_ACC_MR64 | RA_ACC_MR32 | RA_ACC_MR16 | RA_ACC_MR8;
                 uint32_t min_sc = 0xFFFFFFFFu;
                 uint32_t min_i  = 0u;
                 for (uint32_t ui = 0u; ui < n_used; ui++) {
                     uint32_t s = gws.used_slots[ui];
                     uint16_t am = (uint16_t)gws.ht_mask[s];
+                    if ((am & RA_ACC_BAD) == 0u && am != 0u && (am & ~RA_ACC_ALL_ST) == 0u &&
+                        ws.lea_ovf == 0u && ws.ht_ovf == 0u && gws.ht_first_pc[s] >= prologue_end) {
+                        gws.ht_prom_idx[s] = 0xFFFEu;
+                        has_dead_wo = 1u;
+                        continue;
+                    }
                     uint32_t sc = gws.ht_score[s];
                     if (sc > u_cap) sc = u_cap;
                     if ((am & RA_ACC_BAD) != 0u || sc < 2u) continue;
@@ -3671,7 +3726,26 @@ __device__ inline void opt_regalloc_warp(
             n_gp_cands  = __shfl_sync(0xFFFFFFFFu, n_gp_cands, 0);
             n_fp_cands  = __shfl_sync(0xFFFFFFFFu, n_fp_cands, 0);
             n_split_req = __shfl_sync(0xFFFFFFFFu, n_split_req, 0);
+            has_dead_wo = __shfl_sync(0xFFFFFFFFu, has_dead_wo, 0);
             __syncwarp();
+
+            if (has_dead_wo != 0u) {
+                for (uint32_t i = lane; i < n; i += 32u) {
+                    const IrOp o = ops[i];
+                    uint8_t op = o.op;
+                    if ((op == IR_MOV_MR64 || op == IR_MOV_MR32 || op == IR_MOV_MR16 || op == IR_MOV_MR8) &&
+                        o.r1 == RBP && (o.flags & 0x30u) == 0u) {
+                        int32_t d = (int32_t)(int64_t)o.imm;
+                        if (d < 0) {
+                            int sl = ght_find(d);
+                            if (sl >= 0 && gws.ht_prom_idx[sl] == 0xFFFEu) {
+                                ops[i] = {IR_NOP, 0, 0, (uint8_t)(o.flags & 1u), 0, 0};
+                            }
+                        }
+                    }
+                }
+                __syncwarp();
+            }
 
             if (ncand > 0u) {
                 uint32_t n_back = ws.n_back;
@@ -4270,6 +4344,7 @@ __device__ inline void opt_regalloc_warp(
                 // Step 2C-O2d (lane 0): Greedy Priority-Ordered Live-Interval Packing across 13 GP + 14 XMM regs!
                 // Uses O(1) per-register bounding-box cache in SMEM (zero global list walks on 95% of queries!)
                 uint32_t any_promoted = 0u;
+                uint32_t used_xmm_spill = 0u;
 
                 if (lane == 0u) {
                     // Constrained-first legacy GP order: packs clean intervals onto 1-byte-shorter RCX/RDX/RSI/RDI first,
@@ -4427,6 +4502,24 @@ __device__ inline void opt_regalloc_warp(
                             } else {
                                 gp_pk[chosen] = 255u;
                             }
+                        } else if (!has_c && allow_sse && (ck == 1u || ck == 3u) && gws.cand_score[c] >= 4u) {
+                            // GP-to-XMM Scalar Spill Promotion: use idle XMM2..XMM15 (1-cycle MOVQ/MOVD) instead of L1 stack!
+                            uint16_t busy_x = gws.cand_busy_xmm[c];
+                            for (int k = 0; k < 14; k++) {
+                                uint8_t xr = XMM_POOL[k];
+                                if ((busy_x & (1u << xr)) == 0u && fits_on(xm_hd, xm_lo_b, xm_hi_b, xm_cnt_b, xr, lo, hi)) {
+                                    gws.cand_kind[c]     = (ck == 1u) ? 13u : 15u;
+                                    gws.cand_reg[c]      = xr;
+                                    gws.cand_next_reg[c] = xm_hd[xr];
+                                    xm_hd[xr]            = (int16_t)c;
+                                    if (lo < xm_lo_b[xr]) xm_lo_b[xr] = lo;
+                                    if (hi > xm_hi_b[xr]) xm_hi_b[xr] = hi;
+                                    xm_cnt_b[xr]++;
+                                    used_xmm_spill = 1u;
+                                    link_slot(c);
+                                    break;
+                                }
+                            }
                         }
                     }
 
@@ -4452,6 +4545,7 @@ __device__ inline void opt_regalloc_warp(
 
                 any_promoted = __shfl_sync(0xFFFFFFFFu, any_promoted, 0);
                 prom_gp_mask = __shfl_sync(0xFFFFFFFFu, prom_gp_mask, 0);
+                if (__shfl_sync(0xFFFFFFFFu, used_xmm_spill, 0) != 0u) func_has_xmm = true;
                 __syncwarp();
 
                 t_s2rew = (d_opt_tr && lane == 0) ? clock64() : 0ULL;

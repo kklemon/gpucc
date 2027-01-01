@@ -19,9 +19,10 @@ static constexpr uint64_t H_SIGSETJMP = fnv1a_cstr("__sigsetjmp");
 static constexpr uint64_t H_LONGJMP   = fnv1a_cstr("longjmp");
 static constexpr uint64_t H__LONGJMP  = fnv1a_cstr("_longjmp");
 static constexpr uint64_t H_SIGLONGJMP= fnv1a_cstr("siglongjmp");
-static constexpr uint64_t H_VFORK     = fnv1a_cstr("vfork");
-static constexpr uint64_t H_ALLOCA    = fnv1a_cstr("alloca");
-static constexpr uint64_t H_BALLOCA   = fnv1a_cstr("__builtin_alloca");
+static constexpr uint64_t H_VFORK             = fnv1a_cstr("vfork");
+static constexpr uint64_t H_ALLOCA            = fnv1a_cstr("alloca");
+static constexpr uint64_t H_BALLOCA           = fnv1a_cstr("__builtin_alloca");
+static constexpr uint64_t H_PTHREAD_SPINLOCK  = fnv1a_cstr("pthread_spinlock_t");
 
 __device__ __forceinline__ bool is_hazard_callee_hash(uint64_t nh) {
     return nh == H_SETJMP || nh == H__SETJMP || nh == H_SIGSETJMP ||
@@ -42,6 +43,8 @@ struct RowBaseEntry {
     int32_t row_disp2; // 0 if single inv slot, <0 if (row_disp * row_disp2)
     int32_t new_disp;
     uint8_t sc;
+    uint8_t row_u32;
+    uint8_t row2_u32;
 };
 
 struct RowBaseRewrite {
@@ -132,6 +135,21 @@ struct alignas(16) LoopTcoScratch {
             uint32_t acc_pcs[16];
             uint8_t  acc_is_st[16];
         } ma;
+        struct {
+            int32_t  ptr_slot[16];
+            int32_t  ptr_off[16];
+            int32_t  st_slot[8];
+            int32_t  st_disp[8];
+            uint8_t  st_w[8];
+            int32_t  h_ptr_slot[4];
+            int32_t  h_disp[4];
+            int32_t  h_new_disp[4];
+            uint8_t  h_op[4];
+            uint8_t  h_w[4];
+            uint8_t  h_xmm[4];
+            uint16_t rw_pc[24];
+            uint8_t  rw_ent[24];
+        } sl;
         LtcoSimpleIvLoop iv_loops[24];
     };
 };
@@ -3055,18 +3073,38 @@ __device__ __noinline__ bool run_gp_pushpop_and_lea_sib(
 // ============================================================
 
 // Parallel GPU-strided volatile-type token classifier (O(N / (blocks * 256)) instead of 1 serial thread!)
-__device__ inline bool is_volatile_type_token(
-    const uint8_t* kinds, const int32_t* depths, uint32_t tok_start, uint32_t p)
+// Returns: 0 = not a volatile type decl, 1 = general volatile/atomic struct/typedef,
+//          2 = standard glibc `typedef volatile int pthread_spinlock_t;` (checked per-function!).
+__device__ inline uint32_t classify_volatile_type_token(
+    const uint8_t* kinds, const int32_t* depths, const uint64_t* vals,
+    uint32_t tok_start, uint32_t tok_end, uint32_t p)
 {
     int32_t d = depths ? __ldg(depths + p) : 0;
     if (d <= 0) {
         uint32_t lim = (p > tok_start + 32u) ? (p - 32u) : tok_start;
+        bool saw_tdef = false;
         for (int32_t q = (int32_t)p - 1; q >= (int32_t)lim; q--) {
             uint8_t k = __ldg(kinds + q);
             if (k == TK_SEMI || k == TK_RBRACE || k == TK_LBRACE) break;
-            if (k == TK_TYPEDEF) return true;
+            if (k == TK_TYPEDEF) { saw_tdef = true; break; }
         }
-        return false;
+        if (!saw_tdef) return 0u;
+        // Recognize exact glibc `<bits/pthreadtypes.h>` decl: `typedef volatile int pthread_spinlock_t;`
+        if (vals && __ldg(kinds + p) == TK_VOLATILE) {
+            uint32_t flim = (p + 8u < tok_end) ? (p + 8u) : tok_end;
+            for (uint32_t q = p + 1u; q < flim; q++) {
+                uint8_t k = __ldg(kinds + q);
+                if (k == TK_SEMI) {
+                    if (q >= p + 2u && __ldg(kinds + q - 1u) == TK_IDENT &&
+                        __ldg(vals + q - 1u) == H_PTHREAD_SPINLOCK) {
+                        return 2u;
+                    }
+                    break;
+                }
+                if (k == TK_LBRACE || k == TK_RBRACE || k == TK_COMMA) break;
+            }
+        }
+        return 1u;
     }
     int32_t bal = 0;
     uint32_t lim = (p > tok_start + 512u) ? (p - 512u) : tok_start;
@@ -3082,7 +3120,7 @@ __device__ inline bool is_volatile_type_token(
             }
         }
     }
-    if (open_brace < 0) return true;
+    if (open_brace < 0) return 1u;
     int32_t prev = open_brace - 1;
     int32_t p_lim = (open_brace > (int32_t)tok_start + 16) ? (open_brace - 16) : (int32_t)tok_start;
     if (prev >= (int32_t)tok_start && __ldg(kinds + prev) == TK_RPAREN) {
@@ -3096,15 +3134,15 @@ __device__ inline bool is_volatile_type_token(
             r--;
         }
         if (r >= (int32_t)tok_start && __ldg(kinds + r) != TK_ATTRIBUTE) {
-            return false;
+            return 0u;
         }
     }
     for (int32_t q = prev; q >= p_lim; q--) {
         uint8_t k = __ldg(kinds + q);
-        if (k == TK_STRUCT || k == TK_UNION) return true;
+        if (k == TK_STRUCT || k == TK_UNION) return 1u;
         if (k == TK_SEMI || k == TK_RBRACE || k == TK_LBRACE) break;
     }
-    return false;
+    return 0u;
 }
 
 __global__ void k_scan_tu_volatile_types(
@@ -3126,10 +3164,23 @@ __global__ void k_scan_tu_volatile_types(
         uint32_t stride = blocks_per_tu * blockDim.x;
         for (uint32_t p = sub * blockDim.x + tid; p < pch_ts.total_tokens; p += stride) {
             uint8_t k = __ldg(pch_ts.d_kind + p);
-            if ((k == TK_VOLATILE || k == TK_ATOMIC) &&
-                is_volatile_type_token(pch_ts.d_kind, pch_ts.d_depth, 0u, p)) {
-                atomicOr(d_pch_has_vol_type, 1u);
-                return;
+            if (k == TK_VOLATILE || k == TK_ATOMIC) {
+                uint32_t cls = classify_volatile_type_token(
+                    pch_ts.d_kind, pch_ts.d_depth, pch_ts.d_val, 0u, pch_ts.total_tokens, p);
+                if (cls != 0u) {
+                    atomicOr(d_pch_has_vol_type, cls);
+                    if (cls == 1u) return;
+                }
+            } else if (k == TK_IDENT && pch_ts.d_val && __ldg(pch_ts.d_val + p) == H_PTHREAD_SPINLOCK) {
+                // If `pthread_spinlock_t` is re-typedef'd or embedded in a struct/union, fall back conservatively!
+                uint32_t cls = classify_volatile_type_token(
+                    pch_ts.d_kind, pch_ts.d_depth, pch_ts.d_val, 0u, pch_ts.total_tokens, p);
+                if (cls == 1u) {
+                    // Exclude the `typedef volatile int pthread_spinlock_t;` declaration itself!
+                    bool is_own_decl = (p >= 2u && __ldg(pch_ts.d_kind + p - 2u) == TK_VOLATILE &&
+                                        p + 1u < pch_ts.total_tokens && __ldg(pch_ts.d_kind + p + 1u) == TK_SEMI);
+                    if (!is_own_decl) { atomicOr(d_pch_has_vol_type, 1u); return; }
+                }
             }
         }
         return;
@@ -3145,21 +3196,33 @@ __global__ void k_scan_tu_volatile_types(
     uint32_t stride = blocks_per_tu * blockDim.x;
     for (uint32_t p = t_s + sub * blockDim.x + tid; p < t_e; p += stride) {
         uint8_t k = __ldg(ts.d_kind + p);
-        if ((k == TK_VOLATILE || k == TK_ATOMIC) &&
-            is_volatile_type_token(ts.d_kind, ts.d_depth, t_s, p)) {
-            atomicOr(&d_tu_has_vol_type[t], 1u);
-            return;
+        if (k == TK_VOLATILE || k == TK_ATOMIC) {
+            uint32_t cls = classify_volatile_type_token(
+                ts.d_kind, ts.d_depth, ts.d_val, t_s, t_e, p);
+            if (cls != 0u) {
+                atomicOr(&d_tu_has_vol_type[t], cls);
+                if (cls == 1u) return;
+            }
+        } else if (k == TK_IDENT && ts.d_val && __ldg(ts.d_val + p) == H_PTHREAD_SPINLOCK) {
+            uint32_t cls = classify_volatile_type_token(
+                ts.d_kind, ts.d_depth, ts.d_val, t_s, t_e, p);
+            if (cls == 1u) {
+                bool is_own_decl = (p >= t_s + 2u && __ldg(ts.d_kind + p - 2u) == TK_VOLATILE &&
+                                    p + 1u < t_e && __ldg(ts.d_kind + p + 1u) == TK_SEMI);
+                if (!is_own_decl) { atomicOr(&d_tu_has_vol_type[t], 1u); return; }
+            }
         }
     }
 }
 
 // Inspect function signature & body tokens `[sig_start .. fj.body_end]` (32-lane parallel volatile scan!):
-//   - sets `out_has_vol = true` if `TK_VOLATILE` or `TK_ATOMIC` appears anywhere in signature or body
+//   - sets `out_has_vol = true` if `TK_VOLATILE` or `TK_ATOMIC` (or `pthread_spinlock_t` when `check_spinlock`)
+//     appears anywhere in signature or body
 //   - computes `out_restrict_gp_mask` (bit g in 0..5 set iff GP param g has `TK_RESTRICT` and is `TY_PTR`)
 __device__ inline void inspect_func_tokens_for_licm_warp(
     const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
     const TuDesc& tud, const FuncJob& fj, const TuEnv& env,
-    uint32_t lane, bool& out_has_vol, uint8_t& out_restrict_gp_mask)
+    uint32_t lane, bool check_spinlock, bool& out_has_vol, uint8_t& out_restrict_gp_mask)
 {
     out_has_vol = true;
     out_restrict_gp_mask = 0u;
@@ -3177,7 +3240,10 @@ __device__ inline void inspect_func_tokens_for_licm_warp(
     uint32_t my_vol = 0u;
     for (uint32_t p = bs + lane; p <= be; p += 32u) {
         uint8_t k = __ldg(fts.d_kind + p);
-        if (k == TK_VOLATILE || k == TK_ATOMIC) { my_vol = 1u; break; }
+        if (k == TK_VOLATILE || k == TK_ATOMIC ||
+            (check_spinlock && k == TK_IDENT && fts.d_val && __ldg(fts.d_val + p) == H_PTHREAD_SPINLOCK)) {
+            my_vol = 1u; break;
+        }
     }
     if (__any_sync(0xFFFFFFFFu, my_vol != 0u)) {
         out_has_vol = true;
@@ -3225,7 +3291,10 @@ __device__ inline void inspect_func_tokens_for_licm_warp(
         }
         for (uint32_t p = sig_start; p < bs; p++) {
             uint8_t k = __ldg(fts.d_kind + p);
-            if (k == TK_VOLATILE || k == TK_ATOMIC) { vol_sig = 1u; break; }
+            if (k == TK_VOLATILE || k == TK_ATOMIC ||
+                (check_spinlock && k == TK_IDENT && fts.d_val && __ldg(fts.d_val + p) == H_PTHREAD_SPINLOCK)) {
+                vol_sig = 1u; break;
+            }
         }
         if (vol_sig == 0u && found_params && fj.sym_id < env.num_syms) {
             uint32_t tid = (fj.type_id != 0u && fj.type_id < env.max_types) ? fj.type_id : env.syms[fj.sym_id].type_id;
@@ -3479,7 +3548,7 @@ __device__ __noinline__ void collect_jumps_warp(
 // Run one iteration of Natural-Loop LICM (hoisting innermost eligible loop); returns true if IR was modified!
 __device__ __noinline__ bool run_licm_one_loop(
     IrOp*& io_ops, uint32_t& io_n, uint32_t lane,
-    bool allow_non_rbp_loads, uint8_t restrict_gp_mask, uint16_t ret_gp,
+    bool allow_non_rbp_loads, bool strict_alias, uint8_t restrict_gp_mask, uint16_t ret_gp,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta& fm, LoopTcoWarpSmem& sm, LoopTcoScratch& wscr,
     uint32_t& io_hoisted_loop_mask_lo, uint32_t& io_hoisted_loop_mask_hi,
@@ -3607,6 +3676,7 @@ __device__ __noinline__ bool run_licm_one_loop(
             if (!loop_ok) continue;
 
             bool loop_has_non_rbp_store = false;
+            uint8_t loop_non_rbp_store_w = 0u; // bit0=1B, bit1=2B, bit2=4B, bit3=8B, bit4=unknown
             uint16_t loop_xmm_written = 0u;
             uint32_t hc = sm.ht_count;
             for (uint32_t idx_s = 0u; idx_s < hc; idx_s++) {
@@ -3631,14 +3701,16 @@ __device__ __noinline__ bool run_licm_one_loop(
                 if (is_mem_store_op(kop, mw, mxmm)) {
                     if (ko.r1 == RBP && (int32_t)(int64_t)ko.imm < 0) {
                         int s = slot_ht_find(sm, (int32_t)(int64_t)ko.imm);
-                        if (s >= 0) {
+                        if (s >= 0 && (sm.ht_flags[s] & 1u) == 0u) {
                             sm.ht_flags[s] |= 32u;
                             if (sm.ht_loop_stores[s] < 65534u) sm.ht_loop_stores[s]++;
                         } else {
                             loop_has_non_rbp_store = true;
+                            loop_non_rbp_store_w |= (mw == 1u ? 1u : (mw == 2u ? 2u : (mw == 4u ? 4u : (mw == 8u ? 8u : 16u))));
                         }
                     } else {
                         loop_has_non_rbp_store = true;
+                        loop_non_rbp_store_w |= (mw == 1u ? 1u : (mw == 2u ? 2u : (mw == 4u ? 4u : (mw == 8u ? 8u : 16u))));
                     }
                 }
             }
@@ -3726,9 +3798,12 @@ __device__ __noinline__ bool run_licm_one_loop(
                                 }
                                 continue;
                             }
-                            // Non-RBP load: strictly gated on `!vol` AND (`!loop_has_non_rbp_store` OR proven `restrict_ro` base)!
+                            // Non-RBP load: strictly gated on `!vol` AND (`!loop_has_non_rbp_store` OR proven `restrict_ro` OR strict-aliasing disjoint width)!
                             if (!allow_non_rbp_loads || (defined_gp & (1u << ko.r2)) == 0u) { stmt_ok = false; break; }
-                            if (loop_has_non_rbp_store && (restrict_regs & (1u << ko.r2)) == 0u) { stmt_ok = false; break; }
+                            bool sa_ok = strict_alias && (loop_non_rbp_store_w & (1u | 16u)) == 0u &&
+                                         ((mw == 8u && (loop_non_rbp_store_w & 8u) == 0u) ||
+                                          (mw == 4u && (loop_non_rbp_store_w & (4u | 8u)) == 0u));
+                            if (loop_has_non_rbp_store && (restrict_regs & (1u << ko.r2)) == 0u && !sa_ok) { stmt_ok = false; break; }
                             if (!mxmm) {
                                 defined_gp |= (uint16_t)(1u << ko.r1);
                                 restrict_regs &= (uint16_t)~(1u << ko.r1);
@@ -3807,7 +3882,10 @@ __device__ __noinline__ bool run_licm_one_loop(
                             }
                         } else {
                             if (!allow_non_rbp_loads || (defined_gp & (1u << ko.r2)) == 0u) break;
-                            if (loop_has_non_rbp_store && (restrict_regs & (1u << ko.r2)) == 0u) break;
+                            bool sa_ok = strict_alias && (loop_non_rbp_store_w & (1u | 16u)) == 0u &&
+                                         ((mw == 8u && (loop_non_rbp_store_w & 8u) == 0u) ||
+                                          (mw == 4u && (loop_non_rbp_store_w & (4u | 8u)) == 0u));
+                            if (loop_has_non_rbp_store && (restrict_regs & (1u << ko.r2)) == 0u && !sa_ok) break;
                             has_expensive = true;
                             if (!mxmm) {
                                 defined_gp |= (uint16_t)(1u << ko.r1);
@@ -4174,6 +4252,7 @@ __device__ __noinline__ bool run_row_base_hoist(
                 sm.ht_flags[sm.ht_used[idx_s]] &= (uint8_t)~32u;
             }
             bool has_lea_sib = false;
+            bool has_pos_rbp_store = false;
             for (uint32_t k = hdr; k <= latch; k++) {
                 const IrOp ko = ops[k];
                 uint8_t kop = ko.op;
@@ -4186,9 +4265,14 @@ __device__ __noinline__ bool run_row_base_hoist(
                 }
                 if (kop == IR_LEA_SIB) has_lea_sib = true;
                 uint8_t mw = 0u; bool mxmm = false;
-                if (is_mem_store_op(kop, mw, mxmm) && ko.r1 == RBP && (int32_t)(int64_t)ko.imm < 0) {
-                    int s = slot_ht_find(sm, (int32_t)(int64_t)ko.imm);
-                    if (s >= 0) sm.ht_flags[s] |= 32u;
+                if (is_mem_store_op(kop, mw, mxmm) && ko.r1 == RBP) {
+                    int32_t sd = (int32_t)(int64_t)ko.imm;
+                    if (sd < 0) {
+                        int s = slot_ht_find(sm, sd);
+                        if (s >= 0) sm.ht_flags[s] |= 32u;
+                    } else {
+                        has_pos_rbp_store = true;
+                    }
                 }
             }
             if (!loop_ok || !has_lea_sib) continue;
@@ -4243,8 +4327,7 @@ __device__ __noinline__ bool run_row_base_hoist(
                         get_live_out(ops, k, n, wscr, ret_gp, og_k, ox_k, ofl_k);
                         bool base_dead = (ko.r1 == r_base) || ((og_k & (1u << r_base)) == 0u);
                         bool idx_dead  = (ko.r1 == r_idx)  || ((og_k & (1u << r_idx)) == 0u);
-                        bool ptr_direct = (ops[ptr_def].op == IR_MOV_RM64 && ops[ptr_def].r1 == r_base &&
-                                           ops[ptr_def].r2 == RBP);
+                        bool ptr_direct = (ops[ptr_def].op == IR_MOV_RM64 && ops[ptr_def].r2 == RBP);
                         int64_t new_d = (int64_t)(int32_t)(int64_t)ko.imm + ((int64_t)r_off[r_idx] << sc);
                         if (base_dead && idx_dead && ptr_direct &&
                             new_d >= -2147483648LL && new_d <= 2147483647LL)
@@ -4258,20 +4341,24 @@ __device__ __noinline__ bool run_row_base_hoist(
                                 int32_t p_disp   = r_disp[r_base];
                                 int32_t rw_disp  = r_disp[r_idx];
                                 int32_t rw_disp2 = r_disp2[r_idx];
+                                uint8_t rw_u32   = (uint8_t)(r_aux0[r_idx] >> 4);
+                                uint8_t rw2_u32  = (uint8_t)(r_aux0[r_idx] >> 5) & 1u;
+                                rw_u32 &= 1u;
                                 int found_e = -1;
                                 for (uint32_t e = 0u; e < n_entries; e++) {
                                     if (entries[e].ptr_disp == p_disp && entries[e].row_disp == rw_disp &&
-                                        entries[e].row_disp2 == rw_disp2 && entries[e].sc == sc) {
+                                        entries[e].row_disp2 == rw_disp2 && entries[e].sc == sc &&
+                                        entries[e].row_u32 == rw_u32 && entries[e].row2_u32 == rw2_u32) {
                                         found_e = (int)e; break;
                                     }
                                 }
                                 if (found_e < 0 && n_entries < 8u) {
                                     found_e = (int)n_entries;
-                                    entries[n_entries++] = {p_disp, rw_disp, rw_disp2, 0, sc};
+                                    entries[n_entries++] = {p_disp, rw_disp, rw_disp2, 0, sc, rw_u32, rw2_u32};
                                 }
                                 if (found_e >= 0) {
                                     rews[n_rews++] = {k, ptr_def, add_pc, sext_pc, sub_pc, ssext,
-                                                      (int32_t)new_d, (uint8_t)found_e, r_aux0[r_idx], r_aux1[r_idx]};
+                                                      (int32_t)new_d, (uint8_t)found_e, (uint8_t)(r_aux0[r_idx] & 1u), r_aux1[r_idx]};
                                 }
                             }
                         }
@@ -4286,8 +4373,10 @@ __device__ __noinline__ bool run_row_base_hoist(
                     int rb = __ffs((uint32_t)u_tmp) - 1;
                     u_tmp &= (uint16_t)(u_tmp - 1u);
                     if (r_kind[rb] == 1u) {
-                        // Pointer reg used by non-LEA_SIB -> can't rewrite its MOV_RM64!
-                        r_kind[rb] = 0u;
+                        // Allow transferring PTR_SLOT ownership across a single dead-source MOV_RR64!
+                        if (!(kop == IR_MOV_RR64 && ko.r2 == rb && ko.r1 < 16u && ko.r1 != RSP && ko.r1 != RBP)) {
+                            r_kind[rb] = 0u;
+                        }
                     } else if (r_kind[rb] == 4u && !(kop == IR_MOVSXD_RR && ko.r1 == rb && ko.r2 == rb && r_pc1[rb] == UINT32_MAX)) {
                         r_kind[rb] = 0u;
                     }
@@ -4307,28 +4396,71 @@ __device__ __noinline__ bool run_row_base_hoist(
                     }
                     continue;
                 }
-                if (kop == IR_MOVSXD_RM && ko.r2 == RBP && (int32_t)(int64_t)ko.imm < 0 &&
+                if ((kop == IR_MOVSXD_RM || kop == IR_MOV_RM32) && ko.r2 == RBP &&
                     ko.r1 < 16u && ko.r1 != RSP && ko.r1 != RBP)
                 {
                     int32_t d = (int32_t)(int64_t)ko.imm;
-                    int s = slot_ht_find(sm, d);
-                    if (s >= 0 && (sm.ht_flags[s] & (1u | 32u)) == 0u && sm.ht_width[s] == 4u) {
+                    bool inv_i32 = false;
+                    if (d < 0) {
+                        int s = slot_ht_find(sm, d);
+                        if (s >= 0 && (sm.ht_flags[s] & 32u) == 0u) {
+                            if ((sm.ht_flags[s] & 1u) == 0u && sm.ht_width[s] == 4u) {
+                                inv_i32 = true;
+                            } else if ((sm.ht_meta[s] >> 8) == (4u | 8u) && sm.ht_stores[s] == 1u &&
+                                       !rbp_disp_overlaps_lea(sm, d, 8)) {
+                                // Clean 7th+ int stack arg copied via 8-byte prologue store and read as 4-byte!
+                                bool ov = false;
+                                for (uint32_t q = 0u; q < hc; q++) {
+                                    uint32_t s2 = (uint32_t)sm.ht_used[q];
+                                    if ((int)s2 == s) continue;
+                                    int32_t d2 = sm.ht_disp[s2];
+                                    int32_t w2 = (sm.ht_width[s2] > 0u) ? (int32_t)sm.ht_width[s2] : 8;
+                                    if (d < d2 + w2 && d2 < d + 8) { ov = true; break; }
+                                }
+                                if (!ov) inv_i32 = true;
+                            }
+                        }
+                    } else if (d >= 16 && (d & 7) == 0 && !has_pos_rbp_store && sm.lea_ovf == 0u) {
+                        inv_i32 = true;
+                    }
+                    if (inv_i32) {
                         r_kind[ko.r1]  = 2u;
                         r_disp[ko.r1]  = d;
                         r_disp2[ko.r1] = 0;
-                    } else {
+                        r_aux0[ko.r1]  = (kop == IR_MOV_RM32) ? 16u : 0u;
+                    } else if (kop == IR_MOVSXD_RM && d < 0) {
                         r_kind[ko.r1] = 3u;
                         r_off[ko.r1]  = 0;
                         r_pc2[ko.r1]  = UINT32_MAX;
                         r_pc3[ko.r1]  = UINT32_MAX;
+                    } else {
+                        r_kind[ko.r1] = 0u;
                     }
                     continue;
                 }
-                if ((kop == IR_MOV_RR64 || kop == IR_MOV_RR32) && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
-                    if (r_kind[ko.r2] == 2u) {
+                if ((kop == IR_MOV_RR64 || kop == IR_MOV_RR32 || kop == IR_MOVSXD_RR) &&
+                    ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP &&
+                    !(kop == IR_MOVSXD_RR && ko.r1 == ko.r2)) {
+                    if (kop == IR_MOV_RR64 && r_kind[ko.r2] == 1u) {
+                        uint16_t og_m, ox_m; uint8_t ofl_m;
+                        get_live_out(ops, k, n, wscr, ret_gp, og_m, ox_m, ofl_m);
+                        if (ko.r1 == ko.r2 || (og_m & (1u << ko.r2)) == 0u) {
+                            uint8_t src_r = ko.r2;
+                            int32_t pd = r_disp[src_r];
+                            uint32_t pp = r_pc0[src_r];
+                            r_kind[src_r] = 0u;
+                            r_kind[ko.r1] = 1u;
+                            r_disp[ko.r1] = pd;
+                            r_pc0[ko.r1]  = pp;
+                        } else {
+                            r_kind[ko.r2] = 0u;
+                            r_kind[ko.r1] = 0u;
+                        }
+                    } else if (r_kind[ko.r2] == 2u) {
                         r_kind[ko.r1]  = 2u;
                         r_disp[ko.r1]  = r_disp[ko.r2];
                         r_disp2[ko.r1] = r_disp2[ko.r2];
+                        r_aux0[ko.r1]  = r_aux0[ko.r2];
                     } else {
                         r_kind[ko.r1] = 0u;
                     }
@@ -4338,6 +4470,7 @@ __device__ __noinline__ bool run_row_base_hoist(
                     if (r_kind[ko.r1] == 2u && r_kind[ko.r2] == 2u &&
                         r_disp2[ko.r1] == 0 && r_disp2[ko.r2] == 0) {
                         r_disp2[ko.r1] = r_disp[ko.r2];
+                        r_aux0[ko.r1]  = (uint8_t)((r_aux0[ko.r1] & 16u) | ((r_aux0[ko.r2] & 16u) << 1));
                     } else {
                         r_kind[ko.r1] = 0u;
                     }
@@ -4376,6 +4509,7 @@ __device__ __noinline__ bool run_row_base_hoist(
                     if (r_kind[r1] == 3u && r_kind[r2] == 2u) {
                         int32_t rwd = r_disp[r2];
                         int32_t rwd2 = r_disp2[r2];
+                        uint8_t ufl = (uint8_t)(r_aux0[r2] & 48u);
                         int32_t voff = r_off[r1];
                         uint32_t spc = r_pc2[r1], ssext = r_pc3[r1];
                         r_kind[r1]  = 4u;
@@ -4386,13 +4520,14 @@ __device__ __noinline__ bool run_row_base_hoist(
                         r_pc2[r1]   = spc;
                         r_pc3[r1]   = ssext;
                         r_off[r1]   = voff;
-                        r_aux0[r1]  = 1u; // var_is_r1
+                        r_aux0[r1]  = (uint8_t)(1u | ufl); // var_is_r1 + u32 flags
                         r_aux1[r1]  = r1;
                         continue;
                     }
                     if (r_kind[r1] == 2u && r_kind[r2] == 3u) {
                         int32_t rwd = r_disp[r1];
                         int32_t rwd2 = r_disp2[r1];
+                        uint8_t ufl = (uint8_t)(r_aux0[r1] & 48u);
                         int32_t voff = r_off[r2];
                         uint32_t spc = r_pc2[r2], ssext = r_pc3[r2];
                         r_kind[r1]  = 4u;
@@ -4403,7 +4538,7 @@ __device__ __noinline__ bool run_row_base_hoist(
                         r_pc2[r1]   = spc;
                         r_pc3[r1]   = ssext;
                         r_off[r1]   = voff;
-                        r_aux0[r1]  = 0u; // var is r2!
+                        r_aux0[r1]  = ufl; // var is r2 + u32 flags!
                         r_aux1[r1]  = r2;
                         continue;
                     }
@@ -4440,15 +4575,17 @@ __device__ __noinline__ bool run_row_base_hoist(
 
             uint32_t preheader_entry = out_p;
             for (uint32_t e = 0u; e < n_entries; e++) {
-                if (entries[e].row_disp2 < 0) {
-                    wscr.buf[out_p++] = {IR_MOVSXD_RM, RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
-                    wscr.buf[out_p++] = {IR_MOVSXD_RM, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp2};
+                uint8_t op1 = entries[e].row_u32  ? IR_MOV_RM32 : IR_MOVSXD_RM;
+                uint8_t op2 = entries[e].row2_u32 ? IR_MOV_RM32 : IR_MOVSXD_RM;
+                if (entries[e].row_disp2 != 0) {
+                    wscr.buf[out_p++] = {op1, RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
+                    wscr.buf[out_p++] = {op2, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp2};
                     wscr.buf[out_p++] = {IR_IMUL_RR32, RAX, RCX, 0u, 0u, 0ULL};
                     wscr.buf[out_p++] = {IR_MOVSXD_RR, RCX, RAX, 0u, 0u, 0ULL};
                     wscr.buf[out_p++] = {IR_MOV_RM64,  RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].ptr_disp};
                 } else {
                     wscr.buf[out_p++] = {IR_MOV_RM64,  RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].ptr_disp};
-                    wscr.buf[out_p++] = {IR_MOVSXD_RM, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
+                    wscr.buf[out_p++] = {op1,          RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
                 }
                 wscr.buf[out_p++] = {IR_LEA_SIB,   RAX, RAX, 0u, ((uint32_t)entries[e].sc << 8) | (uint32_t)RCX, 0ULL};
                 wscr.buf[out_p++] = {IR_MOV_MR64,  RBP, RAX, 0u, 0u, (uint64_t)(int64_t)entries[e].new_disp};
@@ -4490,6 +4627,429 @@ __device__ __noinline__ bool run_row_base_hoist(
             }
 
             // Remap all jumps
+            for (uint32_t orig_i = 0u; orig_i < n; orig_i++) {
+                uint8_t kop = ops[orig_i].op;
+                if (kop == IR_JMP || kop == IR_JCC) {
+                    uint32_t out_k = (uint32_t)wscr.idx_map[orig_i];
+                    uint32_t orig_t = (uint32_t)ops[orig_i].imm;
+                    uint32_t nt = 0u;
+                    if (orig_t == hdr) {
+                        nt = (orig_i >= hdr && orig_i <= latch) ? new_hdr : preheader_entry;
+                    } else {
+                        nt = (orig_t <= n) ? (uint32_t)wscr.idx_map[orig_t] : out_p;
+                    }
+                    if (nt >= out_p) nt = out_p - 1u;
+                    wscr.buf[out_k].imm = (uint64_t)nt;
+                }
+            }
+
+            uint32_t alloc_off = atomicAdd(d_ir_bump, out_p);
+            if (alloc_off + out_p <= ir_arena_cap) {
+                new_off = alloc_off;
+                new_len = out_p;
+                did_hoist = 1u;
+            }
+            break;
+        }
+    }
+
+    did_hoist = __shfl_sync(0xFFFFFFFFu, did_hoist, 0);
+    if (did_hoist != 0u) {
+        new_off = __shfl_sync(0xFFFFFFFFu, new_off, 0);
+        new_len = __shfl_sync(0xFFFFFFFFu, new_len, 0);
+        IrOp* dst = d_ir_arena + new_off;
+        for (uint32_t k = lane; k < new_len; k += 32u) dst[k] = wscr.buf[k];
+        __syncwarp();
+        io_ops = dst;
+        io_n   = new_len;
+        if (lane == 0u) { fm.ir_off = new_off; fm.ir_len = new_len; }
+        __syncwarp();
+        refresh_branch_targets(io_ops, io_n, lane);
+        io_analysis_valid = false;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================
+// PART 3D: Store-Free / Disjoint-Struct-Field / Strict-Aliasing Invariant Load LICM
+//   Handles BOTH top-tested (`IR_JMP`) AND bottom-tested `do-while` (`IR_JCC`) call-free loops!
+//   Hoists unconditionally-executed `[s + const_disp]` loads (`s` in unescaped invariant RBP slot)
+//   into preheader stack slots (subsequently promoted to GP/XMM registers by `ir_opt_regalloc.cu`).
+// ============================================================
+__device__ __noinline__ bool run_struct_load_licm(
+    IrOp*& io_ops, uint32_t& io_n, uint32_t lane,
+    bool strict_alias, uint8_t restrict_gp_mask, uint16_t ret_gp,
+    IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
+    IrFuncMeta& fm, LoopTcoWarpSmem& sm, LoopTcoScratch& wscr,
+    bool& io_analysis_valid)
+{
+    IrOp* ops = io_ops;
+    uint32_t n = io_n;
+    if (n < 12u || n + 64u >= MAX_OPT_IR_OPS) return false;
+    if (ops[2].op != IR_PROLOGUE_SUB_RSP || ops[2].aux > 16u || ops[2].imm > 0x20000000ULL) return false;
+
+    // Fast 32-lane pre-check: require at least one non-RBP memory load AND one backward branch
+    uint32_t my_bits = 0u;
+    for (uint32_t i = lane; i < n; i += 32u) {
+        const IrOp o = ops[i];
+        uint8_t op = o.op;
+        if ((op == IR_JMP || op == IR_JCC) && (uint32_t)o.imm < i) my_bits |= 1u;
+        uint8_t mw = 0u; bool mx = false;
+        if ((o.flags & 0x30u) == 0u && is_mem_load_op(op, mw, mx) && o.r2 != RBP && o.r2 != RSP) my_bits |= 2u;
+    }
+    for (int off = 16; off > 0; off >>= 1) my_bits |= __shfl_xor_sync(0xFFFFFFFFu, my_bits, off);
+    if ((my_bits & 3u) != 3u) return false;
+
+    if (!io_analysis_valid) {
+        classify_rbp_slots(ops, n, lane, sm);
+        if (sm.ht_ovf != 0u) return false;
+        compute_exact_liveness(ops, n, lane, sm, wscr, ret_gp);
+        collect_jumps_warp(ops, n, lane, wscr);
+        io_analysis_valid = true;
+    } else if (sm.ht_ovf != 0u) {
+        return false;
+    }
+    if (wscr.jmp_ovf != 0u) return false;
+
+    uint32_t did_hoist = 0u;
+    uint32_t new_off = fm.ir_off;
+    uint32_t new_len = n;
+
+    if (lane == 0u) {
+        mark_readonly_restrict_param_slots(ops, n, restrict_gp_mask, sm, wscr);
+        static constexpr uint16_t PRESERVED_GP =
+            (uint16_t)((1u << RBP) | (1u << RSP) | (1u << RBX) |
+                       (1u << R12) | (1u << R13) | (1u << R14) | (1u << R15));
+
+        int32_t*  ptr_slot = wscr.sl.ptr_slot;
+        int32_t*  ptr_off  = wscr.sl.ptr_off;
+        int32_t*  st_slot  = wscr.sl.st_slot;
+        int32_t*  st_disp  = wscr.sl.st_disp;
+        uint8_t*  st_w     = wscr.sl.st_w;
+
+        auto reset_ptrs = [&]() {
+            #pragma unroll
+            for (int r = 0; r < 16; r++) { ptr_slot[r] = 0; ptr_off[r] = 0; }
+        };
+        auto step_ptr_prov = [&](const IrOp& ko, uint32_t k) {
+            uint8_t kop = ko.op;
+            if (kop == IR_MOV_RM64 && ko.r2 == RBP && (ko.flags & 0x30u) == 0u &&
+                (int32_t)(int64_t)ko.imm < 0 && ko.r1 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
+                int32_t d = (int32_t)(int64_t)ko.imm;
+                int s = slot_ht_find(sm, d);
+                if (s >= 0 && (sm.ht_flags[s] & (1u | 32u)) == 0u && sm.ht_width[s] == 8u) {
+                    ptr_slot[ko.r1] = d;
+                    ptr_off[ko.r1]  = 0;
+                    return;
+                }
+            }
+            if (kop == IR_MOV_RR64 && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
+                ptr_slot[ko.r1] = ptr_slot[ko.r2];
+                ptr_off[ko.r1]  = ptr_off[ko.r2];
+                return;
+            }
+            if (kop == IR_LEA && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP && ptr_slot[ko.r2] < 0) {
+                int64_t noff = (int64_t)ptr_off[ko.r2] + (int64_t)(int32_t)(int64_t)ko.imm;
+                if (noff >= -2147483648LL && noff <= 2147483647LL) {
+                    ptr_slot[ko.r1] = ptr_slot[ko.r2];
+                    ptr_off[ko.r1]  = (int32_t)noff;
+                    return;
+                }
+            }
+            if ((kop == IR_ADD_RI64 || kop == IR_SUB_RI64) && ko.r1 < 16u && ptr_slot[ko.r1] < 0) {
+                int64_t d = (int64_t)(int32_t)(int64_t)ko.imm;
+                int64_t noff = (kop == IR_ADD_RI64) ? ((int64_t)ptr_off[ko.r1] + d) : ((int64_t)ptr_off[ko.r1] - d);
+                if (noff >= -2147483648LL && noff <= 2147483647LL) {
+                    ptr_off[ko.r1] = (int32_t)noff;
+                    return;
+                }
+            }
+            uint16_t gd = wscr.op_gd[k];
+            while (gd) {
+                int rb = __ffs((uint32_t)gd) - 1;
+                gd &= (uint16_t)(gd - 1u);
+                ptr_slot[rb] = 0; ptr_off[rb] = 0;
+            }
+        };
+
+        for (uint32_t latch = 5u; latch + 1u < n; latch++) {
+            uint8_t lop = ops[latch].op;
+            if (lop != IR_JMP && lop != IR_JCC) continue;
+            uint32_t hdr = (uint32_t)ops[latch].imm;
+            if (hdr < 3u || hdr >= latch) continue;
+
+            bool is_dowhile = (lop == IR_JCC);
+            uint32_t jcc_idx = hdr;
+            uint32_t body_start = hdr;
+
+            if (!is_dowhile) {
+                bool hdr_ok = false;
+                int32_t hdr_sp = 0;
+                uint32_t hdr_lim = (hdr + 22u < latch) ? (hdr + 22u) : latch;
+                for (uint32_t k = hdr; k < hdr_lim; k++) {
+                    if (k > hdr && (ops[k].flags & 1u)) break;
+                    const IrOp ko = ops[k];
+                    if (ko.op == IR_JCC) {
+                        if ((uint32_t)ko.imm == latch + 1u && hdr_sp == 0) { jcc_idx = k; hdr_ok = true; }
+                        break;
+                    }
+                    if (!is_pure_header_op(ko)) break;
+                    if (ko.op == IR_PUSH) hdr_sp += 8;
+                    else if (ko.op == IR_POP) { hdr_sp -= 8; if (hdr_sp < 0) break; }
+                }
+                if (hdr_ok) {
+                    body_start = jcc_idx + 1u;
+                    if (body_start >= latch) continue;
+                } else {
+                    // Also recognize pre-CFG bottom-tested `do-while` loops: `IR_JCC -> latch+1; IR_JMP hdr`!
+                    int32_t q = (int32_t)latch - 1;
+                    while (q > (int32_t)hdr && ops[q].op == IR_NOP) q--;
+                    if (q > (int32_t)hdr && ops[q].op == IR_JCC && (uint32_t)ops[q].imm == latch + 1u) {
+                        is_dowhile = true;
+                        body_start = hdr;
+                    } else {
+                        continue;
+                    }
+                }
+            }
+
+            // Single-entry natural loop check via jump table
+            bool loop_ok = true;
+            uint32_t nj = wscr.n_jmps;
+            for (uint32_t m = 0u; m < nj; m++) {
+                uint32_t k = (uint32_t)wscr.jmp_src[m];
+                uint32_t tgt = (uint32_t)wscr.jmp_tgt[m];
+                if (k < hdr || k > latch) {
+                    if (tgt > hdr && tgt <= latch) { loop_ok = false; break; }
+                } else {
+                    if (tgt < hdr) { loop_ok = false; break; }
+                }
+            }
+            if (!loop_ok) continue;
+            if ((wscr.live_gp[hdr] & ~PRESERVED_GP) != 0u || wscr.live_fl[hdr] != 0u) continue;
+            if (!is_dowhile && ((wscr.live_gp[body_start] & ~PRESERVED_GP) != 0u || wscr.live_fl[body_start] != 0u)) continue;
+
+            // Pass A: mark loop-written RBP slots & reject calls/asm/atomics
+            uint32_t hc = sm.ht_count;
+            for (uint32_t idx_s = 0u; idx_s < hc; idx_s++) {
+                sm.ht_flags[sm.ht_used[idx_s]] &= (uint8_t)~32u;
+            }
+            for (uint32_t k = hdr; k <= latch && loop_ok; k++) {
+                const IrOp ko = ops[k];
+                uint8_t kop = ko.op;
+                if (kop == IR_CALL_SYM || kop == IR_CALL_R64 || kop == IR_REP_MOVSB || kop == IR_REP_STOSB ||
+                    kop == IR_MFENCE || kop == IR_XCHG_MR || kop == IR_LOCK_XADD_MR || kop == IR_LOCK_CMPXCHG_MR ||
+                    kop == IR_INLINE_ASM || kop == IR_RAW_BYTES || kop == IR_ASM_BARRIER ||
+                    (ko.flags & 0x30u) != 0u) {
+                    loop_ok = false; break;
+                }
+                uint8_t mw = 0u; bool mx = false;
+                if (is_mem_store_op(kop, mw, mx) && ko.r1 == RBP && (int32_t)(int64_t)ko.imm < 0) {
+                    int s = slot_ht_find(sm, (int32_t)(int64_t)ko.imm);
+                    if (s >= 0) sm.ht_flags[s] |= 32u;
+                }
+            }
+            if (!loop_ok) continue;
+
+            // Pass B: classify all non-RBP memory stores in [hdr .. latch] (width mask + exact same-struct-base offsets!)
+            uint8_t  store_w_mask = 0u;
+            uint32_t n_st = 0u;
+            bool     all_st_tracked = true;
+            reset_ptrs();
+            for (uint32_t k = hdr; k <= latch; k++) {
+                const IrOp ko = ops[k];
+                if (ko.flags & 1u) reset_ptrs();
+                uint8_t kop = ko.op;
+                if (kop == IR_NOP) continue;
+                if (kop == IR_JMP || kop == IR_JCC) { reset_ptrs(); continue; }
+                uint8_t mw = 0u; bool mx = false;
+                if (is_mem_store_op(kop, mw, mx)) {
+                    bool is_clean_rbp = false;
+                    if (ko.r1 == RBP && (int32_t)(int64_t)ko.imm < 0) {
+                        int s = slot_ht_find(sm, (int32_t)(int64_t)ko.imm);
+                        if (s >= 0 && (sm.ht_flags[s] & 1u) == 0u) is_clean_rbp = true;
+                    }
+                    if (!is_clean_rbp) {
+                        store_w_mask |= (mw == 1u ? 1u : (mw == 2u ? 2u : (mw == 4u ? 4u : (mw == 8u ? 8u : 16u))));
+                        if (all_st_tracked && ko.r1 < 16u && ptr_slot[ko.r1] < 0 && n_st < 8u) {
+                            int64_t td = (int64_t)ptr_off[ko.r1] + (int64_t)(int32_t)(int64_t)ko.imm;
+                            if (td >= -2147483648LL && td <= 2147483647LL) {
+                                st_slot[n_st] = ptr_slot[ko.r1];
+                                st_disp[n_st] = (int32_t)td;
+                                st_w[n_st]    = mw;
+                                n_st++;
+                            } else {
+                                all_st_tracked = false;
+                            }
+                        } else {
+                            all_st_tracked = false;
+                        }
+                    }
+                }
+                step_ptr_prov(ko, k);
+            }
+
+            // Pass C: collect up to 4 unconditionally-executed invariant struct loads in [body_start .. first branch]
+            uint32_t n_hoist = 0u;
+            reset_ptrs();
+            uint32_t scan_lim = (body_start + 32u < latch) ? (body_start + 32u) : latch;
+            for (uint32_t k = body_start; k < scan_lim && n_hoist < 4u; k++) {
+                const IrOp ko = ops[k];
+                if (k > body_start && (ko.flags & 1u)) break;
+                uint8_t kop = ko.op;
+                if (kop == IR_NOP) continue;
+                if (kop == IR_JMP || kop == IR_JCC) break;
+
+                uint8_t lw = 0u; bool lxmm = false;
+                if (is_mem_load_op(kop, lw, lxmm) && ko.r2 < 16u && ko.r2 != RBP && ko.r2 != RSP &&
+                    ptr_slot[ko.r2] < 0) {
+                    int32_t psl = ptr_slot[ko.r2];
+                    int64_t td  = (int64_t)ptr_off[ko.r2] + (int64_t)(int32_t)(int64_t)ko.imm;
+                    if (td >= -2147483648LL && td <= 2147483647LL) {
+                        int32_t ldisp = (int32_t)td;
+                        // Check alias safety: store-free OR restrict_ro OR disjoint same-struct-base OR strict-aliasing width!
+                        int ps_idx = slot_ht_find(sm, psl);
+                        bool ro_res = (ps_idx >= 0 && (sm.ht_flags[ps_idx] & 16u) != 0u);
+                        bool same_disjoint = all_st_tracked && (n_st > 0u);
+                        if (same_disjoint) {
+                            for (uint32_t j = 0u; j < n_st; j++) {
+                                if (st_slot[j] != psl ||
+                                    !((int64_t)ldisp + (int64_t)lw <= (int64_t)st_disp[j] ||
+                                      (int64_t)st_disp[j] + (int64_t)st_w[j] <= (int64_t)ldisp)) {
+                                    same_disjoint = false;
+                                    break;
+                                }
+                            }
+                        }
+                        bool sa_ok = strict_alias && (store_w_mask & (1u | 16u)) == 0u &&
+                                     ((lw == 8u && (store_w_mask & 8u) == 0u) ||
+                                      (lw == 4u && (store_w_mask & (4u | 8u)) == 0u));
+                        if (store_w_mask == 0u || ro_res || same_disjoint || sa_ok) {
+                            // Deduplicate against already collected entries
+                            bool dup = false;
+                            for (uint32_t e = 0u; e < n_hoist; e++) {
+                                if (wscr.sl.h_ptr_slot[e] == psl && wscr.sl.h_disp[e] == ldisp && wscr.sl.h_op[e] == kop) {
+                                    dup = true; break;
+                                }
+                            }
+                            if (!dup) {
+                                if (lxmm) {
+                                    uint16_t lx = is_dowhile ? wscr.live_xmm[hdr] : wscr.live_xmm[body_start];
+                                    if ((lx & (1u << XMM0)) != 0u) { step_ptr_prov(ko, k); continue; }
+                                }
+                                wscr.sl.h_ptr_slot[n_hoist] = psl;
+                                wscr.sl.h_disp[n_hoist]     = ldisp;
+                                wscr.sl.h_op[n_hoist]       = kop;
+                                wscr.sl.h_w[n_hoist]        = lw;
+                                wscr.sl.h_xmm[n_hoist]      = lxmm ? 1u : 0u;
+                                n_hoist++;
+                            }
+                        }
+                    }
+                }
+                step_ptr_prov(ko, k);
+            }
+            if (n_hoist == 0u) continue;
+
+            // Pass D: find all matching loads across the ENTIRE loop body [body_start .. latch]
+            uint32_t n_rw = 0u;
+            reset_ptrs();
+            for (uint32_t k = body_start; k <= latch && n_rw < 24u; k++) {
+                const IrOp ko = ops[k];
+                if (ko.flags & 1u) reset_ptrs();
+                uint8_t kop = ko.op;
+                if (kop == IR_NOP) continue;
+                if (kop == IR_JMP || kop == IR_JCC) { reset_ptrs(); continue; }
+                uint8_t lw = 0u; bool lxmm = false;
+                if (is_mem_load_op(kop, lw, lxmm) && ko.r2 < 16u && ko.r2 != RBP && ko.r2 != RSP &&
+                    ptr_slot[ko.r2] < 0) {
+                    int32_t psl = ptr_slot[ko.r2];
+                    int64_t td  = (int64_t)ptr_off[ko.r2] + (int64_t)(int32_t)(int64_t)ko.imm;
+                    for (uint32_t e = 0u; e < n_hoist; e++) {
+                        if (wscr.sl.h_ptr_slot[e] == psl && (int64_t)wscr.sl.h_disp[e] == td && wscr.sl.h_op[e] == kop) {
+                            wscr.sl.rw_pc[n_rw]  = (uint16_t)k;
+                            wscr.sl.rw_ent[n_rw] = (uint8_t)e;
+                            n_rw++;
+                            break;
+                        }
+                    }
+                }
+                step_ptr_prov(ko, k);
+            }
+            if (n_rw == 0u) continue;
+
+            // Check buffer capacity
+            uint32_t hdr_len = is_dowhile ? 0u : (jcc_idx - hdr + 1u);
+            uint32_t est_len = n + hdr_len + n_hoist * 3u + 4u;
+            if (est_len >= MAX_OPT_IR_OPS) continue;
+
+            // Allocate one 8-byte stack slot per hoisted struct field
+            uint32_t cur_frame = (uint32_t)ops[2].imm;
+            for (uint32_t e = 0u; e < n_hoist; e++) {
+                cur_frame += 8u;
+                wscr.sl.h_new_disp[e] = -(int32_t)cur_frame;
+            }
+            cur_frame = (cur_frame + 15u) & ~15u;
+
+            uint32_t out_p = 0u;
+            for (uint32_t i = 0u; i < hdr; i++) {
+                wscr.idx_map[i] = (uint16_t)out_p;
+                wscr.buf[out_p++] = ops[i];
+            }
+            wscr.buf[2].imm = (uint64_t)cur_frame;
+
+            uint32_t preheader_entry = out_p;
+            uint32_t pre_jcc_pos = UINT32_MAX;
+            uint32_t pre_jmp_pos = UINT32_MAX;
+
+            if (!is_dowhile) {
+                for (uint32_t k = hdr; k <= jcc_idx; k++) {
+                    IrOp ho = ops[k];
+                    ho.flags &= 0x30u;
+                    if (k == jcc_idx) pre_jcc_pos = out_p;
+                    wscr.buf[out_p++] = ho;
+                }
+            }
+            for (uint32_t e = 0u; e < n_hoist; e++) {
+                uint8_t ld_op = wscr.sl.h_op[e];
+                uint8_t lw    = wscr.sl.h_w[e];
+                bool    lxmm  = (wscr.sl.h_xmm[e] != 0u);
+                uint8_t st_op = lxmm ? ((lw == 8u) ? IR_MOVSD_MX : IR_MOVSS_MX)
+                                     : ((lw == 8u) ? IR_MOV_MR64 : ((lw == 4u) ? IR_MOV_MR32 : ((lw == 2u) ? IR_MOV_MR16 : IR_MOV_MR8)));
+                uint8_t reg   = lxmm ? XMM0 : RAX;
+                wscr.buf[out_p++] = {IR_MOV_RM64, RAX, RBP, 0u, 0u, (uint64_t)(int64_t)wscr.sl.h_ptr_slot[e]};
+                wscr.buf[out_p++] = {ld_op, reg, RAX, 0u, 0u, (uint64_t)(int64_t)wscr.sl.h_disp[e]};
+                wscr.buf[out_p++] = {st_op, RBP, reg, 0u, 0u, (uint64_t)(int64_t)wscr.sl.h_new_disp[e]};
+            }
+            if (!is_dowhile) {
+                pre_jmp_pos = out_p;
+                wscr.buf[out_p++] = {IR_JMP, 0, 0, 0u, 0u, 0ULL};
+            }
+
+            uint32_t new_hdr = out_p;
+            uint32_t new_body_start = out_p;
+            for (uint32_t i = hdr; i < n; i++) {
+                if (i == body_start) new_body_start = out_p;
+                wscr.idx_map[i] = (uint16_t)out_p;
+                wscr.buf[out_p++] = ops[i];
+            }
+            wscr.idx_map[n] = (uint16_t)out_p;
+
+            if (!is_dowhile) {
+                wscr.buf[pre_jcc_pos].imm = (uint64_t)wscr.idx_map[latch + 1u];
+                wscr.buf[pre_jmp_pos].imm = (uint64_t)new_body_start;
+            }
+
+            // Rewrite all matched in-loop loads to load from the hoisted RBP stack slot!
+            for (uint32_t r = 0u; r < n_rw; r++) {
+                uint32_t out_k = (uint32_t)wscr.idx_map[wscr.sl.rw_pc[r]];
+                uint8_t  ent   = wscr.sl.rw_ent[r];
+                wscr.buf[out_k].r2  = RBP;
+                wscr.buf[out_k].imm = (uint64_t)(int64_t)wscr.sl.h_new_disp[ent];
+            }
+
+            // Remap all original jumps
             for (uint32_t orig_i = 0u; orig_i < n; orig_i++) {
                 uint8_t kop = ops[orig_i].op;
                 if (kop == IR_JMP || kop == IR_JCC) {
@@ -5349,12 +5909,12 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
 
         if (func_has_opt_hazards(ops, n, env, lane)) continue;
 
-        // Fast 32-lane pre-scan: detect self-calls & backward jumps upfront!
+        // Fast 32-lane pre-scan: detect self-calls & backward jumps (including do-while IR_JCC!) upfront!
         uint32_t my_pre = 0u;
         for (uint32_t i = lane; i < n; i += 32u) {
             const IrOp o = ops[i];
             if (o.op == IR_CALL_SYM && (uint32_t)o.imm == fj.sym_id) my_pre |= 1u;
-            else if (o.op == IR_JMP && (uint32_t)o.imm < i) my_pre |= 2u;
+            else if ((o.op == IR_JMP || o.op == IR_JCC) && (uint32_t)o.imm < i) my_pre |= 2u;
         }
         for (int off = 16; off > 0; off >>= 1) my_pre |= __shfl_xor_sync(0xFFFFFFFFu, my_pre, off);
         bool has_self_call = ((my_pre & 1u) != 0u);
@@ -5421,20 +5981,27 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
             ops[2].op == IR_PROLOGUE_SUB_RSP && ops[2].aux <= 16u && ops[2].imm <= 0x20000000ULL) {
             uint32_t my_cand_loop = 0u;
             for (uint32_t latch = 5u + lane; latch + 1u < n; latch += 32u) {
-                if (ops[latch].op != IR_JMP) continue;
+                uint8_t lop = ops[latch].op;
+                if (lop != IR_JMP && lop != IR_JCC) continue;
                 uint32_t hdr = (uint32_t)ops[latch].imm;
                 if (hdr < 3u || hdr >= latch) continue;
-                uint32_t hdr_lim = (hdr + 22u < latch) ? (hdr + 22u) : latch;
-                bool hdr_jcc = false;
-                for (uint32_t k = hdr; k < hdr_lim; k++) {
-                    if (k > hdr && (ops[k].flags & 1u)) break;
-                    if (ops[k].op == IR_JCC) {
-                        if ((uint32_t)ops[k].imm == latch + 1u) hdr_jcc = true;
-                        break;
+                if (lop == IR_JMP) {
+                    uint32_t hdr_lim = (hdr + 22u < latch) ? (hdr + 22u) : latch;
+                    bool hdr_jcc = false;
+                    for (uint32_t k = hdr; k < hdr_lim; k++) {
+                        if (k > hdr && (ops[k].flags & 1u)) break;
+                        if (ops[k].op == IR_JCC) {
+                            if ((uint32_t)ops[k].imm == latch + 1u) hdr_jcc = true;
+                            break;
+                        }
+                        if (!is_pure_header_op(ops[k])) break;
                     }
-                    if (!is_pure_header_op(ops[k])) break;
+                    if (!hdr_jcc) {
+                        int32_t q = (int32_t)latch - 1;
+                        while (q > (int32_t)hdr && ops[q].op == IR_NOP) q--;
+                        if (!(q > (int32_t)hdr && ops[q].op == IR_JCC && (uint32_t)ops[q].imm == latch + 1u)) continue;
+                    }
                 }
-                if (!hdr_jcc) continue;
                 // Quick reject loops containing any call/asm/atomic/rep!
                 bool has_call = false;
                 for (uint32_t k = hdr; k <= latch; k++) {
@@ -5448,12 +6015,15 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                 if (!has_call) { my_cand_loop = 1u; break; }
             }
             if (__any_sync(0xFFFFFFFFu, my_cand_loop != 0u)) {
+                uint32_t tu_vol_bits = d_tu_has_vol_type[fj.tu_id] |
+                    (((env.pch_src != nullptr || (fj.func_flags & 256u) != 0u)) ? pch_vol : 0u);
                 bool has_vol = true;
                 uint8_t restrict_mask = 0u;
-                inspect_func_tokens_for_licm_warp(ts, pch_ts, d_tus[fj.tu_id], fj, env, lane, has_vol, restrict_mask);
-                bool tu_vol = (d_tu_has_vol_type[fj.tu_id] != 0u) ||
-                              ((env.pch_src != nullptr || (fj.func_flags & 256u) != 0u) && pch_vol != 0u);
+                inspect_func_tokens_for_licm_warp(ts, pch_ts, d_tus[fj.tu_id], fj, env, lane,
+                                                  (tu_vol_bits & 2u) != 0u, has_vol, restrict_mask);
+                bool tu_vol = ((tu_vol_bits & 1u) != 0u);
                 bool allow_non_rbp = !has_vol && !tu_vol;
+                bool strict_alias  = ((cfl & CF_NO_STRICT_ALIASING) == 0u);
 
                 uint32_t hoisted_lo = 0u, hoisted_hi = 0u;
                 bool loop_opt_hit = false;
@@ -5473,7 +6043,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                 }
                 // Pass 3B: Trap-Safe Natural-Loop LICM
                 for (int iter = 0; iter < 4; iter++) {
-                    if (!run_licm_one_loop(ops, n, lane, allow_non_rbp, restrict_mask, ret_gp,
+                    if (!run_licm_one_loop(ops, n, lane, allow_non_rbp, strict_alias, restrict_mask, ret_gp,
                                            d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc,
                                            hoisted_lo, hoisted_hi, analysis_valid)) {
                         break;
@@ -5487,6 +6057,18 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                         if (!run_row_base_hoist(ops, n, lane, ret_gp,
                                                 d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc,
                                                 analysis_valid)) {
+                            break;
+                        }
+                        loop_opt_hit = true;
+                        any_changed = true;
+                    }
+                }
+                // Pass 3D: Store-Free / Disjoint-Struct-Field / Strict-Aliasing Invariant Load LICM (while + do-while!)
+                if (allow_non_rbp) {
+                    for (int iter = 0; iter < 2; iter++) {
+                        if (!run_struct_load_licm(ops, n, lane, strict_alias, restrict_mask, ret_gp,
+                                                  d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc,
+                                                  analysis_valid)) {
                             break;
                         }
                         loop_opt_hit = true;
