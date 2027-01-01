@@ -4148,7 +4148,7 @@ void launch_opt_regalloc(
     uint32_t blocks = warp_blocks;
     uint32_t max_needed = (num_jobs + 3u) / 4u;
     if (blocks > max_needed) blocks = max_needed;
-    if (blocks > 64u) blocks = 64u;
+    if (blocks > 246u) blocks = 246u;
     if (blocks < 1u) blocks = 1u;
 
     static std::mutex s_scr_mu;
@@ -4160,7 +4160,9 @@ void launch_opt_regalloc(
     }
 
     static std::once_flag s_attr_once;
-    std::call_once(s_attr_once, []() { gpu_prefer_max_l1(k_arch_d_opt_regalloc); });
+    std::call_once(s_attr_once, []() {
+        cudaFuncSetAttribute(k_arch_d_opt_regalloc, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    });
     k_arch_d_opt_regalloc<<<blocks, 128>>>(
         d_jobs, d_sorted_job_idx, d_envs, d_src, num_jobs, d_next_job, d_ir_arena, d_meta, d_opt_tr, d_scr);
 }
