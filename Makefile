@@ -44,7 +44,15 @@ clean:
 .PHONY: all test clean
 
 # Separate executable and build tree. No CUDA SDK needed for this target.
-.PHONY: metal test-metal
+.PHONY: metal test-metal metal-arm64-kernel test-metal-arm64-kernel
+metal-arm64-kernel:
+	$(MAKE) -f src/metal/kernel/Makefile all
+
+# Run the optional Linux integration test with LLVM 21 and qemu-aarch64.
+test-metal-arm64-kernel: metal-arm64-kernel
+	$(MAKE) -f src/metal/kernel/Makefile import
+	python3 tests/metal_arm64_kernel.py build/k64
+
 metal:
 	$(MAKE) -f src/metal/Makefile
 test-metal: metal
@@ -55,6 +63,7 @@ test-metal: metal
 	$(CC) -std=c99 -pedantic-errors -fsyntax-only build/metal/check-types.c
 	python3 tests/metal_backend.py build/metal/gpucc
 	python3 tests/metal_arm64.py build/metal/gpucc
+	python3 tests/metal_arm64_linux.py build/metal/gpucc
 	python3 tests/metal_arm64_parallel.py build/metal/gpucc
 	python3 tests/metal_arm64_compat.py build/metal/gpucc
 	python3 tests/metal_arm64_neon.py build/metal/gpucc

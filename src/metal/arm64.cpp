@@ -844,7 +844,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
                        line.substr(0,29) != "#pragma clang assume_nonnull " &&
                        line != "#pragma clang attribute push" && line != "#pragma clang attribute pop" &&
                        line.find("#pragma clang attribute (__attribute__((availability(") != 0)
-                throw runtime_error("arm64-darwin requires directive-free C (use -E -P) at byte " +
+                throw runtime_error("ARM64 requires directive-free C (use -E -P) at byte " +
                                 std::to_string(prev-td.pp_off));
             if (end == rest.npos) break;
             rest.remove_prefix(end+1);
@@ -2143,7 +2143,7 @@ void ArmUnit::collect(const TokenStreamSoA& ts, const TuDesc& td, const uint32_t
         }
     }
     if (start != end || (definitions.empty() && globals.empty() && assembly.empty() && aliases.empty()))
-        throw runtime_error("arm64-darwin expects object or function definitions");
+        throw runtime_error("ARM64 expects object or function definitions");
     gap(td.pp_off + td.pp_len,true);
     // Pointers have a known layout even when their referenced structure
     // is declared later (or contains a pointer back to the same type).

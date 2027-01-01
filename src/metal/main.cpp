@@ -661,7 +661,7 @@ void BuildRequest::build(Input& in, bool prefetched) {
                 simple += u.leaves;
                 wide += u.statements;
                 counts[in.first+i].functions = u.definitions.size();
-                counts[in.first+i].external = !u.assembly.empty();
+                counts[in.first+i].external = !arm_linux && !u.assembly.empty();
             }
             if (simple + wide > (1u << 20) || wide > (1u << 17))
                 throw runtime_error("too many ARM64 functions in batch");
@@ -1400,9 +1400,9 @@ void BuildRequest::run(const Request& argv, string& result, string& diagnostics)
         snprintf(line, sizeof(line), " arm_workers=%zu arm_auto=%u arm_cpu_units=%zu arm_tail_ms=%.3f arm_ir_ops=%zu arm_ir_literals=%zu arm_scratch_bytes=%zu",
                  times.arm_workers, unsigned(arm_auto), times.arm_cpu_units, times.arm_tail_ms, times.arm_ir_ops, times.arm_ir_literals, times.arm_scratch);
         result.insert(result.size()-1, line);
-        snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f macho_ms=%.3f arm_record_bytes=%zu arm_fields=%zu gpu_parallel_blocks=%zu gpu_parallel_tokens=%zu"
+        snprintf(line, sizeof(line), " arm_collect_ms=%.3f arm_stage_ms=%.3f arm_emit_ms=%.3f %s=%.3f arm_record_bytes=%zu arm_fields=%zu gpu_parallel_blocks=%zu gpu_parallel_tokens=%zu"
                  " gpu_statement_lists=%zu gpu_expression_parts=%zu gpu_scattered_blocks=%zu gpu_expression_trees=%zu gpu_typed_operators=%zu gpu_type_candidates=%zu",
-                 times.record, times.staging, times.lower_wall, times.assembly, times.arm_record_bytes, times.arm_fields, times.parallel_blocks, times.parallel_tokens,
+                 times.record, times.staging, times.lower_wall, arm_linux ? "elf_ms" : "macho_ms", times.assembly, times.arm_record_bytes, times.arm_fields, times.parallel_blocks, times.parallel_tokens,
                  times.list_blocks, times.expression_blocks, times.scattered_blocks, times.tree_blocks, times.tree_operators, times.type_candidates);
         result.insert(result.size()-1, line);
     }
