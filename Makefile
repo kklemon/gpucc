@@ -101,6 +101,7 @@ test: all
 	./build/gpucc tests/builtins_test.c -lm -o build/test_builtins && ./build/test_builtins
 	@echo "==> Running conformance test suite..."
 	./build/gpucc tests/conformance_test.c -o build/test_conformance && ./build/test_conformance
+	./build/gpucc tests/vector_test.c -o build/test_vector && ./build/test_vector
 	@echo "==> All test suites passed!"
 
 clean:
