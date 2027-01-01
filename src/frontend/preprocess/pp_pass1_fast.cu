@@ -452,6 +452,8 @@ __device__ __noinline__ void pp_rec_if_bc_deps_ni(
             int32_t m1 = pp_bc_lookup_joined(lst, sh, vfs_data + bi.aux, bi.len, bi.val, true);
             if (m1 >= 0) { if (lst.macros[m1].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[m1].def_id); }
             else push_undef_dep(bi.val);
+        } else if (bi.op == IBC_CALL_HAS_PRED) {
+            push_undef_dep(bi.val);
         }
     }
 }

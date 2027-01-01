@@ -848,7 +848,6 @@ __device__ __noinline__ void pp_expand_buffer(
                         (ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
                         (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) ||
                         (ilen == 13 && dev_streq_cstr(id, 13, "__has_include")) ||
-                        (pp_has_pred_kind(id, ilen) != 0u) ||
                         (ilen == 18 && dev_streq_cstr(id, 18, "__has_include_next")) ||
                         (ilen == 17 && dev_streq_cstr(id, 17, "__INCLUDE_LEVEL__")))) {
                         *ctx.hit_mut = true; return;

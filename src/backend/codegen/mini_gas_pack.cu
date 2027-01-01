@@ -297,9 +297,10 @@ namespace arch_d {
 void launch_check_real_asm(
     const TuEnv* d_envs,
     uint32_t num_tus,
-    uint32_t* d_flags)
+    uint32_t* d_flags,
+    cudaStream_t stream)
 {
-    k_check_real_asm<<<(num_tus + 63u) / 64u, 64>>>(d_envs, num_tus, d_flags);
+    k_check_real_asm<<<(num_tus + 63u) / 64u, 64, 0, stream>>>(d_envs, num_tus, d_flags);
 }
 
 void launch_mini_gas_count(
@@ -310,9 +311,10 @@ void launch_mini_gas_count(
     const IrOp* d_ir_arena,
     const IrFuncMeta* d_meta,
     uint32_t num_tus,
-    MiniTuCounts* d_cnts)
+    MiniTuCounts* d_cnts,
+    cudaStream_t stream)
 {
-    k_mini_gas_count<<<num_tus, 256>>>(d_src, d_tus, d_envs, d_jobs, d_ir_arena, d_meta, num_tus, d_cnts);
+    k_mini_gas_count<<<num_tus, 256, 0, stream>>>(d_src, d_tus, d_envs, d_jobs, d_ir_arena, d_meta, num_tus, d_cnts);
 }
 
 void launch_mini_gas_pack(
@@ -328,9 +330,10 @@ void launch_mini_gas_pack(
     host_asm::MiniAliasDesc* d_aliases,
     IrOp* d_ops,
     char* d_strs,
-    char* d_asms)
+    char* d_asms,
+    cudaStream_t stream)
 {
-    k_mini_gas_pack<<<num_tus, 256>>>(
+    k_mini_gas_pack<<<num_tus, 256, 0, stream>>>(
         d_src, d_tus, d_envs, d_jobs, d_ir_arena, d_meta, num_tus,
         d_offs, d_funcs, d_aliases, d_ops, d_strs, d_asms);
 }

@@ -445,14 +445,18 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     // Reclaim dead call-argument & fn-ptr temp slots (cuts kernel stack frame sizes ~2-3x!)
     if (!any_arg_expr_alloc) {
         int32_t rewind_to = f_before_args;
-        if (cf_opt_level(env->compile_flags) >= 2u &&
-            escaped_frame_hwm > rewind_to && escaped_frame_hwm < 24576) {
-            rewind_to = escaped_frame_hwm;
+        if constexpr (!KERNEL_MODEL) {
+            if (cf_opt_level(env->compile_flags) >= 2u &&
+                escaped_frame_hwm > rewind_to && escaped_frame_hwm < 24576) {
+                rewind_to = escaped_frame_hwm;
+            }
         }
         if (frame_used > rewind_to) {
             frame_used = rewind_to;
-            for (int d = 0; d < 4; d++) {
-                if (lv_addr_slots[d] < -frame_used) lv_addr_slots[d] = 0;
+            if constexpr (!KERNEL_MODEL) {
+                for (int d = 0; d < 4; d++) {
+                    if (lv_addr_slots[d] < -frame_used) lv_addr_slots[d] = 0;
+                }
             }
         }
     }
@@ -1470,10 +1474,11 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                         lf = LVF_NULL_CONST;
                     }
                     uint32_t res_tid = tu_strip_atomic(*env, tid);
-                    if (cf_opt_level(env->compile_flags) >= 2u &&
-                        (src_t.kind == TY_I128 || src_t.kind == TY_U128) && ty_is_int(dst_t) && dst_t.kind != TY_BOOL) {
-                        if (fc_opt_arith::try_fold_i128_shr_to_scalar(a, cast_un_ir_s, src_t.kind == TY_U128) ||
-                            fc_opt_arith::try_fold_i128_lea_load(a, cast_un_ir_s, 0)) {
+                    if constexpr (!KERNEL_MODEL) {
+                        if (cf_opt_level(env->compile_flags) >= 2u &&
+                            (src_t.kind == TY_I128 || src_t.kind == TY_U128) && ty_is_int(dst_t) && dst_t.kind != TY_BOOL &&
+                            (fc_opt_arith::try_fold_i128_shr_to_scalar(a, cast_un_ir_s, src_t.kind == TY_U128) ||
+                             fc_opt_arith::try_fold_i128_lea_load(a, cast_un_ir_s, 0))) {
                             emit_cast((src_t.kind == TY_U128) ? TID_U64 : TID_I64, res_tid);
                         } else {
                             emit_cast(from, res_tid);
@@ -1582,11 +1587,13 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         uint32_t amp_tok = cur.pos;
         cur.pos++;
         ExprVal lv = gen_addr(depth + 1);
-        if (cf_opt_level(env->compile_flags) >= 2u && !a.overflow && a.pos > 0u && a.pos <= a.cap) {
-            const IrOp& lo = a.ops[a.pos - 1u];
-            if (lo.op == IR_LEA && lo.r2 == RBP && (lo.flags & 0x30u) == 0u) {
-                int32_t ld = (int32_t)(int64_t)lo.imm;
-                if (ld < 0 && -ld > escaped_frame_hwm && -ld < 24576) escaped_frame_hwm = -ld;
+        if constexpr (!KERNEL_MODEL) {
+            if (cf_opt_level(env->compile_flags) >= 2u && !a.overflow && a.pos > 0u && a.pos <= a.cap) {
+                const IrOp& lo = a.ops[a.pos - 1u];
+                if (lo.op == IR_LEA && lo.r2 == RBP && (lo.flags & 0x30u) == 0u) {
+                    int32_t ld = (int32_t)(int64_t)lo.imm;
+                    if (ld < 0 && -ld > escaped_frame_hwm && -ld < 24576) escaped_frame_hwm = -ld;
+                }
             }
         }
         if (lv.bit_width > 0) {

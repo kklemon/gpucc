@@ -98,6 +98,35 @@ static inline uint32_t crc32_slice8(const uint8_t* data, size_t len) {
     return crc32_slice8_update(0xFFFFFFFFu, data, len) ^ 0xFFFFFFFFu;
 }
 
+static inline uint32_t crc32_copy_slice8(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t len) {
+    const auto& tbl = crc32_tables().t;
+    uint32_t crc = 0xFFFFFFFFu;
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        std::memcpy(&w, src + i, 8);
+        std::memcpy(dst + i, &w, 8);
+        uint32_t lo = (uint32_t)w ^ crc;
+        uint32_t hi = (uint32_t)(w >> 32);
+        crc = tbl[7][lo & 0xFFu] ^
+              tbl[6][(lo >> 8) & 0xFFu] ^
+              tbl[5][(lo >> 16) & 0xFFu] ^
+              tbl[4][(lo >> 24) & 0xFFu] ^
+              tbl[3][hi & 0xFFu] ^
+              tbl[2][(hi >> 8) & 0xFFu] ^
+              tbl[1][(hi >> 16) & 0xFFu] ^
+              tbl[0][(hi >> 24) & 0xFFu];
+        i += 8;
+    }
+    while (i < len) {
+        uint8_t b = src[i];
+        dst[i] = b;
+        crc = tbl[0][(crc ^ b) & 0xFFu] ^ (crc >> 8);
+        ++i;
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 static uint32_t gf2_matrix_times(const uint32_t* mat, uint32_t vec) {
     uint32_t sum = 0;
     while (vec) {
@@ -531,7 +560,7 @@ bool build_linux_bzimage(
     std::memcpy(gz, kGzHdr, 10);
 
     auto& tp = FastThreadPool::instance();
-    int nt = (num_threads > 0) ? std::min(num_threads, tp.num_threads()) : std::min(tp.num_threads(), 16);
+    int nt = (num_threads > 0) ? std::min(num_threads, tp.num_threads()) : std::min(tp.num_threads(), 32);
     nt = std::min<int>(nt, (int)std::max<size_t>(1, num_blocks));
 
     std::vector<uint32_t> gz_crc_part(nt, 0);
@@ -557,9 +586,8 @@ bool build_linux_bzimage(
             uint32_t pay_crc = 0;
             if (blen > 0) {
                 const uint8_t* src = vmlinux_elf + src_off;
-                std::memcpy(dst + 5, src, blen);
-                // SINGLE CRC32 pass over payload (reused for BOTH gzip CRC32 and bzImage CRC32!)
-                pay_crc = crc32_slice8(src, blen);
+                // FUSED single-pass L1-hot copy + CRC32 (reused for BOTH gzip CRC32 and bzImage CRC32!)
+                pay_crc = crc32_copy_slice8(dst + 5, src, blen);
             }
             if (blen == kBlockMax) {
                 uint32_t blk_bc = gf2_matrix_times(bmats.m_65535, hdr_crc) ^ pay_crc;

@@ -198,7 +198,6 @@ inline __device__ __noinline__ bool pp_is_clean_span(const char* s, uint32_t len
 __device__ __forceinline__ bool pp_is_special_builtin_mut(const char* s, uint32_t ilen) {
     if (ilen < 8u || s[0] != '_' || s[1] != '_') return false;
     if (pp_is_special_builtin(s, ilen)) return true;
-    if (pp_has_pred_kind(s, ilen) != 0u) return true;
     if (ilen == 13u) return dev_streq_cstr(s, 13, "__has_include");
     if (ilen == 17u) return dev_streq_cstr(s, 17, "__INCLUDE_LEVEL__");
     if (ilen == 18u) return dev_streq_cstr(s, 18, "__has_include_next");
@@ -271,6 +270,7 @@ __device__ __forceinline__ bool pp_slice_needs_expand(
                         if (hit_mut) *hit_mut = true;
                         return true;
                     }
+                    if (for_if_expr && pp_has_pred_kind(s + k, ilen) != 0u) return true;
                 } else {
                     if (pp_is_special_builtin(s + k, ilen)) return true;
                     if (for_if_expr && pp_has_pred_kind(s + k, ilen) != 0u) return true;

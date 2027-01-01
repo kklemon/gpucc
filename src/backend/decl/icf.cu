@@ -56,6 +56,22 @@ __device__ inline bool icf_hash_func_sig(const TuEnv& env, uint32_t ftid, uint64
     return true;
 }
 
+__device__ __forceinline__ bool icf_is_func_magic_ident(const char* s, uint32_t len) {
+    if (len == 8u) {
+        return s[0]=='_' && s[1]=='_' && s[2]=='f' && s[3]=='u' && s[4]=='n' && s[5]=='c' && s[6]=='_' && s[7]=='_';
+    }
+    if (len == 12u) {
+        return s[0]=='_' && s[1]=='_' && s[2]=='F' && s[3]=='U' && s[4]=='N' && s[5]=='C' &&
+               s[6]=='T' && s[7]=='I' && s[8]=='O' && s[9]=='N' && s[10]=='_' && s[11]=='_';
+    }
+    if (len == 19u) {
+        return s[0]=='_' && s[1]=='_' && s[2]=='P' && s[3]=='R' && s[4]=='E' && s[5]=='T' && s[6]=='T' &&
+               s[7]=='Y' && s[8]=='_' && s[9]=='F' && s[10]=='U' && s[11]=='N' && s[12]=='C' && s[13]=='T' &&
+               s[14]=='I' && s[15]=='O' && s[16]=='N' && s[17]=='_' && s[18]=='_';
+    }
+    return false;
+}
+
 __device__ inline bool icf_compute_key(
     const TokenStreamSoA& ts,
     const TuEnv* __restrict__ d_envs,
@@ -70,9 +86,9 @@ __device__ inline bool icf_compute_key(
     int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[fj.tu_id] : -1;
     uint32_t pch_ns = (pid >= 0) ? d_pch_envs[pid].num_syms : 0u;
 
-    // Case 1: PCH-resident function (`FJ_IN_PCH_TS`) -> O(1) exact token-range key (up to 4096 toks)!
+    // Case 1: PCH-resident function (`FJ_IN_PCH_TS`) -> O(1) exact token-range key (up to 1024 toks)!
     if ((fj.func_flags & 256u) != 0u) {
-        if (pid < 0 || fj.sym_id >= pch_ns || fj.tok_len > 4096u) return false;
+        if (pid < 0 || fj.sym_id >= pch_ns || fj.tok_len > 1024u) return false;
         out_lo = ((uint64_t)(fj.body_start + 1u) << 32) | ((uint64_t)fj.body_end ^ ((uint64_t)(uint32_t)pid * 0x9e3779b1u));
         out_hi = ((uint64_t)(uint32_t)pid) | ((uint64_t)env.compile_flags << 16) | (1ULL << 63);
         out_is_pch = true;
@@ -81,7 +97,7 @@ __device__ inline bool icf_compute_key(
 
     // Case 2: Non-PCH `static inline` function -> 128-bit deep signature + token + symbol fingerprint!
     // Supports post-PCH external/static function calls & global variables via zero-copy code + reloc remapping!
-    if (!(fj.func_flags & 1u) || fj.tok_len < 4u || fj.tok_len > 2048u) return false;
+    if (!(fj.func_flags & 1u) || fj.tok_len < 4u || fj.tok_len > 1024u) return false;
     if (fj.type_id >= env.max_types) return false;
     const TypeRec& ft = env.types[fj.type_id];
     if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > 12u) return false;
@@ -138,10 +154,12 @@ __device__ inline bool icf_compute_key(
             }
             if (!is_param) {
                 uint32_t off = __ldg(ts.d_off + p), len = __ldg(ts.d_len + p);
+                if (icf_is_func_magic_ident(ts.d_src + off, len)) return false;
                 int32_t sid = tu_find_sym_ro(env, ts.d_src, env.sym_hash, tv, ts.d_src + off, len);
                 if (sid >= 0) {
                     const SymRec& sr = env.syms[sid];
                     if ((uint32_t)sid < pch_ns) {
+                        if (sr.kind == SYM_FUNC && (sr.is_inline_asm == 1 || sr.is_inline_asm == 4)) return false;
                         icf_mix(h0, h1, ((uint64_t)sid << 8) | (uint64_t)sr.is_inline_asm | ((uint64_t)sr.kind << 4));
                         if (sr.kind == SYM_ENUMVAL) icf_mix(h0, h1, (uint64_t)sr.val);
                         else if (sr.is_inline_asm == 2) icf_mix(h0, h1, ((uint64_t)sr.body_end << 32) | (uint64_t)sr.body_start);
@@ -215,14 +233,35 @@ __global__ void k_icf_claim(
         if (prev == 0ULL) {
             d_ht[slot].key_hi    = khi;
             d_ht[slot].canon_jid = jid;
-            // ONLY 1 winning thread per unique PCH body checks for TK_ASM/TK_STR/TK_STATIC!
-            // (C `goto` is 100% intra-function and safe to deduplicate!)
+            // ONLY 1 winning thread per unique PCH body checks for TK_ASM/TK_STR/TK_STATIC/TK_EXTERN,
+            // __func__, post-PCH symbol lookups, and token-inlined inline-asm PCH callees (is_inline_asm == 1 or 4)!
             uint32_t bad_pch = 0u;
             if (is_pch && pch_ts.d_kind != nullptr) {
+                const TuEnv& env = d_envs[fj.tu_id];
+                int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[fj.tu_id] : -1;
+                uint32_t pch_ns = (pid >= 0) ? d_pch_envs[pid].num_syms : 0u;
                 uint32_t bs = fj.body_start, be = fj.body_end;
+                uint8_t prev_k = 0u;
                 for (uint32_t p = bs; p <= be; p++) {
                     uint8_t k = __ldg(pch_ts.d_kind + p);
-                    if (k == TK_ASM || k == TK_STR || k == TK_STATIC) { bad_pch = 1u; break; }
+                    if (k == TK_ASM || k == TK_STR || k == TK_STATIC || k == TK_EXTERN) { bad_pch = 1u; break; }
+                    if (k == TK_IDENT && prev_k != TK_DOT && prev_k != TK_ARROW) {
+                        uint32_t off = __ldg(pch_ts.d_off + p), len = __ldg(pch_ts.d_len + p);
+                        if (pch_ts.d_src && icf_is_func_magic_ident(pch_ts.d_src + off, len)) { bad_pch = 1u; break; }
+                        if (env.sym_hash && pch_ts.d_src) {
+                            uint64_t tv = __ldg(pch_ts.d_val + p);
+                            int32_t sid = tu_find_sym_ro(env, ts.d_src, env.sym_hash, tv, pch_ts.d_src + off, len);
+                            if (sid >= 0) {
+                                if ((uint32_t)sid >= pch_ns) { bad_pch = 1u; break; }
+                                const SymRec& sr = env.syms[sid];
+                                if (sr.kind == SYM_FUNC && (sr.is_inline_asm == 1 || sr.is_inline_asm == 4)) {
+                                    bad_pch = 1u;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    prev_k = k;
                 }
             }
             d_ht[slot].pad = bad_pch;
@@ -296,7 +335,7 @@ __global__ void k_icf_verify_canons(
         const IrOp* ops = d_ir_arena + fm.ir_off;
         for (uint32_t k = lane; k < fm.ir_len && !bad; k += 32u) {
             const IrOp o = ops[k];
-            if (o.op == IR_INLINE_ASM || o.op == IR_CLABEL || o.op == IR_ASM_BARRIER) {
+            if (o.op == IR_INLINE_ASM || o.op == IR_CLABEL) {
                 bad = 1u;
             } else if (o.op == IR_LEA_RIP_RELOC) {
                 if (o.r2 != REL_SYM) {
@@ -331,7 +370,8 @@ __global__ void k_icf_resolve_dups(
     const uint8_t* __restrict__ d_icf_ok,
     uint32_t* __restrict__ d_icf_fb,
     uint32_t* __restrict__ d_icf_fb_cnt,
-    uint32_t total_funcs)
+    uint32_t total_funcs,
+    uint32_t* __restrict__ d_icf_fb_keys)
 {
     uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
     if (jid >= total_funcs) return;
@@ -379,6 +419,9 @@ __global__ void k_icf_resolve_dups(
     fj.func_flags &= ~512u;
     uint32_t pos = atomicAdd(d_icf_fb_cnt, 1u);
     d_icf_fb[pos] = jid;
+    if (d_icf_fb_keys) {
+        d_icf_fb_keys[pos] = (fj.body_end >= fj.body_start) ? (fj.body_end - fj.body_start + 1u) : 1u;
+    }
 }
 
 __global__ void k_icf_mark_keep(
@@ -509,12 +552,13 @@ void launch_icf_resolve_dups(
     const int8_t* d_tu_pch_id, FuncJob* d_jobs,
     const IrOp* d_ir_arena, IrFuncMeta* d_meta,
     const uint32_t* d_icf_canon, const uint8_t* d_icf_ok,
-    uint32_t* d_icf_fb, uint32_t* d_icf_fb_cnt, uint32_t total_funcs)
+    uint32_t* d_icf_fb, uint32_t* d_icf_fb_cnt, uint32_t total_funcs,
+    uint32_t* d_icf_fb_keys)
 {
     if (total_funcs == 0u) return;
     k_icf_resolve_dups<<<(total_funcs + 255u) / 256u, 256>>>(
         d_src, d_envs, d_pch_envs, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
-        d_icf_canon, d_icf_ok, d_icf_fb, d_icf_fb_cnt, total_funcs);
+        d_icf_canon, d_icf_ok, d_icf_fb, d_icf_fb_cnt, total_funcs, d_icf_fb_keys);
 }
 
 void launch_icf_mark_keep(

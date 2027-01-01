@@ -43,13 +43,70 @@ struct MiniTuSlice {
     uint32_t top_asm_off, top_asm_len;
 };
 
+template <typename T>
+class MiniPinnedVec {
+public:
+    MiniPinnedVec() = default;
+    void set_external(const T* ptr, size_t n) {
+        owned_.clear();
+        ext_ptr_ = ptr;
+        ext_sz_  = n;
+    }
+    void resize(size_t n) {
+        ext_ptr_ = nullptr;
+        ext_sz_  = 0;
+        owned_.resize(n);
+    }
+    void clear() {
+        ext_ptr_ = nullptr;
+        ext_sz_  = 0;
+        owned_.clear();
+    }
+    template <typename It>
+    void assign(It first, It last) {
+        ext_ptr_ = nullptr;
+        ext_sz_  = 0;
+        owned_.assign(first, last);
+    }
+    void push_back(const T& v) {
+        if (ext_ptr_) {
+            owned_.assign(ext_ptr_, ext_ptr_ + ext_sz_);
+            ext_ptr_ = nullptr;
+            ext_sz_  = 0;
+        }
+        owned_.push_back(v);
+    }
+    MiniPinnedVec& operator=(const std::vector<T>& v) {
+        ext_ptr_ = nullptr;
+        ext_sz_  = 0;
+        owned_   = v;
+        return *this;
+    }
+    MiniPinnedVec& operator=(std::vector<T>&& v) {
+        ext_ptr_ = nullptr;
+        ext_sz_  = 0;
+        owned_   = std::move(v);
+        return *this;
+    }
+    T* data() { return ext_ptr_ ? const_cast<T*>(ext_ptr_) : owned_.data(); }
+    const T* data() const { return ext_ptr_ ? ext_ptr_ : owned_.data(); }
+    size_t size() const { return ext_ptr_ ? ext_sz_ : owned_.size(); }
+    bool empty() const { return size() == 0; }
+    const T& operator[](size_t i) const { return data()[i]; }
+    T& operator[](size_t i) { return data()[i]; }
+private:
+    const T* ext_ptr_ = nullptr;
+    size_t   ext_sz_  = 0;
+    std::vector<T> owned_;
+};
+
 struct MiniGasWavePack {
-    std::vector<MiniTuSlice>   tus;
-    std::vector<MiniFuncDesc>  funcs;
-    std::vector<MiniAliasDesc> aliases;
-    std::vector<IrOp>          ops;
-    std::vector<char>          strs;
-    std::vector<char>          asms;
+    std::vector<MiniTuSlice>     tus;
+    MiniPinnedVec<MiniFuncDesc>  funcs;
+    MiniPinnedVec<MiniAliasDesc> aliases;
+    MiniPinnedVec<IrOp>          ops;
+    MiniPinnedVec<char>          strs;
+    MiniPinnedVec<char>          asms;
 };
 
 struct TuAsmInput {

@@ -551,6 +551,14 @@ inline __device__ __noinline__ bool pp_eval_if_bc(
                 }
                 break;
             }
+            case IBC_CALL_HAS_PRED: {
+                if (sp >= 16) return false;
+                if (pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val) >= 0) return false;
+                vals[sp] = (int64_t)(inst.flags & 1u);
+                is_u &= ~(1u << sp);
+                sp++;
+                break;
+            }
             case IBC_CALL_UNDEF_CHK: {
                 if (sp >= 16) return false;
                 int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);

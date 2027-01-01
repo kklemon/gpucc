@@ -963,6 +963,8 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                         int32_t m1 = pp_bc_lookup_joined(st, sh, vfs.d_data + bi.aux, bi.len, bi.val, true);
                                         if (m1 >= 0) { if (st.macros[m1].def_epoch <= rec_entry_epoch) rec_push_dep(bi.val, st.macros[m1].def_id); }
                                         else rec_push_dep(bi.val, UINT32_MAX);
+                                    } else if (bi.op == IBC_CALL_HAS_PRED) {
+                                        rec_push_dep(bi.val, UINT32_MAX);
                                     }
                                 }
                             }

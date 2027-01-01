@@ -159,6 +159,7 @@ enum IfBcOp : uint8_t {
     IBC_TO_BOOL        = 13, // top = (top != 0) ? 1 : 0
     IBC_TERN_JZ        = 14, // pop cond; if cond==0 -> pc=aux
     IBC_JMP            = 15, // pc=aux
+    IBC_CALL_HAS_PRED  = 16, // __has_{builtin,attribute,c_attribute}(ID): flags&1 = const res, val = hash(ID), aux = off(ID), len = len(ID)
 };
 
 enum PpIfOp : uint8_t {

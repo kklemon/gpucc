@@ -1881,11 +1881,14 @@ struct IfBcCompiler {
                 ((nl == 8u && (dev_streq_cstr(data + ns, 8u, "__LINE__") || dev_streq_cstr(data + ns, 8u, "__FILE__"))) ||
                  (nl == 11u && dev_streq_cstr(data + ns, 11u, "__COUNTER__")) ||
                  (nl == 13u && dev_streq_cstr(data + ns, 13u, "__has_include")) ||
-                 (pp_has_pred_kind(data + ns, nl) != 0u) ||
                  (nl == 18u && dev_streq_cstr(data + ns, 18u, "__has_include_next")))) {
                 ok = false; return;
             }
+            uint8_t hpk = (c == '_') ? pp_has_pred_kind(data + ns, nl) : 0u;
             skip_ws();
+            if (hpk != 0u && !(p < end && data[p] == '(')) {
+                ok = false; return;
+            }
             if (p < end && data[p] == '(') {
                 uint32_t arg_s = ++p;
                 int pd = 1;
@@ -1899,6 +1902,29 @@ struct IfBcCompiler {
                 }
                 if (pd != 0) { ok = false; return; }
                 uint32_t arg_e = p - 1u;
+
+                // 0) __has_builtin(ID), __has_attribute(ID), __has_c_attribute(ID)
+                if (hpk != 0u) {
+                    uint32_t as = arg_s, ae = arg_e;
+                    while (as < ae && is_space_ch((unsigned char)data[as])) as++;
+                    while (ae > as && is_space_ch((unsigned char)data[ae - 1])) ae--;
+                    uint32_t al = ae - as;
+                    if (al > 0 && al <= 112u && is_ident_start_ch((unsigned char)data[as])) {
+                        bool all_id = true;
+                        uint64_t ah = 14695981039346656037ULL;
+                        for (uint32_t q = as; q < ae; q++) {
+                            unsigned char ch = (unsigned char)data[q];
+                            if (!is_ident_cont_ch(ch)) { all_id = false; break; }
+                            ah ^= ch; ah *= 1099511628211ULL;
+                        }
+                        if (all_id) {
+                            uint8_t pre_res = (pp_eval_has_pred(hpk, data + as, al) != 0) ? 1u : 0u;
+                            emit(IBC_CALL_HAS_PRED, pre_res, ah, as, (uint16_t)al);
+                            return;
+                        }
+                    }
+                    ok = false; return;
+                }
 
                 // 1) __GNUC_PREREQ(maj, min) and __GLIBC_PREREQ(maj, min)
                 if ((nl == 13u && dev_streq_cstr(data + ns, 13u, "__GNUC_PREREQ")) ||

@@ -990,11 +990,13 @@ __device__ inline int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ inline int32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::alloc_stack_escaped(uint32_t size, uint32_t align) {
-    if (cf_opt_level(env->compile_flags) >= 2u && max_frame_used < 24576) {
-        if (frame_used < max_frame_used) frame_used = max_frame_used;
-        int32_t s = alloc_stack(size, align);
-        if (max_frame_used > escaped_frame_hwm && max_frame_used < 24576) escaped_frame_hwm = max_frame_used;
-        return s;
+    if constexpr (!KERNEL_MODEL) {
+        if (cf_opt_level(env->compile_flags) >= 2u && max_frame_used < 24576) {
+            if (frame_used < max_frame_used) frame_used = max_frame_used;
+            int32_t s = alloc_stack(size, align);
+            if (max_frame_used > escaped_frame_hwm && max_frame_used < 24576) escaped_frame_hwm = max_frame_used;
+            return s;
+        }
     }
     return alloc_stack(size, align);
 }
@@ -1004,6 +1006,10 @@ template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ inline bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::local_addr_taken_ahead(
     uint32_t start_p, uint64_t nh, uint32_t nl) const
 {
+    if constexpr (KERNEL_MODEL) {
+        (void)start_p; (void)nh; (void)nl;
+        return false;
+    }
     if (cf_opt_level(env->compile_flags) < 2u || scope_depth < 2u ||
         frame_used >= max_frame_used || max_frame_used >= 24576) {
         return false;
@@ -1147,14 +1153,18 @@ __device__ inline void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::pop
         if (reclaim_frame && scope_depth >= 1u &&
             num_labels == sc->scope_label_base[scope_depth]) {
             int32_t target_frame = sc->scope_frame_base[scope_depth];
-            if (cf_opt_level(env->compile_flags) >= 2u &&
-                escaped_frame_hwm > target_frame && escaped_frame_hwm < 24576) {
-                target_frame = escaped_frame_hwm;
+            if constexpr (!KERNEL_MODEL) {
+                if (cf_opt_level(env->compile_flags) >= 2u &&
+                    escaped_frame_hwm > target_frame && escaped_frame_hwm < 24576) {
+                    target_frame = escaped_frame_hwm;
+                }
             }
             if (frame_used > target_frame) {
                 frame_used = target_frame;
-                for (int d = 0; d < 4; d++) {
-                    if (lv_addr_slots[d] < -frame_used) lv_addr_slots[d] = 0;
+                if constexpr (!KERNEL_MODEL) {
+                    for (int d = 0; d < 4; d++) {
+                        if (lv_addr_slots[d] < -frame_used) lv_addr_slots[d] = 0;
+                    }
                 }
             }
         }

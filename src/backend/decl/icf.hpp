@@ -37,7 +37,8 @@ void launch_icf_resolve_dups(
     const int8_t* d_tu_pch_id, FuncJob* d_jobs,
     const IrOp* d_ir_arena, IrFuncMeta* d_meta,
     const uint32_t* d_icf_canon, const uint8_t* d_icf_ok,
-    uint32_t* d_icf_fb, uint32_t* d_icf_fb_cnt, uint32_t total_funcs);
+    uint32_t* d_icf_fb, uint32_t* d_icf_fb_cnt, uint32_t total_funcs,
+    uint32_t* d_icf_fb_keys = nullptr);
 
 void launch_icf_mark_keep(
     FuncJob* d_jobs, const uint32_t* d_icf_canon, uint32_t total_funcs);

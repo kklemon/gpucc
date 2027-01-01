@@ -2827,6 +2827,28 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
             }
             if (!step_clean) continue;
 
+            // Preserve 1x inner vertical-filter tap reduction loops (`val += src[j][i] * filter[j]`)
+            // so `ir_opt_simd` can outer-loop-vectorize `yuv2planeX_8_c` (8-wide AVX2) and CSE
+            // `yuv2rgb*_X_c` dual-accumulator vertical filters (11 insns/tap vs 22+ scalar unrolled)!
+            if ((compile_flags & CF_NO_VECTORIZE) == 0u) {
+                bool has_non_rbp_st = false;
+                bool has_ptr_arr_ld = false;
+                bool has_s16_ld     = false;
+                bool has_imul32     = false;
+                for (uint32_t k = ld.body_start; k < ld.step_start; k++) {
+                    uint8_t kop = ops[k].op;
+                    uint8_t sw = 0u; bool sxmm = false;
+                    if (is_mem_store_op(kop, sw, sxmm) && ops[k].r1 != RBP && ops[k].r1 != RSP) {
+                        has_non_rbp_st = true;
+                        break;
+                    }
+                    if (kop == IR_MOV_RM64 && ops[k].r2 != RBP && ops[k].r2 != RSP) has_ptr_arr_ld = true;
+                    else if (kop == IR_MOVSX_RM16 && ops[k].r2 != RBP && ops[k].r2 != RSP) has_s16_ld = true;
+                    else if (kop == IR_IMUL_RR32) has_imul32 = true;
+                }
+                if (!has_non_rbp_st && has_ptr_arr_ld && has_s16_ld && has_imul32) continue;
+            }
+
             // Count IV loads in body so our buffer-size estimate is exact even if every load emits an offset op
             uint32_t n_iv_loads = 0u;
             for (uint32_t k = ld.body_start; k < ld.step_start; k++) {

@@ -1049,16 +1049,24 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
                     } else if (sret_rbp_off != 0) {
                         // Copy struct at [RAX] to hidden sret ptr at [rbp + sret_rbp_off] and return sret ptr in RAX!
                         uint32_t ssz = env->types[ret_tid].size;
-                        uint32_t opt_lv = cf_opt_level(env->compile_flags);
-                        uint32_t max_direct = (opt_lv >= 1u) ? (cf_is_opt_size(env->compile_flags) ? 16u : 64u) : 0u;
-                        if (ssz <= max_direct) {
-                            a.mov_rm64(R10, RBP, sret_rbp_off);
-                            uint32_t off = 0u;
-                            while (off + 8u <= ssz) { a.mov_rm64(RDX, RAX, (int32_t)off); a.mov_mr64(R10, (int32_t)off, RDX); off += 8u; }
-                            if (off + 4u <= ssz) { a.mov_rm32(RDX, RAX, (int32_t)off); a.mov_mr32(R10, (int32_t)off, RDX); off += 4u; }
-                            if (off + 2u <= ssz) { a.movzx_rm16(RDX, RAX, (int32_t)off); a.mov_mr16(R10, (int32_t)off, RDX); off += 2u; }
-                            if (off + 1u <= ssz) { a.movzx_rm8(RDX, RAX, (int32_t)off); a.mov_mr8(R10, (int32_t)off, RDX); }
-                            a.mov_rr64(RAX, R10);
+                        if constexpr (!KERNEL_MODEL) {
+                            uint32_t opt_lv = cf_opt_level(env->compile_flags);
+                            uint32_t max_direct = (opt_lv >= 1u) ? (cf_is_opt_size(env->compile_flags) ? 16u : 64u) : 0u;
+                            if (ssz <= max_direct) {
+                                a.mov_rm64(R10, RBP, sret_rbp_off);
+                                uint32_t off = 0u;
+                                while (off + 8u <= ssz) { a.mov_rm64(RDX, RAX, (int32_t)off); a.mov_mr64(R10, (int32_t)off, RDX); off += 8u; }
+                                if (off + 4u <= ssz) { a.mov_rm32(RDX, RAX, (int32_t)off); a.mov_mr32(R10, (int32_t)off, RDX); off += 4u; }
+                                if (off + 2u <= ssz) { a.movzx_rm16(RDX, RAX, (int32_t)off); a.mov_mr16(R10, (int32_t)off, RDX); off += 2u; }
+                                if (off + 1u <= ssz) { a.movzx_rm8(RDX, RAX, (int32_t)off); a.mov_mr8(R10, (int32_t)off, RDX); }
+                                a.mov_rr64(RAX, R10);
+                            } else {
+                                a.mov_rm64(RDI, RBP, sret_rbp_off);
+                                a.mov_rr64(RSI, RAX);
+                                a.mov_ri64(RCX, ssz);
+                                a.rep_movsb();
+                                a.mov_rm64(RAX, RBP, sret_rbp_off);
+                            }
                         } else {
                             a.mov_rm64(RDI, RBP, sret_rbp_off);
                             a.mov_rr64(RSI, RAX);
@@ -1914,28 +1922,30 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         return;
     }
 
-    if (escaped_frame_hwm <= pd.skel_frame_used && cf_opt_level(env->compile_flags) >= 2u && !a.overflow) {
-        int32_t skel_neg = -pd.skel_frame_used;
-        for (uint32_t k = 0u; k < a.pos; k++) {
-            const IrOp& o = a.ops[k];
-            if ((o.flags & 0x30u) != 0u) continue;
-            uint8_t op = o.op;
-            if ((op == IR_LEA || op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) &&
-                o.r2 == RBP && (int32_t)(int64_t)o.imm < skel_neg) {
-                escaped_frame_hwm = max_frame_used;
-                break;
-            }
-            bool is_rbp_mem =
-                ((op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
-                  op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
-                  op == IR_MOVSD_XM || op == IR_MOVSS_XM) && o.r2 == RBP) ||
-                ((op == IR_MOV_MR64 || op == IR_MOV_MR32 || op == IR_MOV_MR16 || op == IR_MOV_MR8 ||
-                  op == IR_MOVSD_MX || op == IR_MOVSS_MX) && o.r1 == RBP);
-            if (is_rbp_mem) {
-                int32_t d = (int32_t)(int64_t)o.imm;
-                if (d < skel_neg && ((-d) & 7) != 0) {
+    if constexpr (!KERNEL_MODEL) {
+        if (escaped_frame_hwm <= pd.skel_frame_used && cf_opt_level(env->compile_flags) >= 2u && !a.overflow) {
+            int32_t skel_neg = -pd.skel_frame_used;
+            for (uint32_t k = 0u; k < a.pos; k++) {
+                const IrOp& o = a.ops[k];
+                if ((o.flags & 0x30u) != 0u) continue;
+                uint8_t op = o.op;
+                if ((op == IR_LEA || op == IR_XCHG_MR || op == IR_LOCK_XADD_MR || op == IR_LOCK_CMPXCHG_MR) &&
+                    o.r2 == RBP && (int32_t)(int64_t)o.imm < skel_neg) {
                     escaped_frame_hwm = max_frame_used;
                     break;
+                }
+                bool is_rbp_mem =
+                    ((op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM ||
+                      op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
+                      op == IR_MOVSD_XM || op == IR_MOVSS_XM) && o.r2 == RBP) ||
+                    ((op == IR_MOV_MR64 || op == IR_MOV_MR32 || op == IR_MOV_MR16 || op == IR_MOV_MR8 ||
+                      op == IR_MOVSD_MX || op == IR_MOVSS_MX) && o.r1 == RBP);
+                if (is_rbp_mem) {
+                    int32_t d = (int32_t)(int64_t)o.imm;
+                    if (d < skel_neg && ((-d) & 7) != 0) {
+                        escaped_frame_hwm = max_frame_used;
+                        break;
+                    }
                 }
             }
         }

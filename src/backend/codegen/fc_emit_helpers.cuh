@@ -317,10 +317,13 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         case TY_F64: case TY_F80: a.movsd_mx(base_reg, disp, XMM0); break;
         case TY_STRUCT: case TY_UNION: case TY_I128: case TY_U128:
             if (t.size > 0) {
-                uint32_t opt_lv = cf_opt_level(env->compile_flags);
-                uint32_t max_direct = (opt_lv >= 1u)
-                    ? (cf_is_opt_size(env->compile_flags) ? 16u : 64u)
-                    : ((t.kind == TY_I128 || t.kind == TY_U128) ? 16u : 0u);
+                uint32_t max_direct = (t.kind == TY_I128 || t.kind == TY_U128) ? 16u : 0u;
+                if constexpr (!KERNEL_MODEL) {
+                    uint32_t opt_lv = cf_opt_level(env->compile_flags);
+                    if (opt_lv >= 1u) {
+                        max_direct = cf_is_opt_size(env->compile_flags) ? 16u : 64u;
+                    }
+                }
                 if (t.size <= max_direct && seg == 0u &&
                     base_reg != RDX && base_reg != R8 && base_reg != R9 && base_reg != R11) {
                     if (t.size <= 16u) {
@@ -348,7 +351,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                             else if (ch_w[k] == 2u) a.mov_mr16(base_reg, disp + ch_o[k], regs[k]);
                             else a.mov_mr8(base_reg, disp + ch_o[k], regs[k]);
                         }
-                    } else {
+                    } else if constexpr (!KERNEL_MODEL) {
                         // Direct 8B/4B/2B/1B copy for 17..64B structs (C99 §6.5.16.1p3: non-overlapping or exact self-assign)
                         uint32_t off = 0u;
                         while (off + 8u <= t.size) {
