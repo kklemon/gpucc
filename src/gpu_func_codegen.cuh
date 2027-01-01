@@ -3783,6 +3783,7 @@ struct FuncCompilerT {
             cur.pos++;
 
             int32_t li = find_local(h, nm, nl);
+            if (li >= 0 && sc->locals[li].kind == 1 && env->types[sc->locals[li].type_id].kind == TY_FUNC) li = -1;  // declared in this block
             if (li >= 0) {
                 const LocalVar& lv = sc->locals[li];
                 if (lv.kind == 3) { // local enumval
@@ -7497,7 +7498,7 @@ struct FuncCompilerT {
                         sid = tu_add_sym(*env, env->sym_hash, sr);
                     }
                     // It hides a local of the same name
-                    if (sid >= 0 && env->types[decl_tid].kind != TY_FUNC && find_local(nh, cur.ts->d_src + no, nl) >= 0)
+                    if (sid >= 0 && find_local(nh, cur.ts->d_src + no, nl) >= 0)
                         add_local(nh, no, nl, decl_tid, sid, 1);
                 } else if (flags & SF_STATIC) {
                     // Static local variable -> emit into TU .data / .bss with unique synthetic name!
@@ -9828,7 +9829,7 @@ struct FuncCompilerT {
         // Expression statement
         gen_expr(depth + 1);
         cur.match(TK_SEMI);
-        stmt_terminated = false;
+        stmt_terminated = (k == TK_BUILTIN_UNREACHABLE);
     }
 
     // The tags and enumerators that the parameter list declares are visible in the body, too
