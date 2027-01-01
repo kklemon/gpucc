@@ -119,7 +119,10 @@ def sweep(options, root, temp):
                     raise AssertionError(result)
                 if stats["gpu_declarations"] != stats["arm_declarations"]:
                     raise AssertionError(result)
-                for key in ("units", "functions", "gpu_parsed", "definition_tokens", "gpu_parse_tokens",
+                if (int(stats["gpu_macho_objects"]) != len(chunk) or
+                        int(stats["gpu_macho_bytes"]) != sum(map(len,expected))):
+                    raise AssertionError(result)
+                for key in ("units", "gpu_macho_objects", "gpu_macho_bytes", "functions", "gpu_parsed", "definition_tokens", "gpu_parse_tokens",
                             "arm_declarations", "gpu_declarations", "gpu_declaration_tokens"):
                     metrics[prefix + key] += int(stats[key])
                 for obj, baseline in zip(objects, expected):

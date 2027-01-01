@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert metrics["pp"] == ("native" if pp else "clang") and "verified" in output
         assert int(metrics["units"]) == len(jobs)
         for key in ("units", "functions", "gpu_parsed", "gpu_parse_tokens", "definition_tokens",
-                    "arm_declarations", "gpu_declarations"):
+                    "arm_declarations", "gpu_declarations", "gpu_macho_objects", "gpu_macho_bytes"):
             stats[key] += int(metrics[key])
         if any(src.stem.endswith("-neon") for src in jobs):
             assert len(jobs) == 15

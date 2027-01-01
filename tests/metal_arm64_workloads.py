@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 FIELDS = ("units", "functions", "gpu_parsed", "definition_tokens", "gpu_parse_tokens",
-          "arm_declarations", "gpu_declarations")
+          "arm_declarations", "gpu_declarations", "gpu_macho_objects", "gpu_macho_bytes")
 PREFIX = "gpucc-coverage "
 TESTS = Path(__file__).resolve().parent
 
@@ -25,8 +25,8 @@ def counters(stats):
                        ("arm_declarations", "gpu_declarations")):
         if not data[total] or data[total] != data[gpu]:
             raise AssertionError(f"incomplete {gpu} coverage {data}")
-    if data["units"] <= 0:
-        raise AssertionError("empty build")
+    if data["units"] <= 0 or data["gpu_macho_objects"] != data["units"] or data["gpu_macho_bytes"] <= 0:
+        raise AssertionError(f"incomplete GPU Mach-O coverage {data}")
     return data
 
 
@@ -94,7 +94,7 @@ def main():
     if not args.gpucc.is_file() or not all(p.is_dir() for p in inputs.values()):
         parser.error("check the compiler and source tree paths")
     results = {}
-    print("PP       Project   C units   GPU functions   GPU tokens   GPU declarations   External asm")
+    print("PP       Project   C units   GPU functions   GPU tokens   GPU declarations    Mach-O bytes   External asm")
     for pp in (("native", "clang") if args.pp == "both" else [args.pp]):
         results[pp] = {}
         for name, root in inputs.items():
@@ -102,7 +102,7 @@ def main():
             results[pp][name] = stats
             print(f"{pp:<8} {name:<9} {stats['units']:>7} {stats['gpu_parsed']:>15} "
                   f"{stats['gpu_parse_tokens']:>12} {stats['gpu_declarations']:>18} "
-                  f"{stats['external_assembly_files']:>14}", flush=True)
+                  f"{stats['gpu_macho_bytes']:>15} {stats['external_assembly_files']:>14}", flush=True)
     if args.report:
         args.report.write_text(json.dumps(results, indent=2) + "\n")
 
