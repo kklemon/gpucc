@@ -8,6 +8,12 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef GPUCC_METAL_CLIENT
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#endif
 
 #define DAEMON_MAGIC 0x47505543u /* "GPUC" */
 #define DCMD_COMPILE 1u
@@ -122,6 +128,10 @@ static int connect_daemon_sock(const char *sock_path) {
     size_t slen = strlen(sock_path);
     struct sockaddr_un addr;
     if (slen >= sizeof(addr.sun_path)) return -1;
+#ifdef GPUCC_METAL_CLIENT
+    struct stat st;
+    if (lstat(sock_path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) return -1;
+#endif
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     memset(&addr, 0, sizeof(addr));
@@ -143,9 +153,14 @@ static int resolve_daemon_exe(char *out, size_t out_sz) {
         return 1;
     }
     char self_path[4096];
+#ifdef __APPLE__
+    uint32_t size = sizeof(self_path);
+    if (_NSGetExecutablePath(self_path, &size)) return 0;
+#else
     ssize_t el = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
     if (el <= 0) return 0;
     self_path[el] = '\0';
+#endif
     char *slash = strrchr(self_path, '/');
     if (slash) {
         size_t dir_len = (size_t)(slash - self_path + 1);
@@ -176,7 +191,11 @@ int main(int argc, char **argv) {
         if (env_s && env_s[0]) {
             sock_path = env_s;
         } else {
+#ifdef GPUCC_METAL_CLIENT
+            snprintf(default_sock, sizeof(default_sock), "/tmp/gpucc_metal_%u.sock", (unsigned)getuid());
+#else
             snprintf(default_sock, sizeof(default_sock), "/tmp/gpucc_daemon_%u.sock", (unsigned)getuid());
+#endif
             sock_path = default_sock;
         }
     }

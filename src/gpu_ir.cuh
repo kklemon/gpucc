@@ -72,6 +72,11 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
+#if defined(GPUCC_HOST_BACKEND) || defined(GPUCC_METAL_SHADER)
+    IR_SCALAR_LOAD, IR_SCALAR_STORE, IR_BRANCH_ZERO,
+    IR_INT_CAST,             // r1 = destination type
+    IR_INT_BINARY, IR_INT_IMM, // r1 = C operator, r2 = promoted type, imm = optional RHS
+#endif
     IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
 };
 
@@ -87,6 +92,7 @@ struct alignas(16) IrOp {
 // ============================================================
 // X64IrRec: Drop-in IR Recorder matching X64Asm's API for Kernel D1
 // ============================================================
+#ifndef GPUCC_METAL_SHADER
 struct X64IrRec {
     IrOp*    ops;
     uint32_t pos;        // current IR instruction count
@@ -102,9 +108,13 @@ struct X64IrRec {
         uint8_t fl = (uint8_t)((next_seg & 3u) << 4);
         next_seg = 0;
         if (pos < cap) {
+#ifdef GPUCC_HOST_BACKEND
+            ops[pos] = {op, r1, r2, fl, aux, imm};
+#else
             uint64_t lo = (uint64_t)op | ((uint64_t)r1 << 8) | ((uint64_t)r2 << 16) |
                           ((uint64_t)fl << 24) | ((uint64_t)aux << 32);
             reinterpret_cast<ulonglong2*>(ops)[pos] = make_ulonglong2(lo, imm);
+#endif
         } else {
             overflow = true;
         }
@@ -304,6 +314,8 @@ struct X64IrRec {
     }
 };
 
+#endif // GPUCC_METAL_SHADER
+
 // ============================================================
 // Kernel D2: GPU Peephole Optimizer + Compare-Branch Fusion + Hot-Local Register Allocation!
 // ============================================================
@@ -314,6 +326,7 @@ struct IrFuncMeta {
     int32_t  callee_save_base; // negative rbp offset where callee-saved regs are stored
 };
 
+#if !defined(GPUCC_HOST_BACKEND) && !defined(GPUCC_METAL_SHADER)
 __device__ __forceinline__ bool ir_is_load_local(uint8_t op) {
     return op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM;
 }
@@ -941,11 +954,18 @@ __global__ void k_arch_d_opt_regalloc(
     }
 }
 
+#endif
+
 // ============================================================
 // Kernel D3: 32-Lane Warp-Cooperative x86-64 Machine Code Lowering!
 // ============================================================
+#ifdef GPUCC_METAL_SHADER
+inline void emit_one_ir_op(IrOp o, IrFuncMeta fm, thread X64Asm& a) {
+    constexpr uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
+#else
 __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, X64Asm& a) {
     static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
+#endif
     switch (o.op) {
             case IR_NOP:
             case IR_ASM_BARRIER:
@@ -1104,6 +1124,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
     }
 }
 
+#if !defined(GPUCC_HOST_BACKEND) && !defined(GPUCC_METAL_SHADER)
 __device__ inline void lower_x86_warp(
     uint32_t jid,
     uint32_t lane,
@@ -1226,3 +1247,4 @@ __global__ void k_arch_d_lower_x86(
                        d_reloc_arena, d_reloc_bump, reloc_arena_cap);
     }
 }
+#endif

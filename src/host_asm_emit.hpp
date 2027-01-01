@@ -749,6 +749,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
     return out;
 }
 
+#ifndef GPUCC_HOST_BACKEND
 // Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates CUDA UVA fork() & /tmp .s I/O!)
 static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
     static std::atomic<uint32_t> seq_gen{0};
@@ -821,6 +822,8 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     unlink(opath);
     return true;
 }
+
+#endif // GPUCC_HOST_BACKEND
 
 // ============================================================
 // Mode 1B: Ultra-Fast In-Process x86-64 Mini-GAS Assembler + Per-Function Hybrid Split!

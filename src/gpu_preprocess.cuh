@@ -1,6 +1,8 @@
 #pragma once
 #include "common.cuh"
+#ifndef GPUCC_HOST_BACKEND
 #include <cub/cub.cuh>
+#endif // !GPUCC_HOST_BACKEND
 #include <vector>
 #include <algorithm>
 
@@ -246,8 +248,12 @@ struct PpDepLog {
     __device__ __forceinline__ void reset() {
         cnt = 0;
         overflow = false;
+#ifdef GPUCC_HOST_BACKEND
+        memset(htab, 0xff, sizeof(htab));
+#else
         uint32_t* p32 = (uint32_t*)htab;
         for (uint32_t i = 0; i < 256; i++) p32[i] = 0xFFFFFFFFu;
+#endif
     }
 
     __device__ __forceinline__ void record(uint64_t h, uint32_t did) {
@@ -275,6 +281,7 @@ struct PpDepLog {
     }
 };
 
+#ifndef GPUCC_HOST_BACKEND
 __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
@@ -284,6 +291,7 @@ __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
 __device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v));
 }
+#endif // !GPUCC_HOST_BACKEND
 
 struct PpTuState {
     uint16_t*   hash_head;
@@ -295,6 +303,15 @@ struct PpTuState {
     uint32_t*   pragma_once;
     uint32_t    epoch;
     int32_t     err_code;
+#ifdef GPUCC_HOST_BACKEND
+    mutable uint32_t counter;
+    // A cached preprocessing plan must never freeze __DATE__ or __TIME__.
+    uint32_t clock_begin = UINT32_MAX;
+    mutable bool used_clock = false;
+    void observe(uint32_t id) const {
+        if (clock_begin <= id && id - clock_begin < 2) used_clock = true;
+    }
+#endif
 };
 
 // ftlc-style Per-Header Pass-1 Macro-Batch Replay Log (16B uint4 actions, persists across waves!)
@@ -517,6 +534,9 @@ __device__ __noinline__ int32_t vfs_resolve_include(
 // ============================================================
 // Fast 4-byte funnel-shifted read-only global string compare (4x fewer __ldg serial latencies on long macro names!)
 __device__ __forceinline__ bool pp_streq_global(const char* a, const char* b, uint32_t len) {
+#ifdef GPUCC_HOST_BACKEND
+    return memcmp(a, b, len) == 0;
+#else
     uint32_t i = 0;
     if (len >= 4u) {
         uint32_t end4 = len & ~3u;
@@ -541,10 +561,14 @@ __device__ __forceinline__ bool pp_streq_global(const char* a, const char* b, ui
         if (__ldg(&a[i]) != __ldg(&b[i])) return false;
     }
     return true;
+#endif
 }
 
 // Fast 4-byte funnel-shifted generic string compare (works on both global and local/stack pointers!)
 __device__ __forceinline__ bool pp_streq_fast(const char* a, const char* b, uint32_t len) {
+#ifdef GPUCC_HOST_BACKEND
+    return memcmp(a, b, len) == 0;
+#else
     uint32_t i = 0;
     if (len >= 4u) {
         uint32_t end4 = len & ~3u;
@@ -569,6 +593,7 @@ __device__ __forceinline__ bool pp_streq_fast(const char* a, const char* b, uint
         if (a[i] != b[i]) return false;
     }
     return true;
+#endif
 }
 
 __device__ __noinline__ int32_t pp_find_macro_epoch(
@@ -584,6 +609,9 @@ __device__ __noinline__ int32_t pp_find_macro_epoch(
             const VfsMacroDef& hd = sh.defs[mv.def_id];
             if (hd.name_hash == h && hd.name_len == len &&
                 pp_streq_fast(sh.text + hd.name_off, name, len)) {
+#ifdef GPUCC_HOST_BACKEND
+                st.observe(mv.def_id);
+#endif
                 return (int32_t)cur;
             }
         }
@@ -626,7 +654,11 @@ __device__ __forceinline__ void pp_install_macro_def(
         // Guaranteed brand-new macro -> ZERO chain walk, ZERO sh.defs/sh.text reads, single 128-bit STG.128!
         uint32_t ep = ++st.epoch;
         uint32_t mid = st.num_macros++;
+#ifdef GPUCC_HOST_BACKEND
+        st.macros[mid] = {def_id, ep, UINT32_MAX, head, tag};
+#else
         *(uint4*)&st.macros[mid] = make_uint4(def_id, ep, UINT32_MAX, (uint32_t)head | ((uint32_t)tag << 16));
+#endif
         st.hash_head[b] = (uint16_t)mid;
         bloom_set(st.bloom, PP_BLOOM_MASK, nh);
         return;
@@ -661,6 +693,9 @@ __device__ __forceinline__ void pp_install_macro_def(
 // Output Buffer Helper (Always Tracks Exact Required Length!)
 // ============================================================
 __device__ __noinline__ void pp_copy_long(char* d, const char* s, uint32_t take) {
+#ifdef GPUCC_HOST_BACKEND
+    memcpy(d, s, take);
+#else
     uint32_t i = 0;
     while (i < take && (((uintptr_t)(d + i)) & 3u) != 0u) { d[i] = s[i]; i++; }
     uint32_t rem = take - i;
@@ -681,6 +716,7 @@ __device__ __noinline__ void pp_copy_long(char* d, const char* s, uint32_t take)
         }
     }
     for (; i < take; i++) d[i] = s[i];
+#endif
 }
 
 struct PpOutBuf {
@@ -893,6 +929,19 @@ struct PpExpCtx {
     const char*        root_out_buf;
     int                min_hs_hit;
     uint64_t           call_exp_bloom[4];
+#ifdef GPUCC_HOST_BACKEND
+    // A macro body uses its invocation site. Arguments that still point
+    // into the input use their own physical line, including line splices.
+    bool gcc_locations = false;
+    const char* origin = nullptr;
+    uint32_t origin_len = 0, first_line = 0;
+    const std::vector<uint32_t>* breaks = nullptr;
+    uint32_t physical_line(const char* p, uint32_t fallback) const {
+        auto off = uintptr_t(p) - uintptr_t(origin);
+        if (off >= origin_len || !breaks) return fallback;
+        return first_line + (std::upper_bound(breaks->begin(), breaks->end(), off) - breaks->begin());
+    }
+#endif
 };
 
 // Forward declaration
@@ -903,9 +952,16 @@ __device__ __noinline__ void pp_expand_buffer(
     PpOutBuf& out, const int32_t* hideset, int hs_len, int depth,
     const PpSpanSkip* skips = nullptr, int num_skips = 0);
 
-// Verify an already-expanded parameter slice (>=128B) is balanced & safe to skip during rescanning
+// A short argument can also contain a self-referential macro that must
+// stay disabled after prescan. Keep the device fast path unchanged.
+#ifdef GPUCC_HOST_BACKEND
+static constexpr uint32_t PP_CLEAN_MIN = 1;
+#else
+static constexpr uint32_t PP_CLEAN_MIN = 128;
+#endif
+// Verify an already-expanded parameter slice is balanced and safe to skip.
 __device__ __noinline__ bool pp_is_clean_span(const char* s, uint32_t len) {
-    if (len < 128u) return false;
+    if (len < PP_CLEAN_MIN) return false;
     uint32_t e = len;
     while (e > 0 && is_space_ch((unsigned char)s[e - 1])) e--;
     if (e == 0 || is_ident_cont_ch((unsigned char)s[e - 1])) return false;
@@ -950,6 +1006,18 @@ __device__ __forceinline__ bool pp_is_special_builtin_mut(const char* s, uint32_
     if (ilen == 18u) return dev_streq_cstr(s, 18, "__has_include_next");
     return false;
 }
+
+#ifdef GPUCC_HOST_BACKEND
+// A literal prefix belongs to the quoted preprocessing token, even
+// when its spelling is also a macro name or a macro parameter.
+inline bool pp_literal_prefix(const char* s, uint32_t size, uint32_t first, uint32_t past) {
+    if (past >= size) return false;
+    if (past == first+1)
+        return (s[first] == 'L' || s[first] == 'u' || s[first] == 'U') &&
+               (s[past] == '"' || s[past] == '\'');
+    return past == first+2 && s[first] == 'u' && s[first+1] == '8' && s[past] == '"';
+}
+#endif
 
 // Fast numeric-literal-aware + Bloom-filtered check whether a slice needs macro expansion!
 template <bool TRACK_MUT = false>
@@ -1039,6 +1107,9 @@ __device__ __noinline__ void pp_emit_arg_stringified(
         for (uint32_t k = 0; k < al; k++) {
             char ch = a[k];
             if (!in_str && !in_chr && is_space_ch((unsigned char)ch)) {
+#ifdef GPUCC_HOST_BACKEND
+                if (ch == '\v') continue; // synthetic token boundary, not source whitespace
+#endif
                 if (!prev_sp) { dst.putc(' '); prev_sp = true; }
                 continue;
             }
@@ -1146,6 +1217,14 @@ __device__ __noinline__ void pp_substitute_and_expand(
     uint32_t blen = m.body_len;
     if (blen == 0) return;
 
+#ifdef GPUCC_HOST_BACKEND
+    // Each argument is expanded once, even when later parameters contain
+    // __COUNTER__. Keep the device's small per-thread stack unchanged.
+    constexpr int memo_slots = PP_MAX_PARAMS + 1;
+#else
+    constexpr int memo_slots = 4;
+#endif
+
     // Ultra-fast path 1: 1-param numeric paste suffix (e.g. UINT64_C(0x1000001) -> 0x1000001UL)!
     if ((m.flags & VMD_PASTE_SUFFIX) && nargs >= 1) {
         const char* a = arg_buf + arg_off[0];
@@ -1180,9 +1259,9 @@ __device__ __noinline__ void pp_substitute_and_expand(
             }
             if (m.is_variadic && !m.has_named_va) p_fchar_mask |= (1ULL << ('_' & 63u));
         }
-        uint32_t arg_memo_off[4];
-        uint32_t arg_memo_len[4];
-        uint8_t  arg_memo_st[4] = {0, 0, 0, 0};
+        uint32_t arg_memo_off[memo_slots];
+        uint32_t arg_memo_len[memo_slots];
+        uint8_t  arg_memo_st[memo_slots] = {};
         bool is_1p = (m.num_params == 1 && !m.is_variadic);
         const char*   p0_str = nullptr;
         uint32_t      p0_len = 0u;
@@ -1223,7 +1302,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                 }
                 if (pidx >= 0) {
                     if (pidx < nargs) {
-                        if (pidx < 4 && arg_memo_st[pidx]) {
+                        if (pidx < memo_slots && arg_memo_st[pidx]) {
                             out.puts(out.buf + arg_memo_off[pidx], arg_memo_len[pidx]);
                         } else {
                             const char* a = arg_buf + arg_off[pidx];
@@ -1238,7 +1317,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                     pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, hideset, hs_len, depth + 1);
                                 }
                             }
-                            if (pidx < 4 && !out.overflow && out.len <= out.cap) {
+                            if (pidx < memo_slots && !out.overflow && out.len <= out.cap) {
                                 arg_memo_off[pidx] = s0;
                                 arg_memo_len[pidx] = out.len - s0;
                                 arg_memo_st[pidx]  = 1;
@@ -1286,10 +1365,10 @@ __device__ __noinline__ void pp_substitute_and_expand(
         if (m.is_variadic && !m.has_named_va) p_fchar_mask |= (1ULL << ('_' & 63u));
     }
 
-    // Per-invocation memoization of expanded parameters (4 slots -> compact stack frame!)
-    uint32_t arg_memo_off[4];
-    uint32_t arg_memo_len[4];
-    uint8_t  arg_memo_st[4] = {0, 0, 0, 0};
+    // Per-invocation memoization of expanded parameters
+    uint32_t arg_memo_off[memo_slots];
+    uint32_t arg_memo_len[memo_slots];
+    uint8_t  arg_memo_st[memo_slots] = {};
 
     uint32_t smark = scr.mark();
     uint32_t sub_cap = 0;
@@ -1300,6 +1379,9 @@ __device__ __noinline__ void pp_substitute_and_expand(
     if (want > 196608u) want = 196608u;
     if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
     char* sub_buf = scr.alloc(want, sub_cap);
+#ifdef GPUCC_HOST_BACKEND
+    if (sub_cap < 16) throw std::runtime_error("preprocessor scratch exhausted");
+#endif
     if (sub_cap < 16) { scr.restore(smark); return; }
     PpOutBuf sub{sub_buf, sub_cap - 1, 0, false};
 
@@ -1392,6 +1474,9 @@ __device__ __noinline__ void pp_substitute_and_expand(
             } else {
                 while (j < blen && is_ident_cont_ch((unsigned char)body[j])) j++;
             }
+#ifdef GPUCC_HOST_BACKEND
+            if (pidx >= 0 && pp_literal_prefix(body,blen,i,j)) pidx = -1;
+#endif
             bool np = false;
             if (has_hash) {
                 uint32_t q = j;
@@ -1408,7 +1493,12 @@ __device__ __noinline__ void pp_substitute_and_expand(
                         while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                         while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
                         sub.puts(a, al);
-                    } else if (pidx < 4 && arg_memo_st[pidx]) {
+#ifdef GPUCC_HOST_BACKEND
+                        // A right-hand placemarker disappears. Preserve the
+                        // token boundary with the next body token (e.g. + +).
+                        if (!al && !np && j < blen && !is_space_ch(body[j])) sub.putc(' ');
+#endif
+                    } else if (pidx < memo_slots && arg_memo_st[pidx]) {
                         uint32_t ms = sub.len;
                         sub.puts(sub_buf + arg_memo_off[pidx], arg_memo_len[pidx]);
                         if (can_skip && arg_memo_st[pidx] == 2 && !sub.overflow && sub.len <= sub.cap && n_skips < 16) {
@@ -1437,10 +1527,10 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                 pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, sub, hideset, hs_len, depth + 1);
                             }
                         }
-                        if (pidx < 4 && !sub.overflow && sub.len <= sub.cap) {
+                        if (pidx < memo_slots && !sub.overflow && sub.len <= sub.cap) {
                             uint32_t alen = sub.len - s0;
                             uint8_t mst = 1;
-                            if (can_skip && alen >= 128u && (was_pre || pp_is_clean_span(sub_buf + s0, alen))) {
+                            if (can_skip && alen >= PP_CLEAN_MIN && (was_pre || pp_is_clean_span(sub_buf + s0, alen))) {
                                 mst = 2;
                                 uint32_t q = j;
                                 while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
@@ -1478,6 +1568,9 @@ __device__ __noinline__ void pp_substitute_and_expand(
         i++;
     }
 
+#ifdef GPUCC_HOST_BACKEND
+    if (sub.overflow) throw std::runtime_error("macro substitution too large");
+#endif
     uint32_t sub_actual = (sub.len < sub_cap) ? sub.len : (sub_cap - 1);
     if (!skips) scr.pos = smark + ((sub_actual + 7u) & ~7u);
 
@@ -1603,7 +1696,11 @@ __device__ __noinline__ void pp_follow_obj_alias(
                                ? pp_find_macro_epoch(st, sh, ob, ol, nh, epoch) : -1;
                 if (deps) {
                     if (nmid >= 0) deps->record(nh, st.macros[nmid].def_id);
+#ifdef GPUCC_HOST_BACKEND
+                    else deps->record(nh, UINT32_MAX);
+#else
                     else if (gbloom && bloom_test_ldg(gbloom, PP_GBLOOM_MASK, nh)) deps->record(nh, UINT32_MAX);
+#endif
                 }
                 if (nmid >= 0 && nmid != mid && !hideset_contains(hop_hs, eff_hs_len, nmid)) {
                     if (sh.defs[st.macros[nmid].def_id].num_params >= 0) {
@@ -1651,6 +1748,11 @@ __device__ __noinline__ void pp_expand_trailing_chain(
         int32_t tmid = (bloom_test(bloom, PP_BLOOM_MASK, th) &&
                         st.hash_head[(uint32_t)(th & (st.hash_cap - 1))] != PP_HASH_EMPTY)
                        ? pp_find_macro_epoch(st, sh, out.buf + ts, tlen, th, epoch) : -1;
+#ifdef GPUCC_HOST_BACKEND
+        // A name left at the end of a replacement may become callable
+        // when the caller supplies the following parenthesis.
+        if (deps) deps->record(th, tmid < 0 ? UINT32_MAX : st.macros[tmid].def_id);
+#endif
         if (tmid < 0 || hideset_contains(eff_hs, eff_hs_len, tmid)) break;
         const VfsMacroDef& tm = sh.defs[st.macros[tmid].def_id];
         if (tm.num_params < 0) break;
@@ -1673,6 +1775,13 @@ __device__ __noinline__ void pp_expand_trailing_chain(
     }
 }
 
+// Distinguish synthetic spacing from source whitespace when a nested
+// expansion is subsequently stringified. Keep CUDA output unchanged.
+#ifdef GPUCC_HOST_BACKEND
+#define PP_BOUNDARY '\v'
+#else
+#define PP_BOUNDARY ' '
+#endif
 template <bool TRACK_MUT>
 __device__ __noinline__ void pp_expand_buffer(
     PpExpCtx& ctx, uint32_t line_no,
@@ -1690,7 +1799,11 @@ __device__ __noinline__ void pp_expand_buffer(
         if (ctx.hit_mut && *ctx.hit_mut) return;
         if (depth > 18) { if (ctx.hit_mut) *ctx.hit_mut = true; return; }
     }
+#ifdef GPUCC_HOST_BACKEND
+    if (depth > 64) throw std::runtime_error("macro expansion depth exceeded");
+#else
     if (depth > 20) { out.puts(in, in_len); return; }
+#endif
 
     uint32_t cur_line = line_no;
     // 1-entry identical-call memoization (turns binary-tree RPT_1024 -> RPT_512 -> ... -> RPT_2 from O(N) into O(log N)!)
@@ -1735,6 +1848,14 @@ __device__ __noinline__ void pp_expand_buffer(
             }
             uint32_t ilen = j - i;
             const char* id = in + i;
+#ifdef GPUCC_HOST_BACKEND
+            if (pp_literal_prefix(in,in_len,i,j)) {
+                out.puts(id,ilen);
+                i = j;
+                continue;
+            }
+            cur_line = ctx.gcc_locations && depth ? line_no : ctx.physical_line(id, cur_line);
+#endif
 
             if (c == '_' && ilen >= 8 && id[1] == '_') {
                 if constexpr (TRACK_MUT) {
@@ -1778,7 +1899,11 @@ __device__ __noinline__ void pp_expand_buffer(
                 }
                 if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
                     ctx.used_dynamic_builtin = true;
+#ifdef GPUCC_HOST_BACKEND
+                    out.put_uint(st.counter++); i = j; continue;
+#else
                     out.put_uint(cur_line * 31u + i); i = j; continue;
+#endif
                 }
             }
             if (ctx.for_if_expr && ilen == 7 && c == 'd' && dev_streq_cstr(id, 7, "defined")) {
@@ -1834,7 +1959,12 @@ __device__ __noinline__ void pp_expand_buffer(
             }
             if (ctx.deps) {
                 if (mid >= 0) ctx.deps->record(ih, st.macros[mid].def_id);
+#ifdef GPUCC_HOST_BACKEND
+                // The host has no global set of possible macro names.
+                else ctx.deps->record(ih, UINT32_MAX);
+#else
                 else if (ctx.gbloom && bloom_test(ctx.gbloom, PP_GBLOOM_MASK, ih)) ctx.deps->record(ih, UINT32_MAX);
+#endif
             }
             if (mid >= 0) {
                 int hidx = hideset_index(hideset, hs_len, mid);
@@ -1845,12 +1975,12 @@ __device__ __noinline__ void pp_expand_buffer(
                 const VfsMacroDef& m0 = sh.defs[st.macros[mid].def_id];
                 if (m0.num_params < 0) {
                     if (m0.flags & VMD_EMPTY) {
-                        out.putc(' '); i = j; continue;
+                        out.putc(PP_BOUNDARY); i = j; continue;
                     }
                     if (m0.flags & VMD_SIMPLE_LIT) {
-                        out.putc(' ');
+                        out.putc(PP_BOUNDARY);
                         out.puts(sh.text + m0.body_off, m0.body_len);
-                        out.putc(' ');
+                        out.putc(PP_BOUNDARY);
                         i = j; continue;
                     }
                 }
@@ -1870,10 +2000,10 @@ __device__ __noinline__ void pp_expand_buffer(
                 }
                 const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
                 if (m.num_params < 0) {
-                    if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(' '); i = j; continue; }
+                    if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(PP_BOUNDARY); i = j; continue; }
                     if (m.flags & VMD_SIMPLE_LIT) {
                         scr.restore(alias_hs_mark);
-                        out.putc(' '); out.puts(sh.text + m.body_off, m.body_len); out.putc(' ');
+                        out.putc(PP_BOUNDARY); out.puts(sh.text + m.body_off, m.body_len); out.putc(PP_BOUNDARY);
                         i = j; continue;
                     }
                     uint32_t pk_chk = j;
@@ -1883,9 +2013,9 @@ __device__ __noinline__ void pp_expand_buffer(
                     if (!ctx.for_if_expr && !out.overflow && no_trail_paren &&
                         mid == last_fmid && cur_line == last_fline && last_farg_l == UINT32_MAX && last_fout_l > 0) {
                         scr.restore(alias_hs_mark);
-                        out.putc(' ');
+                        out.putc(PP_BOUNDARY);
                         out.puts(out.buf + last_fout_s, last_fout_l);
-                        out.putc(' ');
+                        out.putc(PP_BOUNDARY);
                         i = j;
                         continue;
                     }
@@ -1898,14 +2028,14 @@ __device__ __noinline__ void pp_expand_buffer(
                     const char* cc_ptr = nullptr;
                     if (use_cc && pp_ccache_lookup(ctx.ccache, ctx.cc_text, ctx.root_out_buf, cc_def, nullptr, UINT32_MAX, eff_hs, eff_hs_len, cc_h1, cc_h2, cc_slot, cc_ptr, cc_len)) {
                         scr.restore(alias_hs_mark);
-                        out.putc(' ');
+                        out.putc(PP_BOUNDARY);
                         out.puts(cc_ptr, cc_len);
-                        out.putc(' ');
+                        out.putc(PP_BOUNDARY);
                         i = j;
                         continue;
                     }
                     uint32_t out_mark = out.len;
-                    out.putc(' ');
+                    out.putc(PP_BOUNDARY);
                     uint32_t body_out_s = out.len;
                     bool prev_dyn = ctx.used_dynamic_builtin;
                     int  prev_mhs = ctx.min_hs_hit;
@@ -1950,7 +2080,7 @@ __device__ __noinline__ void pp_expand_buffer(
                         cur_line += extra_lines;
                     }
                     scr.restore(alias_hs_mark);
-                    out.putc(' ');
+                    out.putc(PP_BOUNDARY);
                     continue;
                 } else {
                     uint32_t k = j;
@@ -1988,6 +2118,9 @@ __device__ __noinline__ void pp_expand_buffer(
                                     int32_t nmid = (bloom_test(bloom, PP_BLOOM_MASK, ch) &&
                                                     st.hash_head[(uint32_t)(ch & (st.hash_cap - 1))] != PP_HASH_EMPTY)
                                                    ? pp_find_macro_epoch(st, sh, cn, cl, ch, epoch) : -1;
+#ifdef GPUCC_HOST_BACKEND
+                                    if (ctx.deps) ctx.deps->record(ch, nmid < 0 ? UINT32_MAX : st.macros[nmid].def_id);
+#endif
                                     if (nmid < 0 || nmid == cmid || hideset_contains(eff_hs, eff_hs_len, nmid)) break;
                                     const VfsMacroDef& nm = sh.defs[st.macros[nmid].def_id];
                                     if (nm.num_params < 0) break;
@@ -2053,9 +2186,9 @@ __device__ __noinline__ void pp_expand_buffer(
                                 k++;
                             }
                             scr.restore(alias_hs_mark);
-                            out.putc(' ');
+                            out.putc(PP_BOUNDARY);
                             if (const_m->body_len > 0) out.puts(sh.text + const_m->body_off, const_m->body_len);
-                            out.putc(' ');
+                            out.putc(PP_BOUNDARY);
                             for (uint32_t nl = 0; nl < alines; nl++) out.putc('\n');
                             cur_line += alines;
                             i = k;
@@ -2121,10 +2254,10 @@ __device__ __noinline__ void pp_expand_buffer(
                                     if (!is_ident_cont_ch((unsigned char)a[q])) { simple_num = false; break; }
                                 }
                                 if (simple_num) {
-                                    out.putc(' ');
+                                    out.putc(PP_BOUNDARY);
                                     out.puts(a, al);
                                     out.puts(sh.text + m.body_off + m.paste_sfx_off, m.paste_sfx_len);
-                                    out.putc(' ');
+                                    out.putc(PP_BOUNDARY);
                                     scr.restore(arg_mark);
                                     scr.restore(alias_hs_mark);
                                     i = k;
@@ -2139,7 +2272,7 @@ __device__ __noinline__ void pp_expand_buffer(
                             uint32_t al = arg_len[0];
                             while (al > 0 && is_space_ch((unsigned char)*a)) { a++; al--; }
                             while (al > 0 && is_space_ch((unsigned char)a[al - 1])) al--;
-                            out.putc(' ');
+                            out.putc(PP_BOUNDARY);
                             if (paren_wrap_mode) out.putc('(');
                             if (al > 0) {
                                 if (!pp_slice_needs_expand<TRACK_MUT>(a, al, bloom, ctx.gbloom, false, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
@@ -2149,7 +2282,7 @@ __device__ __noinline__ void pp_expand_buffer(
                                 }
                             }
                             if (paren_wrap_mode) out.putc(')');
-                            out.putc(' ');
+                            out.putc(PP_BOUNDARY);
                             scr.restore(arg_mark);
                             scr.restore(alias_hs_mark);
                             i = k;
@@ -2161,9 +2294,9 @@ __device__ __noinline__ void pp_expand_buffer(
                             last_fout_l > 0 && dev_streq(in + raw_a_s, raw_a_l, in + last_farg_s, raw_a_l)) {
                             scr.restore(arg_mark);
                             scr.restore(alias_hs_mark);
-                            out.putc(' ');
+                            out.putc(PP_BOUNDARY);
                             out.puts(out.buf + last_fout_s, last_fout_l);
-                            out.putc(' ');
+                            out.putc(PP_BOUNDARY);
                             i = k;
                             continue;
                         }
@@ -2181,15 +2314,15 @@ __device__ __noinline__ void pp_expand_buffer(
                         if (use_cc && pp_ccache_lookup(ctx.ccache, ctx.cc_text, ctx.root_out_buf, cc_def, in + raw_a_s, raw_a_l, eff_hs, eff_hs_len, cc_h1, cc_h2, cc_slot, cc_ptr, cc_len)) {
                             scr.restore(arg_mark);
                             scr.restore(alias_hs_mark);
-                            out.putc(' ');
+                            out.putc(PP_BOUNDARY);
                             out.puts(cc_ptr, cc_len);
-                            out.putc(' ');
+                            out.putc(PP_BOUNDARY);
                             i = k;
                             continue;
                         }
 
                         uint32_t out_mark = out.len;
-                        out.putc(' ');
+                        out.putc(PP_BOUNDARY);
                         uint32_t body_out_s = out.len;
                         bool prev_dyn = ctx.used_dynamic_builtin;
                         int  prev_mhs = ctx.min_hs_hit;
@@ -2223,7 +2356,15 @@ __device__ __noinline__ void pp_expand_buffer(
                                         }
                                     }
                                 }
+#ifdef GPUCC_HOST_BACKEND
+                                // GCC uses the opening identifier for __LINE__ in a macro body,
+                                // Clang the closing parenthesis. Alias tokens from a previous
+                                // expansion must not suppress fresh calls inside the arguments.
+                                auto at = ctx.gcc_locations ? cur_line : ctx.physical_line(in+k-1, cur_line + arg_lines);
+                                pp_substitute_and_expand<TRACK_MUT>(ctx, at, mid, in, arg_off, arg_len, nargs, out, hideset, hs_len, depth, c_pre_mask);
+#else
                                 pp_substitute_and_expand<TRACK_MUT>(ctx, cur_line, mid, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth, c_pre_mask);
+#endif
                             }
                         }
                         bool call_dyn = ctx.used_dynamic_builtin;
@@ -2255,7 +2396,7 @@ __device__ __noinline__ void pp_expand_buffer(
                             pp_expand_trailing_chain<TRACK_MUT>(ctx, cur_line, in, in_len, i, out_mark, out, eff_hs, eff_hs_len, depth, arg_lines);
                         }
                         scr.restore(alias_hs_mark);
-                        out.putc(' ');
+                        out.putc(PP_BOUNDARY);
                         for (uint32_t nl = 0; nl < arg_lines; nl++) out.putc('\n');
                         cur_line += arg_lines;
                         continue;
@@ -2350,6 +2491,9 @@ __device__ __noinline__ void pp_expand_buffer(
     }
 }
 
+#undef PP_BOUNDARY
+
+#ifndef GPUCC_HOST_BACKEND
 // 256-byte LUT for ITF_SUBST when has_hash==true: 0=safe batch copy (punctuation), 1=ident, 2=digit, 3=ws/quote/#
 static __device__ __constant__ const uint8_t PP_CC_SUB[256] = {
     0,0,0,0,0,0,0,0, 0,3,3,0,0,3,0,0, // 0x00..0x0F (\t,\n,\r=3)
@@ -4101,10 +4245,25 @@ __device__ __forceinline__ void pp_expand_iter(
 // ============================================================
 // C99 #if / #elif Constant Integer Expression Evaluator
 // ============================================================
+#endif // !GPUCC_HOST_BACKEND
 struct PpIfVal {
     int64_t val;
     bool    is_u;
 };
+
+#ifdef GPUCC_HOST_BACKEND
+#include "metal/literal.hpp"
+inline bool pp_prefixed_character(const char* s, uint32_t n, uint32_t& p, PpIfVal& result) {
+    if (p+1 >= n || s[p+1] != '\'' || (s[p] != 'L' && s[p] != 'u' && s[p] != 'U')) return false;
+    uint32_t pos = p+2, value;
+    bool numeric;
+    if (!gpucc::literal_character(s,n,pos,value,numeric) || pos >= n || s[pos] != '\'' ||
+        (s[p] == 'u' && value > 65535)) throw std::runtime_error("invalid wide character in conditional");
+    result = s[p] == 'L' ? PpIfVal{int32_t(value),false} : PpIfVal{value,true};
+    p = pos+1;
+    return true;
+}
+#endif
 
 struct PpIfParser {
     const char*        s;
@@ -4140,6 +4299,10 @@ struct PpIfParser {
             if (p < n && s[p] == ')') p++;
             return v;
         }
+#ifdef GPUCC_HOST_BACKEND
+        PpIfVal wide;
+        if (pp_prefixed_character(s,n,p,wide)) return wide;
+#endif
         if (s[p] == '\'') {
             p++; int64_t cv = 0;
             while (p < n && s[p] != '\'') {
@@ -4399,6 +4562,9 @@ __device__ __noinline__ int32_t pp_if_lookup_active(
         if (mv.tag16 == tag && mv.def_epoch <= ep && ep < mv.undef_epoch) {
             const VfsMacroDef& hd = sh->defs[mv.def_id];
             if (hd.name_hash == h && hd.name_len == len && dev_streq(sh->text + hd.name_off, hd.name_len, name, len)) {
+#ifdef GPUCC_HOST_BACKEND
+                st->observe(mv.def_id);
+#endif
                 return (int32_t)cur;
             }
         }
@@ -4660,6 +4826,14 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                 expect_val = false;
                 continue;
             }
+#ifdef GPUCC_HOST_BACKEND
+            PpIfVal wide;
+            if (pp_prefixed_character(s,n,p,wide)) {
+                if (!push_val(wide.val,wide.is_u)) return false;
+                expect_val = false;
+                continue;
+            }
+#endif
             if (c == '\'') {
                 p++; int64_t cv = 0;
                 while (p < n && s[p] != '\'') {
@@ -4872,6 +5046,7 @@ __device__ __noinline__ bool pp_eval_if_iterative(
     return true;
 }
 
+#ifndef GPUCC_HOST_BACKEND
 // Per-TU O(1) active-macro version cache for __GNUC_PREREQ / __GLIBC_USE / IS_ENABLED..IS_REACHABLE!
 // Verified in ONE 4-byte load (`st.macros[mid].undef_epoch == UINT32_MAX`) -> 100% sound even on #undef/#define!
 struct PpIfFastCache {
@@ -5426,10 +5601,14 @@ __device__ __noinline__ bool pp_eval_if_bc(
     return true;
 }
 
+#endif // !GPUCC_HOST_BACKEND
 __device__ __noinline__ int64_t pp_eval_if_expr(
     const PpTuState& st, const PpVfsShared& sh, const GpuVfs& vfs,
     int32_t file_id, uint32_t line_no,
     const char* expr, uint32_t expr_len, PpScratch& scr,
+#ifdef GPUCC_HOST_BACKEND
+    char* exp_buf, uint32_t cap,
+#endif
     uint32_t* p_dir_cnt = nullptr, uint32_t* p_fb_cnt = nullptr, uint64_t* p_fb_clk = nullptr)
 {
     // Zero-stack 0-alloc ultra-fast path for `#if IDENT` / `#if !IDENT` (~35% of #ifs in SQLite/FFmpeg/zlib!)
@@ -5479,11 +5658,16 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     uint64_t tf0 = p_fb_clk ? clock64() : 0ULL;
     if (p_fb_cnt) (*p_fb_cnt)++;
     uint32_t smark = scr.mark();
+#ifndef GPUCC_HOST_BACKEND
     uint32_t cap = 0;
     char* exp_buf = scr.alloc(4096, cap);
+#endif
     PpOutBuf out{exp_buf, (cap > 0) ? (cap - 1) : 0, 0, false};
     PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
     pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
+#ifdef GPUCC_HOST_BACKEND
+    if (out.overflow) throw std::runtime_error("expanded conditional too large");
+#endif
     uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
     int64_t res = 0;
     if (!pp_eval_if_iterative(nullptr, nullptr, exp_buf, actual, res)) {
@@ -5556,6 +5740,7 @@ __device__ __noinline__ void pp_strip_comments_and_splice(
     out_len = o;
 }
 
+#ifndef GPUCC_HOST_BACKEND
 // ============================================================
 // Pass 0 Kernels (Run ONCE per invocation across entire VFS!)
 // ============================================================
@@ -5828,6 +6013,7 @@ __global__ void k_vfs_dir_owner(
     dir_owner_fid[did] = fid;
 }
 
+#endif // !GPUCC_HOST_BACKEND
 // Parse one #define line into the shared VfsMacroDef pool (stack-lean, thread-safe!)
 __device__ __noinline__ uint32_t vfs_parse_define_shared(
     const char* raw, uint32_t rlen,
@@ -5980,6 +6166,7 @@ __device__ __noinline__ uint32_t vfs_parse_define_shared(
     return def_id;
 }
 
+#ifndef GPUCC_HOST_BACKEND
 // Parallel Pass 0b: Pre-decode EVERY directive across the entire VFS in parallel!
 __global__ void k_vfs_predecode_dirs(
     GpuVfs vfs,
@@ -12655,3 +12842,4 @@ inline void run_gpu_pp_refresh_pch_states(
     CUDA_CHECK(cudaEventElapsedTime(&ms, C.e0, C.e1));
     out_ms = ms;
 }
+#endif // !GPUCC_HOST_BACKEND

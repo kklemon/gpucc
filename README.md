@@ -13,6 +13,7 @@
 <p align="center">
   <a href="docs/architecture.md">Architecture</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
+  <a href="docs/metal.md">Apple Silicon</a> &middot;
   <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
   <a href="docs/daemon.md">Daemon Mode</a>
 </p>
@@ -42,6 +43,22 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 ---
 
 ## Quickstart
+
+### Apple Silicon
+
+The experimental [Metal backend](docs/metal.md#native-arm64-objects) builds separately with Xcode and the Metal toolchain. Select `--target=arm64-darwin` to generate and link native Mach-O code. The Metal driver defaults to Linux x86-64 object output. Use `--target=arm64-linux` for freestanding AArch64 ELF. The [ARM64 Linux kernel experiment](docs/metal-arm64-linux.md) combines a Clang front end with Metal code generation and boots Linux 6.12.6 under SMP QEMU.
+
+```sh
+make -j4 metal
+build/metal/gpucc --target=arm64-darwin --native-pp --check tests/c99_torture.c -lm -o build/metal/c99
+build/metal/c99
+```
+
+For larger builds on Apple Silicon, add [`--arm-auto`](docs/metal.md#adaptive-arm64-scheduling) to let the daemon learn when to split work between Metal and CPU workers. The [parser overview](docs/metal.md#whole-stream-grammar-and-name-resolution) covers the GPU syntax index, name lookup and instruction selection. See the [SQLite and FFmpeg comparisons](docs/metal.md#matched-sqlite-and-ffmpeg-builds) for performance and GPU coverage.
+
+On an M3 Ultra the example ran all 39 C99 checks. Metal parsed all 20 functions. Compare `gpu_parsed` with `functions` and `gpu_parse_tokens` with `definition_tokens` to measure GPU coverage. Metal also serializes Darwin objects. The host resolves types, computes layouts and writes files. Clang drives the system linker. Keep `gpucc-include` beside the macOS binary for [C99 generic math and SDK tests](docs/metal.md#c99-and-sdk-compatibility). Run `make test-metal` for the backend and ABI tests or [check real applications against Clang](docs/metal.md#application-coverage).
+
+### Linux with CUDA
 
 **Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
 

@@ -1,18 +1,28 @@
 #pragma once
 #include "common.cuh"
+#if !defined(GPUCC_HOST_BACKEND) && !defined(GPUCC_METAL_SHADER)
 #include <cub/cub.cuh>
+#endif
 
 // ============================================================
 // Data-Parallel 9-State Lexical DFA Monoid Prefix Scan
 // (DFA primitives live in common.cuh)
 // ============================================================
 
+#ifdef GPUCC_METAL_SHADER
+#define LEX_DEVICE device
+#define LEX_LITERAL constant
+#else
+#define LEX_DEVICE
+#define LEX_LITERAL
 // Coarsened chunk size for DFA scan & parallel tokenization
 static constexpr uint32_t LEX_CHUNK     = 32;
 static constexpr uint32_t LEX_BLOCK     = 128;  // 128*32 = 4KB tile -> 4 warps/block, 2x coalescing, 2x less warp tail divergence!
 static constexpr uint32_t LEX_SMEM_TOKS = 1536; // 1536 * 6B = 9.2KB -> 10 blocks/SM = 40 warps/SM (100KB SMEM)!
 static constexpr uint32_t LEX_PAD_W     = (LEX_CHUNK / 4) + 1; // 9 words/chunk -> gcd(9,32)=1 => 0% SMEM bank conflicts!
 static constexpr uint32_t LEX_PAD_B     = LEX_PAD_W * 4;       // 36 bytes/chunk
+
+#endif
 
 // Zero-constant-cache pure register ALU char classifiers (eliminates 32-way constant-cache serialization!)
 __device__ __forceinline__ bool lex_is_space(unsigned char c)  { return (c == ' ') | ((uint32_t)(c - 9u) <= 4u); }
@@ -22,6 +32,7 @@ __device__ __forceinline__ bool lex_is_digit(unsigned char c)  { return (uint32_
 __device__ __forceinline__ bool lex_is_xdigit(unsigned char c) { return ((uint32_t)(c - '0') <= 9u) | ((uint32_t)((c | 32u) - 'a') <= 5u); }
 
 // Step 1: Bank-conflict-free SMEM-buffered 32B DFA transition reduction (4B word unpack -> 4x fewer SMEM loads!)
+#if !defined(GPUCC_HOST_BACKEND) && !defined(GPUCC_METAL_SHADER)
 __global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uint64_t* __restrict__ chunk_trans, uint32_t num_chunks) {
     __shared__ uint32_t s_src4[LEX_BLOCK * LEX_PAD_W];
 
@@ -74,10 +85,11 @@ __global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uin
     chunk_trans[cid] = acc;
 }
 
+#endif
 // ============================================================
 // Single-Pass FNV-1a Hash-Switch Keyword Classifier (Zero String Reloads!)
 // ============================================================
-__host__ __device__ constexpr uint64_t lex_kw_hash(const char* s) {
+__host__ __device__ constexpr uint64_t lex_kw_hash(LEX_LITERAL const char* s) {
     uint64_t h = 14695981039346656037ULL;
     while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
     return h;
@@ -144,6 +156,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__builtin_popcountll"):  return (len == 20) ? TK_BUILTIN_POPCOUNTLL : TK_IDENT;
         case lex_kw_hash("__builtin_inf"):         return (len == 13) ? TK_BUILTIN_INF : TK_IDENT;
         case lex_kw_hash("__builtin_inff"):        return (len == 14) ? TK_BUILTIN_INF : TK_IDENT;
+        case lex_kw_hash("__builtin_huge_valf"):   return (len == 19) ? TK_BUILTIN_INF : TK_IDENT;
         case lex_kw_hash("__builtin_huge_val"):    return (len == 18) ? TK_BUILTIN_INF : TK_IDENT;
         case lex_kw_hash("__builtin_nan"):         return (len == 13) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_nanf"):        return (len == 14) ? TK_BUILTIN_NAN : TK_IDENT;
@@ -178,7 +191,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
 // Compile-time 3-mask 64-bit register Bloom filter for all 37 lowercase C keywords
 // (rejects 92% of non-keyword identifiers in 3 register ALU ops without touching CONSTANT[2]!)
 __host__ __device__ constexpr uint64_t lex_kw_bloom_mask(int shift) {
-    const char* const kws[37] = {
+    LEX_LITERAL const char* const kws[37] = {
         "typeof_unqual","auto","asm","break","case","char","const","continue","do","double",
         "default","else","enum","extern","for","float","goto","if","int","inline","long",
         "return","register","restrict","short","signed","sizeof","static","struct","switch",
@@ -240,6 +253,7 @@ __device__ __forceinline__ TokKind classify_keyword_hash_fast(unsigned char c0, 
     }
 }
 
+#ifndef GPUCC_METAL_SHADER
 __device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t len) {
     TokKind kw = classify_keyword_hash_fast('a', h, len);
     (void)kw;
@@ -472,19 +486,27 @@ __device__ __forceinline__ void lex_classify_and_store_one(
     }
 }
 
-template <bool EMIT, bool SMEM_OUT = false>
+#endif // GPUCC_METAL_SHADER
+
+// Metal can cache a bounded number of 4-byte records per interval of
+// at most 255 bytes. Keep counting even when the scratch space fills.
+template <bool EMIT, bool SMEM_OUT = false, uint32_t PACKED_LIMIT = 0>
 __device__ __forceinline__ uint32_t tokenize_range(
-    const char* __restrict__ src, uint32_t n,
+    LEX_DEVICE const char* __restrict__ src, uint32_t n,
     uint32_t p_start, uint32_t p_end,
     uint32_t out_base,
-    uint8_t* __restrict__ d_kind,
-    uint32_t* __restrict__ d_off,
-    uint32_t* __restrict__ d_len,
-    uint64_t* __restrict__ d_val,
-    uint16_t* __restrict__ d_flags,
+    LEX_DEVICE uint8_t* __restrict__ d_kind,
+    LEX_DEVICE uint32_t* __restrict__ d_off,
+    LEX_DEVICE uint32_t* __restrict__ d_len,
+    LEX_DEVICE uint64_t* __restrict__ d_val,
+    LEX_DEVICE uint16_t* __restrict__ d_flags,
     uint32_t b_src_base = 0,
-    uint32_t* s_ol = nullptr,
-    uint16_t* s_kf = nullptr)
+    LEX_DEVICE uint32_t* s_ol = nullptr,
+    LEX_DEVICE uint16_t* s_kf = nullptr
+#if defined(GPUCC_HOST_BACKEND) || defined(GPUCC_METAL_SHADER)
+    , bool unicode_literals = false
+#endif
+    )
 {
     uint32_t count = 0;
     uint32_t i = p_start;
@@ -496,7 +518,9 @@ __device__ __forceinline__ uint32_t tokenize_range(
         if (c == '\0') {
             if constexpr (EMIT) {
                 uint32_t idx = out_base + count;
-                if constexpr (SMEM_OUT) {
+                if constexpr (PACKED_LIMIT != 0) {
+                    if (count < PACKED_LIMIT) s_ol[idx] = ((i - b_src_base) << 24) | (1u << 16) | TK_EOF;
+                } else if constexpr (SMEM_OUT) {
                     s_ol[idx] = ((i - b_src_base) << 16) | 1u;
                     s_kf[idx] = (uint16_t)TK_EOF;
                 } else {
@@ -539,6 +563,17 @@ __device__ __forceinline__ uint32_t tokenize_range(
                     src[j] == 'p' && src[j+1] == 'r' && src[j+2] == 'a' &&
                     src[j+3] == 'g' && src[j+4] == 'm' && src[j+5] == 'a' &&
                     (j + 6 == n || !lex_is_id_c((unsigned char)src[j + 6])));
+#if defined(GPUCC_HOST_BACKEND) || defined(GPUCC_METAL_SHADER)
+                // The parser understands pack. Other pragmas, e.g. GCC
+                // diagnostic push/pop, must not become C declarations.
+                if (is_pragma) {
+                    j += 6;
+                    while (j < n && (src[j] == ' ' || src[j] == '\t')) ++j;
+                    is_pragma = j + 4 <= n && src[j] == 'p' && src[j+1] == 'a' &&
+                                src[j+2] == 'c' && src[j+3] == 'k' &&
+                                (j+4 == n || !lex_is_id_c((unsigned char)src[j+4]));
+                }
+#endif
                 if (!is_pragma) {
                     while (i < n && src[i] != '\n' && src[i] != '\0') i++;
                     continue;
@@ -560,6 +595,20 @@ __device__ __forceinline__ uint32_t tokenize_range(
             }
         }
 
+#if defined(GPUCC_HOST_BACKEND) || defined(GPUCC_METAL_SHADER)
+        // Only Darwin currently decodes UTF-16/32 and UTF-8 prefixes.
+        if (unicode_literals && (c == 'u' || c == 'U') && i+1 < n) {
+            char next = src[i+1];
+            if (next == '"' || next == '\'') {
+                flags = TF_WIDE;
+                ++i;
+                c = next;
+            } else if (c == 'u' && next == '8' && i+2 < n && src[i+2] == '"') {
+                i += 2;
+                c = '"';
+            }
+        }
+#endif
         if (c == '"') {
             kind = TK_STR;
             i++;
@@ -698,7 +747,10 @@ __device__ __forceinline__ uint32_t tokenize_range(
 
         if constexpr (EMIT) {
             uint32_t idx = out_base + count;
-            if constexpr (SMEM_OUT) {
+            if constexpr (PACKED_LIMIT != 0) {
+                if (count < PACKED_LIMIT)
+                    s_ol[idx] = ((tstart - b_src_base) << 24) | ((i - tstart) << 16) | (flags << 8) | kind;
+            } else if constexpr (SMEM_OUT) {
                 s_ol[idx] = ((tstart - b_src_base) << 16) | ((i - tstart) & 0xFFFFu);
                 s_kf[idx] = (uint16_t)kind | (uint16_t)(flags << 8);
             } else {
@@ -713,7 +765,11 @@ __device__ __forceinline__ uint32_t tokenize_range(
     return count;
 }
 
+#undef LEX_DEVICE
+#undef LEX_LITERAL
+
 // Pass 1a: 256-thread/block (48 warps/SM, ZERO SMEM, ZERO __syncthreads()!)
+#if !defined(GPUCC_HOST_BACKEND) && !defined(GPUCC_METAL_SHADER)
 __global__ void k_lex_find_starts(
     const char* __restrict__ src, uint32_t n,
     const uint64_t* __restrict__ chunk_prefix,
@@ -1112,3 +1168,4 @@ inline void run_gpu_data_parallel_lexer(
     out_dfa_ms = ms1;
     out_tok_ms = ms2;
 }
+#endif

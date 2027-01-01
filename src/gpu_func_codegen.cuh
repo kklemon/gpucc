@@ -1568,6 +1568,14 @@ struct FuncCompilerT {
     }
     __device__ __forceinline__ void emit_load(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         uint8_t tk = env->types[tid].kind;
+#ifdef GPUCC_HOST_BACKEND
+        if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+            if (a.defer_selection && tk >= TY_BOOL && tk <= TY_PTR) {
+                a.emit_ir(IR_SCALAR_LOAD, tk, base_reg, (uint32_t)disp, seg);
+                return;
+            }
+        }
+#endif
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_rm64(RAX, base_reg, disp); return; }
         if (tk == TY_I32) { if (seg) a.set_next_seg(seg); a.movsxd_rm(RAX, base_reg, disp); return; }
         if (tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_rm32(RAX, base_reg, disp); return; }
@@ -1609,6 +1617,14 @@ struct FuncCompilerT {
     }
     __device__ __forceinline__ void emit_store(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         uint8_t tk = env->types[tid].kind;
+#ifdef GPUCC_HOST_BACKEND
+        if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+            if (a.defer_selection && tk >= TY_I8 && tk <= TY_PTR) {
+                a.emit_ir(IR_SCALAR_STORE, tk, base_reg, (uint32_t)disp, seg);
+                return;
+            }
+        }
+#endif
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_mr64(base_reg, disp, RAX); return; }
         if (tk == TY_I32 || tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_mr32(base_reg, disp, RAX); return; }
         emit_store_slow(tid, base_reg, disp, seg);
@@ -1707,6 +1723,14 @@ struct FuncCompilerT {
         bool ff = ty_is_float(f);
         bool tf = ty_is_float(t);
 
+#ifdef GPUCC_HOST_BACKEND
+        if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+            if (a.defer_selection && !ff && t.kind >= TY_BOOL && t.kind <= TY_U32) {
+                a.emit_ir(IR_INT_CAST, t.kind == TY_I32 && t.is_unsigned ? uint8_t(TY_U32) : t.kind);
+                return;
+            }
+        }
+#endif
         if (t.kind == TY_BOOL) {
             if (ff) {
                 a.pxor_xx(XMM1, XMM1);
@@ -1836,6 +1860,11 @@ struct FuncCompilerT {
     __device__ __forceinline__ uint32_t emit_branch_cond(uint32_t tid, bool jump_if_zero) {
         const TypeRec& t = env->types[tid];
         if (!ty_is_float(t) && t.kind != TY_I128 && t.kind != TY_U128) {
+#ifdef GPUCC_HOST_BACKEND
+            if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+                if (a.defer_selection) return a.emit_ir(IR_BRANCH_ZERO, jump_if_zero, 0, UINT32_MAX);
+            }
+#endif
             a.test_rr64(RAX, RAX);
             return a.jcc_rel32(jump_if_zero ? CC_E : CC_NE);
         }
@@ -2719,6 +2748,17 @@ struct FuncCompilerT {
             uint64_t h = cur.tok_val();
             const char* nm = cur.tok_str();
             uint32_t nl = cur.tok_len();
+#ifdef GPUCC_HOST_BACKEND
+            if (h == decl_fnv1a_cstr("__builtin_isdigit") && cur.pos + 1 < cur.end && cur.kinds[cur.pos+1] == TK_LPAREN) {
+                cur.pos += 2;
+                gen_assign(depth + 1);
+                cur.match(TK_RPAREN);
+                a.sub_ri32(RAX, '0');
+                a.cmp_ri32(RAX, 9);
+                a.setcc(CC_BE, RAX);
+                return {TID_I32, false, 0, 0};
+            }
+#endif
             // C99 __func__ / __FUNCTION__ / __PRETTY_FUNCTION__ (hash-filtered: 0 d_src reads for 99.9% of idents!)
             constexpr uint64_t H_FUNC   = decl_fnv1a_cstr("__func__");
             constexpr uint64_t H_FN     = decl_fnv1a_cstr("__FUNCTION__");
@@ -4243,6 +4283,15 @@ struct FuncCompilerT {
         if (is64 && (imm64 < -2147483648LL || imm64 > 2147483647LL)) return false;
         if (is64 && !lt.is_unsigned && lt.size < 8) a.movsxd_rr(RAX, RAX);
         int32_t imm32 = (int32_t)imm64;
+#ifdef GPUCC_HOST_BACKEND
+        if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+            if (a.defer_selection) {
+                a.emit_ir(IR_INT_IMM, op, env->types[ctid].kind, imm32);
+                out_tid = (op >= TK_LT && op <= TK_NE) ? TID_I32 : ctid;
+                return true;
+            }
+        }
+#endif
         if (op == TK_PLUS) {
             if (is64) a.add_ri64(RAX, imm32); else { a.add_ri32(RAX, imm32); if (!is_u) a.movsxd_rr(RAX, RAX); }
             out_tid = ctid; return true;
@@ -4294,6 +4343,14 @@ struct FuncCompilerT {
                 a.mov_rr64(RCX, RDX);
                 bool is64 = (env->types[pt].size == 8);
                 bool is_u = env->types[pt].is_unsigned != 0;
+#ifdef GPUCC_HOST_BACKEND
+                if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+                    if (a.defer_selection) {
+                        a.emit_ir(IR_INT_BINARY, op, env->types[pt].kind);
+                        return pt;
+                    }
+                }
+#endif
                 if (op == TK_SHL) { if (is64) a.shl_cl64(RAX); else a.shl_cl32(RAX); }
                 else {
                     if (is64) { if (is_u) a.shr_cl64(RAX); else a.sar_cl64(RAX); }
@@ -4311,6 +4368,14 @@ struct FuncCompilerT {
                     if (!lt.is_unsigned && lt.size < 8) a.movsxd_rr(RCX, RCX);
                     if (!rt.is_unsigned && rt.size < 8) a.movsxd_rr(RAX, RAX);
                 }
+#ifdef GPUCC_HOST_BACKEND
+                if constexpr (std::is_base_of_v<X64IrRec, AsmT>) {
+                    if (a.defer_selection) {
+                        a.emit_ir(IR_INT_BINARY, op, env->types[ctid].kind);
+                        return (op >= TK_LT && op <= TK_NE) ? TID_I32 : ctid;
+                    }
+                }
+#endif
                 if (op == TK_PLUS) {
                     if (is64) a.add_rr64(RAX, RCX); else { a.add_rr32(RAX, RCX); if (!is_u) a.movsxd_rr(RAX, RAX); }
                     return ctid;
@@ -7668,13 +7733,15 @@ struct FuncCompilerT {
                     if (cur.match(TK_ELLIPSIS)) {
                         // GNU C case range: `case lo ... hi:` (used in Linux kernel & FFmpeg!)
                         val_hi = parse_const_expr(cur, *env, 0);
-                        if (val_hi - val > 256) val_hi = val + 256;
+                        if (val_hi > val && uint64_t(val_hi) - uint64_t(val) > 256) val_hi = val + 256;
                     }
                     cur.match(TK_COLON);
                     if (switch_depth > 0) {
                         for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
                             sc->cases[num_cases++] = {cv, a.pos, 0};
                             sc->switches[switch_depth - 1].case_count++;
+                            // schedule_timeout() uses LONG_MAX. Do not increment past it.
+                            if (cv == val_hi) break;
                         }
                     }
                     continue;
@@ -8548,6 +8615,7 @@ struct FuncCompilerT {
 #ifndef GPUCC_ARCH_D_ONLY
 using FuncCompiler = FuncCompilerT<X64Asm>;
 
+#ifndef GPUCC_HOST_BACKEND
 // ============================================================
 // Arch C Persistent Work-Stealing Function Codegen Kernel
 // (Processes Length-Sorted Function Jobs across ALL SMs simultaneously!)
@@ -8607,4 +8675,5 @@ static __global__ void k_arch_c_func_codegen(
         fj.error_code  = fc.a.overflow ? -98 : fc.err_code;
     }
 }
+#endif // GPUCC_HOST_BACKEND
 #endif // !GPUCC_ARCH_D_ONLY

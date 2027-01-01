@@ -90,6 +90,7 @@ struct ElfOutputDesc {
     uint32_t pad;
 };
 
+#ifndef GPUCC_HOST_BACKEND
 // ============================================================
 // Warp & 256-Thread Block Collective Primitives
 // ============================================================
@@ -1039,3 +1040,4 @@ static __global__ void k_elf_emit_funcs(
         }
     }
 }
+#endif // GPUCC_HOST_BACKEND
