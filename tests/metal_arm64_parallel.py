@@ -1,4 +1,5 @@
 """Exercise parallel statement, switch and expression boundaries against Clang."""
+import argparse
 from pathlib import Path
 import platform
 import random
@@ -6,7 +7,12 @@ import subprocess
 import sys
 import tempfile
 
-cc = Path(sys.argv[1]).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("compiler", type=Path)
+parser.add_argument("--export", type=Path, help="write portable reference C and Apple Silicon gpucc output")
+args = parser.parse_args()
+cc = args.compiler.resolve()
+export = args.export
 metal = sys.platform == "darwin"
 target = "--target=arm64-darwin"
 helper = "unsigned mix(unsigned);\n"
@@ -63,7 +69,9 @@ def run(*flags, bad=False):
 
 with tempfile.TemporaryDirectory() as d:
     work = Path(d)
-    driver = ["unsigned mix(unsigned x){return (x ^ (x>>17))*13u+5u;}"]
+    mix = "unsigned mix(unsigned x){return (x ^ (x>>17))*13u+5u;}"
+    driver = [mix]
+    prototypes = []
     checks = []
     for name, (proto, source, mode) in cases.items():
         path = work / (name + ".c")
@@ -91,9 +99,10 @@ with tempfile.TemporaryDirectory() as d:
                 assert lists >= 4, (name, report)
                 if mode == "scatter":
                     assert scattered >= 128 and scattered % 32 == 0, report
+        prototypes.append(proto+";")
         driver.extend([proto+";", "#define "+name+" ref_"+name, source, "#undef "+name])
-        args = "x*0.1,y*0.003" if name == "subtract" else "x,y"
-        checks.append(f"if ({name}({args})!=ref_{name}({args})) return {len(checks)+1};")
+        values = "x*0.1,y*0.003" if name == "subtract" else "x,y"
+        checks.append(f"if ({name}({values})!=ref_{name}({values})) return {len(checks)+1};")
 
     # Vary the positions and kinds of operators around the cuts. All
     # input-dependent arithmetic wraps as unsigned and shift counts
@@ -114,6 +123,7 @@ with tempfile.TemporaryDirectory() as d:
         proto = "unsigned " + name + "(unsigned x, unsigned y)"
         source = proto + "{ return " + expr + "; }\n"
         functions.append(source)
+        prototypes.append(proto+";")
         driver.extend([proto+";", "#define "+name+" ref_"+name, source, "#undef "+name])
         checks.append(f"if ({name}(x,y)!=ref_{name}(x,y)) return {len(checks)+1};")
     (work / "folds.c").write_text(helper + "".join(functions))
@@ -146,4 +156,28 @@ with tempfile.TemporaryDirectory() as d:
                         "ref.c", "folds.o", *(name+".o" for name in cases), "-o", "compare"], cwd=work,
                        check=True, timeout=90)
         subprocess.run([work/"compare"], check=True, timeout=30)
+    if export:
+        # One unsigned 64-bit word per result, preserving double bits.
+        # Compile reference.c separately with GCC or Clang on a second
+        # little-endian LP64 host. Only the harness uses Apple's linker.
+        export.mkdir(parents=True, exist_ok=True)
+        program = ["#include <stdio.h>", "#include <string.h>", mix, *prototypes,
+                   "int main(void){ for(unsigned i=0;i<1024;i++){",
+                   "unsigned x=i*314159u,y=i*7381u+1u; unsigned long long word;"]
+        for name in [*cases, *(f"fold{i}" for i in range(len(functions)))]:
+            if name == "subtract":
+                program.append("double fp=subtract(x*0.1,y*0.003); memcpy(&word,&fp,sizeof word);")
+            else:
+                program.append(f"word={name}(x,y);")
+            program.append("if(fwrite(&word,sizeof word,1,stdout)!=1) return 1;")
+        program.append("} return 0; }")
+        harness = "\n".join(program) + "\n"
+        (export / "reference.c").write_text(harness + "".join(v[1] for v in cases.values()) + "".join(functions))
+        if metal and platform.machine() == "arm64":
+            (work / "export.c").write_text(harness)
+            subprocess.run(["clang", "-std=c99", "-ffp-contract=off", "export.c", "folds.o",
+                            *(name+".o" for name in cases), "-o", "export"], cwd=work, check=True)
+            data = subprocess.check_output([work/"export"], timeout=30)
+            assert len(data) == 1024 * len(checks) * 8
+            (export / "gpucc.bin").write_bytes(data)
     print("ARM64 parallel parser tests passed", len(cases)+len(functions), "cases per preprocessor")

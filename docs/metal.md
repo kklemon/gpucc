@@ -100,7 +100,7 @@ The JPEG check needs CMake. For FFmpeg, first follow [the AArch64 build with ffm
 
 GPU function coverage describes parsing and instruction generation for emitted C definitions. Declaration coverage describes finding their boundaries and kinds. Type resolution, layout, constant expression evaluation, packaging archives, disk writes and linking still involve host work. The [Mach-O writer](#mach-o-serialization) reports complete object counts and bytes separately. The two token counts overlap and should be read separately. Standalone assembly sources appear in `external_assembly_files`.
 
-At `1c91c9c` the M3 Ultra (macOS 26.6.1, Apple Clang 21.0.0) passed all eight applications in both modes. Metal parsed every emitted C definition in the primary builds, with 2,651,595 of 2,651,595 declaration shapes from native preprocessing and 2,651,577 of 2,651,577 from Clang. Metal wrote all 2,356 C objects in each mode, totaling 80,888,632 bytes with native preprocessing and 80,950,544 bytes with Clang. The FFmpeg build also used 51 standalone assembly files. Both preprocessors now emit 23 fewer local functions in zstd than at `c466e12`. A comparison of the Mach-O symbols found 10 fewer copies of `ZSTD_hashPtrSalted`, seven of `ZSTD_hashPtr` and six of `ZSTD_wildcopy`. The exported function names, C input counts and declaration counts are unchanged.
+At `25a03db` the M3 Ultra (macOS 26.6.1, Apple Clang 21.0.0) passed all eight applications in both modes. Metal parsed every emitted C definition in the primary builds, with 2,651,595 of 2,651,595 declaration shapes from native preprocessing and 2,651,577 of 2,651,577 from Clang. Metal wrote all 2,356 C objects in each mode, totaling 80,888,632 bytes with native preprocessing and 80,950,544 bytes with Clang. The FFmpeg build also used 51 standalone assembly files. Both preprocessors now emit 23 fewer local functions in zstd than at `c466e12`. A comparison of the Mach-O symbols found 10 fewer copies of `ZSTD_hashPtrSalted`, seven of `ZSTD_hashPtr` and six of `ZSTD_wildcopy`. The exported function names, C input counts and declaration counts are unchanged.
 
 | Primary build | C inputs | GPU functions | Definition tokens, native | Definition tokens, Clang |
 | --- | ---: | ---: | ---: | ---: |
@@ -140,7 +140,7 @@ python3 tests/metal_arm64_corpus.py build/metal/gpucc build/c-testsuite --report
 
 The runner verifies the content digest of all 220 sources, tags and expected outputs before execution. It runs Apple Clang first, then a checked Metal compilation with each preprocessor. Apple Clang links each object independently. Each program must exit successfully and reproduce the expected bytes. A reference failure fails the run and is reported separately. Use repeated `--case 00019` options to isolate cases or `--pp native` to select one path. The suite includes GNU extensions. Its 174 C89, 43 C99 and one untagged case use `-std=c99`, and the two C11 cases use `-std=gnu11`. These tests measure compatibility with these particular inputs, without certifying full standards conformance.
 
-Apple Clang passed all 220 programs on the M3 Ultra. Before these changes (`8c7efd8`), the Metal path passed 203 with native preprocessing and 206 with Clang preprocessing. At `1c91c9c`, both passed 217, including all 43 cases tagged C99 and both tagged C11. Each mode emitted 217 GPU-written Mach-O objects and parsed all 459 functions in the passing cases. The compiler now accepts ignored Darwin attributes on function pointer casts (00210). Three inputs still failed at compile time. They exercise labels inside GNU statement expressions (00213), GNU empty records and extended aggregate initialization (00216), and qualified C11 generic selections (00219). The runner exits nonzero for these failures. The suite also caught a missing stack slot for a hidden return pointer when a function returned a large struct and needed no other local storage.
+Apple Clang passed all 220 programs on the M3 Ultra. Before these changes (`8c7efd8`), the Metal path passed 203 with native preprocessing and 206 with Clang preprocessing. At `25a03db`, both passed 217, including all 43 cases tagged C99 and both tagged C11. Each mode emitted 217 GPU-written Mach-O objects and parsed all 459 functions in the passing cases. The compiler now accepts ignored Darwin attributes on function pointer casts (00210). Three inputs still failed at compile time. They exercise labels inside GNU statement expressions (00213), GNU empty records and extended aggregate initialization (00216), and qualified C11 generic selections (00219). The runner exits nonzero for these failures. The suite also caught a missing stack slot for a hidden return pointer when a function returned a large struct and needed no other local storage.
 
 The parser accepts old-style definitions with a separate declaration list for scalar, pointer and adjusted one-dimensional array parameters. It applies default argument promotions at the ABI boundary. An unprototyped call uses the ordinary register banks on Darwin. The mixed Clang/gpucc test exercises reordered declarations, narrow integer and float promotions, both register banks, stack arguments and callbacks.
 
@@ -420,13 +420,58 @@ python3 scripts/bench_metal.py /path/to/sqlite-amalgamation-3470200 \
 
 ### Parallel parsing within a function
 
-A long switch, computed goto interpreter or `else if` chain can keep one GPU lane busy after the others finish. The host uses the delimiter index to find groups of at least eight braced arms covering half or more of a definition of at least 8,192 tokens. The group must begin near the start of the function. The scheduler skips a candidate if it is less than twice the length of the largest GPU function without a candidate group.
+At `25a03db` the Darwin statement parser can distribute one function across many Metal lanes. The critical path used to include every statement of the longest function in the batch. A balanced batch and a batch with one long function could have the same number of tokens and markedly different build times.
 
-For selected groups a first Metal dispatch assigns one lane to each arm. Each lane parses the common prefix to recover the in-scope locals and emits private instructions, relocation sites and a log of jumps and labels. A second dispatch in the same command buffer parses the enclosing function, merges the arms in source order, updates stack requirements and resolves jumps, breaks and continues. If an arm uses a VLA, contains a case label belonging to the enclosing switch or runs out of private scratch, the enclosing lane parses it directly. Extra scratch is bounded to 64 MiB for instructions and 32 MiB for sites per batch.
+The design draws on [Barenghi et al., Parallel Parsing of Operator Precedence Grammars](https://pradella.faculty.polimi.it/papers/floydpar.pdf) for local parsing and composition. C also needs lexical scope and type information. The compiler uses [WG14 N1256](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1256.pdf) sections 6.2.1, 6.5 and 6.8 for scope, expression grouping and full-expression boundaries. The GPU parser preserves the serial parser's instruction order, including assignments whose inputs depend on preceding results.
 
-`gpu_parallel_blocks` counts only the arms consumed in the second dispatch. `gpu_parallel_tokens` counts their tokens once, including braces. They are already included in `gpu_parse_tokens`. The ordinary GPU parser and the host verification parser use one lane or worker per function. `--check` compares final instructions and relocation sites to the serial host result. A generated test splits 223 of 224 arms, reparses one VLA arm on Metal and compares 30,720 input pairs against Clang for each of two functions.
+#### How the split works
 
-The table gives median daemon `wall_ms` across 11 warm requests per version on the M3 Ultra with `--native-pp -j 32`, alternating version order each round. Each timing includes object writes and excludes client startup. All three workloads matched CPU objects. The baseline was `a122415`.
+1. The host uses Metal's delimiter links to propose intervals while staging the existing type and call bindings. It considers definitions over 256 tokens and at least a quarter of the length of the largest GPU statement job. The existing braced-arm path handles large switches, computed gotos and `else if` chains. New candidates include adjacent statements, unbraced switch arms and long return expressions. The planner looks for at least four intervals that cover half the definition even after excluding the largest interval. It selects at most one group per function.
+2. The first GPU dispatch parses ordinary functions and speculative intervals together. Each worker replays a common prefix to reconstruct the visible locals, then uses the same typed statement and expression parser as a whole function. It emits private instructions and relocation sites. Lists must end in the original scope with no unresolved local control. Nested loops and conditionals stay with their statements. Workers log exits to enclosing loops and labels for replay.
+3. In long scalar return expressions, cuts come before the lowest-precedence left-associative binary operators. A continuation expects the running result in register x8 with the declared return type. The shader validates the actual type, register, temporary state and continuity at the cuts. It preserves the original grouping, including floating-point subtraction. A later conversion can invalidate an entire group. The owning lane then parses the complete return expression. Top-level short-circuit, conditional, comma and assignment operators stay on the ordinary path.
+4. A SIMD prefix sum computes offsets for groups of 32 adjacent, self-contained fragments. Groups with calls, relocation sites, incoming labels or external jumps use the ordered merge. The enclosing lane checks scope and capacity, resolves branch targets and reserves contiguous destinations. A final dispatch copies eligible groups directly into disjoint word ranges. The two extra dispatches run only if at least one function has 32 or more scheduled list or expression fragments. All passes share one command buffer.
+
+A failed speculative parse leaves its interval for the owning GPU lane. VLAs, escaping declarations and unsupported control-flow boundaries can limit the split. The temporary instruction and relocation buffers are capped at 64 MiB and 32 MiB per batch. The host still resolves declarations, stages types and selects candidates. One large indivisible statement, a long prefix or an exceptionally deep expression can still dominate a batch.
+
+`gpu_parallel_blocks` and `gpu_parallel_tokens` count only work accepted by the owner. These tokens already contribute to `gpu_parse_tokens`. The new `gpu_statement_lists` and `gpu_expression_parts` counters distinguish the two new paths. `gpu_scattered_blocks` counts fragments copied by the final parallel pass and overlaps the other counters. Prefix replay and rejected attempts never inflate coverage.
+
+`--check` compares instructions, relocation sites and Mach-O bytes to the serial CPU implementation. `tests/metal_arm64_parallel.py` exercises 76 functions with each preprocessor and compares 1,024 input pairs per function with independent Apple Clang C99 code. It includes dependent updates, switch fallthrough, nested control, labels, calls, generated operator combinations, type changes, VLA fallback and rejection tests. A separate test in `tests/metal_arm64.py` splits 223 of 224 arms, reparses a VLA arm on Metal and compares 30,720 input pairs for each of two functions.
+
+For an independent cross-architecture comparison, run the first command on Apple Silicon. Copy the resulting `reference.c` and `gpucc.bin` to a little-endian LP64 Linux host and run the remaining commands there. The harness writes one 64-bit word per result, retaining the binary representation of doubles. GCC 15.2 and Clang 21.1.8 on Linux x86-64 each matched all 622,592 bytes from the M3 Ultra. These fixtures exercise defined unsigned arithmetic and use separate FP operations.
+
+```sh
+python3 tests/metal_arm64_parallel.py build/metal/gpucc --export build/portable
+# In the copied directory on Linux
+for cc in gcc clang; do
+    "$cc" -std=c99 -O2 -ffp-contract=off -pedantic-errors reference.c -o "$cc-ref"
+    "./$cc-ref" > "$cc.bin"
+    cmp gpucc.bin "$cc.bin"
+done
+```
+
+#### Fixed-token experiment
+
+Run the following on Apple Silicon with the two standalone compilers from `1c91c9c` and `25a03db`, respectively. Keep each adjacent client and header directory. The comparison script on the newer checkout uses private daemons, 32 CPU workers and 11 warm requests per compiler in alternating order.
+
+```sh
+python3 tests/metal_arm64_compare.py --skew --report build/skew.json "$before" "$after"
+```
+
+Every batch contains 32 files, 32,768 functions, 65,536 dependent updates of the form `x=x*5u+y;` and 983,040 definition tokens. In the balanced case each function has two updates. Moving updates from other functions into one function changes the longest serial dependency chain. Both compilers parsed every function on Metal. Each request wrote new objects identical to the baseline CPU objects. The table gives medians in milliseconds on the M3 Ultra. Parse and emit includes synchronization. Wall time also covers preprocessing, lexing, staging and writing the objects.
+
+| Longest function, updates | Accepted fragments | Parallel copies | Parse + emit before | After | Wall before | After |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 0 | 0 | 0.716 | 0.710 | 6.322 | 6.354 |
+| 32 | 17 | 0 | 2.349 | 0.885 | 8.096 | 6.627 |
+| 128 | 65 | 64 | 7.366 | 0.728 | 13.151 | 6.316 |
+| 512 | 257 | 256 | 27.673 | 0.745 | 33.640 | 6.375 |
+| 2,048 | 513 | 512 | 109.112 | 0.891 | 115.318 | 7.399 |
+
+The largest imbalance gave a 122× improvement in the parse and emit stage and a 15.6× improvement in wall time over the previous Metal implementation. The balanced control showed little change. This deliberately isolates one source of load imbalance. Real applications showed smaller gains.
+
+#### Earlier braced-arm measurements
+
+The original braced-arm experiment measured median daemon `wall_ms` across 11 warm requests per version on the M3 Ultra with `--native-pp -j 32`, alternating version order each round. Each timing includes object writes and excludes client startup. All three workloads matched CPU objects. The baseline was `a122415`.
 
 | Workload | One lane per function | Automatic splitting | GPU functions | Parallel arms | Parallel tokens |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -434,7 +479,7 @@ The table gives median daemon `wall_ms` across 11 warm requests per version on t
 | Lua 5.4.7 | 211.931 ms | 78.594 ms | 1,171/1,171 | 83 | 42,671 |
 | SQLite 3.47.2 | 196.133 ms | 195.371 ms | 3,120/3,120 | 0 | 0 |
 
-The Lua GPU lowering median fell from 197.099 to 63.737 ms. SQLite has several long functions. Splitting 288 arms across the batch increased its median to 228.843 ms in a separate seven-run trial, which motivated the scheduling rule. The ordinary and parallel Metal kernels are compiled separately. On first use after a shader change, pipeline preparation and emission took 6.7–6.9 seconds per variant. Repeating the standalone Lua VM file compile after pipeline caching took 195 ms end to end.
+The Lua GPU lowering median fell from 197.099 to 63.737 ms. SQLite has several long functions. Splitting 288 arms across the batch increased its median to 228.843 ms in a separate seven-run trial, which motivated the earlier scheduling rule. The ordinary and parallel Metal kernels are compiled separately. On first use after a shader change, pipeline preparation and emission took 6.7–6.9 seconds per variant. Repeating the standalone Lua VM file compile after pipeline caching took 195 ms end to end.
 
 ### Concurrent CPU and GPU parsing
 
@@ -452,7 +497,19 @@ These earlier measurements predate parallel parsing within a function. Lua illus
 
 ### ARM64 measurements
 
-#### Full GPU parser comparison
+#### Parallel statements and expressions
+
+Using the same procedure as the fixed-token experiment, the M3 Ultra compiled original C sources with `--native-pp`. Both versions parsed all definitions and wrote all Mach-O objects on Metal. The runner checked identical object bytes, function counts, token counts and declaration coverage on every request. It records each version's split separately. Both `arm_emit_ms` and `wall_ms` improved in all 11 paired rounds per project.
+
+| Project | GPU functions | GPU tokens | Accepted fragments | Tokens in fragments | Parse + emit before, ms | After, ms | Wall before, ms | After, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| zlib 1.3.1 | 194 | 57,116 | 56 | 12,697 | 47.968 | 36.980 | 57.786 | 46.722 |
+| Lua 5.4.7 | 1,171 | 217,226 | 83 | 42,671 | 65.350 | 38.395 | 78.139 | 50.958 |
+| SQLite 3.47.2 | 3,120 | 704,568 | 938 | 93,501 | 148.047 | 93.797 | 191.943 | 137.686 |
+
+The baseline split only Lua, using the same 83 arms. Lua benefited from overlapping unsplit functions with workers in the first dispatch. The new scheduler also split functions in zlib and SQLite. Median parse and emit time fell 22.9%, 41.2% and 36.6% respectively. Wall time fell 19.1%, 34.8% and 28.3%. The CPU parser still leads on these projects. Use the comparison commands below with `before` at `1c91c9c` and `after` at `25a03db`.
+
+#### Earlier full GPU parser comparison
 
 The Metal declaration pass now checks the bytes between tokens in parallel and writes a 32-bit mask per SIMD group. The statement parser checks only the bits inside its function. Record layouts with eight or more fields use the lexer's identifier hash to select a chain, then compare the spelling of candidate names. This costs four extra bytes per field. A typedef search starts at the current binding when possible and retains a binary search for lookahead and earlier declarations. The CPU verification path keeps the scalar gap checks, linear field search and full binary search.
 
@@ -479,15 +536,15 @@ python3 tests/metal_arm64_compare.py --report build/sqlite.json -I"$sql" \
 
 #### Compiler modes
 
-In a separate run at `1c91c9c` the M3 Ultra compiled raw C with `--target=arm64-darwin --native-pp -j 32`. Each mode passed `--check` and produced identical objects to `--cpu`. Each value is the median `wall_ms` of 11 warm daemon requests, reversing mode order every round. This includes output writes and excludes client startup and linking.
+In a separate run at `25a03db` the M3 Ultra compiled raw C with `--target=arm64-darwin --native-pp -j 32`. Each mode passed `--check` and produced identical objects to `--cpu`. Each value is the median `wall_ms` of 11 warm daemon requests, reversing mode order every round. This includes output writes and excludes client startup and linking.
 
 | Project | Full Metal, ms | `--host-macho`, ms | `--arm-gpu-limit 256`, ms | `--host-codegen`, ms | `--cpu`, ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| zlib | 57.473 | 56.867 | 18.771 | 9.312 | 8.630 |
-| Lua | 78.108 | 77.664 | 25.076 | 13.918 | 13.457 |
-| SQLite | 193.329 | 192.430 | 57.803 | 53.004 | 62.460 |
+| zlib | 46.496 | 46.014 | 18.619 | 9.312 | 8.816 |
+| Lua | 51.107 | 50.912 | 25.101 | 14.007 | 13.282 |
+| SQLite | 138.634 | 137.837 | 57.745 | 53.491 | 62.628 |
 
-Full Metal and `--host-macho` parsed all 194, 1,171 and 3,120 functions respectively. Median wall time with Metal serialization was 0.44–0.90 ms higher on these applications. The corresponding median `macho_ms` values were 0.691, 1.081 and 1.748 ms for Metal and 0.242, 0.670 and 1.451 ms for the scalar writer. The largest cost remains statement parsing and instruction generation. With `--arm-gpu-limit 256`, Metal parsed 150, 993 and 2,528 functions, accounting for 11,143, 94,185 and 223,446 definition tokens. `--host-codegen` and `--cpu` parsed zero functions on Metal. CPU was fastest for zlib and Lua. SQLite ran fastest with `--host-codegen`.
+Full Metal and `--host-macho` parsed all 194, 1,171 and 3,120 functions respectively. Median wall time with Metal serialization was 0.20–0.80 ms higher on these applications. The corresponding median `macho_ms` values were 0.684, 1.072 and 1.756 ms for Metal and 0.246, 0.646 and 1.349 ms for the scalar writer. The largest cost remains statement parsing and instruction generation. With `--arm-gpu-limit 256`, Metal parsed 150, 993 and 2,528 functions, accounting for 11,143, 94,185 and 223,446 definition tokens. `--host-codegen` and `--cpu` parsed zero functions on Metal. CPU was fastest for zlib and Lua. SQLite ran fastest with `--host-codegen`.
 
 #### Earlier measurements
 
