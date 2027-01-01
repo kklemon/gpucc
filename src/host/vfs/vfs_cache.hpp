@@ -80,32 +80,49 @@ struct PersistentVfsSlab {
     size_t   cap = 0;
     uint32_t gen = 0;
 
-    char* ensure(size_t bytes);
+    char* ensure(size_t bytes, bool bump_gen = true);
     void release();
 };
 
 // 100%-sound mtime+size+ino+dir-validated VRAM VFS + Pass0 + Multi-PCH Snapshot for --daemon
 struct VfsTrackedFile {
     std::string path;
-    dev_t  st_dev = 0;
-    ino_t  st_ino = 0;
-    off_t  st_size = 0;
-    time_t mtime_sec = 0;
-    long   mtime_nsec = 0;
+    std::string basename;
+    int32_t dir_idx = -1;
+    dev_t   st_dev = 0;
+    ino_t   st_ino = 0;
+    off_t   st_size = 0;
+    time_t  mtime_sec = 0;
+    long    mtime_nsec = 0;
 };
 
 struct VfsTrackedDir {
     std::string path;
     bool   exists = false;
+    dev_t  st_dev = 0;
+    ino_t  st_ino = 0;
     time_t mtime_sec = 0;
     long   mtime_nsec = 0;
 };
 
+struct VfsValWorkUnit {
+    int32_t  dir_idx = -1;  // >= 0 => tracked_dirs[dir_idx] + fstatat for file_indices[lo..hi)
+    uint32_t file_lo = 0;
+    uint32_t file_hi = 0;
+    bool     check_dir = true;
+};
+
 struct DaemonVfsSnapshot {
     bool valid = false;
+    uint64_t req_key_hash = 0;
+    uint64_t vfs_stat_hash = 0;
+    uint64_t last_used = 0;
     std::string req_key;
     std::vector<VfsTrackedFile> tracked_files;
     std::vector<VfsTrackedDir>  tracked_dirs;
+    std::vector<uint32_t>       dir_file_order;
+    std::vector<VfsValWorkUnit> val_units;
+    PersistentVfsSlab           slab;
     GpuVfs cached_vfs{};
     std::vector<int32_t> cached_tu_fids;
     std::vector<uint64_t> cached_tu_weights;
@@ -113,6 +130,31 @@ struct DaemonVfsSnapshot {
     uint64_t pch_sig_lo = 0;
     uint64_t pch_sig_hi = 0;
 
-    void invalidate();
+    // Zero-syscall Linux inotify watcher over tracked dirs (1 us check, instant fallback to parallel stat!)
+    mutable int  inotify_fd    = -1;
+    mutable bool inotify_armed = false;
+
+    DaemonVfsSnapshot() = default;
+    ~DaemonVfsSnapshot();
+    DaemonVfsSnapshot(const DaemonVfsSnapshot&) = delete;
+    DaemonVfsSnapshot& operator=(const DaemonVfsSnapshot&) = delete;
+
+    void arm_inotify();
+    void close_inotify() const;
+    void build_validation_plan();
+    void invalidate(bool release_slab = false);
     bool validate_disk_unchanged() const;
 };
+
+// Standalone helper: validate tracked files/dirs without needing cached_vfs.d_data
+bool validate_tracked_disk_unchanged(
+    const std::vector<VfsTrackedFile>& tracked_files,
+    const std::vector<VfsTrackedDir>&  tracked_dirs,
+    const std::vector<uint32_t>&       dir_file_order,
+    const std::vector<VfsValWorkUnit>& val_units);
+
+void build_tracked_validation_plan(
+    std::vector<VfsTrackedFile>& tracked_files,
+    const std::vector<VfsTrackedDir>& tracked_dirs,
+    std::vector<uint32_t>& out_file_order,
+    std::vector<VfsValWorkUnit>& out_units);

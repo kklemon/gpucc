@@ -32,6 +32,12 @@ struct HostVfsBuilder {
         const char* ptr = nullptr;
         size_t len = 0;
         const std::vector<VfsIncReq>* incs_ptr = nullptr;
+        dev_t  st_dev = 0;
+        ino_t  st_ino = 0;
+        off_t  st_size = 0;
+        time_t mtime_sec = 0;
+        long   mtime_nsec = 0;
+        bool   has_stat = false;
     };
     std::vector<FilePayload> payloads;
     uint32_t cur_data_off = 0;
@@ -44,7 +50,9 @@ struct HostVfsBuilder {
 
     // Per-run directory mtime cache (for 100%-sound negative probe caching in daemon mode)
     struct DirStatInfo {
-        bool exists = false;
+        bool   exists = false;
+        dev_t  st_dev = 0;
+        ino_t  st_ino = 0;
         time_t mtime_sec = 0;
         long   mtime_nsec = 0;
     };
@@ -81,6 +89,12 @@ struct HostVfsBuilder {
         std::vector<VfsIncReq> incs;
         int32_t     inc_dir_id = -1;
         bool        ok = false;
+        dev_t       st_dev = 0;
+        ino_t       st_ino = 0;
+        off_t       st_size = 0;
+        time_t      mtime_sec = 0;
+        long        mtime_nsec = 0;
+        bool        has_stat = false;
 
         const char* bytes() const { return cached ? cached->data.data() : data.data(); }
         size_t      bytes_len() const { return cached ? cached->data.size() : data.size(); }

@@ -38,6 +38,7 @@ struct CliOpts {
     std::string out_dir;
     std::string emit_archive;
     std::string builtin_inc;
+    std::vector<std::string> batch_out_files; // Internal: per-TU explicit -o paths for daemon micro-batching
     uint32_t batch_size = 96;
     bool profile = false;
     bool compile_only = false;

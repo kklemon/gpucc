@@ -57,6 +57,7 @@ add_library(gpucc_host OBJECT
     src/host/asm/gas_serialize.cpp
     src/host/asm/inproc_asm.cpp
     src/host/vfs/vfs_cache.cpp
+    src/host/vfs/persistent_cache.cpp
     src/host/vfs/vfs_scanner.cpp
     src/host/vfs/pch_planner.cpp
     src/host/vfs/vfs_upload.cpp
