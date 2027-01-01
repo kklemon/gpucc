@@ -132,8 +132,17 @@ struct alignas(16) LoopTcoScratch {
             uint8_t  p_idx_s32[16];
             uint8_t  p_sc[16];
             int32_t  p_off[16];
-            uint32_t acc_pcs[16];
-            uint8_t  acc_is_st[16];
+            int32_t  f_off[6];
+            int32_t  f_acc_disp[6];
+            uint8_t  f_w[6];
+            uint8_t  f_xmm[6];
+            uint8_t  f_ld_op[6];
+            uint8_t  f_st_op[6];
+            uint8_t  f_loads[6];
+            uint8_t  f_stores[6];
+            uint32_t acc_pcs[32];
+            uint8_t  acc_is_st[32];
+            uint8_t  acc_fidx[32];
         } ma;
         struct {
             int32_t  ptr_slot[16];
@@ -4253,6 +4262,7 @@ __device__ __noinline__ bool run_row_base_hoist(
             }
             bool has_lea_sib = false;
             bool has_pos_rbp_store = false;
+            uint16_t loop_def_gp = 0u;
             for (uint32_t k = hdr; k <= latch; k++) {
                 const IrOp ko = ops[k];
                 uint8_t kop = ko.op;
@@ -4263,6 +4273,7 @@ __device__ __noinline__ bool run_row_base_hoist(
                     loop_ok = false;
                     break;
                 }
+                loop_def_gp |= wscr.op_gd[k];
                 if (kop == IR_LEA_SIB) has_lea_sib = true;
                 uint8_t mw = 0u; bool mxmm = false;
                 if (is_mem_store_op(kop, mw, mxmm) && ko.r1 == RBP) {
@@ -4276,6 +4287,7 @@ __device__ __noinline__ bool run_row_base_hoist(
                 }
             }
             if (!loop_ok || !has_lea_sib) continue;
+            uint16_t inv_callee_gp = (uint16_t)(PRESERVED_GP & ~((1u << RSP) | (1u << RBP)) & ~loop_def_gp);
 
             // Track intra-BB symbolic register provenance across `[body_start .. latch)` (in `wscr.rb` — ZERO local stack!)
             uint8_t*  r_kind  = wscr.rb.r_kind;
@@ -4406,15 +4418,16 @@ __device__ __noinline__ bool run_row_base_hoist(
                         if (s >= 0 && (sm.ht_flags[s] & 32u) == 0u) {
                             if ((sm.ht_flags[s] & 1u) == 0u && sm.ht_width[s] == 4u) {
                                 inv_i32 = true;
-                            } else if ((sm.ht_meta[s] >> 8) == (4u | 8u) && sm.ht_stores[s] == 1u &&
+                            } else if (((sm.ht_meta[s] >> 8) & ~(4u | 8u)) == 0u && (sm.ht_meta[s] >> 8) != 0u &&
                                        !rbp_disp_overlaps_lea(sm, d, 8)) {
-                                // Clean 7th+ int stack arg copied via 8-byte prologue store and read as 4-byte!
+                                // Clean unescaped slot accessed at 4B/8B widths across scopes (e.g. reused local or 7th+ stack arg)
+                                // and never written inside the inner loop!
                                 bool ov = false;
                                 for (uint32_t q = 0u; q < hc; q++) {
                                     uint32_t s2 = (uint32_t)sm.ht_used[q];
                                     if ((int)s2 == s) continue;
                                     int32_t d2 = sm.ht_disp[s2];
-                                    int32_t w2 = (sm.ht_width[s2] > 0u) ? (int32_t)sm.ht_width[s2] : 8;
+                                    int32_t w2 = (sm.ht_width[s2] > 0u && sm.ht_width[s2] <= 8u) ? (int32_t)sm.ht_width[s2] : 8;
                                     if (d < d2 + w2 && d2 < d + 8) { ov = true; break; }
                                 }
                                 if (!ov) inv_i32 = true;
@@ -4461,16 +4474,25 @@ __device__ __noinline__ bool run_row_base_hoist(
                         r_disp[ko.r1]  = r_disp[ko.r2];
                         r_disp2[ko.r1] = r_disp2[ko.r2];
                         r_aux0[ko.r1]  = r_aux0[ko.r2];
+                    } else if ((kop == IR_MOVSXD_RR || kop == IR_MOV_RR32) &&
+                               (inv_callee_gp & (1u << ko.r2)) != 0u) {
+                        // Loop-invariant callee-saved GP register (e.g. 7th+ arg `filterSize` in R14)
+                        r_kind[ko.r1]  = 2u;
+                        r_disp[ko.r1]  = 1 + (int32_t)ko.r2; // encoded 1..15 (disjoint from <0 and >=16)
+                        r_disp2[ko.r1] = 0;
+                        r_aux0[ko.r1]  = (kop == IR_MOV_RR32) ? 16u : 0u;
                     } else {
                         r_kind[ko.r1] = 0u;
                     }
                     continue;
                 }
                 if (kop == IR_IMUL_RR32 && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
-                    if (r_kind[ko.r1] == 2u && r_kind[ko.r2] == 2u &&
-                        r_disp2[ko.r1] == 0 && r_disp2[ko.r2] == 0) {
-                        r_disp2[ko.r1] = r_disp[ko.r2];
-                        r_aux0[ko.r1]  = (uint8_t)((r_aux0[ko.r1] & 16u) | ((r_aux0[ko.r2] & 16u) << 1));
+                    bool r2_inv_gp = (r_kind[ko.r2] == 0u && (inv_callee_gp & (1u << ko.r2)) != 0u);
+                    if (r_kind[ko.r1] == 2u && r_disp2[ko.r1] == 0 &&
+                        ((r_kind[ko.r2] == 2u && r_disp2[ko.r2] == 0) || r2_inv_gp)) {
+                        r_disp2[ko.r1] = r2_inv_gp ? (1 + (int32_t)ko.r2) : r_disp[ko.r2];
+                        uint8_t r2_u = r2_inv_gp ? 0u : (uint8_t)(r_aux0[ko.r2] & 16u);
+                        r_aux0[ko.r1]  = (uint8_t)((r_aux0[ko.r1] & 16u) | (r2_u << 1));
                     } else {
                         r_kind[ko.r1] = 0u;
                     }
@@ -4574,18 +4596,23 @@ __device__ __noinline__ bool run_row_base_hoist(
             wscr.buf[2].imm = (uint64_t)cur_frame;
 
             uint32_t preheader_entry = out_p;
+            auto emit_load_row_op = [&](uint8_t dst, int32_t rdisp, uint8_t is_u32) {
+                if (rdisp >= 1 && rdisp <= 15) {
+                    wscr.buf[out_p++] = {is_u32 ? IR_MOV_RR32 : IR_MOVSXD_RR, dst, (uint8_t)(rdisp - 1), 0u, 0u, 0ULL};
+                } else {
+                    wscr.buf[out_p++] = {is_u32 ? IR_MOV_RM32 : IR_MOVSXD_RM, dst, RBP, 0u, 0u, (uint64_t)(int64_t)rdisp};
+                }
+            };
             for (uint32_t e = 0u; e < n_entries; e++) {
-                uint8_t op1 = entries[e].row_u32  ? IR_MOV_RM32 : IR_MOVSXD_RM;
-                uint8_t op2 = entries[e].row2_u32 ? IR_MOV_RM32 : IR_MOVSXD_RM;
                 if (entries[e].row_disp2 != 0) {
-                    wscr.buf[out_p++] = {op1, RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
-                    wscr.buf[out_p++] = {op2, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp2};
+                    emit_load_row_op(RAX, entries[e].row_disp,  entries[e].row_u32);
+                    emit_load_row_op(RCX, entries[e].row_disp2, entries[e].row2_u32);
                     wscr.buf[out_p++] = {IR_IMUL_RR32, RAX, RCX, 0u, 0u, 0ULL};
                     wscr.buf[out_p++] = {IR_MOVSXD_RR, RCX, RAX, 0u, 0u, 0ULL};
                     wscr.buf[out_p++] = {IR_MOV_RM64,  RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].ptr_disp};
                 } else {
                     wscr.buf[out_p++] = {IR_MOV_RM64,  RAX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].ptr_disp};
-                    wscr.buf[out_p++] = {op1,          RCX, RBP, 0u, 0u, (uint64_t)(int64_t)entries[e].row_disp};
+                    emit_load_row_op(RCX, entries[e].row_disp,  entries[e].row_u32);
                 }
                 wscr.buf[out_p++] = {IR_LEA_SIB,   RAX, RAX, 0u, ((uint32_t)entries[e].sc << 8) | (uint32_t)RCX, 0ULL};
                 wscr.buf[out_p++] = {IR_MOV_MR64,  RBP, RAX, 0u, 0u, (uint64_t)(int64_t)entries[e].new_disp};
@@ -5100,7 +5127,7 @@ __device__ __noinline__ bool run_struct_load_licm(
 // ============================================================
 __device__ __noinline__ bool run_mem_accum_scalarize(
     IrOp*& io_ops, uint32_t& io_n, uint32_t lane,
-    uint8_t restrict_gp_mask, uint16_t ret_gp,
+    bool strict_alias, uint8_t restrict_gp_mask, uint16_t ret_gp,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta& fm, LoopTcoWarpSmem& sm, LoopTcoScratch& wscr,
     bool& io_analysis_valid)
@@ -5167,7 +5194,7 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
             uint32_t exit_target = latch + 1u;
             if (body_start >= latch) continue;
 
-            // Single-entry, SINGLE-EXIT (`jcc_idx` is ONLY exit from `[hdr .. latch]`), innermost loop!
+            // Single-entry, single-exit-target (`exit_target == latch + 1`, allowing internal `break -> exit_target`!)
             bool loop_ok = true;
             if (wscr.jmp_ovf == 0u) {
                 uint32_t nj = wscr.n_jmps;
@@ -5178,8 +5205,8 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                         if (tgt > hdr && tgt <= latch) { loop_ok = false; break; }
                     } else {
                         if (tgt < hdr) { loop_ok = false; break; }
-                        if (k != jcc_idx && tgt > latch) { loop_ok = false; break; } // no break/early-exit!
-                        if (k < latch && tgt <= k) { loop_ok = false; break; }        // no nested loop
+                        if (tgt > latch && tgt != exit_target) { loop_ok = false; break; } // all exits must target exit_target
+                        if (k < latch && tgt <= k) { loop_ok = false; break; }             // no nested loop
                     }
                 }
             } else {
@@ -5216,7 +5243,9 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
             }
             if (!loop_ok) continue;
 
-            // Symbolic address provenance in `[body_start .. latch)` (in `wscr.ma` — ZERO local stack!)
+            // 2-Pass Symbolic Address Provenance in `[body_start .. latch)` (in `wscr.ma` — ZERO local stack!)
+            // Supports BOTH single indexed accumulator (`c[idx] += ...`) AND multi-field struct-pointer
+            // accumulators (`st->f0 += ..., st->f1 += ..., ...` up to 6 disjoint fields across multi-BB bodies)!
             uint8_t* p_kind    = wscr.ma.p_kind;
             int16_t* p_ptr_s   = wscr.ma.p_ptr_s;
             int16_t* p_idx_s   = wscr.ma.p_idx_s;
@@ -5230,147 +5259,13 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                     p_idx_s32[r] = 0u; p_sc[r] = 0u; p_off[r] = 0;
                 }
             };
-            reset_p();
-
-            bool    has_acc = false;
-            int16_t acc_ptr_s = -1;
-            int16_t acc_idx_s = -1;
-            uint8_t acc_idx_s32 = 0u;
-            uint8_t acc_sc = 0u;
-            int32_t acc_off = 0;
-            uint8_t acc_w = 0u;
-            bool    acc_xmm = false;
-            uint8_t acc_load_op = 0u;
-            uint8_t acc_store_op = 0u;
-            uint32_t acc_loads = 0u;
-            uint32_t acc_stores = 0u;
-            uint32_t other_non_rbp_loads = 0u;
-            uint32_t* acc_pcs   = wscr.ma.acc_pcs;
-            uint8_t*  acc_is_st = wscr.ma.acc_is_st;
-            uint32_t n_acc_pcs = 0u;
-            bool     scal_ok = true;
-
-            for (uint32_t k = body_start; k < latch && scal_ok; k++) {
-                const IrOp ko = ops[k];
+            auto step_prov = [&](const IrOp& ko, uint32_t k) {
                 uint8_t kop = ko.op;
-                if (ko.flags & 1u) reset_p();
-                if (kop == IR_NOP) continue;
-                if (kop == IR_JMP || kop == IR_JCC) { reset_p(); continue; }
-
-                uint8_t mw = 0u; bool mxmm = false;
-                if (is_mem_store_op(kop, mw, mxmm)) {
-                    if (ko.r1 == RBP || ko.r1 == RSP) continue; // local stack / expr spill slot store
-                    if (ko.r1 >= 16u || p_kind[ko.r1] != 1u || (mw != 4u && mw != 8u)) {
-                        scal_ok = false; break;
-                    }
-                    int64_t tot_off = (int64_t)p_off[ko.r1] + (int64_t)(int32_t)(int64_t)ko.imm;
-                    if (tot_off < -2147483648LL || tot_off > 2147483647LL) { scal_ok = false; break; }
-                    if (!has_acc) {
-                        has_acc = true;
-                        acc_ptr_s = p_ptr_s[ko.r1];
-                        acc_idx_s = p_idx_s[ko.r1];
-                        acc_idx_s32 = p_idx_s32[ko.r1];
-                        acc_sc = p_sc[ko.r1];
-                        acc_off = (int32_t)tot_off;
-                        acc_w = mw;
-                        acc_xmm = mxmm;
-                        acc_store_op = kop;
-                    } else {
-                        if (p_ptr_s[ko.r1] != acc_ptr_s || p_idx_s[ko.r1] != acc_idx_s ||
-                            p_idx_s32[ko.r1] != acc_idx_s32 || p_sc[ko.r1] != acc_sc ||
-                            (int32_t)tot_off != acc_off || mw != acc_w || mxmm != acc_xmm) {
-                            scal_ok = false; break;
-                        }
-                        if (acc_store_op == 0u) acc_store_op = kop;
-                        else if (acc_store_op != kop) { scal_ok = false; break; }
-                    }
-                    if (n_acc_pcs >= 16u) { scal_ok = false; break; }
-                    acc_pcs[n_acc_pcs] = k;
-                    acc_is_st[n_acc_pcs] = 1u;
-                    n_acc_pcs++;
-                    acc_stores++;
-                    continue;
-                }
-
-                if (is_mem_load_op(kop, mw, mxmm)) {
-                    if (ko.r2 == RBP && (int32_t)(int64_t)ko.imm < 0) {
-                        if (!mxmm && ko.r1 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
-                            int s = slot_ht_find(sm, (int32_t)(int64_t)ko.imm);
-                            if (s >= 0 && (sm.ht_flags[s] & (1u | 32u)) == 0u) {
-                                if (kop == IR_MOV_RM64 && sm.ht_width[s] == 8u) {
-                                    p_kind[ko.r1] = 1u; p_ptr_s[ko.r1] = (int16_t)s; p_idx_s[ko.r1] = -1;
-                                    p_idx_s32[ko.r1] = 0u; p_sc[ko.r1] = 0u; p_off[ko.r1] = 0;
-                                } else if ((kop == IR_MOVSXD_RM || kop == IR_MOV_RM32) && sm.ht_width[s] == 4u) {
-                                    p_kind[ko.r1] = 3u; p_idx_s[ko.r1] = (int16_t)s;
-                                    p_idx_s32[ko.r1] = (kop == IR_MOVSXD_RM) ? 1u : 0u;
-                                } else {
-                                    p_kind[ko.r1] = 0u;
-                                }
-                            } else {
-                                p_kind[ko.r1] = 0u;
-                            }
-                        }
-                        continue;
-                    }
-                    // Non-RBP load!
-                    if (ko.r2 == RSP) {
-                        if (!mxmm && ko.r1 < 16u) p_kind[ko.r1] = 0u;
-                        continue;
-                    }
-                    if (ko.r2 >= 16u) { scal_ok = false; break; }
-                    bool matched_acc = false;
-                    if (p_kind[ko.r2] == 1u) {
-                        int64_t tot_off = (int64_t)p_off[ko.r2] + (int64_t)(int32_t)(int64_t)ko.imm;
-                        if (has_acc) {
-                            if (p_ptr_s[ko.r2] == acc_ptr_s && p_idx_s[ko.r2] == acc_idx_s &&
-                                p_idx_s32[ko.r2] == acc_idx_s32 && p_sc[ko.r2] == acc_sc &&
-                                tot_off == (int64_t)acc_off && mw == acc_w && mxmm == acc_xmm) {
-                                matched_acc = true;
-                            }
-                        } else if ((mw == 4u || mw == 8u) && tot_off >= -2147483648LL && tot_off <= 2147483647LL) {
-                            // Could be our accumulator load before the first store — wait: only match if ptr_s isn't read-only!
-                            if ((sm.ht_flags[p_ptr_s[ko.r2]] & 16u) == 0u) {
-                                has_acc = true;
-                                acc_ptr_s = p_ptr_s[ko.r2];
-                                acc_idx_s = p_idx_s[ko.r2];
-                                acc_idx_s32 = p_idx_s32[ko.r2];
-                                acc_sc = p_sc[ko.r2];
-                                acc_off = (int32_t)tot_off;
-                                acc_w = mw;
-                                acc_xmm = mxmm;
-                                matched_acc = true;
-                            }
-                        }
-                    }
-                    if (matched_acc) {
-                        if (acc_load_op == 0u) acc_load_op = kop;
-                        else if (acc_load_op != kop) { scal_ok = false; break; }
-                        if (n_acc_pcs >= 16u) { scal_ok = false; break; }
-                        acc_pcs[n_acc_pcs] = k;
-                        acc_is_st[n_acc_pcs] = 0u;
-                        n_acc_pcs++;
-                        acc_loads++;
-                    } else {
-                        // Other non-RBP load: must be provably disjoint restrict pointer (different slot than acc_ptr_s)!
-                        if ((p_kind[ko.r2] == 1u || p_kind[ko.r2] == 2u) &&
-                            p_ptr_s[ko.r2] >= 0 && (sm.ht_flags[p_ptr_s[ko.r2]] & 128u) != 0u) {
-                            other_non_rbp_loads++;
-                            // Record ptr_s check at end once acc_ptr_s is finalized: if same ptr_s -> fail!
-                            if (has_acc && p_ptr_s[ko.r2] == acc_ptr_s) { scal_ok = false; break; }
-                        } else {
-                            scal_ok = false; break;
-                        }
-                    }
-                    if (!mxmm && ko.r1 < 16u) p_kind[ko.r1] = 0u;
-                    continue;
-                }
-
-                // Propagate pointer & index provenance through simple arithmetic / copies
                 if (kop == IR_MOV_RR64 && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
                     p_kind[ko.r1] = p_kind[ko.r2]; p_ptr_s[ko.r1] = p_ptr_s[ko.r2];
                     p_idx_s[ko.r1] = p_idx_s[ko.r2]; p_idx_s32[ko.r1] = p_idx_s32[ko.r2];
                     p_sc[ko.r1] = p_sc[ko.r2]; p_off[ko.r1] = p_off[ko.r2];
-                    continue;
+                    return;
                 }
                 if ((kop == IR_MOVSXD_RR || kop == IR_MOV_RR32) && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
                     if (p_kind[ko.r2] == 3u) {
@@ -5380,7 +5275,7 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                     } else {
                         p_kind[ko.r1] = 0u;
                     }
-                    continue;
+                    return;
                 }
                 if ((kop == IR_ADD_RI64 || kop == IR_SUB_RI64) && ko.r1 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
                     if (p_kind[ko.r1] == 1u) {
@@ -5392,7 +5287,7 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                     } else if (p_kind[ko.r1] != 2u) {
                         p_kind[ko.r1] = 0u;
                     }
-                    continue;
+                    return;
                 }
                 if (kop == IR_LEA && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
                     if (p_kind[ko.r2] == 1u) {
@@ -5410,7 +5305,7 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                     } else {
                         p_kind[ko.r1] = 0u;
                     }
-                    continue;
+                    return;
                 }
                 if (kop == IR_LEA_SIB && ko.r1 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
                     uint8_t rb = ko.r2;
@@ -5424,40 +5319,248 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                             p_kind[ko.r1] = 1u; p_ptr_s[ko.r1] = p_ptr_s[rb];
                             p_idx_s[ko.r1] = p_idx_s[ri]; p_idx_s32[ko.r1] = p_idx_s32[ri];
                             p_sc[ko.r1] = sc; p_off[ko.r1] = (int32_t)noff;
-                            continue;
+                            return;
                         }
                     }
                     if (rb < 16u && (p_kind[rb] == 1u || p_kind[rb] == 2u) &&
                         p_ptr_s[rb] >= 0 && (sm.ht_flags[p_ptr_s[rb]] & 128u) != 0u) {
                         p_kind[ko.r1] = 2u; p_ptr_s[ko.r1] = p_ptr_s[rb];
-                        continue;
+                        return;
                     }
                     p_kind[ko.r1] = 0u;
-                    continue;
+                    return;
                 }
                 if (kop == IR_ADD_RR64 && ko.r1 < 16u && ko.r2 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
                     bool b1 = (p_kind[ko.r1] == 1u || p_kind[ko.r1] == 2u) && p_ptr_s[ko.r1] >= 0 && (sm.ht_flags[p_ptr_s[ko.r1]] & 128u) != 0u;
                     bool b2 = (p_kind[ko.r2] == 1u || p_kind[ko.r2] == 2u) && p_ptr_s[ko.r2] >= 0 && (sm.ht_flags[p_ptr_s[ko.r2]] & 128u) != 0u;
-                    if (b1 && !b2) { p_kind[ko.r1] = 2u; continue; }
-                    if (b2 && !b1) { p_kind[ko.r1] = 2u; p_ptr_s[ko.r1] = p_ptr_s[ko.r2]; continue; }
+                    if (b1 && !b2) { p_kind[ko.r1] = 2u; return; }
+                    if (b2 && !b1) { p_kind[ko.r1] = 2u; p_ptr_s[ko.r1] = p_ptr_s[ko.r2]; return; }
                     p_kind[ko.r1] = 0u;
-                    continue;
+                    return;
                 }
-
                 uint16_t gd = wscr.op_gd[k];
                 while (gd) {
                     int rb = __ffs((uint32_t)gd) - 1;
                     gd &= (uint16_t)(gd - 1u);
                     p_kind[rb] = 0u;
                 }
-            }
+            };
+            auto step_rbp_load = [&](const IrOp& ko, bool mxmm) {
+                if (!mxmm && ko.r1 < 16u && ko.r1 != RSP && ko.r1 != RBP) {
+                    int s = slot_ht_find(sm, (int32_t)(int64_t)ko.imm);
+                    if (s >= 0 && (sm.ht_flags[s] & (1u | 32u)) == 0u) {
+                        if (ko.op == IR_MOV_RM64 && sm.ht_width[s] == 8u) {
+                            p_kind[ko.r1] = 1u; p_ptr_s[ko.r1] = (int16_t)s; p_idx_s[ko.r1] = -1;
+                            p_idx_s32[ko.r1] = 0u; p_sc[ko.r1] = 0u; p_off[ko.r1] = 0;
+                        } else if ((ko.op == IR_MOVSXD_RM || ko.op == IR_MOV_RM32) && sm.ht_width[s] == 4u) {
+                            p_kind[ko.r1] = 3u; p_idx_s[ko.r1] = (int16_t)s;
+                            p_idx_s32[ko.r1] = (ko.op == IR_MOVSXD_RM) ? 1u : 0u;
+                        } else {
+                            p_kind[ko.r1] = 0u;
+                        }
+                    } else {
+                        p_kind[ko.r1] = 0u;
+                    }
+                }
+            };
 
-            if (!scal_ok || !has_acc || acc_loads == 0u || acc_stores == 0u || acc_ptr_s < 0) continue;
-            // Aliasing proof: if there are ANY other non-RBP loads, `acc_ptr_s` MUST be a `restrict` param!
-            if (other_non_rbp_loads > 0u && (sm.ht_flags[acc_ptr_s] & 128u) == 0u) continue;
+            // Pass 1: Collect all non-RBP stores and verify they share one invariant base pointer `acc_ptr_s`
+            int16_t  acc_ptr_s = -1;
+            int16_t  acc_idx_s = -1;
+            uint8_t  acc_idx_s32 = 0u;
+            uint8_t  acc_sc = 0u;
+            uint32_t n_fields = 0u;
+            uint32_t n_acc_pcs = 0u;
+            bool     scal_ok = true;
+            bool     any_xmm_field = false;
+
+            reset_p();
+            for (uint32_t k = body_start; k < latch && scal_ok; k++) {
+                const IrOp ko = ops[k];
+                uint8_t kop = ko.op;
+                if (ko.flags & 1u) reset_p();
+                if (kop == IR_NOP) continue;
+                if (kop == IR_JMP || kop == IR_JCC) { reset_p(); continue; }
+
+                uint8_t mw = 0u; bool mxmm = false;
+                if (is_mem_store_op(kop, mw, mxmm)) {
+                    if (ko.r1 == RBP || ko.r1 == RSP) continue;
+                    if (ko.r1 >= 16u || p_kind[ko.r1] != 1u || (mw != 4u && mw != 8u)) {
+                        scal_ok = false; break;
+                    }
+                    int64_t tot_off = (int64_t)p_off[ko.r1] + (int64_t)(int32_t)(int64_t)ko.imm;
+                    if (tot_off < -2147483648LL || tot_off > 2147483647LL) { scal_ok = false; break; }
+                    int32_t foff = (int32_t)tot_off;
+                    if (n_fields == 0u) {
+                        acc_ptr_s   = p_ptr_s[ko.r1];
+                        acc_idx_s   = p_idx_s[ko.r1];
+                        acc_idx_s32 = p_idx_s32[ko.r1];
+                        acc_sc      = p_sc[ko.r1];
+                        wscr.ma.f_off[0]    = foff;
+                        wscr.ma.f_w[0]      = mw;
+                        wscr.ma.f_xmm[0]    = mxmm ? 1u : 0u;
+                        wscr.ma.f_ld_op[0]  = 0u;
+                        wscr.ma.f_st_op[0]  = kop;
+                        wscr.ma.f_loads[0]  = 0u;
+                        wscr.ma.f_stores[0] = 1u;
+                        n_fields = 1u;
+                        if (mxmm) any_xmm_field = true;
+                        if (n_acc_pcs >= 32u) { scal_ok = false; break; }
+                        wscr.ma.acc_pcs[n_acc_pcs]   = k;
+                        wscr.ma.acc_is_st[n_acc_pcs] = 1u;
+                        wscr.ma.acc_fidx[n_acc_pcs]  = 0u;
+                        n_acc_pcs++;
+                    } else {
+                        if (p_ptr_s[ko.r1] != acc_ptr_s || p_idx_s[ko.r1] != acc_idx_s ||
+                            p_idx_s32[ko.r1] != acc_idx_s32 || p_sc[ko.r1] != acc_sc) {
+                            scal_ok = false; break;
+                        }
+                        // Indexed accumulator only allows 1 field; struct-pointer (`acc_idx_s < 0`) allows up to 6 disjoint fields!
+                        int found_f = -1;
+                        for (uint32_t f = 0u; f < n_fields; f++) {
+                            if (wscr.ma.f_off[f] == foff) {
+                                if (wscr.ma.f_w[f] != mw || wscr.ma.f_xmm[f] != (mxmm ? 1u : 0u) ||
+                                    wscr.ma.f_st_op[f] != kop) {
+                                    scal_ok = false;
+                                }
+                                found_f = (int)f;
+                                break;
+                            }
+                            // Check non-overlap against existing field f
+                            int64_t f0 = (int64_t)wscr.ma.f_off[f], f1 = f0 + (int64_t)wscr.ma.f_w[f];
+                            int64_t n0 = (int64_t)foff,              n1 = n0 + (int64_t)mw;
+                            if (n0 < f1 && f0 < n1) { scal_ok = false; break; }
+                        }
+                        if (!scal_ok) break;
+                        if (found_f < 0) {
+                            if (acc_idx_s >= 0 || n_fields >= 6u) { scal_ok = false; break; }
+                            found_f = (int)n_fields;
+                            wscr.ma.f_off[n_fields]    = foff;
+                            wscr.ma.f_w[n_fields]      = mw;
+                            wscr.ma.f_xmm[n_fields]    = mxmm ? 1u : 0u;
+                            wscr.ma.f_ld_op[n_fields]  = 0u;
+                            wscr.ma.f_st_op[n_fields]  = kop;
+                            wscr.ma.f_loads[n_fields]  = 0u;
+                            wscr.ma.f_stores[n_fields] = 0u;
+                            if (mxmm) any_xmm_field = true;
+                            n_fields++;
+                        }
+                        wscr.ma.f_stores[found_f]++;
+                        if (n_acc_pcs >= 32u) { scal_ok = false; break; }
+                        wscr.ma.acc_pcs[n_acc_pcs]   = k;
+                        wscr.ma.acc_is_st[n_acc_pcs] = 1u;
+                        wscr.ma.acc_fidx[n_acc_pcs]  = (uint8_t)found_f;
+                        n_acc_pcs++;
+                    }
+                    continue;
+                }
+                if (is_mem_load_op(kop, mw, mxmm)) {
+                    if (ko.r2 == RBP && (int32_t)(int64_t)ko.imm < 0) {
+                        step_rbp_load(ko, mxmm);
+                    } else if (!mxmm && ko.r1 < 16u) {
+                        p_kind[ko.r1] = 0u;
+                    }
+                    continue;
+                }
+                step_prov(ko, k);
+            }
+            if (!scal_ok || n_fields == 0u || acc_ptr_s < 0) continue;
+
+            // Pass 2: Verify ALL non-RBP loads either match a promoted field OR are provably non-aliasing!
+            uint32_t other_restrict_loads = 0u;
+            reset_p();
+            for (uint32_t k = body_start; k < latch && scal_ok; k++) {
+                const IrOp ko = ops[k];
+                uint8_t kop = ko.op;
+                if (ko.flags & 1u) reset_p();
+                if (kop == IR_NOP) continue;
+                if (kop == IR_JMP || kop == IR_JCC) { reset_p(); continue; }
+
+                uint8_t mw = 0u; bool mxmm = false;
+                if (is_mem_load_op(kop, mw, mxmm)) {
+                    if (ko.r2 == RBP && (int32_t)(int64_t)ko.imm < 0) {
+                        step_rbp_load(ko, mxmm);
+                        continue;
+                    }
+                    if (ko.r2 == RSP) {
+                        if (!mxmm && ko.r1 < 16u) p_kind[ko.r1] = 0u;
+                        continue;
+                    }
+                    if (ko.r2 >= 16u) { scal_ok = false; break; }
+                    int matched_f = -1;
+                    bool disjoint_same_struct = false;
+                    if (p_kind[ko.r2] == 1u && p_ptr_s[ko.r2] == acc_ptr_s &&
+                        p_idx_s[ko.r2] == acc_idx_s && p_idx_s32[ko.r2] == acc_idx_s32 && p_sc[ko.r2] == acc_sc) {
+                        int64_t tot_off = (int64_t)p_off[ko.r2] + (int64_t)(int32_t)(int64_t)ko.imm;
+                        bool any_overlap = false;
+                        for (uint32_t f = 0u; f < n_fields; f++) {
+                            int64_t f0 = (int64_t)wscr.ma.f_off[f], f1 = f0 + (int64_t)wscr.ma.f_w[f];
+                            if (tot_off == f0 && mw == wscr.ma.f_w[f] && (mxmm ? 1u : 0u) == wscr.ma.f_xmm[f]) {
+                                matched_f = (int)f;
+                                break;
+                            }
+                            if (tot_off < f1 && f0 < tot_off + (int64_t)mw) {
+                                any_overlap = true;
+                            }
+                        }
+                        if (matched_f < 0 && !any_overlap) disjoint_same_struct = true;
+                        else if (matched_f < 0 && any_overlap) { scal_ok = false; break; }
+                    }
+                    if (matched_f >= 0) {
+                        if (wscr.ma.f_ld_op[matched_f] == 0u) wscr.ma.f_ld_op[matched_f] = kop;
+                        else if (wscr.ma.f_ld_op[matched_f] != kop) { scal_ok = false; break; }
+                        if (n_acc_pcs >= 32u) { scal_ok = false; break; }
+                        wscr.ma.acc_pcs[n_acc_pcs]   = k;
+                        wscr.ma.acc_is_st[n_acc_pcs] = 0u;
+                        wscr.ma.acc_fidx[n_acc_pcs]  = (uint8_t)matched_f;
+                        n_acc_pcs++;
+                        wscr.ma.f_loads[matched_f]++;
+                    } else if (!disjoint_same_struct) {
+                        // Provably non-aliasing other load?
+                        // (a) Different `restrict` parameter slot (and `acc_ptr_s` is `restrict`), OR
+                        // (b) Strict-aliasing disjoint type (non-char: FP vs int, or 2-byte load vs 4/8-byte accum)!
+                        bool res_ok = (p_kind[ko.r2] == 1u || p_kind[ko.r2] == 2u) &&
+                                      p_ptr_s[ko.r2] >= 0 && p_ptr_s[ko.r2] != acc_ptr_s &&
+                                      (sm.ht_flags[p_ptr_s[ko.r2]] & 128u) != 0u &&
+                                      (sm.ht_flags[acc_ptr_s] & 128u) != 0u;
+                        bool sa_ok = false;
+                        if (strict_alias && mw >= 2u) {
+                            sa_ok = true;
+                            for (uint32_t f = 0u; f < n_fields; f++) {
+                                bool diff_class = ((mxmm ? 1u : 0u) != wscr.ma.f_xmm[f]);
+                                bool diff_int_w = (!mxmm && wscr.ma.f_xmm[f] == 0u && mw == 2u && wscr.ma.f_w[f] >= 4u);
+                                if (!diff_class && !diff_int_w) { sa_ok = false; break; }
+                            }
+                        }
+                        if (res_ok) {
+                            other_restrict_loads++;
+                        } else if (!sa_ok) {
+                            scal_ok = false; break;
+                        }
+                    }
+                    if (!mxmm && ko.r1 < 16u) p_kind[ko.r1] = 0u;
+                    continue;
+                }
+                step_prov(ko, k);
+            }
+            (void)other_restrict_loads;
+            if (!scal_ok) continue;
+
+            // Require at least one field to be read AND written (true accumulator), and synthesize matching load op for write-only fields
+            bool any_rw = false;
+            for (uint32_t f = 0u; f < n_fields; f++) {
+                if (wscr.ma.f_loads[f] > 0u && wscr.ma.f_stores[f] > 0u) any_rw = true;
+                if (wscr.ma.f_ld_op[f] == 0u) {
+                    if (wscr.ma.f_xmm[f]) wscr.ma.f_ld_op[f] = (wscr.ma.f_w[f] == 8u) ? IR_MOVSD_XM : IR_MOVSS_XM;
+                    else                  wscr.ma.f_ld_op[f] = (wscr.ma.f_w[f] == 8u) ? IR_MOV_RM64 : IR_MOV_RM32;
+                }
+                if (wscr.ma.f_st_op[f] == 0u) { scal_ok = false; break; }
+            }
+            if (!scal_ok || !any_rw) continue;
+
             // For XMM accumulator, pick any XMM0..XMM7 register dead at `hdr`, `body_start`, and `exit_target`!
             uint8_t acc_tmp_xmm = XMM0;
-            if (acc_xmm) {
+            if (any_xmm_field) {
                 uint16_t busy_xmm = (uint16_t)(wscr.live_xmm[hdr] | wscr.live_xmm[body_start] | wscr.live_xmm[exit_target]);
                 bool found_xmm = false;
                 for (uint8_t xr = 0u; xr < 8u; xr++) {
@@ -5465,18 +5568,20 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                 }
                 if (!found_xmm) continue;
             }
-            // Verify consistent store op exists
-            if (acc_store_op == 0u || acc_load_op == 0u) continue;
 
             uint32_t hdr_len = jcc_idx - hdr + 1u;
-            uint32_t est_len = n + hdr_len + 20u;
+            uint32_t est_len = n + hdr_len + 12u + n_fields * 5u;
             if (est_len >= MAX_OPT_IR_OPS) continue;
 
-            // Allocate two fresh 8-byte stack slots: `[RBP + addr_disp]` and `[RBP + acc_disp]`
+            // Allocate 8-byte stack slots: `[RBP + addr_disp]` (for base ptr) + `[RBP + f_acc_disp[0..n_fields-1]]`
             uint32_t cur_frame = (uint32_t)ops[2].imm;
-            int32_t addr_disp = -(int32_t)(cur_frame + 8u);
-            int32_t acc_disp  = -(int32_t)(cur_frame + 16u);
-            cur_frame = (cur_frame + 16u + 15u) & ~15u;
+            cur_frame += 8u;
+            int32_t addr_disp = -(int32_t)cur_frame;
+            for (uint32_t f = 0u; f < n_fields; f++) {
+                cur_frame += 8u;
+                wscr.ma.f_acc_disp[f] = -(int32_t)cur_frame;
+            }
+            cur_frame = (cur_frame + 15u) & ~15u;
 
             uint32_t out_p = 0u;
             for (uint32_t i = 0u; i < hdr; i++) {
@@ -5485,7 +5590,7 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
             }
             wscr.buf[2].imm = (uint64_t)cur_frame;
 
-            // 1. 0-trip guarded preheader: if 0 trips, jump straight to `new_exit` (skipping load AND exit store!)
+            // 1. 0-trip guarded preheader: if 0 trips, jump straight to `new_exit` (skipping loads AND exit stores!)
             uint32_t preheader_entry = out_p;
             uint32_t pre_jcc_pos = UINT32_MAX;
             for (uint32_t k = hdr; k <= jcc_idx; k++) {
@@ -5494,60 +5599,58 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                 if (k == jcc_idx) pre_jcc_pos = out_p;
                 wscr.buf[out_p++] = ho;
             }
-            // Compute invariant address in RAX -> store in `[RBP + addr_disp]`
-            wscr.buf[out_p++] = {IR_MOV_RM64, RAX, RBP, 0u, 0u, (uint64_t)(int64_t)sm.ht_disp[acc_ptr_s]};
+            // Compute invariant base address in RCX -> store in `[RBP + addr_disp]`
+            wscr.buf[out_p++] = {IR_MOV_RM64, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)sm.ht_disp[acc_ptr_s]};
             if (acc_idx_s >= 0) {
                 uint8_t ild = acc_idx_s32 ? IR_MOVSXD_RM : IR_MOV_RM32;
-                wscr.buf[out_p++] = {ild, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)sm.ht_disp[acc_idx_s]};
-                wscr.buf[out_p++] = {IR_LEA_SIB, RAX, RAX, 0u, ((uint32_t)acc_sc << 8) | (uint32_t)RCX, (uint64_t)(int64_t)acc_off};
-            } else if (acc_off != 0) {
-                wscr.buf[out_p++] = {IR_LEA, RAX, RAX, 0u, 0u, (uint64_t)(int64_t)acc_off};
+                wscr.buf[out_p++] = {ild, RAX, RBP, 0u, 0u, (uint64_t)(int64_t)sm.ht_disp[acc_idx_s]};
+                wscr.buf[out_p++] = {IR_LEA_SIB, RCX, RCX, 0u, ((uint32_t)acc_sc << 8) | (uint32_t)RAX, (uint64_t)(int64_t)wscr.ma.f_off[0]};
             }
-            wscr.buf[out_p++] = {IR_MOV_MR64, RBP, RAX, 0u, 0u, (uint64_t)(int64_t)addr_disp};
-            // Load initial accumulator value from `[RAX + 0]` into `[RBP + acc_disp]` and fall through into `new_hdr`
-            // (keeping `[new_hdr .. new_latch]` strictly single-entry so LICM, row-base hoist, 4x unroll, & IV widening still apply!)
-            if (acc_xmm) {
-                wscr.buf[out_p++] = {acc_load_op, acc_tmp_xmm, RAX, 0u, 0u, 0ULL};
-                wscr.buf[out_p++] = {acc_store_op, RBP, acc_tmp_xmm, 0u, 0u, (uint64_t)(int64_t)acc_disp};
-            } else {
-                wscr.buf[out_p++] = {acc_load_op, RAX, RAX, 0u, 0u, 0ULL};
-                wscr.buf[out_p++] = {acc_store_op, RBP, RAX, 0u, 0u, (uint64_t)(int64_t)acc_disp};
+            wscr.buf[out_p++] = {IR_MOV_MR64, RBP, RCX, 0u, 0u, (uint64_t)(int64_t)addr_disp};
+            // Load initial value of each field from `[RCX + field_off]` into `[RBP + f_acc_disp[f]]`
+            for (uint32_t f = 0u; f < n_fields; f++) {
+                int64_t f_rel = (acc_idx_s >= 0) ? 0LL : (int64_t)wscr.ma.f_off[f];
+                if (wscr.ma.f_xmm[f]) {
+                    wscr.buf[out_p++] = {wscr.ma.f_ld_op[f], acc_tmp_xmm, RCX, 0u, 0u, (uint64_t)f_rel};
+                    wscr.buf[out_p++] = {wscr.ma.f_st_op[f], RBP, acc_tmp_xmm, 0u, 0u, (uint64_t)(int64_t)wscr.ma.f_acc_disp[f]};
+                } else {
+                    wscr.buf[out_p++] = {wscr.ma.f_ld_op[f], RAX, RCX, 0u, 0u, (uint64_t)f_rel};
+                    wscr.buf[out_p++] = {wscr.ma.f_st_op[f], RBP, RAX, 0u, 0u, (uint64_t)(int64_t)wscr.ma.f_acc_disp[f]};
+                }
             }
 
             // 2. Loop header & body
             uint32_t new_hdr = out_p;
-            uint32_t new_jcc_pos = UINT32_MAX;
-            for (uint32_t i = hdr; i <= jcc_idx; i++) {
-                wscr.idx_map[i] = (uint16_t)out_p;
-                if (i == jcc_idx) new_jcc_pos = out_p;
-                wscr.buf[out_p++] = ops[i];
-            }
-            for (uint32_t i = body_start; i <= latch; i++) {
+            for (uint32_t i = hdr; i <= latch; i++) {
                 wscr.idx_map[i] = (uint16_t)out_p;
                 wscr.buf[out_p++] = ops[i];
             }
 
-            // Rewrite in-loop accumulator loads & stores to `[RBP + acc_disp]`!
+            // Rewrite in-loop accumulator loads & stores to `[RBP + f_acc_disp[f]]`!
             for (uint32_t p = 0u; p < n_acc_pcs; p++) {
-                uint32_t out_k = (uint32_t)wscr.idx_map[acc_pcs[p]];
-                if (acc_is_st[p]) {
+                uint32_t out_k = (uint32_t)wscr.idx_map[wscr.ma.acc_pcs[p]];
+                int32_t  fdisp = wscr.ma.f_acc_disp[wscr.ma.acc_fidx[p]];
+                if (wscr.ma.acc_is_st[p]) {
                     wscr.buf[out_k].r1  = RBP;
-                    wscr.buf[out_k].imm = (uint64_t)(int64_t)acc_disp;
+                    wscr.buf[out_k].imm = (uint64_t)(int64_t)fdisp;
                 } else {
                     wscr.buf[out_k].r2  = RBP;
-                    wscr.buf[out_k].imm = (uint64_t)(int64_t)acc_disp;
+                    wscr.buf[out_k].imm = (uint64_t)(int64_t)fdisp;
                 }
             }
 
-            // 3. Dedicated exit-store block (ONLY reached from `new_hdr`'s exit JCC after >= 1 iteration!)
+            // 3. Dedicated exit-store block (reached from `new_hdr`'s exit JCC and any `break -> exit_target` after >= 1 iter!)
             uint32_t exit_store_blk = out_p;
             wscr.buf[out_p++] = {IR_MOV_RM64, RCX, RBP, 0u, 0u, (uint64_t)(int64_t)addr_disp};
-            if (acc_xmm) {
-                wscr.buf[out_p++] = {acc_load_op, acc_tmp_xmm, RBP, 0u, 0u, (uint64_t)(int64_t)acc_disp};
-                wscr.buf[out_p++] = {acc_store_op, RCX, acc_tmp_xmm, 0u, 0u, 0ULL};
-            } else {
-                wscr.buf[out_p++] = {acc_load_op, RAX, RBP, 0u, 0u, (uint64_t)(int64_t)acc_disp};
-                wscr.buf[out_p++] = {acc_store_op, RCX, RAX, 0u, 0u, 0ULL};
+            for (uint32_t f = 0u; f < n_fields; f++) {
+                int64_t f_rel = (acc_idx_s >= 0) ? 0LL : (int64_t)wscr.ma.f_off[f];
+                if (wscr.ma.f_xmm[f]) {
+                    wscr.buf[out_p++] = {wscr.ma.f_ld_op[f], acc_tmp_xmm, RBP, 0u, 0u, (uint64_t)(int64_t)wscr.ma.f_acc_disp[f]};
+                    wscr.buf[out_p++] = {wscr.ma.f_st_op[f], RCX, acc_tmp_xmm, 0u, 0u, (uint64_t)f_rel};
+                } else {
+                    wscr.buf[out_p++] = {wscr.ma.f_ld_op[f], RAX, RBP, 0u, 0u, (uint64_t)(int64_t)wscr.ma.f_acc_disp[f]};
+                    wscr.buf[out_p++] = {wscr.ma.f_st_op[f], RCX, RAX, 0u, 0u, (uint64_t)f_rel};
+                }
             }
 
             // 4. Tail `[latch + 1 .. n - 1]`
@@ -5561,14 +5664,14 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
             // Patch preheader exit jump
             wscr.buf[pre_jcc_pos].imm = (uint64_t)new_exit;
 
-            // Remap original jumps
+            // Remap original jumps (every exit jump inside `[hdr..latch]` targeting `exit_target` routes through `exit_store_blk`!)
             for (uint32_t orig_i = 0u; orig_i < n; orig_i++) {
                 uint8_t kop = ops[orig_i].op;
                 if (kop == IR_JMP || kop == IR_JCC) {
                     uint32_t out_k = (uint32_t)wscr.idx_map[orig_i];
                     uint32_t orig_t = (uint32_t)ops[orig_i].imm;
                     uint32_t nt = 0u;
-                    if (orig_i == jcc_idx) {
+                    if (orig_i >= hdr && orig_i <= latch && orig_t == exit_target) {
                         nt = exit_store_blk;
                     } else if (orig_t == hdr) {
                         nt = (orig_i >= hdr && orig_i <= latch) ? new_hdr : preheader_entry;
@@ -5579,7 +5682,6 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
                     wscr.buf[out_k].imm = (uint64_t)nt;
                 }
             }
-            wscr.buf[new_jcc_pos].imm = (uint64_t)exit_store_blk;
 
             uint32_t alloc_off = atomicAdd(d_ir_bump, out_p);
             if (alloc_off + out_p <= ir_arena_cap) {
@@ -6032,7 +6134,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                 // Runs BEFORE LICM so `c[idx]` still carries direct `restrict` parameter slot provenance!
                 if (allow_non_rbp) {
                     for (int iter = 0; iter < 2; iter++) {
-                        if (!run_mem_accum_scalarize(ops, n, lane, restrict_mask, ret_gp,
+                        if (!run_mem_accum_scalarize(ops, n, lane, strict_alias, restrict_mask, ret_gp,
                                                      d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc,
                                                      analysis_valid)) {
                             break;
