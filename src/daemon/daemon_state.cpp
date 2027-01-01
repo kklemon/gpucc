@@ -142,6 +142,7 @@ void DaemonState::release_big_gpu_pools_if_low_vram(size_t num_tus, uint64_t req
             for (size_t i = 0; i < VFS_LRU_SLOTS; i++) {
                 if (vfs_snaps[i].valid && vfs_snaps[i].req_key_hash != req_key_hash) {
                     if (active_pp_vfs_data == vfs_snaps[i].cached_vfs.d_data) clear_active_pp();
+                    gpu_frontend_invalidate_pp_cache();
                     vfs_snaps[i].invalidate(true);
                 }
             }

@@ -1748,6 +1748,25 @@ static __device__ __noinline__ void ensure_type_complete(
 {
     if (depth > 16 || tid >= env.max_types) return;
     TypeRec& t = env.types[tid];
+    if (t.is_atomic && !t.is_complete && t.kind != TY_ARRAY &&
+        t.array_len < env.max_types && t.array_len != tid) {
+        uint32_t orig_tid = t.array_len;
+        ensure_type_complete(env, ts, orig_tid, dscr, depth + 1);
+        const TypeRec& ot = env.types[orig_tid];
+        if (ot.is_complete) {
+            t.size          = ot.size;
+            t.align         = ot.align;
+            t.members_start = ot.members_start;
+            t.members_count = ot.members_count;
+            t.is_complete   = 1;
+            t.is_packed     = ot.is_packed;
+            t.base          = 0;
+            if ((t.size == 1u || t.size == 2u || t.size == 4u || t.size == 8u || t.size == 16u) && t.align < t.size) {
+                t.align = (uint16_t)t.size;
+            }
+        }
+        return;
+    }
     if (t.kind == TY_ARRAY) {
         ensure_type_complete(env, ts, t.base, dscr, depth + 1);
         const TypeRec& et = env.types[t.base];
@@ -1761,12 +1780,15 @@ static __device__ __noinline__ void ensure_type_complete(
         if (!ds->deferred_structs) return;
         DeferredStructDef& def = ds->deferred_structs[t.base - 1u];
         if (def.done) return;
+        uint32_t target_tid = (def.tid < env.max_types) ? def.tid : tid;
+        TypeRec& dt = env.types[target_tid];
         def.done = 1;
         def.parsed = 1;
+        dt.base = 0;
         t.base = 0;
         parse_struct_body_fields_dev(*ts, def, env, ds);
-        for (uint32_t i = 0; i < t.members_count && t.members_start + i < env.max_fields; i++) {
-            uint32_t ftid = env.fields[t.members_start + i].type_id;
+        for (uint32_t i = 0; i < dt.members_count && dt.members_start + i < env.max_fields; i++) {
+            uint32_t ftid = env.fields[dt.members_start + i].type_id;
             if (ftid < env.max_types) {
                 uint8_t fk = env.types[ftid].kind;
                 if (fk == TY_STRUCT || fk == TY_UNION || fk == TY_ARRAY) {
@@ -1774,7 +1796,7 @@ static __device__ __noinline__ void ensure_type_complete(
                 }
             }
         }
-        layout_struct_fields_dev(env, tid, def.is_union != 0, (def.sflags & SF_PACKED) != 0, def.salign, true, def.pack_align);
+        layout_struct_fields_dev(env, target_tid, def.is_union != 0, (def.sflags & SF_PACKED) != 0, def.salign, true, def.pack_align);
     }
 }
 
@@ -2275,6 +2297,10 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
                                              "'_Atomic' applied to a qualified or atomic type");
                             }
                         }
+                        if (inner_tid < env.max_types && !env.types[inner_tid].is_complete &&
+                            (env.types[inner_tid].kind == TY_STRUCT || env.types[inner_tid].kind == TY_UNION)) {
+                            ensure_type_complete(env, cur.ts, inner_tid, cur.dscr, 0);
+                        }
                         custom_tid = tu_make_atomic(env, inner_tid);
                         pos = cur.pos;
                         continue;
@@ -2446,6 +2472,10 @@ done_specs:
             } else if (rk == TY_FUNC) {
                 tu_emit_diag(env, DIAG_ERROR, DSTG_DECL, cur.offs[ep], cur.lens[ep], "'_Atomic'-qualified function type");
             }
+        }
+        if (res_tid < env.max_types && !env.types[res_tid].is_complete &&
+            (env.types[res_tid].kind == TY_STRUCT || env.types[res_tid].kind == TY_UNION)) {
+            ensure_type_complete(env, cur.ts, res_tid, cur.dscr, 0);
         }
         res_tid = tu_make_atomic(env, res_tid);
     }

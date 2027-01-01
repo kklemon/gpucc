@@ -1918,9 +1918,11 @@ struct IfBcCompiler {
                             ah ^= ch; ah *= 1099511628211ULL;
                         }
                         if (all_id) {
-                            uint8_t pre_res = (pp_eval_has_pred(hpk, data + as, al) != 0) ? 1u : 0u;
-                            emit(IBC_CALL_HAS_PRED, pre_res, ah, as, (uint16_t)al);
-                            return;
+                            int64_t pres = pp_eval_has_pred(hpk, data + as, al);
+                            if (pres == 0 || pres == 1) {
+                                emit(IBC_CALL_HAS_PRED, (uint8_t)pres, ah, as, (uint16_t)al);
+                                return;
+                            }
                         }
                     }
                     ok = false; return;

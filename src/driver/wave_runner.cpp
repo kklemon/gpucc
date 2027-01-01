@@ -174,11 +174,9 @@ bool setup_vfs_and_snapshot(
         }
         if (daemon) {
             if (!target_slot) target_slot = daemon->pick_vfs_victim();
-            if (daemon->active_pp_vfs_data == target_slot->cached_vfs.d_data) {
-                gpu_frontend_invalidate_pp_cache();
-                daemon->clear_active_pp();
-            }
             target_slot->invalidate(false);
+            gpu_frontend_invalidate_pp_cache();
+            daemon->clear_active_pp();
         }
         if (gpucc::cache::upload_persistent_vfs(pvf_handle, res.vfs, target_slot ? &target_slot->slab : nullptr)) {
             res.all_tu_fids     = std::move(pvf_handle.all_tu_fids);

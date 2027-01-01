@@ -1027,7 +1027,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
 
     CUDA_CHECK(cudaEventRecord(S.P.ev0));
     if (S.total_funcs > 0) {
-        ensure_cuda_stack_size(GPUCC_PARSE_STACK_SIZE);
+        ensure_cuda_stack_size(57344u);
         const TuEnv* d_pch_envs_ptr = S.use_pch ? (const TuEnv*)S.pch->d_pch_envs : nullptr;
 
         if (S.enable_icf) {

@@ -417,8 +417,44 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 }
             }
         } else {
-            for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
+            bool is_32 = (sw_et.size == 4u);
+            bool is_u  = (sw_et.is_unsigned != 0);
+            uint32_t c_end = sf.case_start + sf.case_count;
+            for (uint32_t i = sf.case_start; i < c_end; ) {
                 const SwitchCaseRec& cr = sc->cases[i];
+                if (!is_sf128) {
+                    // Coalesce contiguous runs with identical target_pos (e.g. GNU `case lo ... hi:`)
+                    // into a single `(uint)(RAX - lo) <= span` range test -> prevents IR cap overflow on small funcs!
+                    uint32_t span = 0u;
+                    uint32_t j = i + 1u;
+                    while (j < c_end && span < 255u && sc->cases[j].target_pos == cr.target_pos) {
+                        int64_t cur_hi = (int64_t)((uint64_t)cr.val + (uint64_t)span);
+                        bool next_ok = is_u
+                            ? ((uint64_t)cur_hi < ~0ULL && (uint64_t)sc->cases[j].val == (uint64_t)cur_hi + 1ULL)
+                            : (cur_hi < 0x7FFFFFFFFFFFFFFFLL && sc->cases[j].val == cur_hi + 1LL);
+                        if (!next_ok) break;
+                        span++;
+                        j++;
+                    }
+                    if (span >= 2u) {
+                        if (is_32) {
+                            a.mov_rr32(RCX, RAX);
+                            if (cr.val != 0) a.sub_ri32(RCX, (int32_t)(uint32_t)cr.val);
+                            a.cmp_ri32(RCX, (int32_t)span);
+                        } else {
+                            a.mov_rr64(RCX, RAX);
+                            if (cr.val != 0) {
+                                if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) a.sub_ri64(RCX, (int32_t)cr.val);
+                                else { a.mov_ri64(RDX, (uint64_t)cr.val); a.sub_rr64(RCX, RDX); }
+                            }
+                            a.cmp_ri64(RCX, (int32_t)span);
+                        }
+                        uint32_t jm = a.jcc_rel32(CC_BE);
+                        a.patch_branch(jm, cr.target_pos);
+                        i = j;
+                        continue;
+                    }
+                }
                 uint32_t j_skip_hi = UINT32_MAX;
                 if (is_sf128) {
                     uint64_t exp_hi = (cr.val < 0) ? ~0ULL : 0ULL;
@@ -435,6 +471,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 uint32_t jm = a.jcc_rel32(CC_E);
                 a.patch_branch(jm, cr.target_pos);
                 if (j_skip_hi != UINT32_MAX) a.patch_branch(j_skip_hi, a.pos);
+                i++;
             }
             if (sf.default_pos >= 0) {
                 uint32_t jd = a.jmp_rel32();
