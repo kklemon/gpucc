@@ -1094,105 +1094,62 @@ __device__ __forceinline__ uint32_t tokenize_range(
     uint32_t i = p_start;
     while (i < p_end) {
         unsigned char c = (unsigned char)__ldg(&src[i]);
-        // Skip whitespace
-        if (lex_is_space(c)) { i++; continue; }
-        // TU separator '\0' emits TK_EOF!
-        if (c == '\0') {
-            if constexpr (EMIT) {
-                uint32_t idx = out_base + count;
-                if constexpr (SMEM_OUT) {
-                    s_ol[idx] = ((i - b_src_base) << 16) | 1u;
-                    s_kf[idx] = (uint16_t)TK_EOF;
-                } else {
-                    d_kind[idx]  = TK_EOF;
-                    d_off[idx]   = i;
-                    d_len[idx]   = 1;
-                    d_flags[idx] = 0;
-                }
-            }
-            count++;
+        // 1. Skip whitespace runs in a tight inner loop (eliminates outer-loop redispatch on ~35% of bytes!)
+        if (lex_is_space(c)) {
             i++;
+            while (i < p_end && lex_is_space((unsigned char)__ldg(&src[i]))) i++;
             continue;
         }
-        // Comments
-        if (c == '/' && i + 1 < n) {
-            unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
-            if (c1 == '/') {
-                i += 2;
-                while (i < n) { unsigned char cc = (unsigned char)__ldg(&src[i]); if (cc == '\n' || cc == '\0') break; i++; }
-                continue;
-            }
-            if (c1 == '*') {
-                i += 2;
-                while (i + 1 < n) {
-                    unsigned char cc = (unsigned char)__ldg(&src[i]);
-                    if (cc == '\0') break;
-                    if (cc == '*' && __ldg(&src[i + 1]) == '/') { i += 2; break; }
-                    i++;
-                }
-                continue;
-            }
-        }
-        // Preprocessor line marker '#' (skip line EXCEPT preserved `#pragma pack(...)`!)
-        if (c == '#') {
-            unsigned char prev = (i > 0) ? (unsigned char)__ldg(&src[i - 1]) : (unsigned char)'\0';
-            if (prev == '\n' || prev == '\0') {
-                uint32_t j = i + 1;
-                while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
-                bool is_pragma = (j + 6 <= n &&
-                    src[j] == 'p' && src[j+1] == 'r' && src[j+2] == 'a' &&
-                    src[j+3] == 'g' && src[j+4] == 'm' && src[j+5] == 'a' &&
-                    (j + 6 == n || !lex_is_id_c((unsigned char)src[j + 6])));
-                if (!is_pragma) {
-                    while (i < n && src[i] != '\n' && src[i] != '\0') i++;
-                    continue;
-                }
-            }
-        }
-
         uint32_t tstart = i;
         uint8_t kind = TK_EOF;
         uint16_t flags = 0;
 
-        // Wide & Unicode string/char literals: L"...", u"...", U"...", u8"...", L'...', u'...', U'...', u8'...'
-        if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
-            unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
-            if (c1 == '"' || c1 == '\'') {
-                flags = (c == 'L') ? TF_WIDE : (c == 'u') ? TF_CHAR16 : TF_CHAR32;
-                i++;
-                c = c1;
-            } else if (c == 'u' && c1 == '8' && i + 2 < n) {
-                unsigned char c2 = (unsigned char)__ldg(&src[i + 2]);
-                if (c2 == '"' || c2 == '\'') {
-                    flags = TF_UTF8;
-                    i += 2;
-                    c = c2;
+        // 2. Identifiers (~38% of tokens — checked BEFORE rare comments/strings/directives!)
+        if (lex_is_id_s(c)) {
+            bool is_lit = false;
+            if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
+                unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
+                if (c1 == '"' || c1 == '\'') {
+                    flags = (c == 'L') ? TF_WIDE : (c == 'u') ? TF_CHAR16 : TF_CHAR32;
+                    i++; c = c1; is_lit = true;
+                } else if (c == 'u' && c1 == '8' && i + 2 < n) {
+                    unsigned char c2 = (unsigned char)__ldg(&src[i + 2]);
+                    if (c2 == '"' || c2 == '\'') {
+                        flags = TF_UTF8; i += 2; c = c2; is_lit = true;
+                    }
                 }
             }
-        }
-
-        if (c == '"') {
-            kind = TK_STR;
-            i++;
-            while (i < n) {
-                unsigned char cc = (unsigned char)__ldg(&src[i]);
-                if (cc == '"' || cc == '\n' || cc == '\0') { if (cc == '"') i++; break; }
-                if (cc == '\\' && i + 1 < n && __ldg(&src[i + 1]) != '\n' && __ldg(&src[i + 1]) != '\0') i += 2;
-                else i++;
+            if (!is_lit) {
+                kind = TK_IDENT;
+                i++;
+                while (i < n && lex_is_id_c((unsigned char)__ldg(&src[i]))) i++;
+            } else {
+                kind = (c == '"') ? TK_STR : TK_CHAR;
+                i++;
+                while (i < n) {
+                    unsigned char cc = (unsigned char)__ldg(&src[i]);
+                    if (cc == c || cc == '\n' || cc == '\0') { if (cc == c) i++; break; }
+                    if (cc == '\\' && i + 1 < n && __ldg(&src[i + 1]) != '\n' && __ldg(&src[i + 1]) != '\0') i += 2;
+                    else i++;
+                }
             }
-        } else if (c == '\'') {
-            kind = TK_CHAR;
+        } else if (c == '(' || c == ')' || c == ',' || c == ';' || c == '{' || c == '}' ||
+                   c == '[' || c == ']' || c == ':' || c == '?' || c == '~') {
+            // 3. Single-char punctuators (~40% of tokens!)
             i++;
-            while (i < n) {
-                unsigned char cc = (unsigned char)__ldg(&src[i]);
-                if (cc == '\'' || cc == '\n' || cc == '\0') { if (cc == '\'') i++; break; }
-                if (cc == '\\' && i + 1 < n && __ldg(&src[i + 1]) != '\n' && __ldg(&src[i + 1]) != '\0') i += 2;
-                else i++;
+            switch (c) {
+                case '(': kind = TK_LPAREN; break;
+                case ')': kind = TK_RPAREN; break;
+                case ',': kind = TK_COMMA; break;
+                case ';': kind = TK_SEMI; break;
+                case '{': kind = TK_LBRACE; break;
+                case '}': kind = TK_RBRACE; break;
+                case '[': kind = TK_LBRACK; break;
+                case ']': kind = TK_RBRACK; break;
+                case ':': kind = TK_COLON; break;
+                case '?': kind = TK_QUEST; break;
+                default:  kind = TK_TILDE; break;
             }
-        } else if (lex_is_id_s(c)) {
-            kind = TK_IDENT;
-            i++;
-            while (i < n && lex_is_id_c((unsigned char)__ldg(&src[i]))) i++;
         } else if (lex_is_digit(c) || (c == '.' && i + 1 < n && lex_is_digit((unsigned char)__ldg(&src[i + 1])))) {
             kind = TK_INT;
             unsigned char c1 = (i + 1 < n) ? (unsigned char)__ldg(&src[i + 1]) : 0;
@@ -1219,97 +1176,126 @@ __device__ __forceinline__ uint32_t tokenize_range(
                     break;
                 }
             }
-        } else {
-            // Punctuators / Operators (C99 maximal munch) — lazy c2/c3 load only for multi-char starters!
+        } else if (c == '\0') {
+            kind = TK_EOF;
             i++;
-            switch (c) {
-                case '(': kind = TK_LPAREN; break;
-                case ')': kind = TK_RPAREN; break;
-                case '[': kind = TK_LBRACK; break;
-                case ']': kind = TK_RBRACK; break;
-                case '{': kind = TK_LBRACE; break;
-                case '}': kind = TK_RBRACE; break;
-                case ';': kind = TK_SEMI; break;
-                case ',': kind = TK_COMMA; break;
-                case '?': kind = TK_QUEST; break;
-                case ':': kind = TK_COLON; break;
-                case '~': kind = TK_TILDE; break;
-                default: {
-                    unsigned char c2 = (i < n) ? (unsigned char)__ldg(&src[i]) : 0;
-                    switch (c) {
-                        case '.':
-                            if (c2 == '.' && i + 1 < n && __ldg(&src[i + 1]) == '.') { kind = TK_ELLIPSIS; i += 2; }
-                            else kind = TK_DOT;
-                            break;
-                        case '-':
-                            if (c2 == '>') { kind = TK_ARROW; i++; }
-                            else if (c2 == '-') { kind = TK_DEC; i++; }
-                            else if (c2 == '=') { kind = TK_SUB_ASSIGN; i++; }
-                            else kind = TK_MINUS;
-                            break;
-                        case '+':
-                            if (c2 == '+') { kind = TK_INC; i++; }
-                            else if (c2 == '=') { kind = TK_ADD_ASSIGN; i++; }
-                            else kind = TK_PLUS;
-                            break;
-                        case '*':
-                            if (c2 == '=') { kind = TK_MUL_ASSIGN; i++; }
-                            else kind = TK_STAR;
-                            break;
-                        case '/':
-                            if (c2 == '=') { kind = TK_DIV_ASSIGN; i++; }
-                            else kind = TK_SLASH;
-                            break;
-                        case '%':
-                            if (c2 == '=') { kind = TK_MOD_ASSIGN; i++; }
-                            else kind = TK_PERCENT;
-                            break;
-                        case '&':
-                            if (c2 == '&') { kind = TK_LAND; i++; }
-                            else if (c2 == '=') { kind = TK_AND_ASSIGN; i++; }
-                            else kind = TK_AMP;
-                            break;
-                        case '|':
-                            if (c2 == '|') { kind = TK_LOR; i++; }
-                            else if (c2 == '=') { kind = TK_OR_ASSIGN; i++; }
-                            else kind = TK_PIPE;
-                            break;
-                        case '^':
-                            if (c2 == '=') { kind = TK_XOR_ASSIGN; i++; }
-                            else kind = TK_CARET;
-                            break;
-                        case '!':
-                            if (c2 == '=') { kind = TK_NE; i++; }
-                            else kind = TK_BANG;
-                            break;
-                        case '=':
-                            if (c2 == '=') { kind = TK_EQ; i++; }
-                            else kind = TK_ASSIGN;
-                            break;
-                        case '<':
-                            if (c2 == '<') {
-                                if (i + 1 < n && __ldg(&src[i + 1]) == '=') { kind = TK_SHL_ASSIGN; i += 2; }
-                                else { kind = TK_SHL; i++; }
-                            } else if (c2 == '=') { kind = TK_LE; i++; }
-                            else kind = TK_LT;
-                            break;
-                        case '>':
-                            if (c2 == '>') {
-                                if (i + 1 < n && __ldg(&src[i + 1]) == '=') { kind = TK_SHR_ASSIGN; i += 2; }
-                                else { kind = TK_SHR; i++; }
-                            } else if (c2 == '=') { kind = TK_GE; i++; }
-                            else kind = TK_GT;
-                            break;
-                        case '#':
-                            if (c2 == '#') { kind = TK_HASHHASH; i++; }
-                            else kind = TK_HASH;
-                            break;
-                        default:
-                            kind = TK_INVALID;
-                            break;
-                    }
-                    break;
+        } else if (c == '"' || c == '\'') {
+            kind = (c == '"') ? TK_STR : TK_CHAR;
+            i++;
+            while (i < n) {
+                unsigned char cc = (unsigned char)__ldg(&src[i]);
+                if (cc == c || cc == '\n' || cc == '\0') { if (cc == c) i++; break; }
+                if (cc == '\\' && i + 1 < n && __ldg(&src[i + 1]) != '\n' && __ldg(&src[i + 1]) != '\0') i += 2;
+                else i++;
+            }
+        } else {
+            // Comments, line markers, and multi-char operators
+            if (c == '/' && i + 1 < n) {
+                unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
+                if (c1 == '/') {
+                    i += 2;
+                    while (i < n) { unsigned char cc = (unsigned char)__ldg(&src[i]); if (cc == '\n' || cc == '\0') break; i++; }
+                    continue;
                 }
+                if (c1 == '*') {
+                    i += 2;
+                    while (i + 1 < n) {
+                        unsigned char cc = (unsigned char)__ldg(&src[i]);
+                        if (cc == '\0') break;
+                        if (cc == '*' && __ldg(&src[i + 1]) == '/') { i += 2; break; }
+                        i++;
+                    }
+                    continue;
+                }
+            }
+            if (c == '#') {
+                unsigned char prev = (i > 0) ? (unsigned char)__ldg(&src[i - 1]) : (unsigned char)'\0';
+                if (prev == '\n' || prev == '\0') {
+                    uint32_t j = i + 1;
+                    while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
+                    bool is_pragma = (j + 6 <= n &&
+                        src[j] == 'p' && src[j+1] == 'r' && src[j+2] == 'a' &&
+                        src[j+3] == 'g' && src[j+4] == 'm' && src[j+5] == 'a' &&
+                        (j + 6 == n || !lex_is_id_c((unsigned char)src[j + 6])));
+                    if (!is_pragma) {
+                        while (i < n && src[i] != '\n' && src[i] != '\0') i++;
+                        continue;
+                    }
+                }
+            }
+            i++;
+            unsigned char c2 = (i < n) ? (unsigned char)__ldg(&src[i]) : 0;
+            switch (c) {
+                case '.':
+                    if (c2 == '.' && i + 1 < n && __ldg(&src[i + 1]) == '.') { kind = TK_ELLIPSIS; i += 2; }
+                    else kind = TK_DOT;
+                    break;
+                case '-':
+                    if (c2 == '>') { kind = TK_ARROW; i++; }
+                    else if (c2 == '-') { kind = TK_DEC; i++; }
+                    else if (c2 == '=') { kind = TK_SUB_ASSIGN; i++; }
+                    else kind = TK_MINUS;
+                    break;
+                case '+':
+                    if (c2 == '+') { kind = TK_INC; i++; }
+                    else if (c2 == '=') { kind = TK_ADD_ASSIGN; i++; }
+                    else kind = TK_PLUS;
+                    break;
+                case '*':
+                    if (c2 == '=') { kind = TK_MUL_ASSIGN; i++; }
+                    else kind = TK_STAR;
+                    break;
+                case '/':
+                    if (c2 == '=') { kind = TK_DIV_ASSIGN; i++; }
+                    else kind = TK_SLASH;
+                    break;
+                case '%':
+                    if (c2 == '=') { kind = TK_MOD_ASSIGN; i++; }
+                    else kind = TK_PERCENT;
+                    break;
+                case '&':
+                    if (c2 == '&') { kind = TK_LAND; i++; }
+                    else if (c2 == '=') { kind = TK_AND_ASSIGN; i++; }
+                    else kind = TK_AMP;
+                    break;
+                case '|':
+                    if (c2 == '|') { kind = TK_LOR; i++; }
+                    else if (c2 == '=') { kind = TK_OR_ASSIGN; i++; }
+                    else kind = TK_PIPE;
+                    break;
+                case '^':
+                    if (c2 == '=') { kind = TK_XOR_ASSIGN; i++; }
+                    else kind = TK_CARET;
+                    break;
+                case '!':
+                    if (c2 == '=') { kind = TK_NE; i++; }
+                    else kind = TK_BANG;
+                    break;
+                case '=':
+                    if (c2 == '=') { kind = TK_EQ; i++; }
+                    else kind = TK_ASSIGN;
+                    break;
+                case '<':
+                    if (c2 == '<') {
+                        if (i + 1 < n && __ldg(&src[i + 1]) == '=') { kind = TK_SHL_ASSIGN; i += 2; }
+                        else { kind = TK_SHL; i++; }
+                    } else if (c2 == '=') { kind = TK_LE; i++; }
+                    else kind = TK_LT;
+                    break;
+                case '>':
+                    if (c2 == '>') {
+                        if (i + 1 < n && __ldg(&src[i + 1]) == '=') { kind = TK_SHR_ASSIGN; i += 2; }
+                        else { kind = TK_SHR; i++; }
+                    } else if (c2 == '=') { kind = TK_GE; i++; }
+                    else kind = TK_GT;
+                    break;
+                case '#':
+                    if (c2 == '#') { kind = TK_HASHHASH; i++; }
+                    else kind = TK_HASH;
+                    break;
+                default:
+                    kind = TK_INVALID;
+                    break;
             }
         }
 
@@ -1348,7 +1334,7 @@ __global__ void k_lex_find_starts(
     chunk_starts[cid] = find_chunk_safe_start(src, n, cid * LEX_CHUNK, entry_st);
 }
 
-// Pass 1b: Dedicated ultra-lean token counter (48 warps/SM, ZERO SMEM, ZERO kind/flags/switch!)
+// Pass 1b: Dedicated ultra-lean token counter (48 warps/SM, 16 regs, ZERO SMEM, ZERO __syncthreads()!)
 __global__ void k_lex_count_chunks(
     const char* __restrict__ src, uint32_t n,
     const uint32_t* __restrict__ chunk_starts,
@@ -1365,7 +1351,11 @@ __global__ void k_lex_count_chunks(
     uint32_t i = s;
     while (i < e) {
         unsigned char c = (unsigned char)__ldg(&src[i]);
-        if (lex_is_space(c)) { i++; continue; }
+        if (lex_is_space(c)) {
+            i++;
+            while (i < e && lex_is_space((unsigned char)__ldg(&src[i]))) i++;
+            continue;
+        }
         if (lex_is_id_s(c)) {
             if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
                 unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
@@ -1477,8 +1467,67 @@ __global__ void k_lex_count_chunks(
     chunk_counts[cid] = count;
 }
 
-// Pass 2: Lean SMEM-coalesced emit (20+ warps/SM at 100KB SMEM, ~22 regs, 0 stack!)
-__global__ void k_lex_emit_chunks(
+// Single cold outlined handler for multi-char numbers, char literals, and diagnostic checks!
+// Keeps fused k_lex_emit_chunks at 0 stack spills and 40 warps/SM!
+__device__ __noinline__ void lex_classify_cold_ni(
+    const char* __restrict__ src, uint32_t gidx,
+    uint8_t k, uint16_t fl, uint32_t off, uint32_t len,
+    uint8_t* __restrict__ d_kind,
+    uint64_t* __restrict__ d_val,
+    uint16_t* __restrict__ d_flags,
+    const TuDesc* __restrict__ d_tus,
+    uint32_t num_tus,
+    GpuDiagArena diag,
+    uint32_t compile_flags);
+
+// Inline fused classifier+writer called directly from k_lex_emit_chunks while src is hot in L1!
+__device__ __forceinline__ void lex_fused_classify_store(
+    const char* __restrict__ src, uint32_t gidx,
+    uint8_t k, uint16_t fl, uint32_t off, uint32_t len,
+    uint8_t* __restrict__ d_kind,
+    uint32_t* __restrict__ d_off,
+    uint32_t* __restrict__ d_len,
+    uint64_t* __restrict__ d_val,
+    uint16_t* __restrict__ d_flags,
+    const TuDesc* __restrict__ d_tus,
+    uint32_t num_tus,
+    GpuDiagArena diag,
+    uint32_t compile_flags,
+    bool write_off_len)
+{
+    if (write_off_len) {
+        d_off[gidx] = off;
+        d_len[gidx] = len;
+    }
+    if (k == TK_IDENT) {
+        const char* s = src + off;
+        unsigned char c0 = (unsigned char)__ldg(&s[0]);
+        uint64_t h = 14695981039346656037ULL;
+        h ^= c0; h *= 1099511628211ULL;
+        for (uint32_t q = 1; q < len; q++) {
+            h ^= (unsigned char)__ldg(&s[q]); h *= 1099511628211ULL;
+        }
+        if (h == 0ULL) h = 1ULL;
+        TokKind kw = classify_keyword_hash_fast(c0, h, len, compile_flags);
+        d_kind[gidx]  = (uint8_t)kw;
+        d_flags[gidx] = fl;
+        if (kw == TK_IDENT) d_val[gidx] = h;
+    } else if (k == TK_INT && len == 1u) {
+        d_kind[gidx]  = TK_INT;
+        d_flags[gidx] = 0u;
+        d_val[gidx]   = (uint64_t)((unsigned char)__ldg(&src[off]) - (unsigned char)'0');
+    } else if (k == TK_INT || k == TK_CHAR ||
+               (diag.d_recs && (k == TK_STR || k == TK_INVALID))) {
+        lex_classify_cold_ni(src, gidx, k, fl, off, len,
+                             d_kind, d_val, d_flags, d_tus, num_tus, diag, compile_flags);
+    } else {
+        d_kind[gidx]  = k;
+        d_flags[gidx] = fl;
+    }
+}
+
+// Pass 2+3 FUSED: SMEM-coalesced emit + inline keyword/number/char classifier (40 warps/SM, 0 stack spills!)
+__global__ __launch_bounds__(LEX_BLOCK, 10) void k_lex_emit_chunks(
     const char* __restrict__ src, uint32_t n,
     const uint32_t* __restrict__ chunk_starts,
     const uint32_t* __restrict__ chunk_offsets,
@@ -1486,7 +1535,12 @@ __global__ void k_lex_emit_chunks(
     uint8_t* __restrict__ d_kind,
     uint32_t* __restrict__ d_off,
     uint32_t* __restrict__ d_len,
-    uint16_t* __restrict__ d_flags)
+    uint64_t* __restrict__ d_val,
+    uint16_t* __restrict__ d_flags,
+    const TuDesc* __restrict__ d_tus,
+    uint32_t num_tus,
+    GpuDiagArena diag,
+    uint32_t compile_flags)
 {
     __shared__ uint32_t s_ol[LEX_SMEM_TOKS];
     __shared__ uint16_t s_kf[LEX_SMEM_TOKS];
@@ -1523,13 +1577,17 @@ __global__ void k_lex_emit_chunks(
             uint32_t ol   = s_ol[t];
             uint16_t kf   = s_kf[t];
             uint16_t fl_c = kf >> 8;
-            d_kind[gidx]  = (uint8_t)(kf & 0xFFu);
-            d_flags[gidx] = (fl_c == 0u) ? 0u :
+            uint8_t  k    = (uint8_t)(kf & 0xFFu);
+            uint16_t fl   = (fl_c == 0u) ? 0u :
                             (fl_c == 1u) ? TF_WIDE :
                             (fl_c == 2u) ? TF_UTF8 :
                             (fl_c == 3u) ? TF_CHAR16 : TF_CHAR32;
-            d_off[gidx]   = b_base_src + (ol >> 16);
-            d_len[gidx]   = ol & 0xFFFFu;
+            uint32_t off  = b_base_src + (ol >> 16);
+            uint32_t len  = ol & 0xFFFFu;
+            lex_fused_classify_store(
+                src, gidx, k, fl, off, len,
+                d_kind, d_off, d_len, d_val, d_flags,
+                d_tus, num_tus, diag, compile_flags, true);
         }
     } else {
         if (cid < cid_end) {
@@ -1537,6 +1595,17 @@ __global__ void k_lex_emit_chunks(
             uint32_t e = (cid + 1 < num_chunks) ? chunk_starts[cid + 1] : n;
             if (s < e) {
                 tokenize_range<true, false>(src, n, s, e, chunk_offsets[cid], d_kind, d_off, d_len, nullptr, d_flags);
+            }
+        }
+        __syncthreads();
+        for (uint32_t t = threadIdx.x; t < b_toks; t += LEX_BLOCK) {
+            uint32_t gidx = b_base_tok + t;
+            uint8_t  k    = d_kind[gidx];
+            if (k == TK_IDENT || k == TK_INT || k == TK_CHAR || k == TK_STR || k == TK_INVALID) {
+                lex_fused_classify_store(
+                    src, gidx, k, d_flags[gidx], d_off[gidx], d_len[gidx],
+                    d_kind, d_off, d_len, d_val, d_flags,
+                    d_tus, num_tus, diag, compile_flags, false);
             }
         }
     }
@@ -1603,6 +1672,74 @@ __device__ __noinline__ uint64_t lex_decode_char_literal_ni(
         }
     }
     return ch;
+}
+
+__device__ __noinline__ void lex_classify_cold_ni(
+    const char* __restrict__ src, uint32_t gidx,
+    uint8_t k, uint16_t fl, uint32_t off, uint32_t len,
+    uint8_t* __restrict__ d_kind,
+    uint64_t* __restrict__ d_val,
+    uint16_t* __restrict__ d_flags,
+    const TuDesc* __restrict__ d_tus,
+    uint32_t num_tus,
+    GpuDiagArena diag,
+    uint32_t compile_flags)
+{
+    const char* s = src + off;
+    if (k == TK_INT) {
+        uint8_t nk = TK_INT;
+        uint64_t nv = 0;
+        uint16_t nf = 0;
+        bool bad_num = false;
+        bool has_sep = false;
+        bool bad_sep = false;
+        parse_number_token(s, len, nk, nv, nf,
+                           diag.d_recs ? &bad_num : nullptr,
+                           diag.d_recs ? &has_sep : nullptr,
+                           diag.d_recs ? &bad_sep : nullptr);
+        d_kind[gidx]  = nk;
+        d_flags[gidx] = nf;
+        d_val[gidx]   = nv;
+        if (bad_num && diag.d_recs) {
+            lex_emit_number_diag(diag, d_tus, num_tus, off, s, len, nk == TK_FLOAT, bad_sep);
+        } else if (diag.d_recs && !cf_is_c23(compile_flags) && (compile_flags & CF_PEDANTIC_ERRORS)) {
+            if (has_sep) {
+                lex_emit_simple_diag(diag, d_tus, num_tus, off, len, "digit separators are a C23 extension");
+            } else if (nf & TF_BINARY) {
+                lex_emit_simple_diag(diag, d_tus, num_tus, off, len, "binary constants are a C23 extension");
+            }
+        }
+    } else if (k == TK_CHAR) {
+        d_kind[gidx]  = TK_CHAR;
+        d_flags[gidx] = fl;
+        uint32_t q0 = (fl & TF_UTF8) ? 2u : ((fl & (TF_WIDE | TF_CHAR16 | TF_CHAR32)) ? 1u : 0u);
+        if (diag.d_recs) {
+            if (len < q0 + 2u || __ldg(&s[len - 1u]) != '\'') {
+                lex_emit_simple_diag(diag, d_tus, num_tus, off, len, "missing terminating ''' character");
+                d_val[gidx] = 0ULL;
+                return;
+            }
+            if (len == q0 + 2u) {
+                lex_emit_simple_diag(diag, d_tus, num_tus, off, len, "empty character constant");
+                d_val[gidx] = 0ULL;
+                return;
+            }
+        }
+        d_val[gidx] = lex_decode_char_literal_ni(s, off, len, fl, diag, d_tus, num_tus);
+    } else if (k == TK_STR) {
+        d_kind[gidx]  = TK_STR;
+        d_flags[gidx] = fl;
+        uint32_t q0 = (fl & TF_UTF8) ? 2u : ((fl & (TF_WIDE | TF_CHAR16 | TF_CHAR32)) ? 1u : 0u);
+        if (diag.d_recs && (len < q0 + 2u || __ldg(&s[len - 1u]) != '"')) {
+            lex_emit_simple_diag(diag, d_tus, num_tus, off, len, "missing terminating '\"' character");
+        }
+    } else if (k == TK_INVALID) {
+        d_kind[gidx]  = TK_INVALID;
+        d_flags[gidx] = fl;
+        if (diag.d_recs && len > 0u) {
+            lex_emit_stray_diag(diag, d_tus, num_tus, off, (unsigned char)__ldg(&s[0]));
+        }
+    }
 }
 
 // Pass 3: 48-warp/SM parallel classifier (skips 57% non-ident/int/char BEFORE reading d_off/d_len,
@@ -1710,7 +1847,6 @@ struct GpuLexCache {
             cudaFuncSetAttribute(k_dfa_chunk_reduce, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             gpu_prefer_max_l1(k_lex_find_starts);
             gpu_prefer_max_l1(k_lex_count_chunks);
-            gpu_prefer_max_l1(k_lex_classify_tokens);
             // 9.2KB SMEM -> 100KB SMEM carveout gives 10 blocks/SM * 4 warps = 40 warps/SM!
             cudaFuncSetAttribute(k_lex_emit_chunks, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
@@ -1770,10 +1906,10 @@ void run_gpu_data_parallel_lexer(
     cudaEvent_t el_c = nullptr, el_s = nullptr, el_e = nullptr;
     if (tr_lex) { cudaEventCreate(&el_c); cudaEventCreate(&el_s); cudaEventCreate(&el_e); }
 
-    // Stage 2b: Parallel Chunk Count -> Prefix Sum -> SMEM-Coalesced Emit -> Early-Exit 48-Warp Classifier
+    // Stage 2b: Ultra-lean 48-warp Chunk Count -> Prefix Sum -> Fused SMEM-Coalesced Emit+Classify!
     k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks);
     if (tr_lex) cudaEventRecord(el_c);
-    CUDA_CHECK(cudaMemset(d_chunk_counts + num_chunks, 0, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemsetAsync(d_chunk_counts + num_chunks, 0, sizeof(uint32_t), 0));
     gpu_prim::exclusive_sum_u32(d_temp, temp_bytes_sum, d_chunk_counts, d_chunk_offsets, num_chunks + 1);
     if (tr_lex) cudaEventRecord(el_s);
 
@@ -1803,16 +1939,12 @@ void run_gpu_data_parallel_lexer(
     }
 
     if (total_tokens > 0) {
-        k_lex_emit_chunks<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_starts, d_chunk_offsets, num_chunks,
-                                                ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
-        if (tr_lex) cudaEventRecord(el_e);
-        uint32_t tgrid = (total_tokens + 255) / 256;
         GpuDiagArena da = diag ? *diag : GpuDiagArena{};
-        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags,
-                                              total_tokens, d_tus, num_tus, da, compile_flags);
-    } else if (tr_lex) {
-        cudaEventRecord(el_e);
+        k_lex_emit_chunks<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_starts, d_chunk_offsets, num_chunks,
+                                                ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags,
+                                                d_tus, num_tus, da, compile_flags);
     }
+    if (tr_lex) cudaEventRecord(el_e);
     CUDA_CHECK(cudaEventRecord(L.e2));
     CUDA_CHECK(cudaEventSynchronize(L.e2));
 
@@ -1825,8 +1957,8 @@ void run_gpu_data_parallel_lexer(
         cudaEventElapsedTime(&ms, el_c, el_s);
         cudaEventElapsedTime(&me, el_s, el_e);
         cudaEventElapsedTime(&mcl, el_e, L.e2);
-        fprintf(stderr, "[TRACE-LEX] dfa=%.2fms | cnt=%.2fms | scan=%.2fms | emit=%.2fms | cls=%.2fms (chunks=%u toks=%u)\n",
-                ms1, mc, ms, me, mcl, num_chunks, total_tokens);
+        fprintf(stderr, "[TRACE-LEX] dfa=%.2fms | cnt=%.2fms | scan=%.2fms | emit+cls=%.2fms (chunks=%u toks=%u)\n",
+                ms1, mc, ms, me + mcl, num_chunks, total_tokens);
         fflush(stderr);
         cudaEventDestroy(el_c); cudaEventDestroy(el_s); cudaEventDestroy(el_e);
     }

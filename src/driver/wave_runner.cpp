@@ -44,11 +44,12 @@ uint32_t compute_max_pchs(const CliOpts& opt, DaemonState* daemon, bool enable_p
     bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
     size_t n_in = opt.inputs.size();
     uint32_t max_pchs = 4u;
-    if (n_in >= 400)      max_pchs = high_vram ? 20u : 12u;
+    if (n_in >= 1000)     max_pchs = high_vram ? 44u : 16u;
+    else if (n_in >= 400) max_pchs = high_vram ? 28u : 12u;
     else if (n_in >= 128) max_pchs = 8u;
     if (const char* env_pchs = getenv("GPUCC_MAX_PCHS")) {
         int v = atoi(env_pchs);
-        if (v >= 0 && v <= 32) max_pchs = (uint32_t)v;
+        if (v >= 0 && v <= 64) max_pchs = (uint32_t)v;
     }
     return max_pchs;
 }

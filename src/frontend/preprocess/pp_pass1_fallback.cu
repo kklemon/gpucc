@@ -317,17 +317,20 @@ __device__ __noinline__ void run_pp_skeleton_one(
             const VfsFileEntry& f = vfs.d_files[fid];
             uint32_t ds = d_fdir_start[fid], de = d_fdir_end[fid];
             if (!is_template_build && p1h.state && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
-                uint32_t st_h = ld_acquire_u32(p1h.state + fid);
-                if (st_h == 2u) {
-                    PpP1HdrMeta meta = p1h.meta[fid];
-                    if (verify_p1_deps(meta)) {
-                        if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
-                        if (meta.act_cnt > 0) {
-                            inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt, 0, -1, (uint32_t)if_sp};
+                uint32_t base_sl = (uint32_t)fid * 2u;
+                for (uint32_t w = 0u; w < 2u; w++) {
+                    if (ld_acquire_u32(p1h.state + base_sl + w) == 2u) {
+                        PpP1HdrMeta meta = p1h.meta[base_sl + w];
+                        if (verify_p1_deps(meta)) {
+                            if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
+                            if (meta.act_cnt > 0) {
+                                inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt, 0, -1, (uint32_t)if_sp};
+                            }
+                            return;
                         }
-                        return;
                     }
-                } else if (st_h == 0u && rec_fid < 0 && (de - ds) >= 8u && atomicCAS(p1h.state + fid, 0u, 1u) == 0u) {
+                }
+                if (ld_acquire_u32(p1h.state + base_sl) == 0u && rec_fid < 0 && (de - ds) >= 8u && atomicCAS(p1h.state + base_sl, 0u, 1u) == 0u) {
                     rec_smark = scr.mark();
                     uint32_t acap = 0, dcap = 0;
                     rec_acts = (PpP1Act*)scr.alloc(P1_MAX_REC_ACTS * sizeof(PpP1Act), acap);
@@ -344,7 +347,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                         rec_had_undef   = false;
                     } else {
                         scr.restore(rec_smark);
-                        st_release_u32(p1h.state + fid, 3u);
+                        st_release_u32(p1h.state + base_sl, 3u);
                     }
                 }
             }
@@ -470,21 +473,22 @@ __device__ __noinline__ void run_pp_skeleton_one(
             }
             if (fr.file_id == cont_fid) { cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0; }
             if (rec_fid >= 0 && inc_sp - 1 == rec_sp) {
+                uint32_t rec_sl = (uint32_t)rec_fid * 2u;
                 if (rec_ok && if_sp == rec_entry_if_sp && cont_pbal == 0) {
                     uint32_t aoff = (rec_nacts > 0) ? atomicAdd(p1h.bumps + 0, rec_nacts) : 0u;
                     uint32_t doff = (rec_ndeps > 0) ? atomicAdd(p1h.bumps + 1, rec_ndeps) : 0u;
                     if (aoff + rec_nacts <= p1h.acts_cap && doff + rec_ndeps <= p1h.deps_cap) {
                         for (uint32_t k = 0; k < rec_nacts; k++) p1h.acts[aoff + k] = rec_acts[k];
                         for (uint32_t k = 0; k < rec_ndeps; k++) p1h.deps[doff + k] = rec_deps[k];
-                        p1h.meta[rec_fid] = {aoff, rec_nacts, doff, rec_ndeps};
+                        p1h.meta[rec_sl] = {aoff, rec_nacts, doff, rec_ndeps};
                         __threadfence();
-                        st_release_u32(p1h.state + rec_fid, 2u);
+                        st_release_u32(p1h.state + rec_sl, 2u);
                         if (p1h.bumps) atomicAdd(p1h.bumps + 3, 1u);
                     } else {
-                        st_release_u32(p1h.state + rec_fid, 3u);
+                        st_release_u32(p1h.state + rec_sl, 3u);
                     }
                 } else {
-                    st_release_u32(p1h.state + rec_fid, 3u);
+                    st_release_u32(p1h.state + rec_sl, 3u);
                 }
                 scr.restore(rec_smark);
                 rec_fid = -1; rec_sp = -1; rec_ok = false;
@@ -1216,8 +1220,12 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     PpP1HdrCache p1h = {},
     uint32_t once_words = 0u,
     PpIfFbCache iffb = {},
-    const uint32_t* __restrict__ d_tu_list = nullptr)
+    const uint32_t* __restrict__ d_tu_list = nullptr,
+    const uint32_t* __restrict__ d_tu_list_cnt = nullptr)
 {
+    uint32_t eff_tus = d_tu_list_cnt ? *d_tu_list_cnt : num_tus;
+    if (eff_tus == 0u) return; // Warp-0 CTA Early-Cull (zero SMEM init when 0 fallback TUs!)
+
     __shared__ alignas(16) uint16_t s_hash_head[8192];
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
     __shared__ uint32_t             s_once[256];
@@ -1235,7 +1243,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
         if (lane == 0) s_tu = atomicAdd(d_next_tu, 1u);
         __syncwarp();
         uint32_t idx = s_tu;
-        if (idx >= num_tus) break;
+        if (idx >= eff_tus) break;
         uint32_t tu = d_tu_list ? d_tu_list[idx] : idx;
 
         PpTuState g_st = d_states[tu];
@@ -1320,7 +1328,8 @@ void launch_vfs_fold_tmpl_ifs(uint32_t fw, GpuVfs vfs, PpVfsShared sh, const PpT
         d_if_list, num_ifs, d_next_if, d_scr_all, scr_per_worker, d_folded_cnt);
 }
 
-void launch_pp_skeleton(uint32_t workers, GpuVfs vfs, PpVfsShared sh, const TuDesc* d_tus, uint32_t num_tus, uint32_t* d_next_tu, PpTuState* d_states, char* d_scratch_all, uint32_t scratch_per_worker, const VfsDirEntry* d_dirs, uint32_t total_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_fbase_nl, const uint8_t* d_pure_g, PpChunk* d_chunks, uint32_t* d_tu_ccnt, uint32_t max_chunks_per_tu, const int8_t* d_tu_pch_id, uint32_t* d_p1_prof, PpP1HdrCache p1h, uint32_t once_words, PpIfFbCache iffb, const uint32_t* d_tu_list) {
+void launch_pp_skeleton(uint32_t workers, GpuVfs vfs, PpVfsShared sh, const TuDesc* d_tus, uint32_t num_tus, uint32_t* d_next_tu, PpTuState* d_states, char* d_scratch_all, uint32_t scratch_per_worker, const VfsDirEntry* d_dirs, uint32_t total_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_fbase_nl, const uint8_t* d_pure_g, PpChunk* d_chunks, uint32_t* d_tu_ccnt, uint32_t max_chunks_per_tu, const int8_t* d_tu_pch_id, uint32_t* d_p1_prof, PpP1HdrCache p1h, uint32_t once_words, PpIfFbCache iffb, const uint32_t* d_tu_list, const uint32_t* d_tu_list_cnt) {
+    if (workers == 0u) return;
     static std::once_flag s_attr_once;
     std::call_once(s_attr_once, []() {
         cudaFuncSetAttribute(k_pp_skeleton, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -1329,7 +1338,7 @@ void launch_pp_skeleton(uint32_t workers, GpuVfs vfs, PpVfsShared sh, const TuDe
         vfs, sh, d_tus, num_tus, d_next_tu, d_states, d_scratch_all, scratch_per_worker,
         d_dirs, total_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, d_pure_g,
         d_chunks, d_tu_ccnt, max_chunks_per_tu, d_tu_pch_id, d_p1_prof,
-        p1h, once_words, iffb, d_tu_list);
+        p1h, once_words, iffb, d_tu_list, d_tu_list_cnt);
 }
 
 } // namespace pp

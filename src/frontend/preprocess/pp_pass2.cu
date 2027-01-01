@@ -91,18 +91,38 @@ __global__ void k_pp_remap_tu_chunks(
     }
 }
 
-__device__ __forceinline__ bool hc_chunk_eligible(const PpHdrCacheDev& hc, const PpChunk& c, uint32_t& out_hc_off) {
-    if (!hc.state || !(c.flags & CHK_CACHEABLE)) return false;
+__device__ __forceinline__ bool hc_chunk_eligible(
+    const PpHdrCacheDev& hc, const PpChunk* __restrict__ d_chunks, uint32_t cid,
+    const PpChunk& c, uint32_t& out_hc_off, uint32_t& out_hc_len)
+{
+    if (!hc.state || c.file_id < 0) return false;
     if (hc.skip_fid0 && c.file_id == 0) return false;
-    out_hc_off = (c.file_id > 0) ? (uint32_t)((int32_t)c.src_off - hc.hdr_off_bias) : c.src_off;
-    return true;
+    if (c.flags & CHK_CACHEABLE) {
+        out_hc_off = (c.file_id > 0) ? (uint32_t)((int32_t)c.src_off - hc.hdr_off_bias) : c.src_off;
+        out_hc_len = c.src_len;
+        return true;
+    }
+    if (c.flags & CHK_HAS_CONT) {
+        out_hc_off = (c.file_id > 0) ? (uint32_t)((int32_t)c.src_off - hc.hdr_off_bias) : c.src_off;
+        uint32_t h = c.src_len ^ 0x9e3779b9u;
+        uint32_t k = cid + 1u;
+        while ((d_chunks[k].flags & CHK_CONT_PREV) && d_chunks[k].tu_id == c.tu_id) {
+            uint32_t ko = (d_chunks[k].file_id > 0) ? (uint32_t)((int32_t)d_chunks[k].src_off - hc.hdr_off_bias) : d_chunks[k].src_off;
+            h ^= ko + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= d_chunks[k].src_len + 0x9e3779b9u + (h << 6) + (h >> 2);
+            k++;
+        }
+        out_hc_len = h | 0x80000000u; // bit 31 separates CHK_HAS_CONT signatures from normal src_len (<2GB)
+        return true;
+    }
+    return false;
 }
 
 __device__ __forceinline__ bool pp_validate_hdr_cache(
     const PpTuState& st, const PpVfsShared& sh, const uint32_t* s_bloom,
-    const PpChunk& c, uint32_t hc_off, const HdrCacheMeta& m, const HdrCacheDep* all_deps)
+    const PpChunk& c, uint32_t hc_off, uint32_t hc_len, const HdrCacheMeta& m, const HdrCacheDep* all_deps)
 {
-    if (m.src_off != hc_off || m.src_len != c.src_len || m.line_start != c.line_start) return false;
+    if (m.src_off != hc_off || m.src_len != hc_len || m.line_start != c.line_start) return false;
     uint32_t d0 = m.dep_off;
     uint32_t dc = m.dep_cnt;
     uint32_t hmask = st.hash_cap - 1u;
@@ -142,6 +162,73 @@ __device__ __forceinline__ bool pp_validate_hdr_cache(
     return true;
 }
 
+__global__ void k_pp_build_tiles(
+    const uint32_t* __restrict__ d_tu_coff,
+    const uint32_t* __restrict__ d_tu_ccnt,
+    uint32_t num_tus,
+    PpTile* __restrict__ d_tiles,
+    uint32_t* __restrict__ d_num_tiles)
+{
+    uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= num_tus) return;
+    uint32_t cnt = d_tu_ccnt[t];
+    if (cnt == 0u) return;
+    uint32_t nt = (cnt + 127u) >> 7;
+    uint32_t base = atomicAdd(d_num_tiles, nt);
+    uint32_t cs = d_tu_coff[t];
+    uint32_t ce = cs + cnt;
+    for (uint32_t k = 0; k < nt; k++) {
+        uint32_t p = cs + (k << 7);
+        d_tiles[base + k] = {t, p, (p + 128u < ce) ? (p + 128u) : ce};
+    }
+}
+
+__device__ __forceinline__ bool pp_validate_hdr_cache_warp(
+    uint32_t lane, const PpTuState& st, const PpVfsShared& sh, const uint32_t* bloom,
+    const PpChunk& c, uint32_t hc_off, uint32_t hc_len, const HdrCacheMeta& m, const HdrCacheDep* all_deps)
+{
+    if (m.src_off != hc_off || m.src_len != hc_len || m.line_start != c.line_start) return false;
+    uint32_t d0 = m.dep_off;
+    uint32_t dc = m.dep_cnt;
+    uint32_t hmask = st.hash_cap - 1u;
+    uint32_t ep = c.epoch;
+    bool ok = true;
+    for (uint32_t k = lane; k < dc; k += 32u) {
+        if (!ok) continue;
+        HdrCacheDep dep = all_deps[d0 + k];
+        if (dep.def_id == UINT32_MAX) {
+            if (bloom_test(bloom, PP_BLOOM_MASK, dep.hash)) {
+                uint16_t cur = st.hash_head[(uint32_t)(dep.hash & hmask)];
+                if (cur != PP_HASH_EMPTY) {
+                    uint16_t tag = (uint16_t)(dep.hash >> 32);
+                    while (cur != PP_HASH_EMPTY) {
+                        uint4 raw = *(const uint4*)(st.macros + cur);
+                        if ((uint16_t)(raw.w >> 16) == tag && raw.y <= ep && ep < raw.z) {
+                            if (sh.defs[raw.x].name_hash == dep.hash) { ok = false; break; }
+                        }
+                        cur = (uint16_t)(raw.w & 0xFFFFu);
+                    }
+                }
+            }
+        } else {
+            if (!bloom_test(bloom, PP_BLOOM_MASK, dep.hash)) { ok = false; continue; }
+            uint16_t cur = st.hash_head[(uint32_t)(dep.hash & hmask)];
+            uint16_t tag = (uint16_t)(dep.hash >> 32);
+            bool found = false;
+            while (cur != PP_HASH_EMPTY) {
+                uint4 raw = *(const uint4*)(st.macros + cur);
+                if ((uint16_t)(raw.w >> 16) == tag && raw.y <= ep && ep < raw.z && raw.x == dep.def_id) {
+                    found = true;
+                    break;
+                }
+                cur = (uint16_t)(raw.w & 0xFFFFu);
+            }
+            if (!found) ok = false;
+        }
+    }
+    return __all_sync(0xFFFFFFFFu, ok);
+}
+
 // Phase 2a: High-throughput 20,480-thread fast-path & 2-way d_dir_cache resolver (ZERO recursion!)
 // Resolves 93-98% of all chunks (TMPL, RAW_COPY_SAFE, d_dir_cache hits) using 16KB SMEM Bloom filter;
 // appends only the ~2-7% cache misses to d_miss_cids for zero-divergence expansion in Phase 2b!
@@ -150,7 +237,8 @@ __global__ void k_pp_fast_resolve(
     const PpTuState* __restrict__ d_states,
     const PpChunk* __restrict__ d_chunks,
     const PpTile* __restrict__ d_tiles,
-    uint32_t num_tiles,
+    uint32_t num_tiles_val,
+    const uint32_t* __restrict__ d_num_tiles,
     uint32_t* __restrict__ d_next_tile,
     uint32_t* __restrict__ d_chunk_out_len,
     uint64_t* __restrict__ d_chunk_stage_off,
@@ -158,6 +246,9 @@ __global__ void k_pp_fast_resolve(
     uint32_t* __restrict__ d_num_misses,
     uint32_t* __restrict__ d_hc_stats)
 {
+    uint32_t num_tiles = d_num_tiles ? *d_num_tiles : num_tiles_val;
+    if (num_tiles == 0u) return; // CTA Early-Cull!
+
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS]; // 16 KB SMEM per-TU Bloom filter!
     __shared__ uint32_t s_tile_idx;
     uint32_t loaded_tu = UINT32_MAX;
@@ -201,19 +292,19 @@ __global__ void k_pp_fast_resolve(
                 if (d_hc_stats) atomicAdd(d_hc_stats + 6, 1u);
                 continue;
             }
-            uint32_t hc_off = 0u;
-            if (hc_chunk_eligible(hc, c, hc_off)) {
-                uint32_t b0 = hc_bucket_of(hc_off, c.src_len, hc.bucket_mask);
+            uint32_t hc_off = 0u, hc_len = 0u;
+            if (hc_chunk_eligible(hc, d_chunks, cid, c, hc_off, hc_len)) {
+                uint32_t b0 = hc_bucket_of(hc_off, hc_len, hc.bucket_mask);
                 bool hit = false;
-                for (uint32_t p = 0; p < 4u && !hit; p++) {
+                for (uint32_t p = 0; p < 8u && !hit; p++) {
                     uint32_t base = ((b0 + p) & hc.bucket_mask) * 2u;
                     for (uint32_t w = 0; w < 2u; w++) {
                         uint32_t slot = base + w;
                         uint32_t stv = ld_acquire_u32(hc.state + slot);
                         if (stv == 2u) {
                             HdrCacheMeta m = hc.meta[slot];
-                            if (m.src_off == hc_off && m.src_len == c.src_len && m.line_start == c.line_start &&
-                                pp_validate_hdr_cache(st, sh, s_bloom, c, hc_off, m, hc.deps)) {
+                            if (m.src_off == hc_off && m.src_len == hc_len && m.line_start == c.line_start &&
+                                pp_validate_hdr_cache(st, sh, s_bloom, c, hc_off, hc_len, m, hc.deps)) {
                                 d_chunk_out_len[cid]   = m.out_len;
                                 d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)m.out_off;
                                 if (d_hc_stats) atomicAdd(d_hc_stats + 0, 1u);
@@ -221,7 +312,7 @@ __global__ void k_pp_fast_resolve(
                                 break;
                             }
                         } else if (stv == 0u) {
-                            p = 4u; break;
+                            p = 8u; break;
                         }
                     }
                 }
@@ -234,10 +325,10 @@ __global__ void k_pp_fast_resolve(
     }
 }
 
-// Phase 2b: Zero-divergence 1-thread-per-warp TU-Sorted L2-Friendly Macro Expander (<<<min(misses, 984), 1>>>)!
-// Zero __syncthreads() barrier stalls (100% worker utilization!), 64KB L1/SM, 100% pure LDS/STS SMEM s_stk,
-// and TU-grouped d_sorted_cids keeps only ~10 TUs active at once -> bloom + hash_head + macros fit 100% in 6MB L2!
-__global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
+// Phase 2b: Warp-Cooperative TU-Sorted L2-Friendly Macro Expander (<<<min(misses, 1312), 32>>>)!
+// 32 lanes cooperate on dep validation, PpDepLog reset/commit, CHK_HAS_CONT join, and 16B-vectorized
+// w_out->d_stage_buf & final_src->hc.buf copies; lane 0 runs 0-divergence SMEM iterative pp_expand_iter!
+__global__ __launch_bounds__(32, 16) void k_pp_expand_misses(
     GpuVfs vfs, PpVfsShared sh, PpHdrCacheDev hc,
     const PpTuState* __restrict__ d_states,
     const PpChunk* __restrict__ d_chunks,
@@ -258,79 +349,107 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
     char* __restrict__ d_cc_text_all = nullptr)
 {
     __shared__ PpIterFrame s_stk[PP_ITER_MAX_STK];
-    uint32_t wid = blockIdx.x;
+    const uint32_t wid  = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
     PpScratch scr{d_scratch_all + (size_t)wid * scratch_per_worker, 0, scratch_per_worker};
     char* w_out = d_worker_out_all + (size_t)wid * worker_out_cap;
     PpCallCache* my_cc = d_ccache_all ? (d_ccache_all + wid) : nullptr;
     char* my_cc_text = d_cc_text_all ? (d_cc_text_all + (size_t)wid * PP_CCACHE_TEXT_CAP) : nullptr;
 
+    auto shfl_u64 = [](uint64_t v) -> uint64_t {
+        uint32_t lo = __shfl_sync(0xFFFFFFFFu, (uint32_t)(v & 0xFFFFFFFFULL), 0);
+        uint32_t hi = __shfl_sync(0xFFFFFFFFu, (uint32_t)(v >> 32), 0);
+        return ((uint64_t)hi << 32) | (uint64_t)lo;
+    };
+
     while (true) {
-        uint32_t m_idx = atomicAdd(d_next_miss, 1u);
+        uint32_t m_idx = (lane == 0u) ? atomicAdd(d_next_miss, 1u) : 0u;
+        m_idx = __shfl_sync(0xFFFFFFFFu, m_idx, 0);
         if (m_idx >= total_work) break;
 
         uint32_t cid = d_sorted_cids ? d_sorted_cids[m_idx] : m_idx;
         PpChunk c = d_chunks[cid];
-        if (c.flags & CHK_CONT_PREV) { d_chunk_out_len[cid] = 0; d_chunk_stage_off[cid] = 0; continue; }
+        if (c.flags & CHK_CONT_PREV) {
+            if (lane == 0u) { d_chunk_out_len[cid] = 0; d_chunk_stage_off[cid] = 0; }
+            __syncwarp();
+            continue;
+        }
         if (!d_sorted_cids) {
-            if (c.flags & CHK_TU_END) { d_chunk_out_len[cid] = 1; d_chunk_stage_off[cid] = 0; continue; }
-            if (c.flags & CHK_TMPL_BLOB) { d_chunk_out_len[cid] = c.src_len; d_chunk_stage_off[cid] = (uint64_t)STAGE_TAG_TMPL << 32; continue; }
-            if (c.flags & CHK_RAW_COPY_SAFE) { d_chunk_out_len[cid] = c.src_len + 1; d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_VFS << 32) | (uint64_t)c.src_off; continue; }
+            if (c.flags & CHK_TU_END) {
+                if (lane == 0u) { d_chunk_out_len[cid] = 1; d_chunk_stage_off[cid] = 0; }
+                __syncwarp();
+                continue;
+            }
+            if (c.flags & CHK_TMPL_BLOB) {
+                if (lane == 0u) { d_chunk_out_len[cid] = c.src_len; d_chunk_stage_off[cid] = (uint64_t)STAGE_TAG_TMPL << 32; }
+                __syncwarp();
+                continue;
+            }
+            if (c.flags & CHK_RAW_COPY_SAFE) {
+                if (lane == 0u) { d_chunk_out_len[cid] = c.src_len + 1; d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_VFS << 32) | (uint64_t)c.src_off; }
+                __syncwarp();
+                continue;
+            }
         }
         const PpTuState& st = d_states[c.tu_id];
         const uint32_t* bloom = st.bloom;
 
-        // Re-check content-keyed 2-way open-addressed header cache (caches EVERY header & split sub-chunk!)
+        // Re-check content-keyed 2-way open-addressed header cache with 32-lane warp-parallel dep validation!
         bool claim_fill = false;
         uint32_t fill_slot = UINT32_MAX;
         uint32_t hc_off = c.src_off;
-        if (hc_chunk_eligible(hc, c, hc_off)) {
-            uint32_t b0 = hc_bucket_of(hc_off, c.src_len, hc.bucket_mask);
+        uint32_t hc_len = c.src_len;
+        if (hc_chunk_eligible(hc, d_chunks, cid, c, hc_off, hc_len)) {
+            uint32_t b0 = hc_bucket_of(hc_off, hc_len, hc.bucket_mask);
             bool hit = false;
-            bool saw_busy = false;
             int  same_key_ready = 0;
             uint32_t first_empty = UINT32_MAX;
-            for (uint32_t p = 0; p < 4u && !hit; p++) {
+            for (uint32_t p = 0; p < 8u && !hit; p++) {
                 uint32_t base = ((b0 + p) & hc.bucket_mask) * 2u;
                 for (uint32_t w = 0; w < 2u; w++) {
                     uint32_t slot = base + w;
-                    uint32_t stv = ld_acquire_u32(hc.state + slot);
+                    uint32_t stv = (lane == 0u) ? ld_acquire_u32(hc.state + slot) : 0u;
+                    stv = __shfl_sync(0xFFFFFFFFu, stv, 0);
                     if (stv == 2u) {
                         HdrCacheMeta m = hc.meta[slot];
-                        if (m.src_off == hc_off && m.src_len == c.src_len && m.line_start == c.line_start) {
-                            if (pp_validate_hdr_cache(st, sh, bloom, c, hc_off, m, hc.deps)) {
-                                d_chunk_out_len[cid]   = m.out_len;
-                                d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)m.out_off;
-                                if (d_hc_stats) atomicAdd(d_hc_stats + 0, 1u);
+                        if (m.src_off == hc_off && m.src_len == hc_len && m.line_start == c.line_start) {
+                            if (pp_validate_hdr_cache_warp(lane, st, sh, bloom, c, hc_off, hc_len, m, hc.deps)) {
+                                if (lane == 0u) {
+                                    d_chunk_out_len[cid]   = m.out_len;
+                                    d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)m.out_off;
+                                    if (d_hc_stats) atomicAdd(d_hc_stats + 0, 1u);
+                                }
                                 hit = true;
                                 break;
                             }
                             same_key_ready++;
                         }
-                    } else if (stv == 1u) {
-                        saw_busy = true;
                     } else if (stv == 0u) {
                         if (first_empty == UINT32_MAX) first_empty = slot;
-                        p = 4u; break;
+                        p = 8u; break;
                     }
                 }
             }
-            if (hit) continue;
-            if (!saw_busy && same_key_ready < 4 && first_empty != UINT32_MAX) {
-                if (atomicCAS(hc.state + first_empty, 0u, 1u) == 0u) {
-                    claim_fill = true;
-                    fill_slot = first_empty;
-                } else if (d_hc_stats) {
-                    atomicAdd(d_hc_stats + 7, 1u);
+            if (hit) { __syncwarp(); continue; }
+            if (lane == 0u) {
+                if (same_key_ready < 6 && first_empty != UINT32_MAX) {
+                    if (atomicCAS(hc.state + first_empty, 0u, 1u) == 0u) {
+                        claim_fill = true;
+                        fill_slot = first_empty;
+                    } else if (d_hc_stats) {
+                        atomicAdd(d_hc_stats + 7, 1u);
+                    }
+                } else if (d_hc_stats && same_key_ready >= 6) {
+                    atomicAdd(d_hc_stats + 2, 1u);
                 }
-            } else if (d_hc_stats) {
-                if (saw_busy) atomicAdd(d_hc_stats + 7, 1u);
-                else if (same_key_ready >= 4) atomicAdd(d_hc_stats + 2, 1u);
             }
-        } else if (d_hc_stats) {
+            claim_fill = (__shfl_sync(0xFFFFFFFFu, claim_fill ? 1u : 0u, 0) != 0u);
+            fill_slot  = __shfl_sync(0xFFFFFFFFu, fill_slot, 0);
+        } else if (lane == 0u && d_hc_stats) {
             atomicAdd(d_hc_stats + 5, 1u);
         }
 
-            uint64_t t_clk0 = d_hc_stats ? clock64() : 0ULL;
+        uint64_t t_clk0 = (lane == 0u && d_hc_stats) ? clock64() : 0ULL;
         scr.pos = 0;
         PpDepLog* dlog = nullptr;
         if (claim_fill) {
@@ -338,9 +457,13 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
             char* lptr = scr.alloc((uint32_t)((sizeof(PpDepLog) + 7u) & ~7u), lcap);
             if (lcap >= sizeof(PpDepLog)) {
                 dlog = (PpDepLog*)lptr;
-                dlog->reset();
+                // 32-lane warp-parallel PpDepLog reset!
+                uint32_t* p32 = (uint32_t*)dlog->htab;
+                for (uint32_t i = lane; i < 256u; i += 32u) p32[i] = 0xFFFFFFFFu;
+                if (lane == 0u) { dlog->cnt = 0; dlog->overflow = false; }
+                __syncwarp();
             } else {
-                st_release_u32(hc.state + fill_slot, 3u);
+                if (lane == 0u) st_release_u32(hc.state + fill_slot, 3u);
                 claim_fill = false;
             }
         }
@@ -358,48 +481,42 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
             if (jbuf && jcap >= tot) {
                 uint32_t wp = 0;
                 const char* s0 = vfs.d_data + c.src_off;
-                for (uint32_t i = 0; i < c.src_len; i++) jbuf[wp++] = s0[i];
-                jbuf[wp++] = '\n';
+                for (uint32_t i = lane; i < c.src_len; i += 32u) jbuf[i] = s0[i];
+                if (lane == 0u) jbuf[c.src_len] = '\n';
+                wp = c.src_len + 1u;
                 for (uint32_t ci = cid + 1u; ci < k; ci++) {
                     const char* sk = vfs.d_data + d_chunks[ci].src_off;
                     uint32_t lk = d_chunks[ci].src_len;
-                    for (uint32_t i = 0; i < lk; i++) jbuf[wp++] = sk[i];
-                    jbuf[wp++] = '\n';
+                    for (uint32_t i = lane; i < lk; i += 32u) jbuf[wp + i] = sk[i];
+                    if (lane == 0u) jbuf[wp + lk] = '\n';
+                    wp += lk + 1u;
                 }
+                __syncwarp();
                 in_ptr = jbuf;
                 in_len = wp;
             }
         }
+
         uint32_t exp_mark = scr.mark();
-        if (my_cc) { my_cc->seq++; my_cc->text_pos = 0u; }
-        // Expand ONCE into worker's 384KB private output buffer via SMEM explicit-stack iterative state machine!
-        // Single pp_expand_iter call site (2-pass loop for rare >384KB overflow) -> 100% pure LDS/STS SMEM stack, 1 copy in SASS!
         uint64_t soff = 0;
         const char* final_src = w_out;
-        PpOutBuf out{w_out, worker_out_cap - 1u, 0, false};
-        PpExpCtx ectx{&st, &sh, &vfs, bloom, &scr, dlog, hc.global_bloom, nullptr, nullptr, c.file_id, c.epoch, false, false, my_cc, my_cc_text, w_out, 9999, {}, c.tu_id, (c.flags & CHK_HAS_CONT) ? UINT32_MAX : c.src_off, UINT32_MAX};
-        for (int attempt = 0; attempt < 2; attempt++) {
+        uint32_t out_len = 0;
+        bool     out_ovf = false;
+
+        if (lane == 0u) {
+            if (my_cc) { my_cc->seq++; my_cc->text_pos = 0u; }
+            PpOutBuf out{w_out, worker_out_cap - 1u, 0, false};
+            PpExpCtx ectx{&st, &sh, &vfs, bloom, &scr, dlog, hc.global_bloom, nullptr, nullptr, c.file_id, c.epoch, false, false, my_cc, my_cc_text, w_out, 9999, {}, c.tu_id, (c.flags & CHK_HAS_CONT) ? UINT32_MAX : c.src_off, UINT32_MAX};
             pp_expand_iter(ectx, c.line_start, in_ptr, in_len, out, s_stk);
             out.putc('\n');
-            if (attempt == 0) {
-                if (!out.overflow) {
-                    uint32_t exact = out.len;
-                    soff = (uint64_t)atomicAdd((unsigned long long*)d_stage_bump, (unsigned long long)((exact + 15u) & ~15u));
-                    if (soff + exact <= stage_cap) {
-                        char* dst = d_stage_buf + soff;
-                        uint32_t n16 = exact >> 4;
-                        const uint4* s16 = (const uint4*)w_out;
-                        uint4*       d16 = (uint4*)dst;
-                        for (uint32_t k = 0; k < n16; k++) d16[k] = s16[k];
-                        for (uint32_t k = n16 << 4; k < exact; k++) dst[k] = w_out[k];
-                        final_src = dst;
-                    } else {
-                        out.len = 0;
-                    }
-                    break;
-                }
-                // Truly huge >384KB chunk: retry ONCE directly into d_stage_buf with exact size!
-                uint32_t exact = out.len + 16u;
+            out_len = out.len;
+            out_ovf = out.overflow;
+            if (!out_ovf) {
+                soff = (uint64_t)atomicAdd((unsigned long long*)d_stage_bump, (unsigned long long)((out_len + 15u) & ~15u));
+                if (soff + out_len > stage_cap) out_len = 0u;
+            } else {
+                // Rare >384KB chunk: retry ONCE directly into d_stage_buf with exact size!
+                uint32_t exact = out_len + 16u;
                 soff = (uint64_t)atomicAdd((unsigned long long*)d_stage_bump, (unsigned long long)((exact + 15u) & ~15u));
                 if (soff + exact <= stage_cap) {
                     scr.restore(exp_mark);
@@ -408,54 +525,93 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
                     ectx.cc_text = nullptr;
                     ectx.root_out_buf = nullptr;
                     out = PpOutBuf{d_stage_buf + soff, exact - 1u, 0, false};
+                    pp_expand_iter(ectx, c.line_start, in_ptr, in_len, out, s_stk);
+                    out.putc('\n');
+                    out_len = out.len;
+                    out_ovf = out.overflow;
                     final_src = d_stage_buf + soff;
                 } else {
-                    out.len = 0;
-                    break;
+                    out_len = 0u;
                 }
             }
+        }
+
+        // Broadcast expansion outcome to all 32 lanes for 32x-faster coalesced staging & hcache copies!
+        out_len = __shfl_sync(0xFFFFFFFFu, out_len, 0);
+        bool did_direct = (__shfl_sync(0xFFFFFFFFu, (lane == 0u && final_src != w_out) ? 1u : 0u, 0) != 0u);
+        out_ovf = (__shfl_sync(0xFFFFFFFFu, out_ovf ? 1u : 0u, 0) != 0u);
+        soff    = shfl_u64(soff);
+
+        if (!did_direct && out_len > 0u) {
+            char* dst = d_stage_buf + soff;
+            uint32_t n16 = out_len >> 4;
+            const uint4* s16 = (const uint4*)w_out;
+            uint4*       d16 = (uint4*)dst;
+            for (uint32_t k = lane; k < n16; k += 32u) d16[k] = s16[k];
+            for (uint32_t k = (n16 << 4) + lane; k < out_len; k += 32u) dst[k] = w_out[k];
+            final_src = dst;
+        } else if (did_direct) {
+            final_src = d_stage_buf + soff;
         }
 
         if (claim_fill) {
-            bool ok = (dlog && !dlog->overflow && !out.overflow && out.len > 0 && out.len <= 1048576u);
-            if (ok) {
-                uint32_t h_off = atomicAdd(hc.buf_bump, (out.len + 15u) & ~15u);
-                uint32_t d_off = (dlog->cnt > 0) ? atomicAdd(hc.deps_bump, dlog->cnt) : 0u;
-                if (h_off + out.len <= hc.buf_cap && d_off + dlog->cnt <= hc.deps_cap) {
-                    char* dp = hc.buf + h_off;
-                    uint32_t n4 = out.len >> 2;
-                    const uint32_t* s4 = (const uint32_t*)final_src;
-                    uint32_t*       d4 = (uint32_t*)dp;
-                    for (uint32_t k = 0; k < n4; k++) d4[k] = s4[k];
-                    for (uint32_t k = n4 << 2; k < out.len; k++) dp[k] = final_src[k];
-                    for (uint32_t k = 0; k < dlog->cnt; k++) {
-                        hc.deps[d_off + k] = {dlog->hash[k], dlog->def_id[k], 0u};
+            uint32_t ok_u = 0u, h_off = 0u, d_off = 0u, dcnt = 0u;
+            if (lane == 0u) {
+                bool ok = (dlog && !dlog->overflow && !out_ovf && out_len > 0u && out_len <= 1048576u);
+                if (ok) {
+                    dcnt  = dlog->cnt;
+                    h_off = atomicAdd(hc.buf_bump, (out_len + 15u) & ~15u);
+                    d_off = (dcnt > 0u) ? atomicAdd(hc.deps_bump, dcnt) : 0u;
+                    if (h_off + out_len <= hc.buf_cap && d_off + dcnt <= hc.deps_cap) {
+                        ok_u = 1u;
+                    } else {
+                        st_release_u32(hc.state + fill_slot, 3u);
                     }
-                    hc.meta[fill_slot] = {h_off, out.len, hc_off, c.src_len, c.line_start, d_off, (uint16_t)dlog->cnt, 0u};
+                } else {
+                    st_release_u32(hc.state + fill_slot, 3u);
+                    if (d_hc_stats && dlog && dlog->overflow) atomicAdd(d_hc_stats + 3, 1u);
+                }
+            }
+            ok_u = __shfl_sync(0xFFFFFFFFu, ok_u, 0);
+            if (ok_u) {
+                h_off = __shfl_sync(0xFFFFFFFFu, h_off, 0);
+                d_off = __shfl_sync(0xFFFFFFFFu, d_off, 0);
+                dcnt  = __shfl_sync(0xFFFFFFFFu, dcnt, 0);
+                // 32-lane 16-byte coalesced copy from final_src -> hc.buf + h_off (both 16B aligned!)
+                char* dp = hc.buf + h_off;
+                uint32_t n16 = out_len >> 4;
+                const uint4* s16 = (const uint4*)final_src;
+                uint4*       d16 = (uint4*)dp;
+                for (uint32_t k = lane; k < n16; k += 32u) d16[k] = s16[k];
+                for (uint32_t k = (n16 << 4) + lane; k < out_len; k += 32u) dp[k] = final_src[k];
+                for (uint32_t k = lane; k < dcnt; k += 32u) {
+                    hc.deps[d_off + k] = {dlog->hash[k], dlog->def_id[k], 0u};
+                }
+                __syncwarp();
+                if (lane == 0u) {
+                    hc.meta[fill_slot] = {h_off, out_len, hc_off, hc_len, c.line_start, d_off, (uint16_t)dcnt, 0u};
                     __threadfence();
                     st_release_u32(hc.state + fill_slot, 2u);
                     if (d_hc_stats) atomicAdd(d_hc_stats + 1, 1u);
-                } else {
-                    st_release_u32(hc.state + fill_slot, 3u);
                 }
-            } else {
-                st_release_u32(hc.state + fill_slot, 3u);
-                if (d_hc_stats && dlog && dlog->overflow) atomicAdd(d_hc_stats + 3, 1u);
             }
         }
 
-        d_chunk_out_len[cid]   = out.len;
-        d_chunk_stage_off[cid] = soff;
-        if (d_hc_stats) {
-            uint32_t dt_kclk = (uint32_t)((clock64() - t_clk0) >> 10);
-            uint32_t old_mx = atomicMax(d_hc_stats + 8, dt_kclk);
-            if (dt_kclk > old_mx) {
-                d_hc_stats[9]  = (uint32_t)c.file_id;
-                d_hc_stats[10] = c.src_len;
-                d_hc_stats[11] = out.len;
-                d_hc_stats[12] = c.line_start;
+        if (lane == 0u) {
+            d_chunk_out_len[cid]   = out_len;
+            d_chunk_stage_off[cid] = soff;
+            if (d_hc_stats) {
+                uint32_t dt_kclk = (uint32_t)((clock64() - t_clk0) >> 10);
+                uint32_t old_mx = atomicMax(d_hc_stats + 8, dt_kclk);
+                if (dt_kclk > old_mx) {
+                    d_hc_stats[9]  = (uint32_t)c.file_id;
+                    d_hc_stats[10] = c.src_len;
+                    d_hc_stats[11] = out_len;
+                    d_hc_stats[12] = c.line_start;
+                }
             }
         }
+        __syncwarp();
     }
 }
 
@@ -688,18 +844,18 @@ __global__ void k_pp_recheck_dups(
     uint32_t cid = d_dup_cids[idx];
     PpChunk c = d_chunks[cid];
     const PpTuState& st = d_states[c.tu_id];
-    uint32_t hc_off = 0u;
-    if (hc_chunk_eligible(hc, c, hc_off)) {
-        uint32_t b0 = hc_bucket_of(hc_off, c.src_len, hc.bucket_mask);
-        for (uint32_t p = 0; p < 4u; p++) {
+    uint32_t hc_off = 0u, hc_len = 0u;
+    if (hc_chunk_eligible(hc, d_chunks, cid, c, hc_off, hc_len)) {
+        uint32_t b0 = hc_bucket_of(hc_off, hc_len, hc.bucket_mask);
+        for (uint32_t p = 0; p < 8u; p++) {
             uint32_t base = ((b0 + p) & hc.bucket_mask) * 2u;
             for (uint32_t w = 0; w < 2u; w++) {
                 uint32_t slot = base + w;
                 uint32_t stv = ld_acquire_u32(hc.state + slot);
                 if (stv == 2u) {
                     HdrCacheMeta m = hc.meta[slot];
-                    if (m.src_off == hc_off && m.src_len == c.src_len && m.line_start == c.line_start) {
-                        if (pp_validate_hdr_cache(st, sh, st.bloom, c, hc_off, m, hc.deps)) {
+                    if (m.src_off == hc_off && m.src_len == hc_len && m.line_start == c.line_start) {
+                        if (pp_validate_hdr_cache(st, sh, st.bloom, c, hc_off, hc_len, m, hc.deps)) {
                             d_chunk_out_len[cid]   = m.out_len;
                             d_chunk_stage_off[cid] = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)m.out_off;
                             if (d_hc_stats) atomicAdd(d_hc_stats + 0, 1u);
@@ -707,7 +863,7 @@ __global__ void k_pp_recheck_dups(
                         }
                     }
                 } else if (stv == 0u) {
-                    p = 4u; break;
+                    p = 8u; break;
                 }
             }
         }
@@ -738,12 +894,17 @@ void launch_pp_remap_tu_chunks(uint32_t num_tus, const uint32_t* d_tu_coff_raw, 
     k_pp_remap_tu_chunks<<<(num_tus + 64u) / 64u, 64u>>>(d_tu_coff_raw, d_split_off, num_tus, d_tu_coff_final, d_tu_ccnt_final);
 }
 
-void launch_pp_fast_resolve(uint32_t wblocks, PpVfsShared sh, PpHdrCacheDev hc, const PpTuState* d_states, const PpChunk* d_chunks, const PpTile* d_tiles, uint32_t num_tiles, uint32_t* d_next_tile, uint32_t* d_cout_len, uint64_t* d_stage_off, uint32_t* d_miss_cids, uint32_t* d_num_misses, uint32_t* d_hcache_stats) {
+void launch_pp_build_tiles(uint32_t num_tus, const uint32_t* d_tu_coff, const uint32_t* d_tu_ccnt, PpTile* d_tiles, uint32_t* d_num_tiles) {
+    if (num_tus == 0u) return;
+    k_pp_build_tiles<<<(num_tus + 63u) / 64u, 64u>>>(d_tu_coff, d_tu_ccnt, num_tus, d_tiles, d_num_tiles);
+}
+
+void launch_pp_fast_resolve(uint32_t wblocks, PpVfsShared sh, PpHdrCacheDev hc, const PpTuState* d_states, const PpChunk* d_chunks, const PpTile* d_tiles, uint32_t num_tiles, const uint32_t* d_num_tiles, uint32_t* d_next_tile, uint32_t* d_cout_len, uint64_t* d_stage_off, uint32_t* d_miss_cids, uint32_t* d_num_misses, uint32_t* d_hcache_stats) {
     static std::once_flag s_attr_once;
     std::call_once(s_attr_once, []() {
         cudaFuncSetAttribute(k_pp_fast_resolve, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     });
-    k_pp_fast_resolve<<<wblocks, 128>>>(sh, hc, d_states, d_chunks, d_tiles, num_tiles, d_next_tile, d_cout_len, d_stage_off, d_miss_cids, d_num_misses, d_hcache_stats);
+    k_pp_fast_resolve<<<wblocks, 128>>>(sh, hc, d_states, d_chunks, d_tiles, num_tiles, d_num_tiles, d_next_tile, d_cout_len, d_stage_off, d_miss_cids, d_num_misses, d_hcache_stats);
 }
 
 void launch_pp_count_tu_misses(uint32_t tot_m, const PpChunk* d_chunks, const uint32_t* d_h, uint32_t n_h, const uint32_t* d_u, uint32_t n_u, const uint32_t* d_e, uint32_t n_e, uint32_t* d_hcnt, uint32_t* d_ucnt) {
@@ -761,7 +922,7 @@ void launch_pp_expand_misses(uint32_t workers, GpuVfs vfs, PpVfsShared sh, PpHdr
     std::call_once(s_attr_once, []() {
         cudaFuncSetAttribute(k_pp_expand_misses, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
     });
-    k_pp_expand_misses<<<workers, 1>>>(
+    k_pp_expand_misses<<<workers, 32>>>(
         vfs, sh, hc, d_states, d_chunks, d_miss_cids, num_misses, d_next_miss,
         d_exp_scr, exp_scratch_sz, d_wout, worker_out_cap, d_stage_buf, d_stage_bump, stage_cap,
         d_cout_len, d_stage_off, d_hcache_stats, d_cc, d_cct);
