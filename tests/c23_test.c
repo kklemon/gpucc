@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 static int failures;
-#define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); failures++; } } while (0)
+#define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAIL line %d: %s\n", __LINE__, #__VA_ARGS__); failures++; } } while (0)
 #define IS(x, T) _Generic((x), T: 1, default: 0)
 
 // Objects that are constants
@@ -169,22 +169,76 @@ a: b:
             }
         } while (w % 2);
     }
-sw: switch (w) {
+sw: [[maybe_unused]] sw2: [[]] switch (w) {
         case 6: for (;;) { w = 60; break sw; }
         default: w = 0;
     }
     return n * 100 + w;
 }
 
+enum { COUNT0 = __COUNTER__, COUNT1 = __COUNTER__ };
+#define NEXT __COUNTER__
+static int counted[] = { NEXT, NEXT, __COUNTER__ };
 #define CAT_(a, b) a##b
 #define CAT(a, b) CAT_(a, b)
 #define UNIQUE(v) int CAT(unique_, __COUNTER__) = v
+static int CAT(counter_, __COUNTER__) = 1;
+#define STR2(x) STR(x)
 static void generic_types(void) {
     UNIQUE(1); UNIQUE(2); UNIQUE(3);
+    CHECK(COUNT0 == 0 && COUNT1 == 1 && counted[0] == 2 && counted[1] == 3 && counted[2] == 4);
+    CHECK(counter_5 == 1 && !strcmp(STR(__COUNTER__), "9") && !strcmp(STR2(v __COUNTER__ w), "v 10 w"));
     CHECK(_Generic(int, int: 1, default: 0) && _Generic(char *, int: 1, char *: 2) == 2);
     static int g = _Generic(double, float: 1, double: 2);
     CHECK(g == 2);
 }
+
+// Literals with a storage class, arrays and the parts of C99 they need
+static int *file_array = (int[]){ 1, 2, 3 }, *file_static = &(static int){ 4 };
+static int *counting(void) { return &(static int){ 5 }; }
+static int vla(int n) {
+    volatile int v[n] = {};
+    int two[n][3];
+    int sum = 0;
+    for (int i = 0; i < n; i++) sum |= v[i];
+    two[n - 1][2] = 7; v[n - 1] = 1;
+    return sum == 0 && sizeof v == n * sizeof(int) && sizeof(two) == n * 12 && sizeof two[0] == 12 && two[n - 1][2] == 7;
+}
+static int seven(void) { return 7; }
+static void literals(void) {
+    CHECK(file_array[2] == 3 && *file_static == 4 && (static int[2]){ 1, 2 }[1] == 2 && (register int){ 3 } == 3);
+    ++*counting();
+    CHECK(*counting() == 6 && vla(5) && vla(50) && (int){} == 0 && (int[5]){}[2] == 0);
+    int seven_too = 1;
+    { extern int printf(const char *, ...); int (*fp)(void) = seven; CHECK(fp() == 7 && printf); }
+    (void)seven_too;
+}
+
+static int zero(void) { return 0; }
+static int unreachable_branch(int n) {
+    extern void not_defined(void);
+    if (n == 2) { __builtin_unreachable(); not_defined(); }
+    return n;
+}
+#ifdef __GPUCC__  // C2y, GCC 16
+#include <stdcountof.h>
+static int global_ten[10], matrix[3][7];
+static_assert(_Countof(global_ten) == 10 && countof(int[5]) == 5);
+static int if_decl(int n) {
+    if (int a = zero()) return a;
+    else if (int b = n * 2; b > 10) return b;
+    else if (auto c = n; c == 3) return a + b + c;
+    switch (int d = n + 1; d) { case 2: return 20 + d; }
+    return -1;
+}
+static void conditions(void) {
+    int n = 4, v[n];
+    CHECK(if_decl(6) == 12 && if_decl(3) == 9 && if_decl(1) == 22 && if_decl(2) == -1);
+    CHECK(_Countof matrix == 3 && _Countof matrix[0] == 7 && countof(v) == 4 && countof("abc") == 4);
+}
+#else
+static void conditions(void) {}
+#endif
 
 // #embed
 static const unsigned char embedded[] = {
@@ -337,6 +391,9 @@ int main(void) {
     bools();
     CHECK(named_loops() == 1060);
     generic_types();
+    literals();
+    conditions();
+    CHECK(unreachable_branch(1) == 1);
     embeds();
     CHECK(FLT_SNAN != FLT_SNAN && DBL_SNAN != DBL_SNAN);
     if (!failures) puts("PASS: C23");

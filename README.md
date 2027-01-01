@@ -40,7 +40,7 @@ The combined test suites of [rcc](https://github.com/rurban/rcc#test-results) (T
 
 | Passed | Failed | Skipped | Notes |
 |---:|---:|---:|---|
-| 4,506 | 189 | 699 | 96% |
+| 4,518 | 177 | 699 | 96% |
 
 Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](docs/benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
 
@@ -130,7 +130,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
 - **Size of a function**: The GPU stack is 48 KB per thread, so expressions can be nested about 45 calls deep, and statement expressions and compound literals about 12. The tables of a function have fixed sizes: 128 parameters or call arguments, 128 nested blocks, 2,048 locals, 3,072 `case` labels, 4,096 `return`s and `break`s each, 512 labels, 1,024 `goto`s. A function beyond that is a compile error (`error: function 'f' is nested too deeply`).
 - **SIMD**: GNU vector types (`vector_size`, operators, `__builtin_shuffle`, `__builtin_shufflevector`, `__builtin_convertvector`) and the SSE to SSE4.2, AES and CLMUL intrinsics work, without the SSE4.2 string comparisons. There is no AVX: vectors of 32 bytes and more are calculated in halves. The intrinsics, and small `static inline` functions with one expression of vectors, are expanded at the call. Every result still goes through memory, so the speed is below `gcc -O0`. `__SSE2__` and the like are only predefined with `-msse2`, ..., `-msse4.2`.
-- **C23 and C2y**: With `-std=c23` or `-std=c2y`. `_BitInt(N)` has up to 128 bits. `_Float16`, `_Float128`, and `_Decimal32`, `64` and `128` calculate with libgcc; static initializers of these types can contain literals and conversions, but no arithmetic. `limit()` and `offset()` of `#embed` need an integer literal. Digit separators are missing in a stringified argument. `__COUNTER__` gives unique numbers, but not consecutive ones, as the chunks of a file are expanded in parallel. A false `static_assert` is not reported.
+- **C23 and C2y**: With `-std=c23` or `-std=c2y`. `_BitInt(N)` has up to 128 bits. `_Float16`, `_Float128`, and `_Decimal32`, `64` and `128` calculate with libgcc; static initializers of these types can contain literals and conversions, but no arithmetic. `limit()` and `offset()` of `#embed` need an integer literal. Digit separators are missing in a stringified argument. A false `static_assert` is not reported. Variable-length arrays can only have constant inner dimensions.
 - **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
 - **GPU support**: NVIDIA via CUDA (`sm_75`+ tested, plus Maxwell `sm_50` with CUDA 12.4; auto-detected by `Makefile`) and AMD via ROCm/HIP (tested on a `gfx902` Radeon Vega 3 APU: `make test`, zlib, Lua, zstd, SQLite). The benchmark numbers on this page are NVIDIA-only; the AMD build is not tuned. See [GPU Backends](docs/architecture.md#5-gpu-backends-srcgpu_backendcuh).
 
