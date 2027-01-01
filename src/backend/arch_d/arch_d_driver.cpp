@@ -14,6 +14,7 @@
 #include "backend/ir/ir_opt_loop_tco.hpp"
 #include "backend/ir/ir_opt_cfg.hpp"
 #include "backend/ir/ir_opt_o3_select.hpp"
+#include "backend/ir/ir_opt_simd.hpp"
 #include "backend/ir/ir_passes.hpp"
 #include "backend/elf/elf_emit.hpp"
 #include "host/verify/ir_elf_verify.hpp"
@@ -1231,6 +1232,15 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
             arch_d::launch_ir_opt_post_ra_finish(
                 S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_meta, icf_canon);
+        }
+        if (cf_opt_level(S.compile_flags) >= 3u &&
+            !(S.compile_flags & CF_NO_SSE) &&
+            !(S.compile_flags & CF_NO_VECTORIZE) &&
+            !cf_is_opt_size(S.compile_flags)) {
+            arch_d::launch_ir_opt_simd(
+                S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
+                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta,
+                S.P.opt_scratch, S.compile_flags, icf_canon);
         }
     } else if (S.tr) {
         CUDA_CHECK(cudaEventRecord(oe_sroa));

@@ -152,6 +152,70 @@ const char* ir_opcode_name(uint8_t op) {
         case IR_CMOVCC64:          return "IR_CMOVCC64";
         case IR_CMOVCC32:          return "IR_CMOVCC32";
         case IR_LEA_SIB:           return "IR_LEA_SIB";
+        case IR_VZEROUPPER:        return "IR_VZEROUPPER";
+        case IR_VMOVUPD_YM:        return "IR_VMOVUPD_YM";
+        case IR_VMOVUPD_MY:        return "IR_VMOVUPD_MY";
+        case IR_VMOVUPS_YM:        return "IR_VMOVUPS_YM";
+        case IR_VMOVUPS_MY:        return "IR_VMOVUPS_MY";
+        case IR_VMOVDQU_YM:        return "IR_VMOVDQU_YM";
+        case IR_VMOVDQU_MY:        return "IR_VMOVDQU_MY";
+        case IR_VMOVSD_XM:         return "IR_VMOVSD_XM";
+        case IR_VMOVSD_MX:         return "IR_VMOVSD_MX";
+        case IR_VMOVAPD_RR:        return "IR_VMOVAPD_RR";
+        case IR_VBROADCASTSD_YR:   return "IR_VBROADCASTSD_YR";
+        case IR_VBROADCASTSD_YM:   return "IR_VBROADCASTSD_YM";
+        case IR_VBROADCASTSS_YR:   return "IR_VBROADCASTSS_YR";
+        case IR_VBROADCASTSS_YM:   return "IR_VBROADCASTSS_YM";
+        case IR_VPBROADCASTD_YR:   return "IR_VPBROADCASTD_YR";
+        case IR_VPBROADCASTD_YM:   return "IR_VPBROADCASTD_YM";
+        case IR_VPBROADCASTQ_YR:   return "IR_VPBROADCASTQ_YR";
+        case IR_VPBROADCASTQ_YM:   return "IR_VPBROADCASTQ_YM";
+        case IR_VADDPD:            return "IR_VADDPD";
+        case IR_VSUBPD:            return "IR_VSUBPD";
+        case IR_VMULPD:            return "IR_VMULPD";
+        case IR_VDIVPD:            return "IR_VDIVPD";
+        case IR_VADDPS:            return "IR_VADDPS";
+        case IR_VSUBPS:            return "IR_VSUBPS";
+        case IR_VMULPS:            return "IR_VMULPS";
+        case IR_VDIVPS:            return "IR_VDIVPS";
+        case IR_VSQRTPD:           return "IR_VSQRTPD";
+        case IR_VSQRTPS:           return "IR_VSQRTPS";
+        case IR_VFMADD231PD:       return "IR_VFMADD231PD";
+        case IR_VFMADD213PD:       return "IR_VFMADD213PD";
+        case IR_VFMSUB231PD:       return "IR_VFMSUB231PD";
+        case IR_VFNMADD231PD:      return "IR_VFNMADD231PD";
+        case IR_VFMADD231PS:       return "IR_VFMADD231PS";
+        case IR_VFMADD213PS:       return "IR_VFMADD213PS";
+        case IR_VFMADD231SD:       return "IR_VFMADD231SD";
+        case IR_VFMADD231SS:       return "IR_VFMADD231SS";
+        case IR_VPADDD:            return "IR_VPADDD";
+        case IR_VPSUBD:            return "IR_VPSUBD";
+        case IR_VPMULLD:           return "IR_VPMULLD";
+        case IR_VPADDQ:            return "IR_VPADDQ";
+        case IR_VPSUBQ:            return "IR_VPSUBQ";
+        case IR_VPMULUDQ:          return "IR_VPMULUDQ";
+        case IR_VPADDB:            return "IR_VPADDB";
+        case IR_VPADDW:            return "IR_VPADDW";
+        case IR_VPAND:             return "IR_VPAND";
+        case IR_VPOR:              return "IR_VPOR";
+        case IR_VPXOR:             return "IR_VPXOR";
+        case IR_VPSLLD_I:          return "IR_VPSLLD_I";
+        case IR_VPSRLD_I:          return "IR_VPSRLD_I";
+        case IR_VPSRAD_I:          return "IR_VPSRAD_I";
+        case IR_VPSLLQ_I:          return "IR_VPSLLQ_I";
+        case IR_VPSRLQ_I:          return "IR_VPSRLQ_I";
+        case IR_VPSRLDQ_I:         return "IR_VPSRLDQ_I";
+        case IR_VEXTRACTF128:      return "IR_VEXTRACTF128";
+        case IR_VEXTRACTI128:      return "IR_VEXTRACTI128";
+        case IR_VHADDPD:           return "IR_VHADDPD";
+        case IR_VPHADDD:           return "IR_VPHADDD";
+        case IR_VPERMPD_I:         return "IR_VPERMPD_I";
+        case IR_VPUNPCKLQDQ:       return "IR_VPUNPCKLQDQ";
+        case IR_VPUNPCKHQDQ:       return "IR_VPUNPCKHQDQ";
+        case IR_VCVTDQ2PD:         return "IR_VCVTDQ2PD";
+        case IR_VCVTTPD2DQ:        return "IR_VCVTTPD2DQ";
+        case IR_JTABLE_JMP:        return "IR_JTABLE_JMP";
+        case IR_JTABLE_TARGET:     return "IR_JTABLE_TARGET";
         default:                   return "IR_UNKNOWN";
     }
 }
@@ -223,10 +287,10 @@ bool verify_ir_function(
 
     for (uint32_t k = 0; k < meta.ir_len; k++) {
         const IrOp& op = ops[k];
-        if (op.op > IR_LEA_SIB) {
+        if (op.op > IR_JTABLE_TARGET) {
             snprintf(buf, sizeof(buf),
                      "IR func '%s' op[%u]: invalid opcode %u (max=%u)",
-                     fn, k, (unsigned)op.op, (unsigned)IR_LEA_SIB);
+                     fn, k, (unsigned)op.op, (unsigned)IR_JTABLE_TARGET);
             err_out = buf;
             return false;
         }
@@ -627,6 +691,200 @@ bool verify_ir_function(
             case IR_CVTTSS2SI64:
                 if (!check_gp_write(op.r1, "r1")) return false;
                 if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                break;
+
+            // 256-bit AVX2 + FMA3 + VEX Scalar ISA
+            case IR_VZEROUPPER:
+                break;
+
+            case IR_VMOVUPD_YM:
+            case IR_VMOVUPS_YM:
+            case IR_VMOVDQU_YM:
+            case IR_VMOVSD_XM:
+            case IR_VBROADCASTSD_YM:
+            case IR_VBROADCASTSS_YM:
+            case IR_VPBROADCASTD_YM:
+            case IR_VPBROADCASTQ_YM: {
+                if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
+                bool forbid_128 = (op.op == IR_VMOVSD_XM || op.op == IR_VBROADCASTSD_YM);
+                uint32_t valid_mask = forbid_128 ? 0x83FFu : 0x183FFu;
+                if ((op.aux & ~valid_mask) != 0u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid mem aux=0x%x",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                    err_out = buf;
+                    return false;
+                }
+                if (op.aux & 0x8000u) {
+                    uint32_t idx = op.aux & 0xFFu;
+                    uint32_t sc  = (op.aux >> 8) & 3u;
+                    if (op.r2 >= 16u && op.r2 != 255u) return fail_gp(op.r2, "r2");
+                    if (idx >= 16u || idx == RSP || sc > 3u) {
+                        snprintf(buf, sizeof(buf),
+                                 "IR func '%s' op[%u]: %s invalid SIB idx=%u sc=%u",
+                                 fn, k, ir_opcode_name(op.op), (unsigned)idx, (unsigned)sc);
+                        err_out = buf;
+                        return false;
+                    }
+                } else {
+                    if ((op.aux & 0x7FFFu) != 0u) {
+                        snprintf(buf, sizeof(buf),
+                                 "IR func '%s' op[%u]: %s non-zero non-SIB aux=0x%x",
+                                 fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                        err_out = buf;
+                        return false;
+                    }
+                    if (op.r2 >= 16u) return fail_gp(op.r2, "r2");
+                }
+                break;
+            }
+
+            case IR_VMOVUPD_MY:
+            case IR_VMOVUPS_MY:
+            case IR_VMOVDQU_MY:
+            case IR_VMOVSD_MX: {
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                bool forbid_128 = (op.op == IR_VMOVSD_MX);
+                uint32_t valid_mask = forbid_128 ? 0x83FFu : 0x183FFu;
+                if ((op.aux & ~valid_mask) != 0u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid mem aux=0x%x",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                    err_out = buf;
+                    return false;
+                }
+                if (op.aux & 0x8000u) {
+                    uint32_t idx = op.aux & 0xFFu;
+                    uint32_t sc  = (op.aux >> 8) & 3u;
+                    if (op.r1 >= 16u && op.r1 != 255u) return fail_gp(op.r1, "r1");
+                    if (idx >= 16u || idx == RSP || sc > 3u) {
+                        snprintf(buf, sizeof(buf),
+                                 "IR func '%s' op[%u]: %s invalid SIB idx=%u sc=%u",
+                                 fn, k, ir_opcode_name(op.op), (unsigned)idx, (unsigned)sc);
+                        err_out = buf;
+                        return false;
+                    }
+                } else {
+                    if ((op.aux & 0x7FFFu) != 0u) {
+                        snprintf(buf, sizeof(buf),
+                                 "IR func '%s' op[%u]: %s non-zero non-SIB aux=0x%x",
+                                 fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                        err_out = buf;
+                        return false;
+                    }
+                    if (op.r1 >= 16u) return fail_gp(op.r1, "r1");
+                }
+                break;
+            }
+
+            case IR_VMOVAPD_RR:
+            case IR_VSQRTPD:
+            case IR_VSQRTPS:
+            case IR_VBROADCASTSD_YR:
+            case IR_VBROADCASTSS_YR:
+            case IR_VPBROADCASTD_YR:
+            case IR_VPBROADCASTQ_YR:
+            case IR_VCVTDQ2PD:
+            case IR_VCVTTPD2DQ:
+                if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                if (op.op == IR_VBROADCASTSD_YR ? (op.aux != 0u) : ((op.aux & ~0x100u) != 0u)) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid aux=0x%x",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_VADDPD: case IR_VSUBPD: case IR_VMULPD: case IR_VDIVPD:
+            case IR_VADDPS: case IR_VSUBPS: case IR_VMULPS: case IR_VDIVPS:
+            case IR_VFMADD231PD: case IR_VFMADD213PD: case IR_VFMSUB231PD: case IR_VFNMADD231PD:
+            case IR_VFMADD231PS: case IR_VFMADD213PS:
+            case IR_VFMADD231SD: case IR_VFMADD231SS:
+            case IR_VPADDD: case IR_VPSUBD: case IR_VPMULLD:
+            case IR_VPADDQ: case IR_VPSUBQ: case IR_VPMULUDQ:
+            case IR_VPADDB: case IR_VPADDW:
+            case IR_VPAND: case IR_VPOR: case IR_VPXOR:
+            case IR_VHADDPD: case IR_VPHADDD:
+            case IR_VPUNPCKLQDQ: case IR_VPUNPCKHQDQ:
+                if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                if ((op.aux & ~((op.op == IR_VFMADD231SD || op.op == IR_VFMADD231SS) ? 0xFu : 0x10Fu)) != 0u) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid aux=0x%x",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.aux);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_VPSLLD_I: case IR_VPSRLD_I: case IR_VPSRAD_I:
+            case IR_VPSLLQ_I: case IR_VPSRLQ_I: case IR_VPSRLDQ_I:
+                if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                if ((op.aux & ~0x100u) != 0u || op.imm > 255ULL) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid aux=0x%x or imm=0x%llx",
+                             fn, k, ir_opcode_name(op.op), (unsigned)op.aux, (unsigned long long)op.imm);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_VEXTRACTF128:
+            case IR_VEXTRACTI128:
+                if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                if (op.imm > 1ULL) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: %s invalid imm8=%llu (expected 0 or 1)",
+                             fn, k, ir_opcode_name(op.op), (unsigned long long)op.imm);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_VPERMPD_I:
+                if (op.r1 >= 16u) return fail_xmm(op.r1, "r1");
+                if (op.r2 >= 16u) return fail_xmm(op.r2, "r2");
+                if (op.imm > 255ULL) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_VPERMPD_I invalid imm8=%llu",
+                             fn, k, (unsigned long long)op.imm);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            // In-.text PIC-safe Jump-Table ISA
+            case IR_JTABLE_JMP:
+                if (!check_gp_write(op.r1, "r1")) return false;
+                if (!check_gp_write(op.r2, "r2")) return false;
+                if (op.r2 == RSP || op.r1 == op.r2) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_JTABLE_JMP invalid regs base=%u idx=%u",
+                             fn, k, (unsigned)op.r1, (unsigned)op.r2);
+                    err_out = buf;
+                    return false;
+                }
+                if (op.aux == 0u || !check_jmp_tgt(op.imm)) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_JTABLE_JMP invalid aux=%u or table_ir=0x%llx",
+                             fn, k, (unsigned)op.aux, (unsigned long long)op.imm);
+                    err_out = buf;
+                    return false;
+                }
+                break;
+
+            case IR_JTABLE_TARGET:
+                if (op.aux >= meta.ir_len || !check_jmp_tgt(op.imm)) {
+                    snprintf(buf, sizeof(buf),
+                             "IR func '%s' op[%u]: IR_JTABLE_TARGET invalid table_ir=%u or target_ir=0x%llx",
+                             fn, k, (unsigned)op.aux, (unsigned long long)op.imm);
+                    err_out = buf;
+                    return false;
+                }
                 break;
 
             default:

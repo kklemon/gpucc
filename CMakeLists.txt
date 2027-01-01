@@ -101,6 +101,7 @@ set(GPUCC_BACKEND_CUDA_SOURCES
     src/backend/ir/ir_opt_cfg.cu
     src/backend/ir/ir_opt_o3_select.cu
     src/backend/ir/ir_opt_regalloc.cu
+    src/backend/ir/ir_opt_simd.cu
     src/backend/ir/ir_lower_x86.cu
     src/backend/elf/elf_emit.cu
 )

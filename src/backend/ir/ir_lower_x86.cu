@@ -252,6 +252,72 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
         case IR_LEA_SIB:
             a.lea_sib(o.r1, o.r2, (uint8_t)(o.aux & 0xFFu), (uint8_t)((o.aux >> 8) & 0xFFu), (int32_t)(int64_t)o.imm);
             break;
+        // 256-bit AVX2 + FMA3 + VEX Scalar ISA
+        case IR_VZEROUPPER:     a.vzeroupper(); break;
+        case IR_VMOVUPD_YM:     a.vmovupd_ym(o.r1, o.r2, (int32_t)(int64_t)o.imm, o.aux); break;
+        case IR_VMOVUPD_MY:     a.vmovupd_my(o.r1, (int32_t)(int64_t)o.imm, o.r2, o.aux); break;
+        case IR_VMOVUPS_YM:     a.vmovups_ym(o.r1, o.r2, (int32_t)(int64_t)o.imm, o.aux); break;
+        case IR_VMOVUPS_MY:     a.vmovups_my(o.r1, (int32_t)(int64_t)o.imm, o.r2, o.aux); break;
+        case IR_VMOVDQU_YM:     a.vmovdqu_ym(o.r1, o.r2, (int32_t)(int64_t)o.imm, o.aux); break;
+        case IR_VMOVDQU_MY:     a.vmovdqu_my(o.r1, (int32_t)(int64_t)o.imm, o.r2, o.aux); break;
+        case IR_VMOVSD_XM:      a.vmovsd_xm(o.r1, o.r2, (int32_t)(int64_t)o.imm, o.aux); break;
+        case IR_VMOVSD_MX:      a.vmovsd_mx(o.r1, (int32_t)(int64_t)o.imm, o.r2, o.aux); break;
+        case IR_VMOVAPD_RR:     a.vmovapd_rr(o.r1, o.r2, (o.aux & 0x100u) == 0u); break;
+        case IR_VBROADCASTSD_YR:a.vbroadcastsd_yr(o.r1, o.r2); break;
+        case IR_VBROADCASTSD_YM:a.vbroadcastsd_ym(o.r1, o.r2, (int32_t)(int64_t)o.imm, o.aux); break;
+        case IR_VBROADCASTSS_YR:a.vbroadcastss_yr(o.r1, o.r2, (o.aux & 0x100u) == 0u); break;
+        case IR_VBROADCASTSS_YM:a.vbroadcastss_ym(o.r1, o.r2, (int32_t)(int64_t)o.imm, o.aux); break;
+        case IR_VPBROADCASTD_YR:a.vpbroadcastd_yr(o.r1, o.r2, (o.aux & 0x100u) == 0u); break;
+        case IR_VPBROADCASTD_YM:a.vpbroadcastd_ym(o.r1, o.r2, (int32_t)(int64_t)o.imm, o.aux); break;
+        case IR_VPBROADCASTQ_YR:a.vpbroadcastq_yr(o.r1, o.r2, (o.aux & 0x100u) == 0u); break;
+        case IR_VPBROADCASTQ_YM:a.vpbroadcastq_ym(o.r1, o.r2, (int32_t)(int64_t)o.imm, o.aux); break;
+        case IR_VADDPD:         a.vaddpd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VSUBPD:         a.vsubpd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VMULPD:         a.vmulpd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VDIVPD:         a.vdivpd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VADDPS:         a.vaddps(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VSUBPS:         a.vsubps(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VMULPS:         a.vmulps(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VDIVPS:         a.vdivps(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VSQRTPD:        a.vsqrtpd(o.r1, o.r2, (o.aux & 0x100u) == 0u); break;
+        case IR_VSQRTPS:        a.vsqrtps(o.r1, o.r2, (o.aux & 0x100u) == 0u); break;
+        case IR_VFMADD231PD:    a.vfmadd231pd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VFMADD213PD:    a.vfmadd213pd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VFMSUB231PD:    a.vfmsub231pd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VFNMADD231PD:   a.vfnmadd231pd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VFMADD231PS:    a.vfmadd231ps(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VFMADD213PS:    a.vfmadd213ps(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VFMADD231SD:    a.vfmadd231sd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu)); break;
+        case IR_VFMADD231SS:    a.vfmadd231ss(o.r1, o.r2, (uint8_t)(o.aux & 0xFu)); break;
+        case IR_VPADDD:         a.vpaddd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPSUBD:         a.vpsubd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPMULLD:        a.vpmulld(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPADDQ:         a.vpaddq(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPSUBQ:         a.vpsubq(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPMULUDQ:       a.vpmuludq(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPADDB:         a.vpaddb(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPADDW:         a.vpaddw(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPAND:          a.vpand(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPOR:           a.vpor(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPXOR:          a.vpxor(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPSLLD_I:       a.vpslld_i(o.r1, o.r2, (uint8_t)o.imm, (o.aux & 0x100u) == 0u); break;
+        case IR_VPSRLD_I:       a.vpsrld_i(o.r1, o.r2, (uint8_t)o.imm, (o.aux & 0x100u) == 0u); break;
+        case IR_VPSRAD_I:       a.vpsrad_i(o.r1, o.r2, (uint8_t)o.imm, (o.aux & 0x100u) == 0u); break;
+        case IR_VPSLLQ_I:       a.vpsllq_i(o.r1, o.r2, (uint8_t)o.imm, (o.aux & 0x100u) == 0u); break;
+        case IR_VPSRLQ_I:       a.vpsrlq_i(o.r1, o.r2, (uint8_t)o.imm, (o.aux & 0x100u) == 0u); break;
+        case IR_VPSRLDQ_I:      a.vpsrldq_i(o.r1, o.r2, (uint8_t)o.imm, (o.aux & 0x100u) == 0u); break;
+        case IR_VEXTRACTF128:   a.vextractf128(o.r1, o.r2, (uint8_t)o.imm); break;
+        case IR_VEXTRACTI128:   a.vextracti128(o.r1, o.r2, (uint8_t)o.imm); break;
+        case IR_VHADDPD:        a.vhaddpd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPHADDD:        a.vphaddd(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPERMPD_I:      a.vpermpd_i(o.r1, o.r2, (uint8_t)o.imm); break;
+        case IR_VPUNPCKLQDQ:    a.vpunpcklqdq(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VPUNPCKHQDQ:    a.vpunpckhqdq(o.r1, o.r2, (uint8_t)(o.aux & 0xFu), (o.aux & 0x100u) == 0u); break;
+        case IR_VCVTDQ2PD:      a.vcvtdq2pd(o.r1, o.r2, (o.aux & 0x100u) == 0u); break;
+        case IR_VCVTTPD2DQ:     a.vcvttpd2dq(o.r1, o.r2, (o.aux & 0x100u) == 0u); break;
+        // In-.text PIC-safe Jump-Table ISA
+        case IR_JTABLE_JMP:     a.jtable_jmp(o.r1, o.r2); break;
+        case IR_JTABLE_TARGET:  a.emit32(0u); break;
     }
 }
 
@@ -340,6 +406,17 @@ __device__ inline void lower_x86_warp(
             uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
             uint32_t disp_at = ir_pos[i] + 3u;
             pa.patch_branch(disp_at, tgt_byte);
+        } else if (op == IR_JTABLE_JMP) {
+            uint32_t tbl_ir = (uint32_t)ops[i].imm;
+            uint32_t tbl_byte = (tbl_ir < n) ? ir_pos[tbl_ir] : tot_code;
+            uint32_t disp_at = ir_pos[i] + 3u;
+            pa.patch_branch(disp_at, tbl_byte);
+        } else if (op == IR_JTABLE_TARGET) {
+            uint32_t tgt_ir = (uint32_t)ops[i].imm;
+            uint32_t tbl_ir = ops[i].aux;
+            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
+            uint32_t tbl_byte = (tbl_ir < n) ? ir_pos[tbl_ir] : tot_code;
+            pa.patch32(ir_pos[i], (uint32_t)((int32_t)tgt_byte - (int32_t)tbl_byte));
         }
     }
     __syncwarp();

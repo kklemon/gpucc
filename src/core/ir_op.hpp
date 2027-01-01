@@ -86,7 +86,51 @@ enum IrOpcode : uint8_t {
     IR_ROL_CL64, IR_ROR_CL64,           // r1 = dst (<16)
     IR_ROL_CL32, IR_ROR_CL32,           // r1 = dst (<16)
     IR_CMOVCC64, IR_CMOVCC32,           // r1 = dst (<16), r2 = src (<16), aux = cc (<16)
-    IR_LEA_SIB          // r1 = dst (<16), r2 = base (<16 or 255=none), aux = (scale_shift << 8) | idx, imm = (int64_t)(int32_t)disp32
+    IR_LEA_SIB,         // r1 = dst (<16), r2 = base (<16 or 255=none), aux = (scale_shift << 8) | idx, imm = (int64_t)(int32_t)disp32
+    // 256-bit AVX2 + FMA3 + VEX Scalar ISA
+    // Mem aux: bit15=has_sib (idx=aux&0xFF, scale=(aux>>8)&3), bit16=is_128 (0=YMM 256b, 1=XMM 128b)
+    // 3-reg aux: (aux&0xFF)=src2 (<16), bit8=is_128 (0=YMM, 1=XMM)
+    // 2-reg / imm-shift aux: bit8=is_128 (0=YMM, 1=XMM)
+    IR_VZEROUPPER,
+    IR_VMOVUPD_YM,      // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32
+    IR_VMOVUPD_MY,      // r1 = base (or 255), r2 = src_vreg, aux = mem_aux, imm = disp32
+    IR_VMOVUPS_YM,
+    IR_VMOVUPS_MY,
+    IR_VMOVDQU_YM,
+    IR_VMOVDQU_MY,
+    IR_VMOVSD_XM,       // VEX scalar fp64 load with optional SIB (always XMM, aux bit16=0)
+    IR_VMOVSD_MX,       // VEX scalar fp64 store with optional SIB (always XMM, aux bit16=0)
+    IR_VMOVAPD_RR,      // r1 = dst_vreg, r2 = src_vreg, aux = is_128<<8
+    IR_VBROADCASTSD_YR, // r1 = dst_ymm, r2 = src_xmm (256b only, aux=0)
+    IR_VBROADCASTSD_YM, // r1 = dst_ymm, r2 = base (or 255), aux = mem_aux (bit16=0), imm = disp32
+    IR_VBROADCASTSS_YR, // r1 = dst_vreg, r2 = src_xmm, aux = is_128<<8
+    IR_VBROADCASTSS_YM, // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32
+    IR_VPBROADCASTD_YR, // r1 = dst_vreg, r2 = src_xmm, aux = is_128<<8
+    IR_VPBROADCASTD_YM, // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32
+    IR_VPBROADCASTQ_YR, // r1 = dst_vreg, r2 = src_xmm, aux = is_128<<8
+    IR_VPBROADCASTQ_YM, // r1 = dst_vreg, r2 = base (or 255), aux = mem_aux, imm = disp32
+    IR_VADDPD, IR_VSUBPD, IR_VMULPD, IR_VDIVPD,
+    IR_VADDPS, IR_VSUBPS, IR_VMULPS, IR_VDIVPS,
+    IR_VSQRTPD, IR_VSQRTPS,
+    IR_VFMADD231PD, IR_VFMADD213PD, IR_VFMSUB231PD, IR_VFNMADD231PD,
+    IR_VFMADD231PS, IR_VFMADD213PS,
+    IR_VFMADD231SD, IR_VFMADD231SS,
+    IR_VPADDD, IR_VPSUBD, IR_VPMULLD,
+    IR_VPADDQ, IR_VPSUBQ, IR_VPMULUDQ,
+    IR_VPADDB, IR_VPADDW,
+    IR_VPAND, IR_VPOR, IR_VPXOR,
+    IR_VPSLLD_I, IR_VPSRLD_I, IR_VPSRAD_I,
+    IR_VPSLLQ_I, IR_VPSRLQ_I, IR_VPSRLDQ_I,
+    IR_VEXTRACTF128,    // r1 = dst_xmm, r2 = src_ymm, imm = imm8 (0 or 1)
+    IR_VEXTRACTI128,    // r1 = dst_xmm, r2 = src_ymm, imm = imm8 (0 or 1)
+    IR_VHADDPD, IR_VPHADDD,
+    IR_VPERMPD_I,       // r1 = dst_ymm, r2 = src_ymm, imm = imm8
+    IR_VPUNPCKLQDQ, IR_VPUNPCKHQDQ,
+    IR_VCVTDQ2PD,       // r1 = dst_vreg, r2 = src_xmm, aux = is_128<<8
+    IR_VCVTTPD2DQ,      // r1 = dst_xmm, r2 = src_vreg, aux = is_128<<8
+    // In-.text PIC-safe O(1) Jump-Table ISA (zero ELF relocations!)
+    IR_JTABLE_JMP,      // r1 = base_reg (<16), r2 = idx_reg (<16, !=RSP, !=r1), aux = num_entries (>=1), imm = table_ir_idx
+    IR_JTABLE_TARGET    // aux = table_ir_idx, imm = target_ir_idx (emits int32_t rel = tgt_byte - table_byte)
 };
 
 struct alignas(16) IrOp {

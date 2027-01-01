@@ -82,6 +82,42 @@ void emit_ir_func_body(
         out.push_back('\t'); out.append(op); out.push_back(' '); out.append(r); out.push_back('\n');
     };
     auto app_xmm = [&](uint8_t r) { out.append("%xmm", 4); app_u64(out, r); };
+    auto app_vreg = [&](uint8_t r, bool is_256) {
+        out.append(is_256 ? "%ymm" : "%xmm", 4); app_u64(out, r);
+    };
+    auto app_vmem = [&](uint8_t base, int32_t disp, uint32_t aux) {
+        if (aux & 0x8000u) {
+            uint8_t idx = (uint8_t)(aux & 0xFFu);
+            uint8_t sc  = (uint8_t)(1u << ((aux >> 8) & 3u));
+            if (base == 255u) {
+                app_i64(out, disp);
+                out.append("(, ", 3); out.append(reg64(idx)); out.append(", ", 2);
+                out.push_back((char)('0' + sc)); out.push_back(')');
+            } else {
+                if (disp != 0) app_i64(out, disp);
+                out.push_back('('); out.append(reg64(base)); out.append(", ", 2);
+                out.append(reg64(idx)); out.append(", ", 2);
+                out.push_back((char)('0' + sc)); out.push_back(')');
+            }
+        } else {
+            if (disp != 0) app_i64(out, disp);
+            out.push_back('('); out.append(reg64(base)); out.push_back(')');
+        }
+    };
+    auto app_v3 = [&](const char* op, uint8_t d, uint8_t s1, uint32_t aux) {
+        bool is_256 = (aux & 0x100u) == 0u;
+        out.push_back('\t'); out.append(op); out.push_back(' ');
+        app_vreg((uint8_t)(aux & 0xFu), is_256); out.append(", ", 2);
+        app_vreg(s1, is_256); out.append(", ", 2);
+        app_vreg(d, is_256); out.push_back('\n');
+    };
+    auto app_vsh = [&](const char* op, uint8_t d, uint8_t s, uint8_t imm8, uint32_t aux) {
+        bool is_256 = (aux & 0x100u) == 0u;
+        out.push_back('\t'); out.append(op); out.append(" $", 2);
+        app_u64(out, imm8); out.append(", ", 2);
+        app_vreg(s, is_256); out.append(", ", 2);
+        app_vreg(d, is_256); out.push_back('\n');
+    };
 
     for (uint32_t i = 0; i < n; i++) {
         const IrOp& o = ops[i];
@@ -346,6 +382,135 @@ void emit_ir_func_body(
                     out.push_back('('); out.append(reg64(o.r2)); out.append(", ", 2); out.append(reg64(idx)); out.append(", ", 2);
                     out.push_back((char)('0' + sc)); out.append("), ", 3); out.append(reg64(o.r1)); out.push_back('\n');
                 }
+                break;
+            }
+            // 256-bit AVX2 + FMA3 + VEX Scalar ISA
+            case IR_VZEROUPPER: out.append("\tvzeroupper\n", 12); break;
+            case IR_VMOVUPD_YM:
+                out.append("\tvmovupd ", 9); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VMOVUPD_MY:
+                out.append("\tvmovupd ", 9); app_vreg(o.r2, (o.aux & 0x10000u) == 0u); out.append(", ", 2);
+                app_vmem(o.r1, d32, o.aux); out.push_back('\n'); break;
+            case IR_VMOVUPS_YM:
+                out.append("\tvmovups ", 9); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VMOVUPS_MY:
+                out.append("\tvmovups ", 9); app_vreg(o.r2, (o.aux & 0x10000u) == 0u); out.append(", ", 2);
+                app_vmem(o.r1, d32, o.aux); out.push_back('\n'); break;
+            case IR_VMOVDQU_YM:
+                out.append("\tvmovdqu ", 9); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VMOVDQU_MY:
+                out.append("\tvmovdqu ", 9); app_vreg(o.r2, (o.aux & 0x10000u) == 0u); out.append(", ", 2);
+                app_vmem(o.r1, d32, o.aux); out.push_back('\n'); break;
+            case IR_VMOVSD_XM:
+                out.append("\tvmovsd ", 8); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_xmm(o.r1); out.push_back('\n'); break;
+            case IR_VMOVSD_MX:
+                out.append("\tvmovsd ", 8); app_xmm(o.r2); out.append(", ", 2);
+                app_vmem(o.r1, d32, o.aux); out.push_back('\n'); break;
+            case IR_VMOVAPD_RR:
+                out.append("\tvmovapd ", 9); app_vreg(o.r2, (o.aux & 0x100u) == 0u); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VBROADCASTSD_YR:
+                out.append("\tvbroadcastsd ", 14); app_xmm(o.r2); out.append(", ", 2);
+                app_vreg(o.r1, true); out.push_back('\n'); break;
+            case IR_VBROADCASTSD_YM:
+                out.append("\tvbroadcastsd ", 14); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, true); out.push_back('\n'); break;
+            case IR_VBROADCASTSS_YR:
+                out.append("\tvbroadcastss ", 14); app_xmm(o.r2); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VBROADCASTSS_YM:
+                out.append("\tvbroadcastss ", 14); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VPBROADCASTD_YR:
+                out.append("\tvpbroadcastd ", 14); app_xmm(o.r2); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VPBROADCASTD_YM:
+                out.append("\tvpbroadcastd ", 14); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VPBROADCASTQ_YR:
+                out.append("\tvpbroadcastq ", 14); app_xmm(o.r2); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VPBROADCASTQ_YM:
+                out.append("\tvpbroadcastq ", 14); app_vmem(o.r2, d32, o.aux); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x10000u) == 0u); out.push_back('\n'); break;
+            case IR_VADDPD:       app_v3("vaddpd",       o.r1, o.r2, o.aux); break;
+            case IR_VSUBPD:       app_v3("vsubpd",       o.r1, o.r2, o.aux); break;
+            case IR_VMULPD:       app_v3("vmulpd",       o.r1, o.r2, o.aux); break;
+            case IR_VDIVPD:       app_v3("vdivpd",       o.r1, o.r2, o.aux); break;
+            case IR_VADDPS:       app_v3("vaddps",       o.r1, o.r2, o.aux); break;
+            case IR_VSUBPS:       app_v3("vsubps",       o.r1, o.r2, o.aux); break;
+            case IR_VMULPS:       app_v3("vmulps",       o.r1, o.r2, o.aux); break;
+            case IR_VDIVPS:       app_v3("vdivps",       o.r1, o.r2, o.aux); break;
+            case IR_VSQRTPD:
+                out.append("\tvsqrtpd ", 9); app_vreg(o.r2, (o.aux & 0x100u) == 0u); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VSQRTPS:
+                out.append("\tvsqrtps ", 9); app_vreg(o.r2, (o.aux & 0x100u) == 0u); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VFMADD231PD:  app_v3("vfmadd231pd",  o.r1, o.r2, o.aux); break;
+            case IR_VFMADD213PD:  app_v3("vfmadd213pd",  o.r1, o.r2, o.aux); break;
+            case IR_VFMSUB231PD:  app_v3("vfmsub231pd",  o.r1, o.r2, o.aux); break;
+            case IR_VFNMADD231PD: app_v3("vfnmadd231pd", o.r1, o.r2, o.aux); break;
+            case IR_VFMADD231PS:  app_v3("vfmadd231ps",  o.r1, o.r2, o.aux); break;
+            case IR_VFMADD213PS:  app_v3("vfmadd213ps",  o.r1, o.r2, o.aux); break;
+            case IR_VFMADD231SD:  app_v3("vfmadd231sd",  o.r1, o.r2, (o.aux & 0xFu) | 0x100u); break;
+            case IR_VFMADD231SS:  app_v3("vfmadd231ss",  o.r1, o.r2, (o.aux & 0xFu) | 0x100u); break;
+            case IR_VPADDD:       app_v3("vpaddd",       o.r1, o.r2, o.aux); break;
+            case IR_VPSUBD:       app_v3("vpsubd",       o.r1, o.r2, o.aux); break;
+            case IR_VPMULLD:      app_v3("vpmulld",      o.r1, o.r2, o.aux); break;
+            case IR_VPADDQ:       app_v3("vpaddq",       o.r1, o.r2, o.aux); break;
+            case IR_VPSUBQ:       app_v3("vpsubq",       o.r1, o.r2, o.aux); break;
+            case IR_VPMULUDQ:     app_v3("vpmuludq",     o.r1, o.r2, o.aux); break;
+            case IR_VPADDB:       app_v3("vpaddb",       o.r1, o.r2, o.aux); break;
+            case IR_VPADDW:       app_v3("vpaddw",       o.r1, o.r2, o.aux); break;
+            case IR_VPAND:        app_v3("vpand",        o.r1, o.r2, o.aux); break;
+            case IR_VPOR:         app_v3("vpor",         o.r1, o.r2, o.aux); break;
+            case IR_VPXOR:        app_v3("vpxor",        o.r1, o.r2, o.aux); break;
+            case IR_VPSLLD_I:     app_vsh("vpslld",      o.r1, o.r2, (uint8_t)o.imm, o.aux); break;
+            case IR_VPSRLD_I:     app_vsh("vpsrld",      o.r1, o.r2, (uint8_t)o.imm, o.aux); break;
+            case IR_VPSRAD_I:     app_vsh("vpsrad",      o.r1, o.r2, (uint8_t)o.imm, o.aux); break;
+            case IR_VPSLLQ_I:     app_vsh("vpsllq",      o.r1, o.r2, (uint8_t)o.imm, o.aux); break;
+            case IR_VPSRLQ_I:     app_vsh("vpsrlq",      o.r1, o.r2, (uint8_t)o.imm, o.aux); break;
+            case IR_VPSRLDQ_I:    app_vsh("vpsrldq",     o.r1, o.r2, (uint8_t)o.imm, o.aux); break;
+            case IR_VEXTRACTF128:
+                out.append("\tvextractf128 $", 15); app_u64(out, (uint8_t)o.imm); out.append(", ", 2);
+                app_vreg(o.r2, true); out.append(", ", 2); app_xmm(o.r1); out.push_back('\n'); break;
+            case IR_VEXTRACTI128:
+                out.append("\tvextracti128 $", 15); app_u64(out, (uint8_t)o.imm); out.append(", ", 2);
+                app_vreg(o.r2, true); out.append(", ", 2); app_xmm(o.r1); out.push_back('\n'); break;
+            case IR_VHADDPD:      app_v3("vhaddpd",      o.r1, o.r2, o.aux); break;
+            case IR_VPHADDD:      app_v3("vphaddd",      o.r1, o.r2, o.aux); break;
+            case IR_VPERMPD_I:
+                out.append("\tvpermpd $", 10); app_u64(out, (uint8_t)o.imm); out.append(", ", 2);
+                app_vreg(o.r2, true); out.append(", ", 2); app_vreg(o.r1, true); out.push_back('\n'); break;
+            case IR_VPUNPCKLQDQ:  app_v3("vpunpcklqdq",  o.r1, o.r2, o.aux); break;
+            case IR_VPUNPCKHQDQ:  app_v3("vpunpckhqdq",  o.r1, o.r2, o.aux); break;
+            case IR_VCVTDQ2PD:
+                out.append("\tvcvtdq2pd ", 11); app_xmm(o.r2); out.append(", ", 2);
+                app_vreg(o.r1, (o.aux & 0x100u) == 0u); out.push_back('\n'); break;
+            case IR_VCVTTPD2DQ:
+                out.append("\tvcvttpd2dq ", 12); app_vreg(o.r2, (o.aux & 0x100u) == 0u); out.append(", ", 2);
+                app_xmm(o.r1); out.push_back('\n'); break;
+            // In-.text PIC-safe Jump-Table ISA
+            case IR_JTABLE_JMP: {
+                uint32_t tbl = (uint32_t)o.imm;
+                out.append("\tleaq .Lir_", 11); app_u64(out, sym_id); out.push_back('_'); app_u64(out, tbl);
+                out.append("(%rip), ", 8); out.append(reg64(o.r1)); out.push_back('\n');
+                out.append("\tmovslq (", 9); out.append(reg64(o.r1)); out.append(", ", 2);
+                out.append(reg64(o.r2)); out.append(", 4), ", 6); out.append(reg64(o.r2)); out.push_back('\n');
+                app_rr("addq", reg64(o.r2), reg64(o.r1));
+                out.append("\tjmp *", 6); out.append(reg64(o.r1)); out.push_back('\n');
+                break;
+            }
+            case IR_JTABLE_TARGET: {
+                uint32_t tgt = (uint32_t)o.imm;
+                out.append("\t.long .Lir_", 12); app_u64(out, sym_id); out.push_back('_'); app_u64(out, tgt);
+                out.append(" - .Lir_", 8); app_u64(out, sym_id); out.push_back('_'); app_u64(out, o.aux);
+                out.push_back('\n');
                 break;
             }
             default: break;

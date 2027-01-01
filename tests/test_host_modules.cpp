@@ -470,7 +470,11 @@ static int test_ir_verifier() {
     CHECK(strcmp(ir_opcode_name(IR_CMOVCC64), "IR_CMOVCC64") == 0);
     CHECK(strcmp(ir_opcode_name(IR_CMOVCC32), "IR_CMOVCC32") == 0);
     CHECK(strcmp(ir_opcode_name(IR_LEA_SIB), "IR_LEA_SIB") == 0);
-    CHECK(strcmp(ir_opcode_name((uint8_t)(IR_LEA_SIB + 1)), "IR_UNKNOWN") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_VZEROUPPER), "IR_VZEROUPPER") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_VFMADD231PD), "IR_VFMADD231PD") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_JTABLE_JMP), "IR_JTABLE_JMP") == 0);
+    CHECK(strcmp(ir_opcode_name(IR_JTABLE_TARGET), "IR_JTABLE_TARGET") == 0);
+    CHECK(strcmp(ir_opcode_name((uint8_t)(IR_JTABLE_TARGET + 1)), "IR_UNKNOWN") == 0);
     CHECK(strcmp(ir_opcode_name(255), "IR_UNKNOWN") == 0);
 
     std::vector<IrOp> ops(4);
@@ -489,9 +493,9 @@ static int test_ir_verifier() {
     CHECK(!verify_ir_function("oob_fn", bad_meta, 100, ops.data(), err));
     CHECK(!err.empty());
 
-    // Invalid opcode (IR_LEA_SIB is the max valid opcode)
+    // Invalid opcode (IR_JTABLE_TARGET is the max valid opcode)
     auto bad_ops = ops;
-    bad_ops[1].op = (uint8_t)(IR_LEA_SIB + 1);
+    bad_ops[1].op = (uint8_t)(IR_JTABLE_TARGET + 1);
     CHECK(!verify_ir_function("bad_op_fn", meta, 100, bad_ops.data(), err));
 
     // Valid & invalid C11 atomic and TLS opcodes
@@ -1205,6 +1209,183 @@ static int test_o2_x64_encoding_and_gas_serialize() {
     return 0;
 }
 
+static int test_avx2_fma3_and_jtable_encoding() {
+    using namespace host_mini_asm;
+
+    std::vector<uint8_t> enc_bytes;
+    std::vector<MiniElfSec::PendingReloc> enc_rels;
+    HostX64Enc enc(enc_bytes, enc_rels);
+    std::vector<IrOp> ir_ops;
+
+    auto push_both = [&](const IrOp& op, auto fn) {
+        ir_ops.push_back(op);
+        fn(enc);
+    };
+
+    // AVX2 loads/stores (256-bit & 128-bit, base+disp, RBP/R12/R13, SIB with/without base & high regs)
+    push_both({IR_VMOVUPD_YM, 0, RDI, 0, 0u, 0}, [](HostX64Enc& e) { e.vmovupd_ym(0, RDI, 0, 0u); });
+    push_both({IR_VMOVUPD_YM, 15, R12, 0, 0u, 32}, [](HostX64Enc& e) { e.vmovupd_ym(15, R12, 32, 0u); });
+    push_both({IR_VMOVUPD_YM, 9, R13, 0, 0x8000u | (3u << 8) | R11, (uint64_t)(int64_t)(-8)},
+              [](HostX64Enc& e) { e.vmovupd_ym(9, R13, -8, 0x8000u | (3u << 8) | R11); });
+    push_both({IR_VMOVUPD_YM, 3, RSI, 0, 0x18000u | (3u << 8) | RAX, 16},
+              [](HostX64Enc& e) { e.vmovupd_ym(3, RSI, 16, 0x18000u | (3u << 8) | RAX); });
+    push_both({IR_VMOVUPD_MY, R14, 12, 0, 0x8000u | (3u << 8) | R9, 0},
+              [](HostX64Enc& e) { e.vmovupd_my(R14, 0, 12, 0x8000u | (3u << 8) | R9); });
+    push_both({IR_VMOVUPS_YM, 4, RBP, 0, 0u, (uint64_t)(int64_t)(-64)},
+              [](HostX64Enc& e) { e.vmovups_ym(4, RBP, -64, 0u); });
+    push_both({IR_VMOVUPS_MY, RDX, 11, 0, 0x10000u, 128},
+              [](HostX64Enc& e) { e.vmovups_my(RDX, 128, 11, 0x10000u); });
+    push_both({IR_VMOVDQU_YM, 8, R15, 0, 0x8000u | (2u << 8) | RCX, 0},
+              [](HostX64Enc& e) { e.vmovdqu_ym(8, R15, 0, 0x8000u | (2u << 8) | RCX); });
+    push_both({IR_VMOVDQU_MY, R14, 7, 0, 0x18000u | (2u << 8) | R10, (uint64_t)(int64_t)(-4)},
+              [](HostX64Enc& e) { e.vmovdqu_my(R14, -4, 7, 0x18000u | (2u << 8) | R10); });
+    push_both({IR_VMOVSD_XM, 14, R8, 0, 0x8000u | (3u << 8) | R11, 8},
+              [](HostX64Enc& e) { e.vmovsd_xm(14, R8, 8, 0x8000u | (3u << 8) | R11); });
+    push_both({IR_VMOVSD_MX, R9, 6, 0, 0x8000u | (3u << 8) | RAX, 0},
+              [](HostX64Enc& e) { e.vmovsd_mx(R9, 0, 6, 0x8000u | (3u << 8) | RAX); });
+    push_both({IR_VMOVAPD_RR, 13, 5, 0, 0u, 0}, [](HostX64Enc& e) { e.vmovapd_rr(13, 5, true); });
+    push_both({IR_VMOVAPD_RR, 2, 10, 0, 0x100u, 0}, [](HostX64Enc& e) { e.vmovapd_rr(2, 10, false); });
+
+    // Broadcasts (reg & mem, 256b & 128b)
+    push_both({IR_VBROADCASTSD_YR, 12, 6, 0, 0u, 0}, [](HostX64Enc& e) { e.vbroadcastsd_yr(12, 6); });
+    push_both({IR_VBROADCASTSD_YM, 15, RBP, 0, 0u, (uint64_t)(int64_t)(-48)},
+              [](HostX64Enc& e) { e.vbroadcastsd_ym(15, RBP, -48, 0u); });
+    push_both({IR_VBROADCASTSS_YR, 3, 9, 0, 0u, 0}, [](HostX64Enc& e) { e.vbroadcastss_yr(3, 9, true); });
+    push_both({IR_VBROADCASTSS_YM, 10, RDI, 0, 0x10000u, 4},
+              [](HostX64Enc& e) { e.vbroadcastss_ym(10, RDI, 4, 0x10000u); });
+    push_both({IR_VPBROADCASTD_YR, 11, 0, 0, 0u, 0}, [](HostX64Enc& e) { e.vpbroadcastd_yr(11, 0, true); });
+    push_both({IR_VPBROADCASTD_YM, 5, R12, 0, 0x10000u, 0},
+              [](HostX64Enc& e) { e.vpbroadcastd_ym(5, R12, 0, 0x10000u); });
+    push_both({IR_VPBROADCASTQ_YR, 14, 15, 0, 0u, 0}, [](HostX64Enc& e) { e.vpbroadcastq_yr(14, 15, true); });
+    push_both({IR_VPBROADCASTQ_YM, 1, RBP, 0, 0u, (uint64_t)(int64_t)(-16)},
+              [](HostX64Enc& e) { e.vpbroadcastq_ym(1, RBP, -16, 0u); });
+
+    // Packed FP64 / FP32 ALU & Sqrt
+    push_both({IR_VADDPD, 1, 2, 0, 3u, 0}, [](HostX64Enc& e) { e.vaddpd(1, 2, 3, true); });
+    push_both({IR_VSUBPD, 15, 14, 0, 13u, 0}, [](HostX64Enc& e) { e.vsubpd(15, 14, 13, true); });
+    push_both({IR_VMULPD, 9, 0, 0, 8u | 0x100u, 0}, [](HostX64Enc& e) { e.vmulpd(9, 0, 8, false); });
+    push_both({IR_VDIVPD, 4, 11, 0, 7u, 0}, [](HostX64Enc& e) { e.vdivpd(4, 11, 7, true); });
+    push_both({IR_VADDPS, 0, 12, 0, 15u, 0}, [](HostX64Enc& e) { e.vaddps(0, 12, 15, true); });
+    push_both({IR_VSUBPS, 6, 5, 0, 4u | 0x100u, 0}, [](HostX64Enc& e) { e.vsubps(6, 5, 4, false); });
+    push_both({IR_VMULPS, 8, 9, 0, 10u, 0}, [](HostX64Enc& e) { e.vmulps(8, 9, 10, true); });
+    push_both({IR_VDIVPS, 13, 1, 0, 2u, 0}, [](HostX64Enc& e) { e.vdivps(13, 1, 2, true); });
+    push_both({IR_VSQRTPD, 12, 3, 0, 0u, 0}, [](HostX64Enc& e) { e.vsqrtpd(12, 3, true); });
+    push_both({IR_VSQRTPS, 7, 14, 0, 0x100u, 0}, [](HostX64Enc& e) { e.vsqrtps(7, 14, false); });
+
+    // FMA3 (256-bit, 128-bit, scalar sd/ss)
+    push_both({IR_VFMADD231PD, 1, 10, 0, 15u, 0}, [](HostX64Enc& e) { e.vfmadd231pd(1, 10, 15, true); });
+    push_both({IR_VFMADD213PD, 14, 8, 0, 3u, 0}, [](HostX64Enc& e) { e.vfmadd213pd(14, 8, 3, true); });
+    push_both({IR_VFMSUB231PD, 2, 12, 0, 9u | 0x100u, 0}, [](HostX64Enc& e) { e.vfmsub231pd(2, 12, 9, false); });
+    push_both({IR_VFNMADD231PD, 11, 4, 0, 13u, 0}, [](HostX64Enc& e) { e.vfnmadd231pd(11, 4, 13, true); });
+    push_both({IR_VFMADD231PS, 5, 6, 0, 7u, 0}, [](HostX64Enc& e) { e.vfmadd231ps(5, 6, 7, true); });
+    push_both({IR_VFMADD213PS, 15, 0, 0, 14u | 0x100u, 0}, [](HostX64Enc& e) { e.vfmadd213ps(15, 0, 14, false); });
+    push_both({IR_VFMADD231SD, 6, 1, 0, 12u, 0}, [](HostX64Enc& e) { e.vfmadd231sd(6, 1, 12); });
+    push_both({IR_VFMADD231SS, 13, 9, 0, 2u, 0}, [](HostX64Enc& e) { e.vfmadd231ss(13, 9, 2); });
+
+    // Packed Integer ALU & Bitwise & Immediate Shifts
+    push_both({IR_VPADDD, 0, 1, 0, 2u, 0}, [](HostX64Enc& e) { e.vpaddd(0, 1, 2, true); });
+    push_both({IR_VPSUBD, 12, 13, 0, 14u | 0x100u, 0}, [](HostX64Enc& e) { e.vpsubd(12, 13, 14, false); });
+    push_both({IR_VPMULLD, 15, 11, 0, 9u, 0}, [](HostX64Enc& e) { e.vpmulld(15, 11, 9, true); });
+    push_both({IR_VPADDQ, 3, 4, 0, 8u, 0}, [](HostX64Enc& e) { e.vpaddq(3, 4, 8, true); });
+    push_both({IR_VPSUBQ, 9, 10, 0, 11u, 0}, [](HostX64Enc& e) { e.vpsubq(9, 10, 11, true); });
+    push_both({IR_VPMULUDQ, 7, 15, 0, 6u, 0}, [](HostX64Enc& e) { e.vpmuludq(7, 15, 6, true); });
+    push_both({IR_VPADDB, 2, 3, 0, 4u, 0}, [](HostX64Enc& e) { e.vpaddb(2, 3, 4, true); });
+    push_both({IR_VPADDW, 10, 11, 0, 12u, 0}, [](HostX64Enc& e) { e.vpaddw(10, 11, 12, true); });
+    push_both({IR_VPAND, 5, 6, 0, 7u, 0}, [](HostX64Enc& e) { e.vpand(5, 6, 7, true); });
+    push_both({IR_VPOR, 8, 9, 0, 10u, 0}, [](HostX64Enc& e) { e.vpor(8, 9, 10, true); });
+    push_both({IR_VPXOR, 14, 14, 0, 14u, 0}, [](HostX64Enc& e) { e.vpxor(14, 14, 14, true); });
+    push_both({IR_VPSLLD_I, 11, 3, 0, 0u, 2}, [](HostX64Enc& e) { e.vpslld_i(11, 3, 2, true); });
+    push_both({IR_VPSRLD_I, 4, 12, 0, 0x100u, 29}, [](HostX64Enc& e) { e.vpsrld_i(4, 12, 29, false); });
+    push_both({IR_VPSRAD_I, 15, 14, 0, 0x100u, 31}, [](HostX64Enc& e) { e.vpsrad_i(15, 14, 31, false); });
+    push_both({IR_VPSLLQ_I, 2, 9, 0, 0u, 7}, [](HostX64Enc& e) { e.vpsllq_i(2, 9, 7, true); });
+    push_both({IR_VPSRLQ_I, 13, 0, 0, 0u, 32}, [](HostX64Enc& e) { e.vpsrlq_i(13, 0, 32, true); });
+    push_both({IR_VPSRLDQ_I, 6, 15, 0, 0x100u, 8}, [](HostX64Enc& e) { e.vpsrldq_i(6, 15, 8, false); });
+
+    // Extract / Horizontal / Permute / Convert / Vzeroupper
+    push_both({IR_VEXTRACTF128, 3, 12, 0, 0u, 1}, [](HostX64Enc& e) { e.vextractf128(3, 12, 1); });
+    push_both({IR_VEXTRACTI128, 14, 5, 0, 0u, 1}, [](HostX64Enc& e) { e.vextracti128(14, 5, 1); });
+    push_both({IR_VHADDPD, 1, 2, 0, 10u, 0}, [](HostX64Enc& e) { e.vhaddpd(1, 2, 10, true); });
+    push_both({IR_VPHADDD, 8, 7, 0, 6u | 0x100u, 0}, [](HostX64Enc& e) { e.vphaddd(8, 7, 6, false); });
+    push_both({IR_VPERMPD_I, 15, 4, 0, 0u, 0x4E}, [](HostX64Enc& e) { e.vpermpd_i(15, 4, 0x4E); });
+    push_both({IR_VPUNPCKLQDQ, 3, 11, 0, 12u, 0}, [](HostX64Enc& e) { e.vpunpcklqdq(3, 11, 12, true); });
+    push_both({IR_VPUNPCKHQDQ, 13, 0, 0, 15u, 0}, [](HostX64Enc& e) { e.vpunpckhqdq(13, 0, 15, true); });
+    push_both({IR_VCVTDQ2PD, 10, 5, 0, 0u, 0}, [](HostX64Enc& e) { e.vcvtdq2pd(10, 5, true); });
+    push_both({IR_VCVTTPD2DQ, 6, 14, 0, 0u, 0}, [](HostX64Enc& e) { e.vcvttpd2dq(6, 14, true); });
+    push_both({IR_VZEROUPPER, 0, 0, 0, 0u, 0}, [](HostX64Enc& e) { e.vzeroupper(); });
+
+    // In-.text PIC-safe Jump-Table (IR_JTABLE_JMP + 2 IR_JTABLE_TARGET entries + 2 target blocks!)
+    uint32_t jtbl_jmp_idx = (uint32_t)ir_ops.size();
+    uint32_t jtbl_tbl_idx = jtbl_jmp_idx + 1u;
+    uint32_t tgt0_idx     = jtbl_tbl_idx + 2u;
+    uint32_t tgt1_idx     = tgt0_idx + 2u;
+    uint32_t jmp_byte_pos = (uint32_t)enc_bytes.size();
+    push_both({IR_JTABLE_JMP, R10, RAX, 0, 2u, jtbl_tbl_idx}, [](HostX64Enc& e) { e.jtable_jmp(R10, RAX); });
+    uint32_t tbl_byte_pos = (uint32_t)enc_bytes.size();
+    enc.patch_branch(jmp_byte_pos + 3u, tbl_byte_pos);
+    uint32_t t0_slot = (uint32_t)enc_bytes.size();
+    push_both({IR_JTABLE_TARGET, 0, 0, 1u, jtbl_tbl_idx, tgt0_idx}, [](HostX64Enc& e) { e.emit32(0u); });
+    uint32_t t1_slot = (uint32_t)enc_bytes.size();
+    push_both({IR_JTABLE_TARGET, 0, 0, 0u, jtbl_tbl_idx, tgt1_idx}, [](HostX64Enc& e) { e.emit32(0u); });
+    uint32_t tgt0_byte_pos = (uint32_t)enc_bytes.size();
+    push_both({IR_MOV_RI32, RAX, 0, 1u, 0u, 11}, [](HostX64Enc& e) { e.mov_ri32(RAX, 11); });
+    push_both({IR_RET, 0, 0, 0u, 0u, 0}, [](HostX64Enc& e) { e.ret(); });
+    uint32_t tgt1_byte_pos = (uint32_t)enc_bytes.size();
+    push_both({IR_MOV_RI32, RAX, 0, 1u, 0u, 22}, [](HostX64Enc& e) { e.mov_ri32(RAX, 22); });
+    push_both({IR_RET, 0, 0, 0u, 0u, 0}, [](HostX64Enc& e) { e.ret(); });
+    enc.patch32(t0_slot, (uint32_t)((int32_t)tgt0_byte_pos - (int32_t)tbl_byte_pos));
+    enc.patch32(t1_slot, (uint32_t)((int32_t)tgt1_byte_pos - (int32_t)tbl_byte_pos));
+
+    IrFuncMeta vmeta{0, (uint32_t)ir_ops.size(), 0x1Fu, -16};
+    std::string verr;
+    if (!verify_ir_function("all_avx2_jtable_fn", vmeta, (uint32_t)ir_ops.size(), ir_ops.data(), verr)) {
+        fprintf(stderr, "verify_ir_function failed: %s\n", verr.c_str());
+        return 1;
+    }
+
+    host_asm::MiniGasWavePack pack;
+    const char* fn_name = "all_avx2_jtable_fn";
+    pack.strs.assign(fn_name, fn_name + strlen(fn_name));
+    pack.ops = ir_ops;
+    pack.funcs.push_back({1u, 0u, (uint32_t)strlen(fn_name), 0u, 0u, 0u, (uint32_t)ir_ops.size(),
+                          LINK_GLOBAL, 0u, 0u, 0u, 0});
+    host_asm::MiniTuSlice sl{0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u};
+
+    std::string gas_src = host_asm::serialize_mini_tu_to_gas(pack, sl);
+    std::vector<uint8_t> gas_obj;
+    if (!host_asm::assemble_gas_to_obj(gas_src, 9998u, gas_obj)) {
+        fprintf(stderr, "GNU as failed on AVX2/JTABLE gas:\n%s\n", gas_src.c_str());
+        return 1;
+    }
+    CHECK(verify_elf64_obj(gas_obj.data(), gas_obj.size(), verr));
+
+    const auto* eh = reinterpret_cast<const elf64::Ehdr*>(gas_obj.data());
+    const auto* sh = reinterpret_cast<const elf64::Shdr*>(gas_obj.data() + eh->e_shoff);
+    const char* shstr = reinterpret_cast<const char*>(gas_obj.data() + sh[eh->e_shstrndx].sh_offset);
+    bool found_text = false;
+    for (uint16_t i = 0; i < eh->e_shnum; i++) {
+        if (strcmp(shstr + sh[i].sh_name, ".text") == 0) {
+            found_text = true;
+            if (sh[i].sh_size != enc_bytes.size() ||
+                memcmp(gas_obj.data() + sh[i].sh_offset, enc_bytes.data(), enc_bytes.size()) != 0) {
+                fprintf(stderr, "AVX2/JTABLE byte mismatch! enc=%zu gas=%llu\n",
+                        enc_bytes.size(), (unsigned long long)sh[i].sh_size);
+                const uint8_t* gb = gas_obj.data() + sh[i].sh_offset;
+                size_t mn = std::min(enc_bytes.size(), (size_t)sh[i].sh_size);
+                for (size_t k = 0; k < mn; k++) {
+                    if (gb[k] != enc_bytes[k]) {
+                        fprintf(stderr, "First diff at byte %zu: enc=0x%02x gas=0x%02x\n", k, enc_bytes[k], gb[k]);
+                        break;
+                    }
+                }
+                return 1;
+            }
+            break;
+        }
+    }
+    CHECK(found_text);
+    return 0;
+}
+
 int main() {
     if (test_mini_elf_and_att_encoder() != 0) return 1;
     if (test_elf_merge() != 0) return 1;
@@ -1215,6 +1396,7 @@ int main() {
     if (test_ir_verifier() != 0) return 1;
     if (test_elf_verifier() != 0) return 1;
     if (test_o2_x64_encoding_and_gas_serialize() != 0) return 1;
+    if (test_avx2_fma3_and_jtable_encoding() != 0) return 1;
     printf("ALL HOST MODULE UNIT TESTS PASSED!\n");
     return 0;
 }
