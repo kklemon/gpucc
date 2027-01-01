@@ -519,3 +519,223 @@ inline __device__ __noinline__ int64_t pp_eval_has_c_attribute(const char* s, ui
     return 0;
 }
 
+// Classify preprocessor predicate operators:
+//   0 = none, 1 = __has_c_attribute, 2 = __has_builtin, 3 = __has_attribute
+__device__ __forceinline__ uint8_t pp_has_pred_kind(const char* s, uint32_t len) {
+    if (len < 13u || s[0] != '_' || s[1] != '_') return 0u;
+    if (len == 13u && dev_streq_cstr(s, 13u, "__has_builtin")) return 2u;
+    if (len == 15u && dev_streq_cstr(s, 15u, "__has_attribute")) return 3u;
+    if (len == 17u && dev_streq_cstr(s, 17u, "__has_c_attribute")) return 1u;
+    return 0u;
+}
+
+// Evaluate GNU/Clang __has_builtin(name) — returns 1 ONLY for builtins genuinely implemented in lexer.cu / fc_builtins.cuh!
+inline __device__ __noinline__ int64_t pp_eval_has_builtin(const char* s, uint32_t len) {
+    uint32_t a = 0u, b = len;
+    while (a < b && is_space_ch((unsigned char)s[a])) a++;
+    while (b > a && is_space_ch((unsigned char)s[b - 1u])) b--;
+    uint32_t l = b - a;
+    if (l <= 10u) return 0;
+    const char* p = s + a;
+    if (!dev_streq_cstr(p, 10u, "__builtin_")) return 0;
+    const char* c = p + 10u;
+    uint32_t cl = l - 10u;
+    switch (c[0]) {
+        case 'a':
+            if (dev_streq_cstr(c, cl, "abs") ||
+                dev_streq_cstr(c, cl, "add_overflow") ||
+                dev_streq_cstr(c, cl, "alloca") ||
+                dev_streq_cstr(c, cl, "alloca_with_align") ||
+                dev_streq_cstr(c, cl, "alloca_uninitialized") ||
+                dev_streq_cstr(c, cl, "assume") ||
+                dev_streq_cstr(c, cl, "assume_aligned")) return 1;
+            return 0;
+        case 'b':
+            if (dev_streq_cstr(c, cl, "bswap16") ||
+                dev_streq_cstr(c, cl, "bswap32") ||
+                dev_streq_cstr(c, cl, "bswap64") ||
+                dev_streq_cstr(c, cl, "bzero")) return 1;
+            return 0;
+        case 'c':
+            if (dev_streq_cstr(c, cl, "clz") ||
+                dev_streq_cstr(c, cl, "clzl") ||
+                dev_streq_cstr(c, cl, "clzll") ||
+                dev_streq_cstr(c, cl, "ctz") ||
+                dev_streq_cstr(c, cl, "ctzl") ||
+                dev_streq_cstr(c, cl, "ctzll") ||
+                dev_streq_cstr(c, cl, "clrsb") ||
+                dev_streq_cstr(c, cl, "clrsbl") ||
+                dev_streq_cstr(c, cl, "clrsbll") ||
+                dev_streq_cstr(c, cl, "constant_p") ||
+                dev_streq_cstr(c, cl, "choose_expr") ||
+                dev_streq_cstr(c, cl, "classify_type") ||
+                dev_streq_cstr(c, cl, "copysign") ||
+                dev_streq_cstr(c, cl, "copysignf") ||
+                dev_streq_cstr(c, cl, "copysignl") ||
+                dev_streq_cstr(c, cl, "clear_cache")) return 1;
+            return 0;
+        case 'd':
+            if (dev_streq_cstr(c, cl, "dynamic_object_size")) return 1;
+            return 0;
+        case 'e':
+            if (dev_streq_cstr(c, cl, "expect") ||
+                dev_streq_cstr(c, cl, "expect_with_probability") ||
+                dev_streq_cstr(c, cl, "extract_return_addr")) return 1;
+            return 0;
+        case 'f':
+            if (dev_streq_cstr(c, cl, "ffs") ||
+                dev_streq_cstr(c, cl, "ffsl") ||
+                dev_streq_cstr(c, cl, "ffsll") ||
+                dev_streq_cstr(c, cl, "fabs") ||
+                dev_streq_cstr(c, cl, "fabsf") ||
+                dev_streq_cstr(c, cl, "fabsl") ||
+                dev_streq_cstr(c, cl, "finite") ||
+                dev_streq_cstr(c, cl, "finitef") ||
+                dev_streq_cstr(c, cl, "finitel") ||
+                dev_streq_cstr(c, cl, "frame_address")) return 1;
+            return 0;
+        case 'h':
+            if (dev_streq_cstr(c, cl, "huge_val") ||
+                dev_streq_cstr(c, cl, "huge_valf") ||
+                dev_streq_cstr(c, cl, "huge_vall")) return 1;
+            return 0;
+        case 'i':
+            if (dev_streq_cstr(c, cl, "inf") ||
+                dev_streq_cstr(c, cl, "inff") ||
+                dev_streq_cstr(c, cl, "infl") ||
+                dev_streq_cstr(c, cl, "isnan") ||
+                dev_streq_cstr(c, cl, "isnanf") ||
+                dev_streq_cstr(c, cl, "isnanl") ||
+                dev_streq_cstr(c, cl, "isinf") ||
+                dev_streq_cstr(c, cl, "isinff") ||
+                dev_streq_cstr(c, cl, "isinfl") ||
+                dev_streq_cstr(c, cl, "isinf_sign") ||
+                dev_streq_cstr(c, cl, "isfinite") ||
+                dev_streq_cstr(c, cl, "isnormal") ||
+                dev_streq_cstr(c, cl, "isunordered") ||
+                dev_streq_cstr(c, cl, "isgreater") ||
+                dev_streq_cstr(c, cl, "isgreaterequal") ||
+                dev_streq_cstr(c, cl, "isless") ||
+                dev_streq_cstr(c, cl, "islessequal") ||
+                dev_streq_cstr(c, cl, "islessgreater") ||
+                dev_streq_cstr(c, cl, "imaxabs")) return 1;
+            return 0;
+        case 'l':
+            if (dev_streq_cstr(c, cl, "labs") ||
+                dev_streq_cstr(c, cl, "llabs")) return 1;
+            return 0;
+        case 'm':
+            if (dev_streq_cstr(c, cl, "memcpy") ||
+                dev_streq_cstr(c, cl, "memset") ||
+                dev_streq_cstr(c, cl, "memmove") ||
+                dev_streq_cstr(c, cl, "memcmp") ||
+                dev_streq_cstr(c, cl, "mul_overflow")) return 1;
+            return 0;
+        case 'n':
+            if (dev_streq_cstr(c, cl, "nan") ||
+                dev_streq_cstr(c, cl, "nanf") ||
+                dev_streq_cstr(c, cl, "nanl") ||
+                dev_streq_cstr(c, cl, "nans") ||
+                dev_streq_cstr(c, cl, "nansf") ||
+                dev_streq_cstr(c, cl, "nansl")) return 1;
+            return 0;
+        case 'o':
+            if (dev_streq_cstr(c, cl, "offsetof") ||
+                dev_streq_cstr(c, cl, "object_size")) return 1;
+            return 0;
+        case 'p':
+            if (dev_streq_cstr(c, cl, "popcount") ||
+                dev_streq_cstr(c, cl, "popcountl") ||
+                dev_streq_cstr(c, cl, "popcountll") ||
+                dev_streq_cstr(c, cl, "parity") ||
+                dev_streq_cstr(c, cl, "parityl") ||
+                dev_streq_cstr(c, cl, "parityll") ||
+                dev_streq_cstr(c, cl, "prefetch")) return 1;
+            return 0;
+        case 'r':
+            if (dev_streq_cstr(c, cl, "return_address")) return 1;
+            return 0;
+        case 's':
+            if (dev_streq_cstr(c, cl, "sub_overflow") ||
+                dev_streq_cstr(c, cl, "strlen") ||
+                dev_streq_cstr(c, cl, "signbit") ||
+                dev_streq_cstr(c, cl, "signbitf") ||
+                dev_streq_cstr(c, cl, "signbitl")) return 1;
+            return 0;
+        case 't':
+            if (dev_streq_cstr(c, cl, "trap") ||
+                dev_streq_cstr(c, cl, "types_compatible_p")) return 1;
+            return 0;
+        case 'u':
+            if (dev_streq_cstr(c, cl, "unreachable")) return 1;
+            return 0;
+        case 'v':
+            if (dev_streq_cstr(c, cl, "va_start") ||
+                dev_streq_cstr(c, cl, "va_arg") ||
+                dev_streq_cstr(c, cl, "va_end") ||
+                dev_streq_cstr(c, cl, "va_copy")) return 1;
+            return 0;
+        case '_':
+            if (dev_streq_cstr(c, cl, "__clear_cache")) return 1;
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+// Evaluate GNU/Clang __has_attribute(attr)
+inline __device__ __noinline__ int64_t pp_eval_has_attribute(const char* s, uint32_t len) {
+    uint32_t a = 0u, b = len;
+    while (a < b && is_space_ch((unsigned char)s[a])) a++;
+    while (b > a && is_space_ch((unsigned char)s[b - 1u])) b--;
+    if (a >= b) return 0;
+    const char* ap = s + a;
+    uint32_t al = b - a;
+    if (al >= 4u && ap[0] == '_' && ap[1] == '_' && ap[al - 2u] == '_' && ap[al - 1u] == '_') {
+        ap += 2u; al -= 4u;
+    }
+    if (dev_streq_cstr(ap, al, "aligned") ||
+        dev_streq_cstr(ap, al, "packed") ||
+        dev_streq_cstr(ap, al, "unused") ||
+        dev_streq_cstr(ap, al, "used") ||
+        dev_streq_cstr(ap, al, "weak") ||
+        dev_streq_cstr(ap, al, "section") ||
+        dev_streq_cstr(ap, al, "alias") ||
+        dev_streq_cstr(ap, al, "mode") ||
+        dev_streq_cstr(ap, al, "cleanup") ||
+        dev_streq_cstr(ap, al, "transparent_union") ||
+        dev_streq_cstr(ap, al, "always_inline") ||
+        dev_streq_cstr(ap, al, "noinline") ||
+        dev_streq_cstr(ap, al, "noipa") ||
+        dev_streq_cstr(ap, al, "noreturn") ||
+        dev_streq_cstr(ap, al, "format") ||
+        dev_streq_cstr(ap, al, "format_arg") ||
+        dev_streq_cstr(ap, al, "deprecated") ||
+        dev_streq_cstr(ap, al, "fallthrough") ||
+        dev_streq_cstr(ap, al, "warn_unused_result") ||
+        dev_streq_cstr(ap, al, "visibility") ||
+        dev_streq_cstr(ap, al, "constructor") ||
+        dev_streq_cstr(ap, al, "destructor") ||
+        dev_streq_cstr(ap, al, "may_alias") ||
+        dev_streq_cstr(ap, al, "pure") ||
+        dev_streq_cstr(ap, al, "const") ||
+        dev_streq_cstr(ap, al, "cold") ||
+        dev_streq_cstr(ap, al, "hot") ||
+        dev_streq_cstr(ap, al, "nonnull") ||
+        dev_streq_cstr(ap, al, "returns_nonnull") ||
+        dev_streq_cstr(ap, al, "malloc") ||
+        dev_streq_cstr(ap, al, "gnu_inline") ||
+        dev_streq_cstr(ap, al, "nothrow") ||
+        dev_streq_cstr(ap, al, "artificial")) {
+        return 1;
+    }
+    return 0;
+}
+
+__device__ __forceinline__ int64_t pp_eval_has_pred(uint8_t kind, const char* s, uint32_t len) {
+    if (kind == 1u) return pp_eval_has_c_attribute(s, len);
+    if (kind == 2u) return pp_eval_has_builtin(s, len);
+    if (kind == 3u) return pp_eval_has_attribute(s, len);
+    return 0;
+}
+

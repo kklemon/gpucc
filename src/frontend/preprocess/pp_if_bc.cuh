@@ -464,7 +464,7 @@ inline __device__ __noinline__ bool pp_eval_if_bc(
                     ((inst.len == 8u &&
                       (dev_streq_cstr(vfs_data + inst.aux, 8u, "__LINE__") ||
                        dev_streq_cstr(vfs_data + inst.aux, 8u, "__FILE__"))) ||
-                     (inst.len == 17u && dev_streq_cstr(vfs_data + inst.aux, 17u, "__has_c_attribute")))) {
+                     (pp_has_pred_kind(vfs_data + inst.aux, inst.len) != 0u))) {
                     is_def = true;
                 }
                 if (inst.flags & 1u) is_def = !is_def;

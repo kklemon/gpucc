@@ -848,7 +848,7 @@ __device__ __noinline__ void pp_expand_buffer(
                         (ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) ||
                         (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) ||
                         (ilen == 13 && dev_streq_cstr(id, 13, "__has_include")) ||
-                        (ilen == 17 && dev_streq_cstr(id, 17, "__has_c_attribute")) ||
+                        (pp_has_pred_kind(id, ilen) != 0u) ||
                         (ilen == 18 && dev_streq_cstr(id, 18, "__has_include_next")) ||
                         (ilen == 17 && dev_streq_cstr(id, 17, "__INCLUDE_LEVEL__")))) {
                         *ctx.hit_mut = true; return;
@@ -892,7 +892,8 @@ __device__ __noinline__ void pp_expand_buffer(
                     ctx.used_dynamic_builtin = true;
                     out.put_uint(cur_line * 31u + i); i = j; continue;
                 }
-                if (ctx.for_if_expr && ilen == 17 && dev_streq_cstr(id, 17, "__has_c_attribute")) {
+                uint8_t hpk = ctx.for_if_expr ? pp_has_pred_kind(id, ilen) : 0u;
+                if (hpk != 0u) {
                     uint32_t k = j;
                     while (k < in_len && is_space_ch((unsigned char)in[k])) k++;
                     if (k < in_len && in[k] == '(') {
@@ -915,7 +916,7 @@ __device__ __noinline__ void pp_expand_buffer(
                                 ep = abuf;
                                 el = (aout.len < acap) ? aout.len : (acap - 1u);
                             }
-                            int64_t val = pp_eval_has_c_attribute(ep, el);
+                            int64_t val = pp_eval_has_pred(hpk, ep, el);
                             scr.restore(am);
                             out.put_uint((uint32_t)val);
                             i = k; continue;
@@ -956,7 +957,7 @@ __device__ __noinline__ void pp_expand_buffer(
                     is_def = (dmid >= 0) ||
                              dev_streq_cstr(in + ns, ne - ns, "__LINE__") ||
                              dev_streq_cstr(in + ns, ne - ns, "__FILE__") ||
-                             dev_streq_cstr(in + ns, ne - ns, "__has_c_attribute");
+                             (pp_has_pred_kind(in + ns, ne - ns) != 0u);
                 }
                 out.putc(is_def ? '1' : '0');
                 i = k; continue;

@@ -1542,7 +1542,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 int32_t mid = (bd.arg_len > 0)
                                               ? pp_bc_lookup_global(lst, sh, vfs.d_data + bd.arg_off, bd.arg_len, bd.arg_hash) : -1;
                                 bool is_def = (mid >= 0) ||
-                                              (bd.arg_len == 17u && dev_streq_cstr(vfs.d_data + bd.arg_off, 17u, "__has_c_attribute"));
+                                              (pp_has_pred_kind(vfs.d_data + bd.arg_off, bd.arg_len) != 0u);
                                 cond = (bk == DIR_IFDEF || bk == DIR_ELIFDEF) ? is_def : !is_def;
                                 if (rec_is_active_here()) {
                                     P1RecFrame& rf = rec_stk[rec_top];

@@ -128,6 +128,21 @@ struct DeclAttrInfo {
     uint8_t  is_transparent_union;
 };
 
+// Apply GNU `__attribute__((mode(QI/HI/SI/DI/TI)))` (including trailing attrs after declarator name)
+__device__ inline uint32_t apply_mode_bytes_attr(const TuEnv& env, uint32_t tid, uint8_t mode_bytes) {
+    if (mode_bytes == 0u || tid >= env.max_types) return tid;
+    uint8_t k = env.types[tid].kind;
+    bool is_u = (k == TY_U8 || k == TY_U16 || k == TY_U32 || k == TY_U64 || k == TY_U128);
+    bool is_s = (k == TY_I8 || k == TY_I16 || k == TY_I32 || k == TY_I64 || k == TY_I128);
+    if (!is_u && !is_s) return tid;
+    if (mode_bytes == 1u)  return is_u ? TID_U8   : TID_I8;
+    if (mode_bytes == 2u)  return is_u ? TID_U16  : TID_I16;
+    if (mode_bytes == 4u)  return is_u ? TID_U32  : TID_I32;
+    if (mode_bytes == 8u)  return is_u ? TID_U64  : TID_I64;
+    if (mode_bytes == 16u) return is_u ? TID_U128 : TID_I128;
+    return tid;
+}
+
 struct ParsedDecl {
     uint32_t type_id;
     uint32_t name_tok;   // UINT32_MAX if abstract / unnamed
@@ -507,12 +522,20 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
         case TK_LONG: case TK_FLOAT_KW: case TK_DOUBLE: case TK_SIGNED: case TK_UNSIGNED:
         case TK_STRUCT: case TK_UNION: case TK_ENUM: case TK_CONST: case TK_VOLATILE:
         case TK_RESTRICT: case TK_STATIC: case TK_EXTERN: case TK_TYPEDEF: case TK_AUTO:
-        case TK_REGISTER: case TK_INLINE: case TK_ATTRIBUTE: case TK_EXTENSION:
+        case TK_REGISTER: case TK_INLINE: case TK_ATTRIBUTE:
         case TK_TYPEOF: case TK_TYPEOF_UNQUAL: case TK_ATOMIC: case TK_CONSTEXPR:
         case TK_AUTO_TYPE: case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
         case TK_BUILTIN_VA_LIST: case TK_INT128: case TK_FLOAT32: case TK_FLOAT64:
         case TK_FLOAT32X: case TK_FLOAT64X: case TK_COMPLEX:
             return true;
+        case TK_EXTENSION: {
+            // `__extension__` may prefix either a type/decl or an expression
+            // (e.g., glibc `(__extension__ ({ ... }))` in <ctype.h>). Only treat
+            // it as a type-start when followed by a type/decl token!
+            TokCursor nx{cur.ts, cur.pos + 1u, cur.end, cur.dscr};
+            while (nx.pos < nx.end && nx.kind() == TK_EXTENSION) nx.pos++;
+            return (nx.pos < nx.end) ? is_type_start(nx, env, ltabs) : false;
+        }
         case TK_IDENT: {
             uint64_t ih = cur.tok_val();
             if (ih == fnv1a_cstr("__seg_gs") || ih == fnv1a_cstr("__seg_fs")) return true;

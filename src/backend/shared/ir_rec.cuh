@@ -102,7 +102,9 @@ struct X64IrRec {
     __device__ __forceinline__ void movzx_rr16(uint8_t d, uint8_t s) { emit_ir(IR_MOVZX_RR16, d, s); }
     __device__ __forceinline__ void movsxd_rr(uint8_t d, uint8_t s)  { emit_ir(IR_MOVSXD_RR, d, s); }
 
-    __device__ __forceinline__ void lea(uint8_t d, uint8_t b, int32_t disp, uint32_t obj_sz = 0) { emit_ir(IR_LEA, d, b, (uint64_t)(int64_t)disp, obj_sz); }
+    __device__ __forceinline__ void lea(uint8_t d, uint8_t b, int32_t disp, uint32_t obj_sz = 0) {
+        emit_ir(IR_LEA, d, b, (b == 255u) ? (uint64_t)(uint32_t)disp : (uint64_t)(int64_t)disp, obj_sz);
+    }
     __device__ __forceinline__ void lea_sib(uint8_t d, uint8_t base, uint8_t idx, uint8_t scale_shift, int32_t disp) {
         emit_ir(IR_LEA_SIB, d, base, (uint64_t)(int64_t)disp, ((uint32_t)scale_shift << 8) | (uint32_t)idx);
     }

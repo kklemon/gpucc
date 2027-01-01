@@ -1209,6 +1209,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                     uint32_t decl_tid = parse_declarator(cur, env, ws.st_base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
                     uint32_t decl_end_p = cur.pos;
                     skip_all_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+                    if (dattr.mode_bytes) decl_tid = apply_mode_bytes_attr(env, decl_tid, dattr.mode_bytes);
                     uint32_t attr_end_p = cur.pos;
                     uint32_t asm_off = dattr.asm_off, asm_len = dattr.asm_len;
 

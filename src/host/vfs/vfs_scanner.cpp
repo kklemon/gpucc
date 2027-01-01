@@ -934,6 +934,8 @@ std::string HostVfsBuilder::build_predefs_string(
         "#define __unix 1\n"
         "#define unix 1\n"
         "#define __ELF__ 1\n"
+        "#define __USER_LABEL_PREFIX__\n"
+        "#define __REGISTER_PREFIX__\n"
         "#define __ORDER_LITTLE_ENDIAN__ 1234\n"
         "#define __ORDER_BIG_ENDIAN__ 4321\n"
         "#define __ORDER_PDP_ENDIAN__ 3412\n"
@@ -948,6 +950,7 @@ std::string HostVfsBuilder::build_predefs_string(
         "#define __SIZEOF_DOUBLE__ 8\n"
         "#define __SIZEOF_LONG_DOUBLE__ 16\n"
         "#define __SIZEOF_INT128__ 16\n"
+        "#define __FLT_EVAL_METHOD__ 0\n"
         "#define __FLT_RADIX__ 2\n"
         "#define __DECIMAL_DIG__ 21\n"
         "#define __FLT_MANT_DIG__ 24\n"
@@ -1099,6 +1102,18 @@ std::string HostVfsBuilder::build_predefs_string(
               "#define __GNUC_STDC_INLINE__ 1\n"
               "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
               "#define __NO_INLINE__ 1\n";
+    } else {
+        // Userspace GNU C compatibility macros (matching Clang's Linux x86-64
+        // default 4.2.1 so glibc <bits/floatn.h> keeps __HAVE_FLOAT128=0 and
+        // <math.h> avoids unimplemented __builtin_fpclassify, while unlocking
+        // 64-bit / __uint128_t / bit-scan / always_inline fast paths across
+        // mbedTLS, zstd, LZ4, yyjson, FFmpeg, SQLite, Lua, xxHash, and zlib).
+        pd += "#define __GNUC__ 4\n"
+              "#define __GNUC_MINOR__ 2\n"
+              "#define __GNUC_PATCHLEVEL__ 1\n"
+              "#define __GNUC_STDC_INLINE__ 1\n"
+              "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
+              "#define _GCC_LIMITS_H_ 1\n";
     }
     if ((compile_flags & CF_OPT_EXPLICIT) != 0u) {
         if (cf_opt_level(compile_flags) >= 1u) {

@@ -1724,7 +1724,7 @@ __global__ void k_vfs_fold_tmpl_ifdefs(
             const PpTuState& ts = d_tmpl_state[0];
             bool is_def = (bloom_test(ts.bloom, PP_BLOOM_MASK, d.arg_hash) &&
                            pp_find_macro_epoch(ts, sh, vfs.d_data + d.arg_off, d.arg_len, d.arg_hash, ts.epoch) >= 0) ||
-                          (d.arg_len == 17u && dev_streq_cstr(vfs.d_data + d.arg_off, 17u, "__has_c_attribute"));
+                          (pp_has_pred_kind(vfs.d_data + d.arg_off, d.arg_len) != 0u);
             bool cond = (d.kind == DIR_IFDEF) ? is_def : !is_def;
             d.kind = cond ? DIR_IF_1 : DIR_IF_0;
             if (d_folded_cnt) atomicAdd(d_folded_cnt, 1u);
@@ -1881,7 +1881,7 @@ struct IfBcCompiler {
                 ((nl == 8u && (dev_streq_cstr(data + ns, 8u, "__LINE__") || dev_streq_cstr(data + ns, 8u, "__FILE__"))) ||
                  (nl == 11u && dev_streq_cstr(data + ns, 11u, "__COUNTER__")) ||
                  (nl == 13u && dev_streq_cstr(data + ns, 13u, "__has_include")) ||
-                 (nl == 17u && dev_streq_cstr(data + ns, 17u, "__has_c_attribute")) ||
+                 (pp_has_pred_kind(data + ns, nl) != 0u) ||
                  (nl == 18u && dev_streq_cstr(data + ns, 18u, "__has_include_next")))) {
                 ok = false; return;
             }

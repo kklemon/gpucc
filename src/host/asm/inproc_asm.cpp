@@ -12,7 +12,12 @@ bool can_assemble_mini_func_inproc(const MiniGasWavePack& pack, const MiniFuncDe
     const size_t asz = pack.asms.size();
     const IrOp* ops = pack.ops.data() + fd.op_off;
     for (uint32_t i = 0; i < fd.op_len; i++) {
-        if (ops[i].op == IR_INLINE_ASM) {
+        uint8_t op = ops[i].op;
+        if (op == IR_LEA_TLS || op == IR_JTABLE_JMP || op == IR_JTABLE_TARGET ||
+            op >= IR_VZEROUPPER) {
+            return false;
+        }
+        if (op == IR_INLINE_ASM) {
             uint32_t aoff = (uint32_t)(ops[i].imm & 0xFFFFFFFFULL);
             uint32_t alen = (uint32_t)(ops[i].imm >> 32);
             if ((size_t)aoff + alen > asz) return false;
@@ -226,7 +231,15 @@ bool assemble_mini_funcs_inproc(
                 case IR_JMP:      enc.jmp_rel32(); break;
                 case IR_JCC:      enc.jcc_rel32(o.r1); break;
                 case IR_CALL_SYM: enc.call_sym(elf.intern_sym(sv_from_packed(o.imm))); break;
-                case IR_CALL_R64: enc.call_r64(o.r1); break;
+                case IR_CALL_R64:
+                    if (o.r2 == 1u) {
+                        if (o.r1 >= 8) enc.emit8(0x41);
+                        enc.emit8(0xFF);
+                        enc.modrm(3, 4, o.r1);
+                    } else {
+                        enc.call_r64(o.r1);
+                    }
+                    break;
                 case IR_REP_MOVSB: enc.rep_movsb(); break;
                 case IR_REP_STOSB: enc.rep_stosb(); break;
                 case IR_BSWAP32:  enc.bswap32(o.r1); break;
@@ -264,6 +277,28 @@ bool assemble_mini_funcs_inproc(
                 case IR_CVTSI2SS64:  enc.cvtsi2ss64(o.r1, o.r2); break;
                 case IR_CVTTSD2SI64: enc.cvttsd2si64(o.r1, o.r2); break;
                 case IR_CVTTSS2SI64: enc.cvttss2si64(o.r1, o.r2); break;
+                case IR_MFENCE:      enc.mfence(); break;
+                case IR_XCHG_MR:     enc.xchg_mr((uint8_t)o.aux, o.r2, d32, o.r1); break;
+                case IR_LOCK_XADD_MR:    enc.lock_xadd_mr((uint8_t)o.aux, o.r2, d32, o.r1); break;
+                case IR_LOCK_CMPXCHG_MR: enc.lock_cmpxchg_mr((uint8_t)o.aux, o.r2, d32, o.r1); break;
+                case IR_IMUL64:      enc.imul64(o.r1); break;
+                case IR_IMUL_RRI32:  enc.imul_rri32(o.r1, o.r2, d32); break;
+                case IR_SHL_I32:     enc.shl_i32(o.r1, o.r2); break;
+                case IR_SHR_I32:     enc.shr_i32(o.r1, o.r2); break;
+                case IR_SAR_I32:     enc.sar_i32(o.r1, o.r2); break;
+                case IR_ROL_I64:     enc.rol_i64(o.r1, o.r2); break;
+                case IR_ROR_I64:     enc.ror_i64(o.r1, o.r2); break;
+                case IR_ROL_I32:     enc.rol_i32(o.r1, o.r2); break;
+                case IR_ROR_I32:     enc.ror_i32(o.r1, o.r2); break;
+                case IR_ROL_CL64:    enc.rol_cl64(o.r1); break;
+                case IR_ROR_CL64:    enc.ror_cl64(o.r1); break;
+                case IR_ROL_CL32:    enc.rol_cl32(o.r1); break;
+                case IR_ROR_CL32:    enc.ror_cl32(o.r1); break;
+                case IR_CMOVCC64:    enc.cmovcc64((uint8_t)o.aux, o.r1, o.r2); break;
+                case IR_CMOVCC32:    enc.cmovcc32((uint8_t)o.aux, o.r1, o.r2); break;
+                case IR_LEA_SIB:
+                    enc.lea_sib(o.r1, o.r2, (uint8_t)(o.aux & 0xFFu), (uint8_t)((o.aux >> 8) & 0xFFu), d32);
+                    break;
                 case IR_INLINE_ASM: {
                     uint32_t aoff = (uint32_t)(o.imm & 0xFFFFFFFFULL);
                     uint32_t alen = (uint32_t)(o.imm >> 32);
@@ -273,7 +308,7 @@ bool assemble_mini_funcs_inproc(
                     }
                     break;
                 }
-                default: break;
+                default: return false;
             }
         }
         uint32_t fn_end = enc.pos();

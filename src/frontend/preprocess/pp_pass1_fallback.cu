@@ -873,7 +873,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                         int32_t mid = (bd.arg_len > 0)
                                       ? pp_bc_lookup_global(st, sh, vfs.d_data + bd.arg_off, bd.arg_len, bd.arg_hash) : -1;
                         bool is_def = (mid >= 0) ||
-                                      (bd.arg_len == 17u && dev_streq_cstr(vfs.d_data + bd.arg_off, 17u, "__has_c_attribute"));
+                                      (pp_has_pred_kind(vfs.d_data + bd.arg_off, bd.arg_len) != 0u);
                         cond = (bk == DIR_IFDEF || bk == DIR_ELIFDEF) ? is_def : !is_def;
                         if (rec_ok && inc_sp - 1 == rec_sp) {
                             bool is_own_guard = (bk == DIR_IFNDEF && b_idx == d_fdir_start[rec_fid]);

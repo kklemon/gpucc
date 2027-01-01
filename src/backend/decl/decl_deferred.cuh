@@ -311,6 +311,7 @@ static __device__ __noinline__ uint32_t parse_deferred_func_sig_slow(
     uint32_t name_tok = UINT32_MAX;
     uint32_t decl_tid = parse_declarator(cur, env, base_tid, name_tok, false, 0, nullptr, &flags, &align_ov, &attr);
     skip_all_attrs(cur, env, flags, align_ov, &attr.asm_off, &attr.asm_len, &attr);
+    if (attr.mode_bytes) decl_tid = apply_mode_bytes_attr(env, decl_tid, attr.mode_bytes);
     if (decl_tid < env.max_types && align_ov > env.types[decl_tid].align) {
         env.types[decl_tid].align = align_ov;
     }

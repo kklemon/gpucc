@@ -93,12 +93,13 @@ struct PpIfParser {
             uint32_t nl = p - ns;
             if (!st) {
                 skip_ws();
-                if (nl == 17 && s[ns] == '_' && dev_streq_cstr(s + ns, 17, "__has_c_attribute") && p < n && s[p] == '(') {
+                uint8_t hpk = pp_has_pred_kind(s + ns, nl);
+                if (hpk != 0u && p < n && s[p] == '(') {
                     uint32_t as = ++p;
                     int d = 1;
                     while (p < n && d > 0) { if (s[p] == '(') d++; else if (s[p] == ')') d--; p++; }
                     if (d != 0) { syntax_err = true; return {0, false}; }
-                    return {active ? pp_eval_has_c_attribute(s + as, (p - 1u) - as) : 0, false};
+                    return {active ? pp_eval_has_pred(hpk, s + as, (p - 1u) - as) : 0, false};
                 }
                 if (p < n && s[p] == '(') {
                     int d = 1; p++;
@@ -126,7 +127,7 @@ struct PpIfParser {
                     is_def = (bloom_test(st->bloom, PP_BLOOM_MASK, mh) &&
                               pp_find_macro_epoch(*st, *sh, s + ms, ml, mh, st->epoch) >= 0) ||
                              (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__"))) ||
-                             (ml == 17 && dev_streq_cstr(s + ms, 17, "__has_c_attribute"));
+                             (pp_has_pred_kind(s + ms, ml) != 0u);
                 }
                 return {is_def ? 1 : 0, false};
             }
@@ -139,7 +140,7 @@ struct PpIfParser {
                 }
                 return {0, false};
             }
-            if (nl == 17 && s[ns] == '_' && dev_streq_cstr(s + ns, 17, "__has_c_attribute")) {
+            if (pp_has_pred_kind(s + ns, nl) != 0u) {
                 need_expand = true;
                 return {0, false};
             }
@@ -556,7 +557,7 @@ inline __device__ __noinline__ bool pp_eval_if_iterative(
                     if (dead_depth == 0 && ml > 0) {
                         is_def = (pp_if_lookup_active(st, sh, s + ms, ml, mh) >= 0) ||
                                  (ml == 8 && (dev_streq_cstr(s + ms, 8, "__LINE__") || dev_streq_cstr(s + ms, 8, "__FILE__"))) ||
-                                 (ml == 17 && dev_streq_cstr(s + ms, 17, "__has_c_attribute"));
+                                 (pp_has_pred_kind(s + ms, ml) != 0u);
                     }
                     if (!push_val(is_def ? 1 : 0, false)) return false;
                     expect_val = false;
@@ -564,13 +565,13 @@ inline __device__ __noinline__ bool pp_eval_if_iterative(
                 }
                 if (!st || dead_depth > 0) {
                     while (p < n && is_space_ch((unsigned char)s[p])) p++;
-                    if (dead_depth == 0 && nl == 17 && c == '_' && dev_streq_cstr(s + ns, 17, "__has_c_attribute") &&
-                        p < n && s[p] == '(') {
+                    uint8_t hpk = (dead_depth == 0) ? pp_has_pred_kind(s + ns, nl) : 0u;
+                    if (hpk != 0u && p < n && s[p] == '(') {
                         uint32_t as = ++p;
                         int d = 1;
                         while (p < n && d > 0) { if (s[p] == '(') d++; else if (s[p] == ')') d--; p++; }
                         if (d > 0) return false;
-                        if (!push_val(pp_eval_has_c_attribute(s + as, (p - 1u) - as), false)) return false;
+                        if (!push_val(pp_eval_has_pred(hpk, s + as, (p - 1u) - as), false)) return false;
                         expect_val = false;
                         continue;
                     }
@@ -588,7 +589,7 @@ inline __device__ __noinline__ bool pp_eval_if_iterative(
                 if (c == '_' && nl >= 8 && s[ns + 1] == '_' &&
                     ((nl == 8 && (dev_streq_cstr(s + ns, 8, "__LINE__") || dev_streq_cstr(s + ns, 8, "__FILE__"))) ||
                      (nl == 11 && dev_streq_cstr(s + ns, 11, "__COUNTER__")) ||
-                     (nl == 17 && dev_streq_cstr(s + ns, 17, "__has_c_attribute")))) {
+                     (pp_has_pred_kind(s + ns, nl) != 0u))) {
                     return false;
                 }
                 int32_t mid = pp_if_lookup_active(st, sh, s + ns, nl, h);
