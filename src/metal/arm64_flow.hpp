@@ -2737,7 +2737,10 @@ kernel void arm_flow(device const char* src [[buffer(0)]],
                      device const uint* gaps [[buffer(14)]],
                      device const ulong* hashes [[buffer(15)]],
                      device const uint* specifiers [[buffer(16)]],
-                     uint i [[thread_position_in_grid]]) {
+                     constant uint& width [[buffer(17)]],
+                     uint tid [[thread_position_in_grid]]) {
+    if ((tid & 31) >= width) return;
+    uint i = (tid >> 5)*width + (tid & 31);
     ArmFlowParser<false> parser{src, kind, off, len, jobs+i, output+i, signatures, refs, sites, words, records, fields};
     parser.gaps = gaps;
     parser.hashes = hashes;
@@ -2762,7 +2765,10 @@ kernel void arm_block_flow(device const char* src [[buffer(0)]],
                      device const uint* gaps [[buffer(14)]],
                      device const ulong* hashes [[buffer(15)]],
                      device const uint* specifiers [[buffer(16)]],
-                     uint i [[thread_position_in_grid]]) {
+                     constant uint& width [[buffer(17)]],
+                     uint tid [[thread_position_in_grid]]) {
+    if ((tid & 31) >= width) return;
+    uint i = (tid >> 5)*width + (tid & 31);
     bool worker = i < phase;
     device ArmBlock* part = worker ? blocks+i : nullptr;
     uint owner = worker ? part->owner : i-phase;

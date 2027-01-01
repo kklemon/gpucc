@@ -2511,6 +2511,10 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         }
     }
     for (auto& type : callbacks) batch.signatures[cursor.targets++] = type;
+    // A large function in another translation unit should not hide the
+    // longest candidate in this one. Avoid splitting tiny units just
+    // because they share a request with a very large definition.
+    uint32_t split_min = std::min(batch.split_min,std::max(1024u,longest_gpu));
     uint32_t next_call = 0;
     for (auto& def : definitions) {
         uint32_t first_call = next_call;
@@ -2525,7 +2529,7 @@ void ArmUnit::stage(const TokenStreamSoA& ts, ArmBatch& batch) {
         job = {def.range, def.calls, def.bindings, uint32_t(cursor.targets),
                uint32_t(cursor.bindings), uint32_t(cursor.words), def.capacity(),
                uint32_t(base.targets), uint32_t(callbacks.size()), uint32_t(base.records), uint32_t(records.size()), plain_char, def.extra_sites()};
-        if (def.index < batch.gpu_flow && def.tokens() >= batch.split_min) {
+        if (def.index < batch.gpu_flow && def.tokens() >= split_min) {
             auto prior = blocks.size();
             if (def.tokens() >= 8192) find_blocks(ts,def,first_call);
             if (blocks.size() == prior) find_statements(ts,def,first_call);

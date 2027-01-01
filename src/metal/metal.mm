@@ -611,8 +611,23 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
             [enc setBuffer:(batch.type_tiles.empty() ? p.armGaps : p.armNames) offset:0 atIndex:16];
             [enc setBuffer:p.armGaps offset:0 atIndex:14];
             [enc setBuffer:p.val offset:0 atIndex:15];
+            // Long unrelated functions in the same SIMD group serialize
+            // their distinct paths through the grammar. Spread a small
+            // mixed batch across the machine. Keep dense groups for
+            // short functions, uniform tree jobs and throughput batches.
+            auto flowGrid = [&](uint32_t count) {
+                uint32_t width = 32;
+                if (!batch.type_tiles.empty() && batch.trees.size() != batch.gpu_flow && count > 1) {
+                    if (count <= 2048) width = 1;
+                    else if (count <= 4096) width = 2;
+                    else if (count <= 8192) width = 4;
+                }
+                [enc setBytes:&width length:sizeof(width) atIndex:17];
+                // Stop at the last active lane, including a partial group.
+                return ((count-1)/width)*32+(count-1)%width+1;
+            };
             if (!split) {
-                p.dispatch(enc, p.armFlow[0], batch.gpu_flow, {p.src, p.kind, p.off, p.len,
+                p.dispatch(enc, p.armFlow[0], flowGrid(batch.gpu_flow), {p.src, p.kind, p.off, p.len,
                            p.armFlowJobs, p.armFlowOutput, p.armSignatures, p.armRefs, p.armSites, p.armWords,
                            p.armRecords, p.armFields});
             } else {
@@ -623,7 +638,7 @@ double MetalBackend::arm_compile(ArmBatch& batch, MetalStats& stats, const std::
                 // defer their final word copies to parallel lanes.
                 for (uint32_t phase : {uint32_t(batch.blocks.size()),0u}) {
                     [enc setBytes:&phase length:4 atIndex:13];
-                    p.dispatch(enc, p.armFlow[1], phase + batch.gpu_flow,
+                    p.dispatch(enc, p.armFlow[1], flowGrid(phase + batch.gpu_flow),
                                {p.src, p.kind, p.off, p.len, p.armFlowJobs, p.armFlowOutput,
                                 p.armSignatures, p.armRefs, p.armSites, p.armWords,
                                 p.armRecords, p.armFields, p.armBlocks});
