@@ -8,9 +8,9 @@
 namespace host_asm {
 
 bool can_assemble_mini_func_inproc(const MiniGasWavePack& pack, const MiniFuncDesc& fd) {
-    const char* ap = pack.asms.data();
-    const size_t asz = pack.asms.size();
-    const IrOp* ops = pack.ops.data() + fd.op_off;
+    const char* ap = pack.asms_data();
+    const size_t asz = pack.asms_size();
+    const IrOp* ops = pack.ops_data() + fd.op_off;
     for (uint32_t i = 0; i < fd.op_len; i++) {
         if (ops[i].op == IR_INLINE_ASM) {
             uint32_t aoff = (uint32_t)(ops[i].imm & 0xFFFFFFFFULL);
@@ -34,10 +34,13 @@ bool assemble_mini_funcs_inproc(
 {
     using namespace host_mini_asm;
     static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
-    const char* sp = pack.strs.data();
-    const size_t ssz = pack.strs.size();
-    const char* ap = pack.asms.data();
-    const size_t asz = pack.asms.size();
+    const char* sp = pack.strs_data();
+    const size_t ssz = pack.strs_size();
+    const char* ap = pack.asms_data();
+    const size_t asz = pack.asms_size();
+    const MiniFuncDesc* funcs_p = pack.funcs_data();
+    const MiniAliasDesc* aliases_p = pack.aliases_data();
+    const IrOp* ops_p = pack.ops_data();
 
     MiniElfBuilder elf;
     auto sv_from_packed = [&](uint64_t packed) -> std::string_view {
@@ -49,7 +52,7 @@ bool assemble_mini_funcs_inproc(
 
     std::vector<uint32_t> ir_pos;
     for (uint32_t fi : func_idxs) {
-        const MiniFuncDesc& fd = pack.funcs[sl.func_off + fi];
+        const MiniFuncDesc& fd = funcs_p[sl.func_off + fi];
         std::string_view sec_nm = (fd.sec_len > 0 && (size_t)fd.sec_off + fd.sec_len <= ssz)
                                       ? std::string_view(sp + fd.sec_off, fd.sec_len)
                                       : std::string_view(".text");
@@ -60,7 +63,7 @@ bool assemble_mini_funcs_inproc(
         uint32_t fn_start = (uint32_t)sec.data.size();
 
         HostX64Enc enc{sec.data, sec.relocs};
-        const IrOp* ops = pack.ops.data() + fd.op_off;
+        const IrOp* ops = ops_p + fd.op_off;
         uint32_t n = fd.op_len;
         ir_pos.resize(n);
         MiniFuncAsmCtx fctx;
@@ -294,7 +297,7 @@ bool assemble_mini_funcs_inproc(
     }
 
     for (uint32_t ai : alias_idxs) {
-        const MiniAliasDesc& ad = pack.aliases[sl.alias_off + ai];
+        const MiniAliasDesc& ad = aliases_p[sl.alias_off + ai];
         if ((size_t)ad.name_off + ad.name_len > ssz || (size_t)ad.tgt_off + ad.tgt_len > ssz) continue;
         elf.define_alias(std::string_view(sp + ad.name_off, ad.name_len),
                          std::string_view(sp + ad.tgt_off, ad.tgt_len),

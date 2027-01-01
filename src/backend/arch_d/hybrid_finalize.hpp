@@ -7,6 +7,9 @@
 
 namespace arch_d {
 
+// Hint Transparent Huge Pages (MADV_HUGEPAGE) on a 2 MB-aligned host buffer before cudaHostRegister
+void hint_transparent_hugepage(void* ptr, size_t bytes);
+
 struct PreAssembledMiniWave;
 
 // Start assembling mini-pack inline-asm TUs on host worker threads concurrently with GPU Lower/ELF/D2H!

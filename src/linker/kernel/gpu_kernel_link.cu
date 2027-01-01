@@ -1,4 +1,5 @@
 #include "linker/kernel/gpu_kernel_link.hpp"
+#include "linker/kernel/fast_bzimage.hpp"
 #include "linker/kernel/gpu_klink_pool.hpp"
 #include "linker/kernel/lds_parser.hpp"
 #include "linker/kernel/gpu_kallsyms.hpp"
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -228,6 +230,7 @@ struct ObjRela {
 struct ParsedObj {
     std::string name;
     const uint8_t* data = nullptr;
+    const uint8_t* dev_data = nullptr;
     size_t size = 0;
     bool included = false;
     int archive_group = -1;
@@ -452,6 +455,7 @@ struct InputSec {
     uint64_t size = 0;
     uint64_t align = 1;
     const uint8_t* src_data = nullptr;
+    const uint8_t* dev_src_data = nullptr;
 
     int32_t out_sec_idx = -1;
     bool discarded = false;
@@ -508,7 +512,7 @@ struct GpuFillDesc {
 };
 
 struct GpuCopyDesc {
-    uint64_t src_off;
+    const uint8_t* src_ptr;
     uint64_t dst_off;
     uint64_t size;
 };
@@ -556,7 +560,6 @@ __global__ void k_fill_out_sections(
 
 __global__ void k_scatter_sections_small(
     uint8_t* __restrict__ d_out,
-    const uint8_t* __restrict__ d_in,
     const GpuCopyDesc* __restrict__ descs,
     uint32_t n)
 {
@@ -564,7 +567,7 @@ __global__ void k_scatter_sections_small(
     uint32_t lane = threadIdx.x & 31u;
     if (wid >= n) return;
     GpuCopyDesc c = descs[wid];
-    const uint8_t* src = d_in + c.src_off;
+    const uint8_t* src = c.src_ptr;
     uint8_t* dst = d_out + c.dst_off;
     if ((((uintptr_t)src | (uintptr_t)dst) & 3u) == 0u && c.size >= 16u) {
         uint64_t n4 = c.size >> 2;
@@ -580,14 +583,13 @@ __global__ void k_scatter_sections_small(
 
 __global__ void k_scatter_sections_large(
     uint8_t* __restrict__ d_out,
-    const uint8_t* __restrict__ d_in,
     const GpuCopyDesc* __restrict__ descs,
     uint32_t n)
 {
     uint32_t id = blockIdx.y;
     if (id >= n) return;
     GpuCopyDesc c = descs[id];
-    const uint8_t* src = d_in + c.src_off;
+    const uint8_t* src = c.src_ptr;
     uint8_t* dst = d_out + c.dst_off;
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
@@ -708,7 +710,321 @@ static std::vector<uint8_t> make_build_id_note(size_t num_objs, size_t num_relas
     return note;
 }
 
+// ============================================================
+// GPU-Native Stored-Gzip + Parallel Warp-Shuffle IEEE 802.3 CRC32
+// ============================================================
+__constant__ uint32_t c_bz_crc_tbl[4][256];
+// GF(2) shift matrices for lengths: 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 65535
+__constant__ uint32_t c_bz_gf2_mats[10][32];
+
+static void init_bz_gpu_crc_tables() {
+    static std::atomic<bool> inited{false};
+    if (inited.load(std::memory_order_acquire)) return;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if (inited.load(std::memory_order_relaxed)) return;
+
+    uint32_t h_tbl[4][256];
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        h_tbl[0][i] = c;
+    }
+    for (int s = 1; s < 4; ++s) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t prev = h_tbl[s - 1][i];
+            h_tbl[s][i] = h_tbl[0][prev & 0xFFu] ^ (prev >> 8);
+        }
+    }
+
+    auto gf2_mul_host = [](const uint32_t* mat, uint32_t vec) {
+        uint32_t sum = 0;
+        while (vec) {
+            if (vec & 1u) sum ^= *mat;
+            vec >>= 1;
+            ++mat;
+        }
+        return sum;
+    };
+    auto gf2_sq_host = [&](uint32_t* dst, const uint32_t* src) {
+        for (int n = 0; n < 32; ++n) dst[n] = gf2_mul_host(src, src[n]);
+    };
+    auto build_shift_host = [&](uint32_t out[32], size_t nbytes) {
+        uint32_t even[32], odd[32];
+        odd[0] = 0xEDB88320u;
+        uint32_t row = 1u;
+        for (int n = 1; n < 32; ++n) { odd[n] = row; row <<= 1; }
+        gf2_sq_host(even, odd);
+        gf2_sq_host(odd, even);
+        for (int n = 0; n < 32; ++n) out[n] = 1u << n;
+        uint32_t cur[32], tmp[32];
+        gf2_sq_host(cur, odd); // 1 byte
+        size_t rem = nbytes;
+        while (rem) {
+            if (rem & 1u) {
+                for (int n = 0; n < 32; ++n) tmp[n] = gf2_mul_host(cur, out[n]);
+                std::memcpy(out, tmp, sizeof(tmp));
+            }
+            rem >>= 1;
+            if (!rem) break;
+            gf2_sq_host(tmp, cur);
+            std::memcpy(cur, tmp, sizeof(tmp));
+        }
+    };
+
+    static const size_t kLens[10] = {32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 65535};
+    uint32_t h_mats[10][32];
+    for (int i = 0; i < 10; ++i) build_shift_host(h_mats[i], kLens[i]);
+
+    cudaMemcpyToSymbol(c_bz_crc_tbl, h_tbl, sizeof(h_tbl));
+    cudaMemcpyToSymbol(c_bz_gf2_mats, h_mats, sizeof(h_mats));
+    inited.store(true, std::memory_order_release);
+}
+
+__device__ __forceinline__ uint32_t bz_gf2_mul_const(const uint32_t* __restrict__ mat, uint32_t v) {
+    uint32_t sum = 0u;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        sum ^= mat[i] & (0u - ((v >> i) & 1u));
+    }
+    return sum;
+}
+
+__device__ __noinline__ uint32_t bz_gf2_combine_general(uint32_t crc1, uint32_t crc2, uint32_t len2) {
+    if (len2 == 0u) return crc1;
+    uint32_t even[32], odd[32];
+    odd[0] = 0xEDB88320u;
+    uint32_t row = 1u;
+    for (int n = 1; n < 32; ++n) { odd[n] = row; row <<= 1; }
+    auto sq = [](uint32_t* dst, const uint32_t* src) {
+        for (int n = 0; n < 32; ++n) {
+            uint32_t v = src[n], sum = 0u;
+            for (int b = 0; b < 32; ++b) sum ^= src[b] & (0u - ((v >> b) & 1u));
+            dst[n] = sum;
+        }
+    };
+    auto mul = [](const uint32_t* mat, uint32_t v) {
+        uint32_t sum = 0u;
+        for (int b = 0; b < 32; ++b) sum ^= mat[b] & (0u - ((v >> b) & 1u));
+        return sum;
+    };
+    sq(even, odd);
+    sq(odd, even);
+    do {
+        sq(even, odd);
+        if (len2 & 1u) crc1 = mul(even, crc1);
+        len2 >>= 1;
+        if (len2 == 0u) break;
+        sq(odd, even);
+        if (len2 & 1u) crc1 = mul(odd, crc1);
+        len2 >>= 1;
+    } while (len2 != 0u);
+    return crc1 ^ crc2;
+}
+
+__global__ void k_bzimage_gzip_crc32(
+    const uint8_t* __restrict__ d_vmlinux,
+    uint64_t vmlinux_sz,
+    uint32_t num_blocks,
+    uint8_t* __restrict__ d_bz_body,
+    GpuBzBlockCrc* __restrict__ d_blk_crcs)
+{
+    uint32_t b = blockIdx.x;
+    if (b >= num_blocks) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp = tid >> 5;
+
+    __shared__ uint32_t s_tbl[4][256];
+    __shared__ alignas(16) uint8_t s_buf[8192 + 16];
+    __shared__ uint32_t s_wcrc[8];
+    __shared__ uint32_t s_wlen[8];
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) s_tbl[s][tid] = c_bz_crc_tbl[s][tid];
+    __syncthreads();
+
+    uint64_t src_off = (uint64_t)b * 65535ull;
+    uint32_t blen = (vmlinux_sz > src_off) ? (uint32_t)((vmlinux_sz - src_off < 65535ull) ? (vmlinux_sz - src_off) : 65535ull) : 0u;
+    const uint8_t* src_base = d_vmlinux + src_off;
+    uint8_t* blk_dst = d_bz_body + (uint64_t)b * 65540ull;
+
+    uint8_t hdr[5];
+    hdr[0] = (b + 1u == num_blocks) ? 0x01u : 0x00u;
+    hdr[1] = (uint8_t)(blen & 0xFFu);
+    hdr[2] = (uint8_t)((blen >> 8) & 0xFFu);
+    uint16_t nblen = (uint16_t)(~blen);
+    hdr[3] = (uint8_t)(nblen & 0xFFu);
+    hdr[4] = (uint8_t)((nblen >> 8) & 0xFFu);
+    if (tid == 0u) {
+        blk_dst[0] = hdr[0];
+        blk_dst[1] = hdr[1];
+        blk_dst[2] = hdr[2];
+        blk_dst[3] = hdr[3];
+        blk_dst[4] = hdr[4];
+    }
+
+    uint32_t block_crc = 0u;
+    for (uint32_t tile_off = 0u; tile_off < blen; tile_off += 8192u) {
+        uint32_t rem = blen - tile_off;
+        uint32_t n = (rem < 8192u) ? rem : 8192u;
+        const uint8_t* s_ptr = src_base + tile_off;
+        uint8_t* d_ptr = blk_dst + 5u + tile_off;
+
+        // Coalesced 32-bit global load into alignment-matched shared tile s_tile
+        uint32_t smis = (uint32_t)((uintptr_t)s_ptr & 3u);
+        uint32_t spre = (smis == 0u) ? 0u : (4u - smis);
+        if (spre > n) spre = n;
+        uint8_t* s_tile = s_buf + smis;
+
+        if (tid < spre) s_tile[tid] = s_ptr[tid];
+        uint32_t sn4 = (n - spre) >> 2;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(s_ptr + spre);
+        uint32_t* st4 = reinterpret_cast<uint32_t*>(s_tile + spre);
+        for (uint32_t i = tid; i < sn4; i += 256u) st4[i] = s4[i];
+        uint32_t stail = spre + (sn4 << 2);
+        if (stail + tid < n) s_tile[stail + tid] = s_ptr[stail + tid];
+        __syncthreads();
+
+        // Coalesced 32-bit global store from s_tile to d_ptr
+        uint32_t dmis = (uint32_t)((uintptr_t)d_ptr & 3u);
+        uint32_t dpre = (dmis == 0u) ? 0u : (4u - dmis);
+        if (dpre > n) dpre = n;
+        if (tid < dpre) d_ptr[tid] = s_tile[tid];
+        uint32_t dn4 = (n - dpre) >> 2;
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(d_ptr + dpre);
+        if (((uintptr_t)(s_tile + dpre) & 3u) == 0u) {
+            const uint32_t* sf4 = reinterpret_cast<const uint32_t*>(s_tile + dpre);
+            for (uint32_t i = tid; i < dn4; i += 256u) d4[i] = sf4[i];
+        } else {
+            for (uint32_t i = tid; i < dn4; i += 256u) {
+                const uint8_t* q = s_tile + dpre + (i << 2);
+                d4[i] = (uint32_t)q[0] | ((uint32_t)q[1] << 8) |
+                        ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+            }
+        }
+        uint32_t dtail = dpre + (dn4 << 2);
+        if (dtail + tid < n) d_ptr[dtail + tid] = s_tile[dtail + tid];
+
+        // Parallel per-thread slice-by-4 CRC32 over contiguous 32-byte sub-chunk in shared memory
+        uint32_t my_off = tid * 32u;
+        uint32_t my_len = (my_off < n) ? ((n - my_off < 32u) ? (n - my_off) : 32u) : 0u;
+        uint32_t my_crc = 0u;
+        if (my_len > 0u) {
+            uint32_t c = 0xFFFFFFFFu;
+            const uint8_t* p = s_tile + my_off;
+            uint32_t i = 0u;
+            while (i + 4u <= my_len) {
+                uint32_t w = (uint32_t)p[i] | ((uint32_t)p[i + 1u] << 8) |
+                             ((uint32_t)p[i + 2u] << 16) | ((uint32_t)p[i + 3u] << 24);
+                w ^= c;
+                c = s_tbl[3][w & 0xFFu] ^
+                    s_tbl[2][(w >> 8) & 0xFFu] ^
+                    s_tbl[1][(w >> 16) & 0xFFu] ^
+                    s_tbl[0][(w >> 24) & 0xFFu];
+                i += 4u;
+            }
+            while (i < my_len) {
+                c = s_tbl[0][(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+                ++i;
+            }
+            my_crc = c ^ 0xFFFFFFFFu;
+        }
+
+        // 5-step warp-shuffle GF(2) combine (32 -> 64 -> 128 -> 256 -> 512 -> 1024 B)
+        #pragma unroll
+        for (int step = 0; step < 5; ++step) {
+            int delta = 1 << step;
+            uint32_t rc = __shfl_down_sync(0xFFFFFFFFu, my_crc, delta);
+            uint32_t rl = __shfl_down_sync(0xFFFFFFFFu, my_len, delta);
+            if ((lane & ((delta << 1) - 1)) == 0 && rl > 0u) {
+                if (my_len == 0u) {
+                    my_crc = rc;
+                } else if (rl == (32u << step)) {
+                    my_crc = bz_gf2_mul_const(c_bz_gf2_mats[step], my_crc) ^ rc;
+                } else {
+                    my_crc = bz_gf2_combine_general(my_crc, rc, rl);
+                }
+                my_len += rl;
+            }
+        }
+        if (lane == 0u) {
+            s_wcrc[warp] = my_crc;
+            s_wlen[warp] = my_len;
+        }
+        __syncthreads();
+
+        // 3-step inter-warp GF(2) combine in warp 0 (1024 -> 2048 -> 4096 -> 8192 B)
+        if (warp == 0u) {
+            uint32_t wc = (lane < 8u) ? s_wcrc[lane] : 0u;
+            uint32_t wl = (lane < 8u) ? s_wlen[lane] : 0u;
+            #pragma unroll
+            for (int step = 0; step < 3; ++step) {
+                int delta = 1 << step;
+                uint32_t rc = __shfl_down_sync(0xFFFFFFFFu, wc, delta);
+                uint32_t rl = __shfl_down_sync(0xFFFFFFFFu, wl, delta);
+                if (lane < 8u && (lane & ((delta << 1) - 1)) == 0 && rl > 0u) {
+                    if (wl == 0u) {
+                        wc = rc;
+                    } else if (rl == (1024u << step)) {
+                        wc = bz_gf2_mul_const(c_bz_gf2_mats[5 + step], wc) ^ rc;
+                    } else {
+                        wc = bz_gf2_combine_general(wc, rc, rl);
+                    }
+                    wl += rl;
+                }
+            }
+            if (lane == 0u) {
+                if (tile_off == 0u) {
+                    block_crc = wc;
+                } else if (wl == 8192u) {
+                    block_crc = bz_gf2_mul_const(c_bz_gf2_mats[8], block_crc) ^ wc;
+                } else if (wl > 0u) {
+                    block_crc = bz_gf2_combine_general(block_crc, wc, wl);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        uint32_t hc = 0xFFFFFFFFu;
+        #pragma unroll
+        for (int k = 0; k < 5; ++k) hc = s_tbl[0][(hc ^ hdr[k]) & 0xFFu] ^ (hc >> 8);
+        hc ^= 0xFFFFFFFFu;
+        uint32_t blk_bz_crc;
+        if (blen == 65535u) {
+            blk_bz_crc = bz_gf2_mul_const(c_bz_gf2_mats[9], hc) ^ block_crc;
+        } else if (blen > 0u) {
+            blk_bz_crc = bz_gf2_combine_general(hc, block_crc, blen);
+        } else {
+            blk_bz_crc = hc;
+        }
+        d_blk_crcs[b] = GpuBzBlockCrc{block_crc, blk_bz_crc};
+    }
+}
+
 } // namespace
+
+bool gpu_launch_bzimage_gzip_crc32(
+    const uint8_t* d_vmlinux,
+    size_t vmlinux_sz,
+    uint8_t* d_bz_body,
+    GpuBzBlockCrc* d_blk_crcs,
+    void* cuda_stream,
+    std::string& err)
+{
+    init_bz_gpu_crc_tables();
+    uint32_t num_blocks = (vmlinux_sz == 0) ? 1u : (uint32_t)((vmlinux_sz + 65534ull) / 65535ull);
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    k_bzimage_gzip_crc32<<<num_blocks, 256, 0, st>>>(d_vmlinux, (uint64_t)vmlinux_sz, num_blocks, d_bz_body, d_blk_crcs);
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("CUDA error in k_bzimage_gzip_crc32: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
 
 void gpu_kernel_link_warmup() {
     (void)FastThreadPool::instance();
@@ -800,16 +1116,64 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     auto t0 = t_total;
     auto& pool = KernelLinkPool::instance();
 
-    // 1. Parse linker script
-    LdsScript script;
+    // 1. Parse linker script (cached by path+mtime+size or text hash -> 0.00ms on warm runs!)
+    struct CachedLdsEntry {
+        std::string key;
+        int64_t mtime_sec = 0;
+        int64_t mtime_nsec = 0;
+        int64_t file_size = -1;
+        std::shared_ptr<const LdsScript> script;
+    };
+    static std::mutex s_lds_cache_mu;
+    static std::unordered_map<std::string, CachedLdsEntry> s_lds_cache;
+
+    std::shared_ptr<const LdsScript> script_sp;
     if (!opts.lds_text.empty()) {
-        if (!parse_lds(opts.lds_text, script, err)) return false;
+        std::string tkey = "text:" + std::to_string(opts.lds_text.size()) + ":" +
+                           std::to_string(fnv1a_sv(opts.lds_text));
+        {
+            std::lock_guard<std::mutex> lk(s_lds_cache_mu);
+            auto it = s_lds_cache.find(tkey);
+            if (it != s_lds_cache.end()) script_sp = it->second.script;
+        }
+        if (!script_sp) {
+            auto parsed = std::make_shared<LdsScript>();
+            if (!parse_lds(opts.lds_text, *parsed, err)) return false;
+            script_sp = parsed;
+            std::lock_guard<std::mutex> lk(s_lds_cache_mu);
+            if (s_lds_cache.size() > 64) s_lds_cache.clear();
+            s_lds_cache[tkey] = CachedLdsEntry{tkey, 0, 0, (int64_t)opts.lds_text.size(), script_sp};
+        }
     } else if (!opts.lds_path.empty()) {
-        if (!parse_lds_file(opts.lds_path, script, err)) return false;
+        struct stat lst{};
+        bool have_st = (::stat(opts.lds_path.c_str(), &lst) == 0);
+        if (have_st) {
+            std::lock_guard<std::mutex> lk(s_lds_cache_mu);
+            auto it = s_lds_cache.find(opts.lds_path);
+            if (it != s_lds_cache.end() &&
+                it->second.file_size == (int64_t)lst.st_size &&
+                it->second.mtime_sec == (int64_t)lst.st_mtim.tv_sec &&
+                it->second.mtime_nsec == (int64_t)lst.st_mtim.tv_nsec) {
+                script_sp = it->second.script;
+            }
+        }
+        if (!script_sp) {
+            auto parsed = std::make_shared<LdsScript>();
+            if (!parse_lds_file(opts.lds_path, *parsed, err)) return false;
+            script_sp = parsed;
+            if (have_st) {
+                std::lock_guard<std::mutex> lk(s_lds_cache_mu);
+                if (s_lds_cache.size() > 64) s_lds_cache.clear();
+                s_lds_cache[opts.lds_path] = CachedLdsEntry{
+                    opts.lds_path, (int64_t)lst.st_mtim.tv_sec, (int64_t)lst.st_mtim.tv_nsec,
+                    (int64_t)lst.st_size, script_sp};
+            }
+        }
     } else {
         err = "No linker script provided";
         return false;
     }
+    const LdsScript& script = *script_sp;
 
     // 2. Open and expand all input files
     std::vector<std::unique_ptr<MappedFile>> owned_files;
@@ -818,13 +1182,14 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         bool whole_archive = false;
         int group_id = -1;
         const uint8_t* inline_data = nullptr;
+        const uint8_t* dev_data = nullptr;
         size_t inline_size = 0;
     };
     std::vector<RawFileTask> tasks;
     tasks.reserve(opts.memory_objects.size() + opts.input_files.size() * 16);
 
     for (const auto& mo : opts.memory_objects) {
-        tasks.push_back({mo.name, mo.whole_archive, mo.whole_archive ? -1 : mo.group_id, mo.data, mo.size});
+        tasks.push_back({mo.name, mo.whole_archive, mo.whole_archive ? -1 : mo.group_id, mo.data, mo.dev_data, mo.size});
     }
 
     for (const auto& inf : opts.input_files) {
@@ -836,14 +1201,14 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             std::vector<ArchiveMemberRef> members;
             if (!load_gnu_archive(*mf, inf.path, members, err)) return false;
             for (auto& m : members) {
-                tasks.push_back({std::move(m.path_or_name), inf.whole_archive, inf.whole_archive ? -1 : inf.group_id, m.inline_data, m.inline_size});
+                tasks.push_back({std::move(m.path_or_name), inf.whole_archive, inf.whole_archive ? -1 : inf.group_id, m.inline_data, nullptr, m.inline_size});
             }
             owned_files.push_back(std::move(mf));
         } else {
             const uint8_t* d = mf->data;
             size_t sz = mf->size;
             owned_files.push_back(std::move(mf));
-            tasks.push_back({inf.path, true, -1, d, sz});
+            tasks.push_back({inf.path, true, -1, d, nullptr, sz});
         }
     }
 
@@ -855,6 +1220,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         objs[i].name = tasks[i].path;
         objs[i].included = tasks[i].whole_archive;
         objs[i].archive_group = tasks[i].group_id;
+        objs[i].dev_data = tasks[i].dev_data;
         if (tasks[i].inline_data) {
             objs[i].data = tasks[i].inline_data;
             objs[i].size = tasks[i].inline_size;
@@ -1040,6 +1406,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             is.size = sh.sh_size;
             is.align = sh.sh_addralign ? sh.sh_addralign : 1;
             is.src_data = (sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.data + sh.sh_offset) : nullptr;
+            is.dev_src_data = (o.dev_data && sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.dev_data + sh.sh_offset) : nullptr;
             in_secs.push_back(is);
         }
     }
@@ -1742,12 +2109,11 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     res.timings.layout_ms = ms_since(t0);
     t0 = Clock::now();
 
-    // 10. Stage Payload & Relocations into Pinned Host Buffers + Async H2D
-    std::vector<GpuCopyDesc> copy_descs_small;
-    std::vector<GpuCopyDesc> copy_descs_large;
-    copy_descs_small.reserve(in_secs.size());
-    std::vector<int32_t> copy_insec_ids;
+    // 10. Stage Host-Only Payloads + Overlap GPU Fill/Scatter with CPU Relocation Prep!
+    std::vector<int32_t> copy_insec_ids;      // sections needing host->d_stage upload
+    std::vector<int32_t> all_copy_insec_ids;  // all sections (VRAM-direct + host-staged)
     copy_insec_ids.reserve(in_secs.size());
+    all_copy_insec_ids.reserve(in_secs.size());
 
     uint64_t total_stage_bytes = 0;
     for (int32_t ii = 0; ii < (int32_t)in_secs.size(); ++ii) {
@@ -1755,30 +2121,81 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         if (is.discarded || is.out_sec_idx < 0 || !is.src_data || is.size == 0) continue;
         const OutSec& os = out_secs[is.out_sec_idx];
         if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
-        is.payload_stage_off = total_stage_bytes;
-        total_stage_bytes = align_up(total_stage_bytes + is.size, 16);
-        copy_insec_ids.push_back(ii);
-        GpuCopyDesc cd{is.payload_stage_off, is.out_file_off, is.size};
+        all_copy_insec_ids.push_back(ii);
+        if (!is.dev_src_data) {
+            is.payload_stage_off = total_stage_bytes;
+            total_stage_bytes = align_up(total_stage_bytes + is.size, 16);
+            copy_insec_ids.push_back(ii);
+        }
+    }
+
+    // Reserve d_out_img & d_stage immediately and kick off d_out_img zero + d_stage H2D + GPU fill/scatter
+    // BEFORE CPU builds h_relas, so PCIe H2D + GPU section scatter overlap 100% with CPU relocation prep!
+    size_t out_reserve = load_img_end ? (load_img_end + (opts.keep_vmlinux_in_vram ? 131072ull : 0ull)) : 64ull;
+    PooledDevBuf& out_dev_buf = opts.compact_skip_section.empty() ? pool.d_out_img : pool.d_comp_out_img;
+    uint8_t* d_out_img = out_dev_buf.ensure<uint8_t>(out_reserve);
+    uint8_t* d_stage = pool.d_stage.ensure<uint8_t>(total_stage_bytes ? total_stage_bytes : 64);
+    cudaMemsetAsync(d_out_img, 0, load_img_end);
+
+    uint8_t* h_stage = nullptr;
+    if (total_stage_bytes > 0) {
+        h_stage = pool.h_stage.ensure<uint8_t>(total_stage_bytes, cudaHostAllocWriteCombined);
+        if (total_stage_bytes < 262144ull) {
+            for (size_t k = 0; k < copy_insec_ids.size(); ++k) {
+                const InputSec& is = in_secs[copy_insec_ids[k]];
+                std::memcpy(h_stage + is.payload_stage_off, is.src_data, is.size);
+            }
+        } else {
+            parallel_for(copy_insec_ids.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+                for (size_t k = b; k < e; ++k) {
+                    const InputSec& is = in_secs[copy_insec_ids[k]];
+                    std::memcpy(h_stage + is.payload_stage_off, is.src_data, is.size);
+                }
+            });
+        }
+        cudaMemcpyAsync(d_stage, h_stage, total_stage_bytes, cudaMemcpyHostToDevice);
+    }
+
+    std::vector<GpuFillDesc> h_fills;
+    for (const auto& os : out_secs) {
+        if (os.has_fill && os.size > 0 && os.sh_type != elf64::SHT_NOBITS && !os.skipped_payload && (os.sh_flags & elf64::SHF_ALLOC)) {
+            h_fills.push_back({os.file_off, os.size, (uint32_t)os.fill_val, 0u});
+        }
+    }
+
+    std::vector<GpuCopyDesc> copy_descs_small;
+    std::vector<GpuCopyDesc> copy_descs_large;
+    copy_descs_small.reserve(all_copy_insec_ids.size());
+    for (int32_t ii : all_copy_insec_ids) {
+        const InputSec& is = in_secs[ii];
+        const uint8_t* src_p = is.dev_src_data ? is.dev_src_data : (d_stage + is.payload_stage_off);
+        GpuCopyDesc cd{src_p, is.out_file_off, is.size};
         if (is.size > 65536ull) copy_descs_large.push_back(cd);
         else copy_descs_small.push_back(cd);
     }
 
-    uint8_t* h_stage = pool.h_stage.ensure<uint8_t>(total_stage_bytes ? total_stage_bytes : 64);
-    if (total_stage_bytes < 262144ull) {
-        for (size_t k = 0; k < copy_insec_ids.size(); ++k) {
-            const InputSec& is = in_secs[copy_insec_ids[k]];
-            std::memcpy(h_stage + is.payload_stage_off, is.src_data, is.size);
-        }
-    } else {
-        parallel_for(copy_insec_ids.size(), opts.num_threads, [&](size_t b, size_t e, int) {
-            for (size_t k = b; k < e; ++k) {
-                const InputSec& is = in_secs[copy_insec_ids[k]];
-                std::memcpy(h_stage + is.payload_stage_off, is.src_data, is.size);
-            }
-        });
+    if (!h_fills.empty()) {
+        GpuFillDesc* d_fills = pool.d_fills.ensure<GpuFillDesc>(h_fills.size());
+        cudaMemcpyAsync(d_fills, h_fills.data(), h_fills.size() * sizeof(GpuFillDesc), cudaMemcpyHostToDevice);
+        dim3 grid(256, (uint32_t)h_fills.size());
+        k_fill_out_sections<<<grid, 256>>>(d_out_img, d_fills, (uint32_t)h_fills.size());
+    }
+    if (!copy_descs_small.empty()) {
+        GpuCopyDesc* d_small = pool.d_small_copy.ensure<GpuCopyDesc>(copy_descs_small.size());
+        cudaMemcpyAsync(d_small, copy_descs_small.data(), copy_descs_small.size() * sizeof(GpuCopyDesc), cudaMemcpyHostToDevice);
+        uint32_t nwarps = (uint32_t)copy_descs_small.size();
+        uint32_t grd = (nwarps + 7u) / 8u;
+        k_scatter_sections_small<<<grd, 256>>>(d_out_img, d_small, nwarps);
+    }
+    if (!copy_descs_large.empty()) {
+        GpuCopyDesc* d_large = pool.d_large_copy.ensure<GpuCopyDesc>(copy_descs_large.size());
+        cudaMemcpyAsync(d_large, copy_descs_large.data(), copy_descs_large.size() * sizeof(GpuCopyDesc), cudaMemcpyHostToDevice);
+        dim3 grid(128, (uint32_t)copy_descs_large.size());
+        k_scatter_sections_large<<<grid, 256>>>(d_out_img, d_large, (uint32_t)copy_descs_large.size());
     }
 
-    // Count exact kept relocations per object first (parallel), then write directly into pinned h_relas!
+    // Count exact kept relocations per object first (parallel), then write directly into pinned h_relas
+    // WHILE GPU is already executing d_stage H2D + k_fill + k_scatter_sections!
     std::vector<uint32_t> obj_kept_off(objs.size() + 1, 0);
     parallel_for(objs.size(), opts.num_threads, [&](size_t b, size_t e, int) {
         for (size_t oi = b; oi < e; ++oi) {
@@ -1798,7 +2215,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     for (size_t i = 0; i < objs.size(); ++i) obj_kept_off[i + 1] += obj_kept_off[i];
     uint32_t total_kept_relas = obj_kept_off.back();
 
-    GpuRelaWork* h_relas = pool.h_relas.ensure<GpuRelaWork>(total_kept_relas ? total_kept_relas : 1);
+    GpuRelaWork* h_relas = pool.h_relas.ensure<GpuRelaWork>(total_kept_relas ? total_kept_relas : 1, cudaHostAllocWriteCombined);
     std::atomic<bool> undef_err_flag{false};
     std::string undef_err_msg;
 
@@ -1870,36 +2287,6 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     });
     if (undef_err_flag.load()) { err = undef_err_msg; return false; }
 
-    std::vector<GpuFillDesc> h_fills;
-    for (const auto& os : out_secs) {
-        if (os.has_fill && os.size > 0 && os.sh_type != elf64::SHT_NOBITS && !os.skipped_payload && (os.sh_flags & elf64::SHF_ALLOC)) {
-            h_fills.push_back({os.file_off, os.size, (uint32_t)os.fill_val, 0u});
-        }
-    }
-
-    // Use persistent pooled GPU buffers (ZERO cudaMalloc/cudaFree on warm runs!)
-    uint8_t* d_out_img = pool.d_out_img.ensure<uint8_t>(load_img_end ? load_img_end : 64);
-    uint8_t* d_stage = pool.d_stage.ensure<uint8_t>(total_stage_bytes ? total_stage_bytes : 64);
-    cudaMemsetAsync(d_out_img, 0, load_img_end);
-    if (total_stage_bytes > 0) {
-        cudaMemcpyAsync(d_stage, h_stage, total_stage_bytes, cudaMemcpyHostToDevice);
-    }
-
-    GpuFillDesc* d_fills = nullptr;
-    if (!h_fills.empty()) {
-        d_fills = pool.d_fills.ensure<GpuFillDesc>(h_fills.size());
-        cudaMemcpyAsync(d_fills, h_fills.data(), h_fills.size() * sizeof(GpuFillDesc), cudaMemcpyHostToDevice);
-    }
-    GpuCopyDesc* d_small = nullptr;
-    if (!copy_descs_small.empty()) {
-        d_small = pool.d_small_copy.ensure<GpuCopyDesc>(copy_descs_small.size());
-        cudaMemcpyAsync(d_small, copy_descs_small.data(), copy_descs_small.size() * sizeof(GpuCopyDesc), cudaMemcpyHostToDevice);
-    }
-    GpuCopyDesc* d_large = nullptr;
-    if (!copy_descs_large.empty()) {
-        d_large = pool.d_large_copy.ensure<GpuCopyDesc>(copy_descs_large.size());
-        cudaMemcpyAsync(d_large, copy_descs_large.data(), copy_descs_large.size() * sizeof(GpuCopyDesc), cudaMemcpyHostToDevice);
-    }
     GpuRelaWork* d_relas = nullptr;
     if (total_kept_relas > 0) {
         d_relas = pool.d_relas.ensure<GpuRelaWork>(total_kept_relas);
@@ -1911,20 +2298,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     res.timings.stage_h2d_ms = ms_since(t0);
     t0 = Clock::now();
 
-    // 11. GPU Kernels: Fill + Scatter Copy + Apply Relocations (all queued on default stream)
-    if (!h_fills.empty()) {
-        dim3 grid(256, (uint32_t)h_fills.size());
-        k_fill_out_sections<<<grid, 256>>>(d_out_img, d_fills, (uint32_t)h_fills.size());
-    }
-    if (!copy_descs_small.empty()) {
-        uint32_t nwarps = (uint32_t)copy_descs_small.size();
-        uint32_t grd = (nwarps + 7u) / 8u;
-        k_scatter_sections_small<<<grd, 256>>>(d_out_img, d_stage, d_small, nwarps);
-    }
-    if (!copy_descs_large.empty()) {
-        dim3 grid(128, (uint32_t)copy_descs_large.size());
-        k_scatter_sections_large<<<grid, 256>>>(d_out_img, d_stage, d_large, (uint32_t)copy_descs_large.size());
-    }
+    // 11. GPU Relocations (runs on default stream right after already-queued scatter!)
     if (total_kept_relas > 0) {
         uint32_t grd = (total_kept_relas + 255u) / 256u;
         k_apply_relocs<<<grd, 256>>>(d_out_img, d_relas, total_kept_relas, d_err, d_err + 1);
@@ -1963,7 +2337,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             return true;
         };
 
-        h_ks_pin = pool.h_ks_syms.ensure<KallsymsSymInput>(ks_layout.reserved_num_syms + 64);
+        h_ks_pin = pool.h_ks_syms.ensure<KallsymsSymInput>(ks_layout.reserved_num_syms + 64, cudaHostAllocWriteCombined);
         std::atomic<uint32_t> write_cursor{0};
         parallel_for(pending_obj_ksyms.size(), opts.num_threads, [&](size_t b, size_t e, int) {
             // Chunked atomic reservation -> zero contention + zero second compaction pass!
@@ -2018,7 +2392,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         final_ksym_cnt = cur_n;
     }
 
-    cudaDeviceSynchronize();
+    cudaStreamSynchronize(0);
     cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("CUDA error in GPU copy/reloc: ") + cudaGetErrorString(ce);
@@ -2042,7 +2416,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                                        true, abs_percpu, err)) {
             return false;
         }
-        cudaDeviceSynchronize();
+        cudaStreamSynchronize(0);
     }
     res.timings.gpu_kallsyms_ms = ms_since(t0);
     t0 = Clock::now();
@@ -2080,7 +2454,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         }
         if (sp.has_extable || sp.has_orc || sp.has_sort_needed_flag) {
             if (!gpu_run_sorttable(d_out_img, sp, err)) return false;
-            cudaDeviceSynchronize();
+            cudaStreamSynchronize(0);
         }
     }
     res.timings.gpu_sorttable_ms = ms_since(t0);
@@ -2187,15 +2561,6 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         uint64_t shoff = align_up(shstrtab_off + shstrtab.size(), 8);
         uint64_t total_elf_size = shoff + shdrs.size() * sizeof(elf64::Shdr);
 
-        // Pinned DMA D2H (~2.0 ms for 40 MB at 20 GB/s!)
-        uint8_t* h_pin = pool.h_out_img.ensure<uint8_t>(total_elf_size);
-        if (load_img_end > 0) {
-            cudaMemcpy(h_pin, d_out_img, load_img_end, cudaMemcpyDeviceToHost);
-        }
-        if (total_elf_size > load_img_end) {
-            std::memset(h_pin + load_img_end, 0, total_elf_size - load_img_end);
-        }
-
         elf64::Ehdr eh{};
         eh.e_ident[0] = 0x7f; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
         eh.e_ident[4] = 2; eh.e_ident[5] = 1; eh.e_ident[6] = 1;
@@ -2212,23 +2577,68 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         eh.e_shnum = (uint16_t)shdrs.size();
         eh.e_shstrndx = (uint16_t)shstrndx;
 
-        std::memcpy(h_pin, &eh, sizeof(eh));
-        if (!phdrs.empty()) std::memcpy(h_pin + sizeof(eh), phdrs.data(), phdrs.size() * sizeof(Elf64Phdr));
-        if (opts.emit_symtab) {
-            std::memcpy(h_pin + symtab_off, out_symtab.data(), out_symtab.size() * sizeof(elf64::Sym));
-            std::memcpy(h_pin + strtab_off, out_strtab.data(), out_strtab.size());
-        }
-        std::memcpy(h_pin + shstrtab_off, shstrtab.data(), shstrtab.size());
-        std::memcpy(h_pin + shoff, shdrs.data(), shdrs.size() * sizeof(elf64::Shdr));
+        uint8_t* h_pin = pool.h_out_img.ensure<uint8_t>(total_elf_size, cudaHostAllocDefault);
+        bool can_vram_bz = opts.keep_vmlinux_in_vram && opts.reuse_pinned_out &&
+                           (total_elf_size <= out_dev_buf.cap);
+        if (can_vram_bz) {
+            // Patch ELF header + phdrs (~344 B) and tail shstrtab + shdrs (~3 KB) directly into d_out_img in VRAM!
+            // Then kick off async D2H on stream_vmlinux so GPU bzImage can run IMMEDIATELY on stream_bzimage!
+            pool.ensure_streams();
+            size_t hdr_bytes = sizeof(eh) + phdrs.size() * sizeof(Elf64Phdr);
+            std::memcpy(h_pin, &eh, sizeof(eh));
+            if (!phdrs.empty()) std::memcpy(h_pin + sizeof(eh), phdrs.data(), phdrs.size() * sizeof(Elf64Phdr));
+            cudaMemcpyAsync(d_out_img, h_pin, hdr_bytes, cudaMemcpyHostToDevice, 0);
 
-        if (opts.reuse_pinned_out) {
+            if (total_elf_size > load_img_end) {
+                size_t tail_bytes = (size_t)(total_elf_size - load_img_end);
+                std::memset(h_pin + load_img_end, 0, tail_bytes);
+                if (opts.emit_symtab) {
+                    std::memcpy(h_pin + symtab_off, out_symtab.data(), out_symtab.size() * sizeof(elf64::Sym));
+                    std::memcpy(h_pin + strtab_off, out_strtab.data(), out_strtab.size());
+                }
+                std::memcpy(h_pin + shstrtab_off, shstrtab.data(), shstrtab.size());
+                std::memcpy(h_pin + shoff, shdrs.data(), shdrs.size() * sizeof(elf64::Shdr));
+                cudaMemcpyAsync(d_out_img + load_img_end, h_pin + load_img_end, tail_bytes, cudaMemcpyHostToDevice, 0);
+            }
+            cudaEventRecord(pool.ev_vmlinux_ready, 0);
+            cudaStreamWaitEvent(pool.stream_vmlinux, pool.ev_vmlinux_ready, 0);
+            // Only need to D2H [hdr_bytes .. load_img_end) since h_pin already has [0..hdr_bytes) and [load_img_end..total)!
+            if (load_img_end > hdr_bytes) {
+                cudaMemcpyAsync(h_pin + hdr_bytes, d_out_img + hdr_bytes, load_img_end - hdr_bytes,
+                                cudaMemcpyDeviceToHost, pool.stream_vmlinux);
+            }
+            cudaEventRecord(pool.ev_vmlinux_d2h, pool.stream_vmlinux);
             res.elf_ptr = h_pin;
             res.elf_size = total_elf_size;
+            res.d_elf_ptr = d_out_img;
+            res.d2h_async_pending = true;
         } else {
-            res.elf_bytes.resize(total_elf_size);
-            std::memcpy(res.elf_bytes.data(), h_pin, total_elf_size);
-            res.elf_ptr = res.elf_bytes.data();
-            res.elf_size = total_elf_size;
+            // Pinned DMA D2H (~2.0 ms for 40 MB at 20 GB/s!)
+            if (load_img_end > 0) {
+                cudaMemcpy(h_pin, d_out_img, load_img_end, cudaMemcpyDeviceToHost);
+            }
+            if (total_elf_size > load_img_end) {
+                std::memset(h_pin + load_img_end, 0, total_elf_size - load_img_end);
+            }
+
+            std::memcpy(h_pin, &eh, sizeof(eh));
+            if (!phdrs.empty()) std::memcpy(h_pin + sizeof(eh), phdrs.data(), phdrs.size() * sizeof(Elf64Phdr));
+            if (opts.emit_symtab) {
+                std::memcpy(h_pin + symtab_off, out_symtab.data(), out_symtab.size() * sizeof(elf64::Sym));
+                std::memcpy(h_pin + strtab_off, out_strtab.data(), out_strtab.size());
+            }
+            std::memcpy(h_pin + shstrtab_off, shstrtab.data(), shstrtab.size());
+            std::memcpy(h_pin + shoff, shdrs.data(), shdrs.size() * sizeof(elf64::Shdr));
+
+            if (opts.reuse_pinned_out) {
+                res.elf_ptr = h_pin;
+                res.elf_size = total_elf_size;
+            } else {
+                res.elf_bytes.resize(total_elf_size);
+                std::memcpy(res.elf_bytes.data(), h_pin, total_elf_size);
+                res.elf_ptr = res.elf_bytes.data();
+                res.elf_size = total_elf_size;
+            }
         }
     }
 

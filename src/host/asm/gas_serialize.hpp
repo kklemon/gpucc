@@ -45,11 +45,36 @@ struct MiniTuSlice {
 
 struct MiniGasWavePack {
     std::vector<MiniTuSlice>   tus;
+
+    // Zero-copy view pointers backed by double-buffered pinned host memory (0 vector copy, 0 page faults!)
+    const MiniFuncDesc*  funcs_ptr   = nullptr;
+    size_t               funcs_cnt   = 0;
+    const MiniAliasDesc* aliases_ptr = nullptr;
+    size_t               aliases_cnt = 0;
+    const IrOp*          ops_ptr     = nullptr;
+    size_t               ops_cnt     = 0;
+    const char*          strs_ptr    = nullptr;
+    size_t               strs_cnt    = 0;
+    const char*          asms_ptr    = nullptr;
+    size_t               asms_cnt    = 0;
+
+    // Fallback owned storage when pinned memory is unavailable
     std::vector<MiniFuncDesc>  funcs;
     std::vector<MiniAliasDesc> aliases;
     std::vector<IrOp>          ops;
     std::vector<char>          strs;
     std::vector<char>          asms;
+
+    const MiniFuncDesc*  funcs_data()   const { return funcs_ptr   ? funcs_ptr   : funcs.data(); }
+    size_t               funcs_size()   const { return funcs_ptr   ? funcs_cnt   : funcs.size(); }
+    const MiniAliasDesc* aliases_data() const { return aliases_ptr ? aliases_ptr : aliases.data(); }
+    size_t               aliases_size() const { return aliases_ptr ? aliases_cnt : aliases.size(); }
+    const IrOp*          ops_data()     const { return ops_ptr     ? ops_ptr     : ops.data(); }
+    size_t               ops_size()     const { return ops_ptr     ? ops_cnt     : ops.size(); }
+    const char*          strs_data()    const { return strs_ptr    ? strs_ptr    : strs.data(); }
+    size_t               strs_size()    const { return strs_ptr    ? strs_cnt    : strs.size(); }
+    const char*          asms_data()    const { return asms_ptr    ? asms_ptr    : asms.data(); }
+    size_t               asms_size()    const { return asms_ptr    ? asms_cnt    : asms.size(); }
 };
 
 struct TuAsmInput {
