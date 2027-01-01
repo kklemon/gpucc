@@ -182,6 +182,98 @@ static struct crossing cross_init = { 31, 0x2aaaaaaa, -5, 1, 0x3edcba9876543210U
 struct pack_one { unsigned char p : 3; unsigned long long q : 63; signed char r : 5; };
 #pragma pack()
 
+// Assignments that do not always run
+static int identity(int x) { return x; }
+static int maybe_assign(int x) {
+    int a = 0, b = 0, c = 1, d = 0;
+    identity(x) && (a = 1);
+    identity(x) || (b = 1);
+    identity(x) ? (c = 1) : (c = 2);
+    (identity(x) ? (void)0 : (void)(d = 1));
+    int r = 0;
+    if (a) r += 1;
+    if (b) r += 10;
+    if (c == 2) r += 100;
+    if (d) r += 1000;
+    return r;
+}
+
+// __int128
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+typedef unsigned long mode_ti __attribute__((mode(TI)));
+static i128 wide_minus = -5;
+static const u128 wide_table[2] = { ((u128)1 << 100) + 7, (u128)-1 / 10 };
+static long wide_folded = (long)(((u128)0x123 << 70) >> 66);
+__attribute__((noinline)) static i128 wide_args(int a, int b, int c, int d, int e, i128 x, int f, i128 y) {
+    return x * 10 + y + a + b + c + d + e + f;
+}
+static i128 wide_sum(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    i128 sum = 0;
+    while (n--) { sum += va_arg(ap, int); sum += va_arg(ap, i128); }
+    va_end(ap);
+    return sum;
+}
+static int int128_test(void) {
+    i128 big = (i128)1 << 100, x = 5;
+    CHECK(sizeof(i128) == 16 && sizeof(__uint128_t) == 16 && sizeof(mode_ti) == 16 && (__uint128_t)-1 > 0);
+    CHECK(wide_minus == -5 && wide_table[0] - 7 == (u128)big && wide_table[1] * 10 + 5 == (u128)-1 && wide_folded == 0x1230);
+    CHECK((unsigned long)(big >> 64) == 1ul << 36 && (long)big == 0 && (int)(big % 1000003) == (int)(big - big / 1000003 * 1000003));
+    CHECK(-big < 0 && ~big == -big - 1 && !(big - big) && (big ? 1 : 0) && big > 5 && -1 < big && (u128)-1 > (u128)big);
+    CHECK((-big >> 100) == -1 && ((u128)-big >> 100) == 0xfffffff && (i128)(-big / 3) * 3 + (-big % 3) == -big);
+    CHECK(x++ == 5 && x == 6 && --x == 5 && (x *= -2) == -10 && (x /= 3) == -3 && (x <<= 70) == -((i128)3 << 70));
+    CHECK((double)big == 0x1p100 && (i128)-0x1.8p99 == -(big + (big >> 1)) / 2 && (float)(u128)-1 > 3e38f);
+    CHECK(wide_args(1, 2, 3, 4, 5, big, 6, -21) == 10 * big && wide_sum(4, 1, big, 2, -big, 3, big, 4, (i128)5) == big + 15);
+    unsigned char small;
+    i128 wide;
+    u128 uwide;
+    CHECK(!__builtin_add_overflow(200, 55, &small) && small == 255 && __builtin_add_overflow(200, 56, &small));
+    CHECK(__builtin_mul_overflow(~0ul, ~0ul, &wide) && !__builtin_mul_overflow(~0ul, ~0ul, &uwide) && (unsigned long)uwide == 1);
+    CHECK(__builtin_add_overflow((i128)1 << 126, (i128)1 << 126, &wide) && !__builtin_mul_overflow(big, 1 << 26, &wide));
+    return failures;
+}
+
+// _Complex
+typedef double _Complex cdouble;
+typedef float _Complex cfloat;
+static cdouble cplx_init = (1 + 2i) * (3 - 4i) / (1 + 1i), cplx_table[2] = { 3, -1.5i };
+static _Complex int cplx_int_init = 5 + 6i;
+static struct { char c; cfloat f; } cplx_member = { 1, ~(2.5f + 1i) };
+__attribute__((noinline)) static cdouble cplx_args(int a, cdouble x, float b, cfloat y, cdouble z, cdouble u, cdouble v) {
+    return a * x + b * y - z / u + v;
+}
+__attribute__((noinline)) static cfloat cplx_narrow(cdouble x) { return x; }
+static cdouble cplx_sum(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    cdouble sum = 0;
+    while (n--) { sum += va_arg(ap, cdouble); sum += va_arg(ap, cfloat); }
+    va_end(ap);
+    return sum;
+}
+static int complex_test(void) {
+    cdouble a = 1.5 + 2.5i, b = { 2 }, r;
+    cfloat f = 2 - 1i;
+    CHECK(sizeof a == 16 && sizeof f == 8 && sizeof(_Complex char) == 2 && sizeof(_Complex long double) == 32);
+    CHECK(cplx_init == 6 - 4i && cplx_table[1] == -1.5i && cplx_int_init == 5 + 6i && cplx_member.f == 2.5 - 1i);
+    CHECK(a + f == 3.5 + 1.5i && a - 1 == 0.5 + 2.5i && 1 - a == -0.5 - 2.5i && a * f == 5.5 + 3.5i && a * 2 == 3 + 5i);
+    CHECK((5 + 5i) / f == 1 + 3i && a / 2 == 0.75 + 1.25i && 5 / f == 2 + 1i && -a == -1.5 - 2.5i && ~a == 1.5 - 2.5i);
+    CHECK(a != b && b == 2 && !(a - a) && (a ? 1 : 0) && (_Bool)1i && (a && b));
+    __real__ a = 7; __imag__ a += 1; __imag__ f *= 3;
+    CHECK(__real__ a == 7 && __imag__ a == 3.5 && __imag__ f == -3 && *&__real__ a == 7 && __imag__ 5 == 0);
+    r = a; r += f; r *= 2i;
+    CHECK(r == -1 + 18i && r++ == -1 + 18i && r == 18i && cplx_narrow(a) == 7 + 3.5i);
+    CHECK(cplx_args(2, a, 0.5f, 4i, 6, 2, 1i) == 11 + 10i && cplx_sum(2, a, f, 1.0i, (cfloat)2) == 11 + 1.5i);
+    _Complex int i = 7 + 9i;
+    CHECK(i * (2 + 3i) == -13 + 39i && i / (3 - 5i) == -1 + 1i && i / 3 == 2 + 3i && (_Complex int)(a + 0.75) == 7 + 3i);
+    cdouble inf = __builtin_complex(__builtin_inf(), 0.0) * (1 + 1i);
+    CHECK(__real__ inf == __builtin_inf() && __imag__ inf == __builtin_inf());
+    CHECK(_Generic(f * a, cdouble: 1, default: 0) && _Generic(__real__ f, float: 1, default: 0) && __real__ ({ (cdouble){ 3, }; }) == 3);
+    return failures;
+}
+
 int main(void) {
     // va_arg of a struct in registers, then on the stack
     struct mixed m = { 1, 2.5 };
@@ -233,6 +325,12 @@ int main(void) {
     CHECK(cr.d == 0x3edcba9876543211ULL && cr.c == -8 && cr.b == 0x3ffffff8 && cr.a == 31 && cr.t);
     struct pack_one po = { 5, 0x7edcba9876543210ULL, -9 };
     CHECK(sizeof po == 9 && po.p == 5 && po.q == 0x7edcba9876543210ULL && po.r == -9);
+    CHECK(maybe_assign(0) == 1110 && maybe_assign(1) == 1);
+    int128_test();
+    complex_test();
+    CHECK(0.3 == 0x1.3333333333333p-2 && 3.14159265358979323846 == 0x1.921fb54442d18p+1 && 1e23 == 0x1.52d02c7e14af6p+76);
+    CHECK(5e-324 > 0 && 2.2250738585072014e-308 == 0x1p-1022 && 1e-400 == 0 && 9007199254740993.0000000000000000000000000000001 == 0x1.0000000000001p+53 + 0);
+    CHECK(sizeof(char[1 + (("12")[0] == '1' ? "ab"[2] + 3 : 9)]) == 4);
     CHECK("\x{41}"[0] == 'A' && "\o{101}"[0] == 'A' && 0o52 == 42);
 
     CHECK(branch == 2);
