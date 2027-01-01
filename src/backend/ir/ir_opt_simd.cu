@@ -782,7 +782,7 @@ struct VecAnalysis {
 };
 
 __device__ __noinline__ bool build_vec_dag(
-    const IrOp* ops, const LoopDesc& ld, uint32_t cfl,
+    const IrOp* ops, uint32_t cur_n, const LoopDesc& ld, uint32_t cfl,
     SimdWorkerScratch& sc, VecAnalysis& va)
 {
     va = {};
@@ -792,6 +792,7 @@ __device__ __noinline__ bool build_vec_dag(
     uint16_t body_gd = 0u, body_xd = 0u;
     int32_t  mod_rbp[16];
     uint32_t n_mod_rbp = 0u;
+    bool     spills_private = true;
     for (uint32_t k = ld.body_start; k < ld.step_start; k++) {
         const IrOp& o = ops[k];
         SimdOpEff ef = simd_op_effects(o);
@@ -799,8 +800,18 @@ __device__ __noinline__ bool build_vec_dag(
         body_xd |= ef.xd;
         if ((o.op == IR_MOV_MR64 || o.op == IR_MOV_MR32 || o.op == IR_MOV_MR16 || o.op == IR_MOV_MR8 ||
              o.op == IR_MOVSD_MX || o.op == IR_MOVSS_MX) && o.r1 == RBP) {
-            if (n_mod_rbp < 16u) mod_rbp[n_mod_rbp++] = (int32_t)(int64_t)o.imm;
-            else return false;
+            int32_t d = (int32_t)(int64_t)o.imm;
+            if (o.op == IR_MOV_MR16 || o.op == IR_MOV_MR8 || d > -8 || (d & 3) != 0) {
+                spills_private = false;
+            }
+            bool dup = false;
+            for (uint32_t s = 0u; s < n_mod_rbp; s++) {
+                if (mod_rbp[s] == d) { dup = true; break; }
+            }
+            if (!dup) {
+                if (n_mod_rbp < 16u) mod_rbp[n_mod_rbp++] = d;
+                else return false;
+            }
         }
     }
     va.body_gp_def  = body_gd;
@@ -809,9 +820,54 @@ __device__ __noinline__ bool build_vec_dag(
     auto is_rbp_mod = [&](int32_t disp) -> bool {
         for (uint32_t i = 0u; i < n_mod_rbp; i++) {
             int32_t d = mod_rbp[i];
-            if (disp >= d - 8 && disp <= d + 8) return true;
+            if (disp >= d - 7 && disp <= d + 7) return true;
         }
         return false;
+    };
+
+    // Check if modified [rbp+disp] slots are strictly iteration-private SSA temporaries:
+    // - pairwise non-overlapping (>= 8 bytes apart),
+    // - zero address-taken RBP (`IR_LEA`/`IR_LEA_SIB`/`IR_MOV_RR64` from RBP) anywhere in the function,
+    // - zero accesses to [d-7..d+7] anywhere outside [ld.replace_start .. ld.B] or in header/step.
+    if (n_mod_rbp > 0u && spills_private) {
+        for (uint32_t i = 0u; i < n_mod_rbp && spills_private; i++) {
+            for (uint32_t j = i + 1u; j < n_mod_rbp; j++) {
+                int32_t diff = mod_rbp[i] - mod_rbp[j];
+                if (diff > -8 && diff < 8) { spills_private = false; break; }
+            }
+        }
+        for (uint32_t k = 0u; k < cur_n && spills_private; k++) {
+            const IrOp& o = ops[k];
+            if (o.op == IR_NOP || o.op == IR_LEAVE) continue;
+            if (k <= 2u && o.op == IR_MOV_RR64 && o.r1 == RBP && o.r2 == RSP) continue;
+            if ((o.op == IR_LEA && o.r2 == RBP) ||
+                (o.op == IR_LEA_SIB && (o.r2 == RBP || (o.aux & 0xFFu) == RBP)) ||
+                (o.op == IR_MOV_RR64 && o.r2 == RBP)) {
+                spills_private = false;
+                break;
+            }
+            bool in_replaced_loop = (k >= ld.replace_start && k < ld.H) ||
+                                    (k >= ld.body_start && k < ld.step_start);
+            if (!in_replaced_loop) {
+                if (o.r1 == RBP || o.r2 == RBP) {
+                    int32_t disp = (int32_t)(int64_t)o.imm;
+                    if (is_rbp_mod(disp)) { spills_private = false; break; }
+                }
+            }
+        }
+    }
+
+    uint16_t rbp_spill_node[16];
+    uint8_t  rbp_spill_et[16];
+    for (uint32_t s = 0u; s < 16u; s++) {
+        rbp_spill_node[s] = INVALID_NODE;
+        rbp_spill_et[s]   = ET_NONE;
+    }
+    auto find_spill_slot = [&](int32_t d) -> int {
+        for (uint32_t s = 0u; s < n_mod_rbp; s++) {
+            if (mod_rbp[s] == d) return (int)s;
+        }
+        return -1;
     };
 
     auto add_node = [&](uint8_t kind, uint8_t et = ET_NONE, uint8_t r1 = 0u,
@@ -1008,8 +1064,14 @@ __device__ __noinline__ bool build_vec_dag(
                     gp[o.r1] = stk[sp_depth - 1u - depth];
                 } else if (o.r2 == RBP) {
                     int32_t d = (int32_t)(int64_t)o.imm;
-                    if (is_rbp_mod(d)) return false;
-                    gp[o.r1] = add_node(DK_INV_RBP_64, ET_I64, 0u, INVALID_NODE, INVALID_NODE, 0, (uint64_t)(int64_t)d);
+                    if (is_rbp_mod(d)) {
+                        if (!spills_private) return false;
+                        int s = find_spill_slot(d);
+                        if (s < 0 || rbp_spill_node[s] == INVALID_NODE || rbp_spill_et[s] != ET_I64) return false;
+                        gp[o.r1] = rbp_spill_node[s];
+                    } else {
+                        gp[o.r1] = add_node(DK_INV_RBP_64, ET_I64, 0u, INVALID_NODE, INVALID_NODE, 0, (uint64_t)(int64_t)d);
+                    }
                 } else {
                     mark_read_gp(o.r2);
                     uint16_t an = gp[o.r2];
@@ -1031,8 +1093,14 @@ __device__ __noinline__ bool build_vec_dag(
             case IR_MOVSXD_RM: {
                 if (o.r2 == RBP) {
                     int32_t d = (int32_t)(int64_t)o.imm;
-                    if (is_rbp_mod(d)) return false;
-                    gp[o.r1] = add_node(DK_INV_RBP_32, ET_I32, 0u, INVALID_NODE, INVALID_NODE, 0, (uint64_t)(int64_t)d);
+                    if (is_rbp_mod(d)) {
+                        if (!spills_private) return false;
+                        int s = find_spill_slot(d);
+                        if (s < 0 || rbp_spill_node[s] == INVALID_NODE || rbp_spill_et[s] != ET_I32) return false;
+                        gp[o.r1] = rbp_spill_node[s];
+                    } else {
+                        gp[o.r1] = add_node(DK_INV_RBP_32, ET_I32, 0u, INVALID_NODE, INVALID_NODE, 0, (uint64_t)(int64_t)d);
+                    }
                 } else {
                     mark_read_gp(o.r2);
                     uint16_t an = gp[o.r2];
@@ -1297,9 +1365,15 @@ __device__ __noinline__ bool build_vec_dag(
                 uint64_t req_sc = (et == ET_F64) ? 3ULL : 2ULL;
                 if (o.r2 == RBP) {
                     int32_t d = (int32_t)(int64_t)o.imm;
-                    if (is_rbp_mod(d)) return false;
-                    xm[o.r1] = add_node((et == ET_F64) ? DK_INV_RBP_F64 : DK_INV_RBP_F32, et, 0u,
-                                        INVALID_NODE, INVALID_NODE, 0, (uint64_t)(int64_t)d);
+                    if (is_rbp_mod(d)) {
+                        if (!spills_private) return false;
+                        int s = find_spill_slot(d);
+                        if (s < 0 || rbp_spill_node[s] == INVALID_NODE || rbp_spill_et[s] != et) return false;
+                        xm[o.r1] = rbp_spill_node[s];
+                    } else {
+                        xm[o.r1] = add_node((et == ET_F64) ? DK_INV_RBP_F64 : DK_INV_RBP_F32, et, 0u,
+                                            INVALID_NODE, INVALID_NODE, 0, (uint64_t)(int64_t)d);
+                    }
                 } else {
                     mark_read_gp(o.r2);
                     uint16_t an = gp[o.r2];
@@ -1334,10 +1408,21 @@ __device__ __noinline__ bool build_vec_dag(
             // Stores
             case IR_MOVSD_MX:
             case IR_MOVSS_MX: {
-                if (o.r1 == RBP) return false;
+                uint8_t et = (o.op == IR_MOVSD_MX) ? ET_F64 : ET_F32;
+                if (o.r1 == RBP) {
+                    if (!spills_private) return false;
+                    int s = find_spill_slot((int32_t)(int64_t)o.imm);
+                    if (s < 0) return false;
+                    mark_read_xmm(o.r2);
+                    uint16_t vn = xm[o.r2];
+                    if (!is_vec_or_scalar_ok(vn, et)) return false;
+                    if (sc.dag[vn].kind == DK_INV_XMM) sc.dag[vn].et = et;
+                    rbp_spill_node[s] = vn;
+                    rbp_spill_et[s]   = et;
+                    break;
+                }
                 mark_read_gp(o.r1);
                 mark_read_xmm(o.r2);
-                uint8_t et = (o.op == IR_MOVSD_MX) ? ET_F64 : ET_F32;
                 uint64_t req_sc = (et == ET_F64) ? 3ULL : 2ULL;
                 uint16_t an = gp[o.r1], vn = xm[o.r2];
                 if (an == INVALID_NODE || sc.dag[an].kind != DK_ADDR || sc.dag[an].imm != req_sc) return false;
@@ -1358,10 +1443,20 @@ __device__ __noinline__ bool build_vec_dag(
             }
             case IR_MOV_MR32:
             case IR_MOV_MR64: {
-                if (o.r1 == RBP) return false;
+                uint8_t et = (o.op == IR_MOV_MR64) ? ET_I64 : ET_I32;
+                if (o.r1 == RBP) {
+                    if (!spills_private) return false;
+                    int s = find_spill_slot((int32_t)(int64_t)o.imm);
+                    if (s < 0) return false;
+                    mark_read_gp(o.r2);
+                    uint16_t vn = gp[o.r2];
+                    if (!is_vec_or_scalar_ok(vn, et)) return false;
+                    rbp_spill_node[s] = vn;
+                    rbp_spill_et[s]   = et;
+                    break;
+                }
                 mark_read_gp(o.r1);
                 mark_read_gp(o.r2);
-                uint8_t et = (o.op == IR_MOV_MR64) ? ET_I64 : ET_I32;
                 uint64_t req_sc = (et == ET_I64) ? 3ULL : 2ULL;
                 uint16_t an = gp[o.r1], vn = gp[o.r2];
                 if (an == INVALID_NODE || sc.dag[an].kind != DK_ADDR || sc.dag[an].imm != req_sc) return false;
@@ -3690,7 +3785,7 @@ __global__ void k_ir_opt_simd(
                     if (!match_1x_counted_loop(sc.work, cur_n, B, ld)) continue;
 
                     VecAnalysis& va = *reinterpret_cast<VecAnalysis*>(sc.pad_va);
-                    bool dag_ok = build_vec_dag(sc.work, ld, cfl, sc, va);
+                    bool dag_ok = build_vec_dag(sc.work, cur_n, ld, cfl, sc, va);
 
                     if (!liv_ready) {
                         liv_ok    = compute_bb_liveness(sc.work, cur_n, ret_gp, ret_xmm, sc, num_bbs);
