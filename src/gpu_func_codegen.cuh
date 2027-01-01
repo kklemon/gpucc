@@ -7469,6 +7469,7 @@ struct FuncCompilerT {
             uint8_t  allow_mem;
             uint8_t  allow_imm;
             uint8_t  want_qreg;     // 'q'/'Q' -> prefer RAX/RCX/RDX/RBX
+            uint8_t  is_xmm;        // 'x': `reg` is an XMM register, val_slot has 16 bytes
             uint8_t  is_reg_var;    // global register var (`current_stack_pointer` -> %rsp directly!)
             int8_t   fixed_reg;     // -1 if none, else 0..15
             int8_t   tied_to;       // -1 if none, else output idx
@@ -7478,7 +7479,7 @@ struct FuncCompilerT {
         AsmOp ops[MAX_ASM_OPS];
         int n_ops = 0;
         int n_outputs = 0;
-        uint32_t clobber_mask = 0;
+        uint32_t clobber_mask = 0, clobber_xmm = 0;
 
         auto parse_cc_str = [](const char* s, uint32_t l) -> uint8_t {
             if (dev_streq_cstr(s, l, "e") || dev_streq_cstr(s, l, "z")) return CC_E;
@@ -7548,6 +7549,7 @@ struct FuncCompilerT {
                     else if (ch == 'A') { op.fixed_reg = RAX; op.allow_reg = 1; clobber_mask |= (1u << RDX); }
                     else if (ch == 'q' || ch == 'Q') { op.allow_reg = 1; op.want_qreg = 1; }
                     else if (ch == 'r' || ch == 'R' || ch == 'l' || ch == 'U') { op.allow_reg = 1; }
+                    else if (ch == 'x' || ch == 'v') { op.is_xmm = 1; op.allow_reg = 1; }
                     else if (ch == 'g') { op.allow_reg = 1; op.allow_mem = 1; op.allow_imm = 1; }
                     else if (ch == 'm' || ch == 'o' || ch == 'V') { op.allow_mem = 1; }
                     else if (ch == 'p') { op.allow_imm = 1; op.allow_reg = 1; }
@@ -7597,7 +7599,9 @@ struct FuncCompilerT {
                         uint32_t cll = decode_strs(cl, 31);
                         const char* r = (cll > 0 && cl[0] == '%') ? (cl + 1) : cl;
                         uint32_t rl = (cll > 0 && cl[0] == '%') ? (cll - 1) : cll;
-                        if (dev_streq_cstr(r, rl, "rax") || dev_streq_cstr(r, rl, "eax") || dev_streq_cstr(r, rl, "ax") || dev_streq_cstr(r, rl, "al")) clobber_mask |= (1u << RAX);
+                        if (rl >= 4 && rl <= 5 && r[0] == 'x' && r[1] == 'm' && r[2] == 'm') {
+                            clobber_xmm |= 1u << ((rl == 4 ? r[3] - '0' : 10 * (r[3] - '0') + (r[4] - '0')) & 15);
+                        } else if (dev_streq_cstr(r, rl, "rax") || dev_streq_cstr(r, rl, "eax") || dev_streq_cstr(r, rl, "ax") || dev_streq_cstr(r, rl, "al")) clobber_mask |= (1u << RAX);
                         else if (dev_streq_cstr(r, rl, "rcx") || dev_streq_cstr(r, rl, "ecx") || dev_streq_cstr(r, rl, "cx") || dev_streq_cstr(r, rl, "cl")) clobber_mask |= (1u << RCX);
                         else if (dev_streq_cstr(r, rl, "rdx") || dev_streq_cstr(r, rl, "edx") || dev_streq_cstr(r, rl, "dx") || dev_streq_cstr(r, rl, "dl")) clobber_mask |= (1u << RDX);
                         else if (dev_streq_cstr(r, rl, "rbx") || dev_streq_cstr(r, rl, "ebx") || dev_streq_cstr(r, rl, "bx") || dev_streq_cstr(r, rl, "bl")) clobber_mask |= (1u << RBX);
@@ -7725,10 +7729,16 @@ struct FuncCompilerT {
         // Pass 3c: allocate GP registers for remaining reg and mem_reg operands
         static const uint8_t Q_POOL[14] = {RAX, RCX, RDX, RBX, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15};
         static const uint8_t R_POOL[14] = {RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15};
+        uint32_t used_xmm = clobber_xmm;
         for (int i = 0; i < n_ops; i++) {
             AsmOp& op = ops[i];
             if (op.tied_to >= 0 || op.fixed_reg >= 0) continue;
             if (op.kind != 0 && op.kind != 1) continue;
+            if (op.is_xmm && op.kind == 0) {
+                while (op.reg < 15 && (used_xmm & (1u << op.reg))) op.reg++;
+                used_xmm |= 1u << op.reg;
+                continue;
+            }
             const uint8_t* pool = op.want_qreg ? Q_POOL : R_POOL;
             uint32_t avoid = used_regs | clobber_mask;
             int chosen = -1;
@@ -7750,6 +7760,7 @@ struct FuncCompilerT {
                 int t = ops[i].tied_to;
                 ops[i].kind = ops[t].kind;
                 ops[i].reg  = ops[t].reg;
+                ops[i].is_xmm = ops[t].is_xmm;
                 ops[i].sym_id = ops[t].sym_id;
                 ops[i].imm_val = ops[t].imm_val;
             }
@@ -7779,8 +7790,13 @@ struct FuncCompilerT {
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
                     op.addr_slot = alloc_stack(8, 8);
                     a.mov_mr64(RBP, op.addr_slot, RAX);
-                    op.val_slot = alloc_stack(8, 8);
-                    if (op.kind == 1) {
+                    op.val_slot = op.is_xmm ? alloc_stack(16, 16) : alloc_stack(8, 8);
+                    if (op.is_xmm && op.kind == 0) {
+                        if (op.is_rw) {
+                            emit_load(lv.type_id, RAX, 0, lv.addr_space);
+                            emit_store(lv.type_id, RBP, op.val_slot);
+                        }
+                    } else if (op.kind == 1) {
                         // mem_reg: val_slot holds the lvalue ADDRESS to load into (%reg)!
                         a.mov_mr64(RBP, op.val_slot, RAX);
                     } else if (op.is_rw && op.kind == 0) {
@@ -7796,7 +7812,10 @@ struct FuncCompilerT {
                     op.expr_tid = dt;
                     uint32_t sz = env->types[dt].size;
                     op.size_bytes = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? (uint8_t)sz : 8;
-                    if (op.tied_to >= 0) {
+                    if (op.is_xmm) {
+                        op.val_slot = (op.tied_to >= 0) ? ops[op.tied_to].val_slot : alloc_stack(16, 16);
+                        if (sz <= 16) emit_store(dt, RBP, op.val_slot);
+                    } else if (op.tied_to >= 0) {
                         // Tied input overwrites output's input val_slot!
                         a.mov_mr64(RBP, ops[op.tied_to].val_slot, RAX);
                         op.val_slot = ops[op.tied_to].val_slot;
@@ -7839,7 +7858,9 @@ struct FuncCompilerT {
         for (int i = 0; i < n_ops; i++) {
             const AsmOp& op = ops[i];
             if (op.is_reg_var) continue;
-            if (op.kind == 0) {
+            if (op.kind == 0 && op.is_xmm) {
+                if (!op.is_output || op.is_rw) emit_xmm_load(op.reg, RBP, op.val_slot, 16);
+            } else if (op.kind == 0) {
                 if (!op.is_output || op.is_rw) {
                     a.mov_rm64(op.reg, RBP, op.val_slot);
                 }
@@ -7961,6 +7982,8 @@ struct FuncCompilerT {
                 if (cur_inline_id > 0) { put_cstr("_i"); put_i64((int64_t)cur_inline_id); }
                 putc_i('_');
                 puts_i(cur.src + op.lbl_off, op.lbl_len);
+            } else if (op.kind == 0 && op.is_xmm) {
+                put_cstr("%xmm"); put_i64(op.reg);
             } else if (op.kind == 0) {
                 put_reg(op.reg, (mod == 'V') ? 'q' : mod, op.size_bytes, mod == 'V');
             } else if (op.kind == 1) {
@@ -8315,7 +8338,8 @@ struct FuncCompilerT {
         for (int i = 0; i < n_ops; i++) {
             const AsmOp& op = ops[i];
             if (op.is_output && op.kind == 0 && !op.is_reg_var) {
-                a.mov_mr64(RBP, op.val_slot, op.reg);
+                if (op.is_xmm) emit_xmm_store(RBP, op.val_slot, op.reg, 16);
+                else a.mov_mr64(RBP, op.val_slot, op.reg);
             }
         }
 
@@ -8331,7 +8355,8 @@ struct FuncCompilerT {
             const AsmOp& op = ops[i];
             if (op.is_reg_var) continue;
             if (op.is_output && (op.kind == 0 || op.kind == 5) && op.addr_slot != 0) {
-                a.mov_rm64(RAX, RBP, op.val_slot);
+                if (op.is_xmm) emit_load(op.expr_tid, RBP, op.val_slot);
+                else a.mov_rm64(RAX, RBP, op.val_slot);
                 a.mov_rm64(RCX, RBP, op.addr_slot);
                 emit_store(op.expr_tid, RCX, 0, op.addr_space);
             }
