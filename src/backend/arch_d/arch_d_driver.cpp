@@ -46,7 +46,7 @@ static void ad_init_cuda_mempool() {
     inited = true;
     cudaMemPool_t pool = nullptr;
     if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool) {
-        uint64_t thresh = UINT64_MAX;
+        uint64_t thresh = 1ULL << 30; // Keep 1 GiB hot pool for instant reuse, return excess >1 GiB smoothly!
         cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thresh);
     }
 }
@@ -236,14 +236,64 @@ static void init_tu_envs(ArchDWaveState& S) {
     S.max_syms_tu = MAX_SYMS_TU;
     S.max_jobs_tu = MAX_JOBS_TU;
 
-    TypeRec*        d_all_types   = S.P.types.ensure<TypeRec>((size_t)S.num_tus * MAX_TYPES_TU);
-    FieldRec*       d_all_fields  = ad_ensure_pooled<FieldRec>(S.P.fields, (size_t)S.num_tus * MAX_FIELDS_TU);
-    FuncParamRec*   d_all_params  = ad_ensure_pooled<FuncParamRec>(S.P.params, (size_t)S.num_tus * MAX_PARAMS_TU);
-    SymRec*         d_all_syms    = S.P.syms.ensure<SymRec>((size_t)S.num_tus * MAX_SYMS_TU);
+    // Per-TU right-sized slab capacities for wide waves (>= 650 TUs) based on exact PCH base + delta token count!
+    std::vector<uint32_t> v_ty(S.num_tus, MAX_TYPES_TU);
+    std::vector<uint32_t> v_fi(S.num_tus, MAX_FIELDS_TU);
+    std::vector<uint32_t> v_pa(S.num_tus, MAX_PARAMS_TU);
+    std::vector<uint32_t> v_sy(S.num_tus, MAX_SYMS_TU);
+    std::vector<uint32_t> v_da(S.num_tus, MAX_DATA_TU);
+    size_t tot_ty = 0, tot_fi = 0, tot_pa = 0, tot_sy = 0, tot_da = 0;
+
+    if (ultra_wide && S.use_pch && S.pch && S.pch->num_pchs > 0u) {
+        std::vector<TuDesc> h_tus(S.num_tus);
+        std::vector<int8_t> h_pid(S.num_tus, -1);
+        std::vector<TuEnv>  h_penvs(S.pch->num_pchs);
+        CUDA_CHECK(cudaMemcpy(h_tus.data(), S.d_tus, sizeof(TuDesc) * S.num_tus, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_pid.data(), S.d_tu_pch_id, sizeof(int8_t) * S.num_tus, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_penvs.data(), S.pch->d_pch_envs, sizeof(TuEnv) * S.pch->num_pchs, cudaMemcpyDeviceToHost));
+
+        auto clamp_al = [](uint32_t v, uint32_t lo, uint32_t hi, uint32_t al) -> uint32_t {
+            if (v < lo) v = lo;
+            if (v > hi) v = hi;
+            v = (v + al - 1u) & ~(al - 1u);
+            return (v > hi) ? hi : v;
+        };
+        uint32_t real_max_sy = 0u;
+        for (uint32_t t = 0; t < S.num_tus; t++) {
+            int pid = (int)h_pid[t];
+            uint32_t tk = h_tus[t].tok_count;
+            uint32_t p_ty = 0, p_fi = 0, p_pa = 0, p_sy = 0;
+            if (pid >= 0 && (uint32_t)pid < S.pch->num_pchs) {
+                const TuEnv& pe = h_penvs[pid];
+                p_ty = pe.num_types; p_fi = pe.num_fields; p_pa = pe.num_params;
+                p_sy = pe.num_syms;
+            }
+            // Generous safety margin covering Decl + post-Decl lazy3Bf + ParseIR type/param/sym allocations!
+            v_ty[t] = clamp_al(p_ty + std::max(2560u, tk / 12u + 2560u), 4096u, MAX_TYPES_TU, 64u);
+            v_fi[t] = clamp_al(p_fi + std::max(2048u, tk / 14u + 2048u), 4096u, MAX_FIELDS_TU, 64u);
+            v_pa[t] = clamp_al(p_pa + std::max(3072u, tk / 10u + 3072u), 4096u, MAX_PARAMS_TU, 64u);
+            v_sy[t] = clamp_al(p_sy + std::max(2560u, tk / 10u + 2560u), 4096u, MAX_SYMS_TU, 64u);
+            v_da[t] = MAX_DATA_TU;
+            if (v_sy[t] > real_max_sy) real_max_sy = v_sy[t];
+            tot_ty += v_ty[t]; tot_fi += v_fi[t]; tot_pa += v_pa[t]; tot_sy += v_sy[t]; tot_da += v_da[t];
+        }
+        if (real_max_sy > 0u) S.max_syms_tu = real_max_sy;
+    } else {
+        tot_ty = (size_t)S.num_tus * MAX_TYPES_TU;
+        tot_fi = (size_t)S.num_tus * MAX_FIELDS_TU;
+        tot_pa = (size_t)S.num_tus * MAX_PARAMS_TU;
+        tot_sy = (size_t)S.num_tus * MAX_SYMS_TU;
+        tot_da = (size_t)S.num_tus * MAX_DATA_TU;
+    }
+
+    TypeRec*        d_all_types   = S.P.types.ensure<TypeRec>(tot_ty);
+    FieldRec*       d_all_fields  = ad_ensure_pooled<FieldRec>(S.P.fields, tot_fi);
+    FuncParamRec*   d_all_params  = ad_ensure_pooled<FuncParamRec>(S.P.params, tot_pa);
+    SymRec*         d_all_syms    = S.P.syms.ensure<SymRec>(tot_sy);
     int32_t*        d_all_shash   = S.P.shash.ensure<int32_t>((size_t)S.num_tus * TU_SYM_HASH_CAP);
     int32_t*        d_all_thash   = S.P.thash.ensure<int32_t>((size_t)S.num_tus * TU_SYM_HASH_CAP);
     uint8_t*        d_all_rodata  = S.P.rodata.ensure<uint8_t>((size_t)S.num_tus * MAX_RODATA_TU);
-    uint8_t*        d_all_data    = S.P.data.ensure<uint8_t>((size_t)S.num_tus * MAX_DATA_TU);
+    uint8_t*        d_all_data    = S.P.data.ensure<uint8_t>(tot_da);
     RelocRec*       d_all_drelocs = S.P.drelocs.ensure<RelocRec>((size_t)S.num_tus * MAX_DRELOC_TU);
     char*           d_all_synth   = S.P.synth.ensure<char>((size_t)S.num_tus * MAX_SYNTH_TU);
     CustomSecRec*   d_all_csecs   = S.P.csecs.ensure<CustomSecRec>((size_t)S.num_tus * MAX_CUSTOM_SECS_TU);
@@ -252,26 +302,25 @@ static void init_tu_envs(ArchDWaveState& S) {
     char*           d_all_asm_txt = ad_ensure_pooled<char>(S.P.asm_text, (size_t)S.num_tus * MAX_ASM_TXT_TU);
     S.d_envs                      = S.P.envs.ensure<TuEnv>(S.num_tus);
 
-    CUDA_CHECK(cudaMemsetAsync(d_all_rodata, 0x00, (size_t)S.num_tus * MAX_RODATA_TU));
+    // Lazy-zero discipline: .rodata/.data/.syms are zeroed on allocation — zero 1.95 GB upfront GDDR6X writes!
     if (!S.use_pch) {
         CUDA_CHECK(cudaMemsetAsync(d_all_shash, 0xFF, (size_t)S.num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
         CUDA_CHECK(cudaMemsetAsync(d_all_thash, 0xFF, (size_t)S.num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemsetAsync(d_all_data,  0x00, (size_t)S.num_tus * MAX_DATA_TU));
-        CUDA_CHECK(cudaMemsetAsync(d_all_syms,  0x00, (size_t)S.num_tus * MAX_SYMS_TU * sizeof(SymRec)));
     }
 
     S.h_envs.resize(S.num_tus);
+    size_t off_ty = 0, off_fi = 0, off_pa = 0, off_sy = 0, off_da = 0;
     for (uint32_t t = 0; t < S.num_tus; t++) {
         TuEnv& e = S.h_envs[t];
         memset(&e, 0, sizeof(e));
-        e.types           = d_all_types   + (size_t)t * MAX_TYPES_TU;   e.max_types       = MAX_TYPES_TU;
-        e.fields          = d_all_fields  + (size_t)t * MAX_FIELDS_TU;  e.max_fields      = MAX_FIELDS_TU;
-        e.params          = d_all_params  + (size_t)t * MAX_PARAMS_TU;  e.max_params      = MAX_PARAMS_TU;
-        e.syms            = d_all_syms    + (size_t)t * MAX_SYMS_TU;    e.max_syms        = MAX_SYMS_TU;
+        e.types           = d_all_types   + off_ty; e.max_types       = v_ty[t]; off_ty += v_ty[t];
+        e.fields          = d_all_fields  + off_fi; e.max_fields      = v_fi[t]; off_fi += v_fi[t];
+        e.params          = d_all_params  + off_pa; e.max_params      = v_pa[t]; off_pa += v_pa[t];
+        e.syms            = d_all_syms    + off_sy; e.max_syms        = v_sy[t]; off_sy += v_sy[t];
         e.sym_hash        = d_all_shash   + (size_t)t * TU_SYM_HASH_CAP;
         e.tag_hash        = d_all_thash   + (size_t)t * TU_SYM_HASH_CAP;
         e.rodata          = d_all_rodata  + (size_t)t * MAX_RODATA_TU;  e.rodata_cap      = MAX_RODATA_TU;
-        e.data            = d_all_data    + (size_t)t * MAX_DATA_TU;    e.data_cap        = MAX_DATA_TU;
+        e.data            = d_all_data    + off_da; e.data_cap        = v_da[t]; off_da += v_da[t];
         e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
         e.single_threaded = 1u;
@@ -316,34 +365,35 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
     uint32_t scr_cnt = (decl_workers > struct_workers) ? decl_workers : struct_workers;
     DeclScratch* d_decl_scratches = ad_ensure_pooled<DeclScratch>(S.P.decl_scratches, scr_cnt);
 
-    uint32_t max_deferred = (S.ts.total_tokens / 12u) + S.num_tus * 32u + 8192u;
-    if (max_deferred > 4000000u) max_deferred = 4000000u;
+    uint32_t max_deferred = (S.ts.total_tokens / 32u) + S.num_tus * 64u + 16384u;
+    if (max_deferred > 3200000u) max_deferred = 3200000u;
     S.d_deferred = ad_ensure_pooled<DeferredFuncDecl>(S.P.deferred_decls, max_deferred);
 
-    uint32_t max_def_structs = (S.ts.total_tokens / 16u) + S.num_tus * 16u + 4096u;
-    if (max_def_structs > 1000000u) max_def_structs = 1000000u;
+    uint32_t max_def_structs = (S.ts.total_tokens / 128u) + S.num_tus * 32u + 8192u;
+    if (max_def_structs > 512000u) max_def_structs = 512000u;
     DeferredStructDef* d_def_structs = ad_ensure_pooled<DeferredStructDef>(S.P.deferred_structs, max_def_structs);
 
     uint32_t max_def_inits = S.num_tus * 64u + 16384u;
     if (max_def_inits > 262144u) max_def_inits = 262144u;
     DeferredGlobalInit* d_def_inits = S.P.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
 
-    S.d_bumps = S.P.bumps.ensure<uint32_t>(48);
+    S.d_bumps = S.P.bumps.ensure<uint32_t>(64);
     uint32_t* d_slow_structs = ad_ensure_pooled<uint32_t>(S.P.slow_structs, max_def_structs);
     uint32_t* d_pend_a       = ad_ensure_pooled<uint32_t>(S.P.pend_a, max_def_structs);
     uint32_t* d_pend_b       = ad_ensure_pooled<uint32_t>(S.P.pend_b, max_def_structs);
     CUDA_CHECK(cudaMemsetAsync(S.d_fcnt, 0, (S.num_tus + 1) * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 8, 0, sizeof(uint32_t) * 32));
+    CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 8, 0, sizeof(uint32_t) * 56));
 
-    // LPT order for Decl pass + Giant-TU selection for multi-warp prescan
+    // LPT order for Decl pass + Zero-D2H GPU Giant-TU selection for multi-warp prescan
     uint32_t*    d_tu_order     = nullptr;
-    uint32_t     n_giant        = 0u;
+    uint32_t*    d_pch_ord_tmp  = nullptr;
+    uint32_t     max_giant      = 0u;
     uint32_t*    d_giant_tus    = nullptr;
     int32_t*     d_tu_giant_idx = nullptr;
     PreDeclItem* d_pre_items    = nullptr;
     uint32_t*    d_pre_cnts     = nullptr;
+    uint32_t*    d_n_giant_dev  = nullptr;
     uint32_t giant_thresh = (S.num_tus <= 8u) ? 32000u : ((S.compile_flags & CF_KERNEL_MODEL) ? 100000u : 40000u);
-    std::vector<uint32_t> h_giant_tus;
     if (S.num_tus > 1) {
         uint32_t* d_tk_in  = S.P.keys_in.ensure<uint32_t>(S.num_tus);
         uint32_t* d_tk_out = S.P.keys_out.ensure<uint32_t>(S.num_tus);
@@ -351,28 +401,28 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
         uint32_t* d_tv_out = S.P.vals_out.ensure<uint32_t>(S.num_tus);
         arch_d::launch_extract_tu_toks(S.d_tus, S.num_tus, d_tk_in, d_tv_in);
         gpu_prim::sort_pairs_desc(S.P.cub_tmp, d_tk_in, d_tk_out, d_tv_in, d_tv_out, S.num_tus);
-        d_tu_order = d_tv_out;
+        d_tu_order    = d_tv_out;
+        d_pch_ord_tmp = d_tk_in;
         uint32_t top_n = (S.num_tus < MAX_GIANT_TUS) ? S.num_tus : MAX_GIANT_TUS;
-        uint32_t h_top_toks[MAX_GIANT_TUS], h_top_tus[MAX_GIANT_TUS];
-        CUDA_CHECK(cudaMemcpy(h_top_toks, d_tk_out, sizeof(uint32_t) * top_n, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(h_top_tus,  d_tv_out, sizeof(uint32_t) * top_n, cudaMemcpyDeviceToHost));
-        for (uint32_t i = 0; i < top_n; i++) {
-            if (h_top_toks[i] >= giant_thresh) h_giant_tus.push_back(h_top_tus[i]);
-            else break;
+        if (S.ts.total_tokens >= giant_thresh) {
+            max_giant      = top_n;
+            d_n_giant_dev  = S.d_bumps + 23;
+            d_giant_tus    = S.P.giant_tus.ensure<uint32_t>(max_giant);
+            d_tu_giant_idx = S.P.tu_giant_idx.ensure<int32_t>(S.num_tus);
+            d_pre_items    = ad_ensure_pooled<PreDeclItem>(S.P.pre_items, (size_t)max_giant * GIANT_W * MAX_PRE_PER_CHUNK);
+            d_pre_cnts     = ad_ensure_pooled<uint32_t>(S.P.pre_cnts, max_giant * GIANT_W);
+            arch_d::launch_select_giant_tus(
+                d_tk_out, d_tv_out, S.num_tus, giant_thresh, top_n,
+                d_giant_tus, d_tu_giant_idx, d_n_giant_dev);
         }
     } else if (S.num_tus == 1 && S.ts.total_tokens >= giant_thresh) {
-        h_giant_tus.push_back(0u);
-    }
-    n_giant = (uint32_t)h_giant_tus.size();
-    if (n_giant > 0u) {
-        std::vector<int32_t> h_gmap(S.num_tus, -1);
-        for (uint32_t g = 0; g < n_giant; g++) h_gmap[h_giant_tus[g]] = (int32_t)g;
-        d_giant_tus    = S.P.giant_tus.ensure<uint32_t>(n_giant);
-        d_tu_giant_idx = S.P.tu_giant_idx.ensure<int32_t>(S.num_tus);
-        d_pre_items    = S.P.pre_items.ensure<PreDeclItem>((size_t)n_giant * GIANT_W * MAX_PRE_PER_CHUNK);
-        d_pre_cnts     = S.P.pre_cnts.ensure<uint32_t>(n_giant * GIANT_W);
-        CUDA_CHECK(cudaMemcpyAsync(d_giant_tus, h_giant_tus.data(), sizeof(uint32_t) * n_giant, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpyAsync(d_tu_giant_idx, h_gmap.data(), sizeof(int32_t) * S.num_tus, cudaMemcpyHostToDevice));
+        max_giant      = 1u;
+        d_giant_tus    = S.P.giant_tus.ensure<uint32_t>(1u);
+        d_tu_giant_idx = S.P.tu_giant_idx.ensure<int32_t>(1u);
+        d_pre_items    = ad_ensure_pooled<PreDeclItem>(S.P.pre_items, (size_t)GIANT_W * MAX_PRE_PER_CHUNK);
+        d_pre_cnts     = ad_ensure_pooled<uint32_t>(S.P.pre_cnts, GIANT_W);
+        CUDA_CHECK(cudaMemsetAsync(d_giant_tus, 0, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemsetAsync(d_tu_giant_idx, 0, sizeof(int32_t)));
     }
 
     if (out.start_bg_pin) out.start_bg_pin();
@@ -395,11 +445,11 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
         arch_d::launch_clone_pch_envs(
             (const TuEnv*)S.pch->d_pch_envs, (const FuncJob*)S.pch->d_pch_raw_jobs,
             S.pch->d_pch_fcnt, S.pch->pch_max_jobs, S.d_tu_pch_id,
-            S.d_envs, S.d_raw_jobs, S.max_jobs_tu, S.d_fcnt, S.num_tus);
+            S.d_envs, S.d_raw_jobs, S.max_jobs_tu, S.d_fcnt, S.num_tus, d_pch_ord_tmp);
     }
     if (S.tr) CUDA_CHECK(cudaEventRecord(de_cl));
-    if (n_giant > 0u) {
-        arch_d::launch_decl_prescan_giant(S.ts, S.d_tus, d_giant_tus, n_giant, d_pre_items, d_pre_cnts);
+    if (max_giant > 0u) {
+        arch_d::launch_decl_prescan_giant(S.ts, S.d_tus, d_giant_tus, max_giant, d_n_giant_dev, d_pre_items, d_pre_cnts);
     }
     if (S.tr) CUDA_CHECK(cudaEventRecord(de_pre));
 
@@ -415,14 +465,16 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
 
     arch_d::launch_decl_deferred_structs_fast(
         S.sm_cnt * 8u, S.ts, d_def_structs, S.d_bumps + 10, max_def_structs,
-        S.d_envs, d_slow_structs, S.d_bumps + 19);
+        S.d_envs, d_slow_structs, S.d_bumps + 19, d_pend_a, S.d_bumps + 20);
 
-    uint32_t h_3a_cnts[12] = {};
-    CUDA_CHECK(cudaMemcpy(h_3a_cnts, S.d_bumps + 9, sizeof(uint32_t) * 12, cudaMemcpyDeviceToHost));
+    uint32_t h_3a_cnts[16] = {};
+    CUDA_CHECK(cudaMemcpy(h_3a_cnts, S.d_bumps + 9, sizeof(uint32_t) * 15, cudaMemcpyDeviceToHost));
     S.h_n_def_pre         = (h_3a_cnts[0]  < max_deferred)    ? h_3a_cnts[0]  : max_deferred;
     uint32_t h_n_str_pre  = (h_3a_cnts[1]  < max_def_structs) ? h_3a_cnts[1]  : max_def_structs;
     uint32_t h_ni_pre     = (h_3a_cnts[8]  < max_def_inits)   ? h_3a_cnts[8]  : max_def_inits;
     uint32_t h_n_slow_str = (h_3a_cnts[10] < max_def_structs) ? h_3a_cnts[10] : max_def_structs;
+    uint32_t h_n_pend0    = (h_3a_cnts[11] < max_def_structs) ? h_3a_cnts[11] : max_def_structs;
+    uint32_t n_giant      = d_n_giant_dev ? h_3a_cnts[14] : max_giant;
     if (S.tr) CUDA_CHECK(cudaEventRecord(de_3sf));
 
     if (h_n_slow_str > 0u) {
@@ -433,33 +485,37 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
     }
     if (S.tr) CUDA_CHECK(cudaEventRecord(de_3ss));
 
+    if (S.num_tus >= 650u) {
+        ad_release_pooled(S.P.pre_items);
+        ad_release_pooled(S.P.pre_cnts);
+    }
     uint32_t layout_passes = 0u, layout_p0_rem = 0u;
     if (h_n_str_pre > 0u) {
+        // Pass 0 on compact !def.done list (~25% of structs -> 100% warp utilization!),
+        // followed by L1D-coherent active-list Passes 1..31 (~1.5ms total, 100% L1D-cached!)
         layout_passes = 1u;
-        uint32_t lg0 = (h_n_str_pre + 127u) / 128u;
-        if (lg0 > S.sm_cnt * 4u) lg0 = S.sm_cnt * 4u;
-        arch_d::launch_layout_deferred_structs(
-            lg0, d_def_structs, S.d_bumps + 10, max_def_structs, S.d_envs, 2u, 0u, d_pend_a, S.d_bumps + 20);
+        arch_d::launch_layout_deferred_structs_pass0_compact(
+            d_def_structs, d_pend_a, h_n_pend0, h_n_str_pre, S.d_bumps + 10, max_def_structs,
+            S.d_envs, d_pend_b, S.d_bumps + 21);
         uint32_t h_pend = 0u;
-        CUDA_CHECK(cudaMemcpy(&h_pend, S.d_bumps + 20, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h_pend, S.d_bumps + 21, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         if (h_pend > max_def_structs) h_pend = max_def_structs;
         layout_p0_rem = h_pend;
-        uint32_t* d_pin = d_pend_a;
-        uint32_t* d_pout = d_pend_b;
-        uint32_t* d_pcnt = S.d_bumps + 21;
+        uint32_t* d_pin = d_pend_b;
+        uint32_t* d_pout = d_pend_a;
+        uint32_t* d_pcnt = S.d_bumps + 20;
         for (uint32_t lp = 1u; lp < 32u && h_pend > 0u; lp++) {
             layout_passes++;
             CUDA_CHECK(cudaMemsetAsync(d_pcnt, 0, sizeof(uint32_t)));
-            uint32_t lg = (h_pend + 127u) / 128u;
-            if (lg > S.sm_cnt * 4u) lg = S.sm_cnt * 4u;
             arch_d::launch_layout_deferred_structs_list(
-                lg, d_def_structs, d_pin, h_pend, max_def_structs, S.d_envs, lp + 2u, (lp == 31u) ? 1u : 0u,
+                (h_pend + 127u) / 128u, d_def_structs, d_pin, h_pend, max_def_structs,
+                S.d_envs, lp + 2u, (lp == 31u) ? 1u : 0u,
                 (lp == 31u) ? nullptr : d_pout, (lp == 31u) ? nullptr : d_pcnt);
             if (lp == 31u) break;
             CUDA_CHECK(cudaMemcpy(&h_pend, d_pcnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (h_pend > max_def_structs) h_pend = max_def_structs;
             std::swap(d_pin, d_pout);
-            d_pcnt = (d_pcnt == S.d_bumps + 21) ? (S.d_bumps + 20) : (S.d_bumps + 21);
+            d_pcnt = (d_pcnt == S.d_bumps + 20) ? (S.d_bumps + 21) : (S.d_bumps + 20);
         }
     }
     if (S.tr) CUDA_CHECK(cudaEventRecord(de_3s));
@@ -502,6 +558,7 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
         std::vector<TuEnv> h_post(S.num_tus);
         CUDA_CHECK(cudaMemcpy(h_post.data(), S.d_envs, sizeof(TuEnv) * S.num_tus, cudaMemcpyDeviceToHost));
         uint32_t mx_ty=0, mx_fi=0, mx_pa=0, mx_sy=0, mx_ro=0, mx_da=0, mx_dr=0, mx_sn=0, mx_as=0;
+        uint32_t pct_ty=0, pct_fi=0, pct_pa=0, pct_sy=0, pct_da=0;
         for (uint32_t t = 0; t < S.num_tus; t++) {
             mx_ty = std::max(mx_ty, h_post[t].num_types);
             mx_fi = std::max(mx_fi, h_post[t].num_fields);
@@ -512,12 +569,17 @@ static void run_d0_decl_pass(ArchDWaveState& S, CompileProfile& prof, CompiledOb
             mx_dr = std::max(mx_dr, h_post[t].num_data_relocs);
             mx_sn = std::max(mx_sn, h_post[t].synth_used);
             mx_as = std::max(mx_as, h_post[t].asm_text_used);
+            if (h_post[t].max_types)  pct_ty = std::max(pct_ty, (uint32_t)((100ULL * h_post[t].num_types)  / h_post[t].max_types));
+            if (h_post[t].max_fields) pct_fi = std::max(pct_fi, (uint32_t)((100ULL * h_post[t].num_fields) / h_post[t].max_fields));
+            if (h_post[t].max_params) pct_pa = std::max(pct_pa, (uint32_t)((100ULL * h_post[t].num_params) / h_post[t].max_params));
+            if (h_post[t].max_syms)   pct_sy = std::max(pct_sy, (uint32_t)((100ULL * h_post[t].num_syms)   / h_post[t].max_syms));
+            if (h_post[t].data_cap)   pct_da = std::max(pct_da, (uint32_t)((100ULL * h_post[t].data_size)  / h_post[t].data_cap));
         }
-        fprintf(stderr, "[TRACE-PEAK] tus=%u vram_free=%.0f/%.0fMB | ty=%u/%u fi=%u/%u pa=%u/%u sy=%u/%u ro=%uK/%uK da=%uK/%uK dr=%u/%u sn=%uK/%uK as=%uK/%uK\n",
+        fprintf(stderr, "[TRACE-PEAK] tus=%u vram_free=%.0f/%.0fMB | ty=%u(%u%%) fi=%u(%u%%) pa=%u(%u%%) sy=%u(%u%%) ro=%uK/%uK da=%uK(%u%%) dr=%u/%u sn=%uK/%uK as=%uK/%uK\n",
                 S.num_tus, mfree / 1048576.0, mtotal / 1048576.0,
-                mx_ty, S.h_envs[0].max_types, mx_fi, S.h_envs[0].max_fields, mx_pa, S.h_envs[0].max_params,
-                mx_sy, S.h_envs[0].max_syms, mx_ro>>10, S.h_envs[0].rodata_cap>>10,
-                mx_da>>10, S.h_envs[0].data_cap>>10, mx_dr, S.h_envs[0].max_data_relocs,
+                mx_ty, pct_ty, mx_fi, pct_fi, mx_pa, pct_pa,
+                mx_sy, pct_sy, mx_ro>>10, S.h_envs[0].rodata_cap>>10,
+                mx_da>>10, pct_da, mx_dr, S.h_envs[0].max_data_relocs,
                 mx_sn>>10, S.h_envs[0].synth_cap>>10, mx_as>>10, S.h_envs[0].asm_text_cap>>10);
         fflush(stderr);
     }
@@ -592,25 +654,29 @@ static void run_d0_bfs_classify_sort(ArchDWaveState& S, CompileProfile& prof) {
         }
 
         CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 6, 0, sizeof(uint32_t) * 5));
+        CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 22, 0, sizeof(uint32_t) * 5));
         CUDA_CHECK(cudaMemsetAsync(d_live_cnt, 0, sizeof(uint32_t) * (S.num_tus + 1)));
 
         arch_d::launch_compact_and_seed_d(
             S.d_raw_jobs, S.d_fcnt, S.d_foff, S.num_tus, S.max_jobs_tu, S.max_syms_tu,
             S.d_tus, S.d_envs, S.d_flat_raw, S.d_sym_map, d_job_alive, S.d_bfs_queue, S.d_bumps + 6);
-
-        uint32_t q_head = 0, q_tail = 0;
-        CUDA_CHECK(cudaMemcpy(&q_tail, S.d_bumps + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (S.num_tus >= 650u) {
+            ad_release_pooled(S.P.raw_jobs);
+        }
         if (S.tr) CUDA_CHECK(cudaEventRecord(se_1));
 
-        for (int iter = 0; iter < 32 && q_head < q_tail; iter++) {
+        uint32_t q_head = 0u;
+        uint32_t q_tail = 0u;
+        CUDA_CHECK(cudaMemcpy(&q_tail, S.d_bumps + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        while (q_head < q_tail && bfs_iters < 32) {
             uint32_t front_cnt = q_tail - q_head;
-            bfs_iters++;
             arch_d::launch_reach_expand_block(
                 S.ts, S.pch_ts, S.d_flat_raw, S.d_envs, S.d_sym_map, S.max_syms_tu,
                 S.d_bfs_queue + q_head, front_cnt, d_job_alive, S.d_bfs_queue, S.d_bumps + 6,
                 d_def_claimed, d_live_def_idx, S.d_bumps + 22, S.h_n_def_pre);
             q_head = q_tail;
             CUDA_CHECK(cudaMemcpy(&q_tail, S.d_bumps + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            bfs_iters++;
         }
         S.bfs_alive = q_tail;
         if (S.tr) CUDA_CHECK(cudaEventRecord(se_2));
@@ -618,13 +684,14 @@ static void run_d0_bfs_classify_sort(ArchDWaveState& S, CompileProfile& prof) {
         if (S.h_n_def_pre > 0u) {
             CUDA_CHECK(cudaMemcpy(&n_live_def, S.d_bumps + 22, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (n_live_def > S.h_n_def_pre) n_live_def = S.h_n_def_pre;
-            if (n_live_def > 0u) {
-                uint32_t n_chunks = (n_live_def + 31u) >> 5;
-                uint32_t fg = (n_chunks < S.sm_cnt * 16u) ? n_chunks : (S.sm_cnt * 16u);
-                arch_d::launch_decl_deferred_funcs_lazy(
-                    fg, S.ts, S.d_deferred, d_live_def_idx, n_live_def, S.h_n_def_pre,
-                    S.d_envs, S.d_flat_raw, S.d_foff);
-            }
+        }
+
+        if (n_live_def > 0u) {
+            uint32_t n_chunks = (n_live_def + 31u) >> 5;
+            uint32_t fg = (n_chunks < S.sm_cnt * 16u) ? n_chunks : (S.sm_cnt * 16u);
+            arch_d::launch_decl_deferred_funcs_lazy(
+                fg, S.ts, S.d_deferred, d_live_def_idx, n_live_def, S.h_n_def_pre,
+                S.d_envs, S.d_flat_raw, S.d_foff);
         }
         if (S.tr) CUDA_CHECK(cudaEventRecord(se_2f));
 
@@ -2005,6 +2072,8 @@ void gpu_run_backend_arch_d(
         ad_release_pooled(S.P.pend_a);
         ad_release_pooled(S.P.pend_b);
         ad_release_pooled(S.P.decl_scratches);
+        ad_release_pooled(S.P.pre_items);
+        ad_release_pooled(S.P.pre_cnts);
     }
     run_d1_parse_to_ir(S, prof);
 

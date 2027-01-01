@@ -771,14 +771,28 @@ __device__ inline void warp_flush_func_batch_inline(
                     uint8_t inl_sf = compute_fast_func_inl_flags(ts, qf, ws.fb_start[i], ws.fb_end[i] + 1u, nt);
                     if (s >= 0) {
                         if (env.diags) {
-                            uint8_t new_pf = 0u;
-                            uint32_t new_tid = parse_aligned_func_def_inline(ts, env, ws.fb_start[i], ws.fb_end[i] + 1u, 0u, deferred_arr, &new_pf);
-                            if (check_func_redecl_compat_dev(ts, env, (uint32_t)s, new_tid, new_pf, false, o, l, deferred_arr)) {
-                                if ((new_pf & SYMF_HAS_PROTO) && !(env.syms[s].sym_flags & SYMF_HAS_PROTO)) {
-                                    env.syms[s].type_id = new_tid;
-                                    tu_hot_update_sym(env, h, l, s, SYM_FUNC, new_tid);
+                            if (env.syms[s].kind != SYM_FUNC || !(env.syms[s].sym_flags & SYMF_HAS_PROTO)) {
+                                uint8_t new_pf = 0u;
+                                uint32_t new_tid = parse_aligned_func_def_inline(ts, env, ws.fb_start[i], ws.fb_end[i] + 1u, 0u, deferred_arr, &new_pf);
+                                if (check_func_redecl_compat_dev(ts, env, (uint32_t)s, new_tid, new_pf, false, o, l, deferred_arr)) {
+                                    if ((new_pf & SYMF_HAS_PROTO) && !(env.syms[s].sym_flags & SYMF_HAS_PROTO)) {
+                                        env.syms[s].type_id = new_tid;
+                                        tu_hot_update_sym(env, h, l, s, SYM_FUNC, new_tid);
+                                    }
+                                    apply_func_proto_flags(env.syms[s].sym_flags, new_pf);
                                 }
-                                apply_func_proto_flags(env.syms[s].sym_flags, new_pf);
+                            } else {
+                                // Defer prototype redeclaration check to 82-SM parallel k_arch_d_check_func_redecls!
+                                if (io_chunk_rem == 0u) {
+                                    uint32_t b = atomicAdd(deferred_count, 32u);
+                                    if (b < max_deferred) { io_chunk_base = b; io_chunk_rem = (b + 32u <= max_deferred) ? 32u : (max_deferred - b); }
+                                }
+                                if (io_chunk_rem > 0u) {
+                                    uint32_t didx = io_chunk_base++; io_chunk_rem--;
+                                    uint32_t pref = encode_func_prev_ref(env.syms[s].type_id, (uint32_t)env.syms[s].val, env.syms[s].sym_flags);
+                                    deferred_arr[didx] = {tu_id, ws.fb_start[i], ws.fb_end[i] + 1u, UINT32_MAX,
+                                                          (uint32_t)s, UINT32_MAX, 0, 2, qf, pref};
+                                }
                             }
                         }
                         if (env.syms[s].kind == SYM_FUNC && (qf & SF_WEAK)) env.syms[s].is_weak = 1;
@@ -842,6 +856,7 @@ __device__ inline void warp_flush_func_batch_inline(
                             uint16_t prev_al = 0;
                             bool resolved_now = false;
                             uint32_t resolved_tid = 0;
+                            uint32_t pref = UINT32_MAX;
                             if (s < 0) {
                                 SymRec sr{};
                                 sr.name_hash = h; sr.name_off = o; sr.name_len = l;
@@ -853,9 +868,9 @@ __device__ inline void warp_flush_func_batch_inline(
                                 sr.val = (int64_t)didx;
                                 s = tu_add_sym(env, env.sym_hash, sr);
                             } else {
-                                if (env.diags) {
+                                if (env.syms[s].type_id < env.max_types) prev_al = env.types[env.syms[s].type_id].align;
+                                if (env.diags && prev_al > 8) {
                                     uint8_t new_pf = 0u;
-                                    if (env.syms[s].type_id < env.max_types) prev_al = env.types[env.syms[s].type_id].align;
                                     resolved_tid = parse_aligned_func_def_inline(ts, env, ws.fb_start[i], bs, prev_al, deferred_arr, &new_pf);
                                     check_func_redecl_compat_dev(ts, env, (uint32_t)s, resolved_tid, new_pf, true, o, l, deferred_arr);
                                     check_func_def_params_diag_dev(env, resolved_tid, o, l);
@@ -867,10 +882,13 @@ __device__ inline void warp_flush_func_batch_inline(
                                     apply_func_proto_flags(env.syms[s].sym_flags, new_pf);
                                     resolved_now = true;
                                 } else {
+                                    if (env.diags) {
+                                        pref = encode_func_prev_ref(env.syms[s].type_id, (uint32_t)env.syms[s].val, env.syms[s].sym_flags);
+                                    }
                                     if (env.syms[s].type_id == UINT32_MAX) deferred_arr[(uint32_t)env.syms[s].val].skip = 1;
-                                    else if (env.syms[s].type_id < env.max_types) prev_al = env.types[env.syms[s].type_id].align;
                                     env.syms[s].type_id = UINT32_MAX;
                                     env.syms[s].val = (int64_t)didx;
+                                    apply_func_proto_flags(env.syms[s].sym_flags, fast_classify_func_proto_flags(ts, env, ws.fb_start[i], bs, nt));
                                 }
                                 env.syms[s].linkage = link;
                                 env.syms[s].section = SEC_TEXT; env.syms[s].is_defined = 1;
@@ -910,7 +928,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 }
                                 handle_func_ctor_dtor_dev(ts, env, (uint32_t)s, ws.fb_start[i], bs, qf, true,
                                                           (jslot != UINT32_MAX) ? &my_jobs[jslot] : nullptr);
-                                deferred_arr[didx] = {tu_id, ws.fb_start[i], bs, be, (uint32_t)s, jslot, 1, (uint8_t)(resolved_now ? 1 : 0), qf, UINT32_MAX};
+                                deferred_arr[didx] = {tu_id, ws.fb_start[i], bs, be, (uint32_t)s, jslot, 1, (uint8_t)(resolved_now ? 1 : 0), qf, resolved_now ? UINT32_MAX : pref};
                             } else {
                                 deferred_arr[didx].skip = 1;
                                 deferred_arr[didx].prev_ref = UINT32_MAX;
@@ -1002,7 +1020,7 @@ __device__ inline void warp_flush_func_batch_inline(
     uint32_t my_jrank = __popc(job_mask & below);
     uint32_t my_jslot = (need_job && (base_job + my_jrank < jlim)) ? (base_job + my_jrank) : UINT32_MAX;
 
-    // ALL 32 LANES write SymRec (only non-zero fields!), FuncJob, and DeferredFuncDecl IN PARALLEL!
+    // ALL 32 LANES write full SymRec (lazy-zero safe!), FuncJob, and DeferredFuncDecl IN PARALLEL!
     if (sym_ok) {
         SymRec& dst = env.syms[my_sid_u];
         if (end_kind == 1 && sid >= 0) {
@@ -1014,19 +1032,21 @@ __device__ inline void warp_flush_func_batch_inline(
                 uint8_t link = (end_kind == 1)
                     ? ((qflags & SF_STATIC) ? LINK_STATIC : LINK_EXTERN)
                     : (((qflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL);
-                dst.name_hash  = nh;
-                dst.name_off   = no;
-                dst.name_len   = nl;
-                dst.type_id    = UINT32_MAX;
-                dst.kind       = SYM_FUNC;
-                dst.linkage    = link;
-                dst.section    = (end_kind == 1) ? SEC_UNDEF : SEC_TEXT;
-                dst.is_defined = (end_kind == 2) ? 1 : 0;
-                dst.is_weak    = (qflags & SF_WEAK) ? 1 : 0;
-                dst.pad_sym[0] = 0u;
-                dst.sym_flags  = (uint8_t)(fast_classify_func_proto_flags(ts, env, start_p, (end_kind == 1) ? (end_tok + 1u) : end_tok, ntok) | my_inl_sf);
-                if (end_kind == 2 && is_gnu_ext_inl) dst.sym_flags |= SYMF_GNU_EXT_INLINE;
-                dst.val        = (int64_t)didx;
+                SymRec sr{};
+                sr.name_hash  = nh;
+                sr.name_off   = no;
+                sr.name_len   = nl;
+                sr.type_id    = UINT32_MAX;
+                sr.kind       = SYM_FUNC;
+                sr.linkage    = link;
+                sr.section    = (end_kind == 1) ? SEC_UNDEF : SEC_TEXT;
+                sr.is_defined = (end_kind == 2) ? 1 : 0;
+                sr.is_weak    = (qflags & SF_WEAK) ? 1 : 0;
+                sr.sym_flags  = (uint8_t)(fast_classify_func_proto_flags(ts, env, start_p, (end_kind == 1) ? (end_tok + 1u) : end_tok, ntok) | my_inl_sf);
+                if (end_kind == 2 && is_gnu_ext_inl) sr.sym_flags |= SYMF_GNU_EXT_INLINE;
+                sr.val        = (int64_t)didx;
+                sr.next_hash  = -1;
+                dst = sr;
             } else {
                 // Earlier prototype upgraded to definition!
                 if (env.diags != nullptr) {
@@ -1037,7 +1057,7 @@ __device__ inline void warp_flush_func_batch_inline(
                 dst.linkage    = ((qflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                 dst.section    = SEC_TEXT;
                 dst.is_defined = 1;
-                apply_func_proto_flags(dst.sym_flags, classify_func_proto_flags(ts, env, start_p, end_tok, ntok));
+                apply_func_proto_flags(dst.sym_flags, fast_classify_func_proto_flags(ts, env, start_p, end_tok, ntok));
                 dst.sym_flags |= my_inl_sf;
                 if (is_gnu_ext_inl) dst.sym_flags |= SYMF_GNU_EXT_INLINE;
                 else dst.sym_flags &= (uint8_t)~SYMF_GNU_EXT_INLINE;
@@ -1698,17 +1718,25 @@ __device__ inline void exec_fast_enum_warp_dev(
                 }
                 if (lane == 0) next_val = cur_v;
             }
-            // ALL active lanes write SymRec fields IN PARALLEL (32x MLP on GDDR6 writes!)
-            if (is_id && my_sid < env.max_syms) {
-                SymRec& dst = env.syms[my_sid];
-                dst.name_hash  = my_h;
-                dst.name_off   = my_o;
-                dst.name_len   = my_l;
-                dst.type_id    = TID_I32;
-                dst.kind       = SYM_ENUMVAL;
-                dst.val        = my_val;
-                dst.is_defined = 1;
+            // 32-lane parallel duplicate-enumerator diagnostic check (replaces serial lane-0 sym_hash walk!)
+            bool my_dup = false;
+            if (is_id && env.diags != nullptr) {
+                if (tu_find_sym_ro(env, ts.d_src, env.sym_hash, my_h, ts.d_src + my_o, my_l) >= 0) my_dup = true;
             }
+            // ALL active lanes write full zero-init SymRec IN PARALLEL (32x MLP + lazy-zero safe!)
+            if (is_id && my_sid < env.max_syms) {
+                SymRec sr{};
+                sr.name_hash  = my_h;
+                sr.name_off   = my_o;
+                sr.name_len   = my_l;
+                sr.type_id    = TID_I32;
+                sr.kind       = SYM_ENUMVAL;
+                sr.val        = my_val;
+                sr.is_defined = 1;
+                sr.next_hash  = -1;
+                env.syms[my_sid] = sr;
+            }
+            uint32_t dup_mask = __ballot_sync(0xFFFFFFFFu, my_dup);
             __syncwarp();
             if (lane == 0) {
                 DeclHotCache* hc = env.hot_cache;
@@ -1722,9 +1750,20 @@ __device__ inline void exec_fast_enum_warp_dev(
                     uint32_t tp = p + (uint32_t)b;
                     uint64_t h = __ldg(tvals + tp);
                     if (env.diags) {
-                        uint32_t o = __ldg(ts.d_off + tp);
-                        uint32_t l = __ldg(ts.d_len + tp);
-                        if (tu_find_sym_ro(env, ts.d_src, env.sym_hash, h, ts.d_src + o, l) >= 0) {
+                        bool is_d = ((dup_mask >> b) & 1u) != 0u;
+                        if (!is_d && rk > 1u) {
+                            // Check rare intra-32-token duplicate enumerator
+                            for (uint32_t ps = base_sym; ps < sid; ps++) {
+                                if (env.syms[ps].name_hash == h && env.syms[ps].name_len == env.syms[sid].name_len &&
+                                    dev_streq(ts.d_src + env.syms[ps].name_off, env.syms[ps].name_len,
+                                              ts.d_src + env.syms[sid].name_off, env.syms[sid].name_len)) {
+                                    is_d = true; break;
+                                }
+                            }
+                        }
+                        if (is_d) {
+                            uint32_t o = __ldg(ts.d_off + tp);
+                            uint32_t l = __ldg(ts.d_len + tp);
                             tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, o, l,
                                                "redeclaration of enumerator '", ts.d_src + o, l, "'");
                         }
@@ -1742,55 +1781,249 @@ __device__ inline void exec_fast_enum_warp_dev(
             __syncwarp();
         }
     } else {
-        // Expression enum: 32-lane prefetch all idents in chunks, lane 0 walks enumerators with inline `try_eval_simple_int_expr_dev`!
+        // 32-Lane Warp-Parallel Expression Enum Emitter!
+        // Evaluates literal/shift/BIT(n)/bitwise/auto-inc items across ALL 32 lanes with 32x MLP sym_hash lookup & SymRec write!
+        // Only windows with identifier-referencing expressions (e.g. `B = A + 1`) fall back per-window to lane 0.
+        auto eval_pure_lit_atom = [&](uint32_t& q, uint32_t lim, int64_t& out) -> bool {
+            uint32_t op = 0u;
+            while (q < lim && __ldg(kinds + q) == TK_LPAREN && op < 8u) { q++; op++; }
+            if (q >= lim) return false;
+            uint8_t k = __ldg(kinds + q);
+            bool neg = false, inv = false;
+            if (k == TK_MINUS) { neg = true; q++; if (q >= lim) return false; k = __ldg(kinds + q); }
+            else if (k == TK_PLUS) { q++; if (q >= lim) return false; k = __ldg(kinds + q); }
+            else if (k == TK_TILDE) { inv = true; q++; if (q >= lim) return false; k = __ldg(kinds + q); }
+            if (k != TK_INT && k != TK_CHAR) return false;
+            int64_t v = (int64_t)__ldg(tvals + q);
+            q++;
+            if (neg) v = -v;
+            else if (inv) v = ~v;
+            while (op > 0u) {
+                if (q >= lim || __ldg(kinds + q) != TK_RPAREN) return false;
+                q++; op--;
+            }
+            out = v;
+            return true;
+        };
+        auto eval_pure_lit_expr = [&](uint32_t es, uint32_t ee, int64_t& out) -> bool {
+            while (es + 1u < ee && __ldg(kinds + es) == TK_LPAREN && __ldg(kinds + ee - 1u) == TK_RPAREN) {
+                int d = 0; bool enc = true;
+                for (uint32_t t = es; t < ee - 1u; t++) {
+                    uint8_t tk = __ldg(kinds + t);
+                    if (tk == TK_LPAREN) d++;
+                    else if (tk == TK_RPAREN) { d--; if (d == 0) { enc = false; break; } }
+                }
+                if (enc) { es++; ee--; } else break;
+            }
+            uint32_t q = es;
+            int64_t lhs = 0;
+            if (!eval_pure_lit_atom(q, ee, lhs)) return false;
+            if (q == ee) { out = lhs; return true; }
+            uint8_t op = __ldg(kinds + q);
+            q++;
+            int64_t rhs = 0;
+            if (!eval_pure_lit_atom(q, ee, rhs) || q != ee) return false;
+            if (op == TK_SHL)      out = (int64_t)((uint64_t)lhs << ((uint64_t)rhs & 63ULL));
+            else if (op == TK_SHR) out = (int64_t)((uint64_t)lhs >> ((uint64_t)rhs & 63ULL));
+            else if (op == TK_PIPE)  out = lhs | rhs;
+            else if (op == TK_AMP)   out = lhs & rhs;
+            else if (op == TK_CARET) out = lhs ^ rhs;
+            else if (op == TK_PLUS)  out = lhs + rhs;
+            else if (op == TK_MINUS) out = lhs - rhs;
+            else return false;
+            return true;
+        };
+
+        uint32_t below = (1u << lane) - 1u;
+        int cur_pd = 0;
+        uint8_t prev_k31 = TK_LBRACE;
         for (uint32_t p = lb + 1u; p < rb; p += 32u) {
             uint32_t pos = p + lane;
-            if (pos < rb && __ldg(kinds + pos) == TK_IDENT) {
-                uint64_t h = __ldg(tvals + pos);
-                volatile int32_t pf = env.sym_hash[h & (TU_SYM_HASH_CAP - 1u)];
-                (void)pf;
+            bool in_r = (pos < rb);
+            uint8_t k0 = in_r ? __ldg(kinds + pos) : TK_EOF;
+            uint8_t kp = (uint8_t)__shfl_up_sync(0xFFFFFFFFu, (uint32_t)k0, 1);
+            if (lane == 0u) kp = prev_k31;
+            prev_k31 = (uint8_t)__shfl_sync(0xFFFFFFFFu, (uint32_t)k0, 31);
+
+            int delta = in_r ? ((k0 == TK_LPAREN) ? 1 : ((k0 == TK_RPAREN) ? -1 : 0)) : 0;
+            int pfx = delta;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int v = __shfl_up_sync(0xFFFFFFFFu, pfx, off);
+                if ((int)lane >= off) pfx += v;
             }
-        }
-        if (lane == 0) {
-            uint32_t p = lb + 1u;
-            while (p < rb) {
-                if (__ldg(kinds + p) != TK_IDENT) { p++; continue; }
-                uint64_t h = __ldg(tvals + p);
-                uint32_t o = __ldg(ts.d_off + p);
-                uint32_t l = __ldg(ts.d_len + p);
-                p++;
-                if (p < rb && __ldg(kinds + p) == TK_ASSIGN) {
-                    p++;
-                    uint32_t es = p, ee = p;
-                    int pd = 0;
-                    while (ee < rb) {
+            int pd_after  = cur_pd + pfx;
+            int pd_before = pd_after - delta;
+            cur_pd = __shfl_sync(0xFFFFFFFFu, pd_after, 31);
+
+            bool is_id = in_r && (pd_before == 0) && (k0 == TK_IDENT) && (kp == TK_LBRACE || kp == TK_COMMA);
+            uint64_t my_h = 0ULL;
+            uint32_t my_o = 0u, my_l = 0u;
+            bool has_val = false;
+            bool need_lane0 = false;
+            int64_t my_explicit = 0;
+            if (is_id) {
+                my_h = __ldg(tvals + pos);
+                my_o = __ldg(ts.d_off + pos);
+                my_l = __ldg(ts.d_len + pos);
+                volatile int32_t pf = env.sym_hash[my_h & (TU_SYM_HASH_CAP - 1u)];
+                (void)pf;
+                if (pos + 1u < rb && __ldg(kinds + pos + 1u) == TK_ASSIGN) {
+                    has_val = true;
+                    uint32_t es = pos + 2u, ee = es;
+                    int epd = 0;
+                    while (ee < rb && ee < es + 48u) {
                         uint8_t ek = __ldg(kinds + ee);
-                        if (ek == TK_LPAREN) pd++;
-                        else if (ek == TK_RPAREN) { if (pd > 0) pd--; }
-                        else if (ek == TK_COMMA && pd == 0) break;
+                        if (ek == TK_LPAREN) epd++;
+                        else if (ek == TK_RPAREN) { if (epd > 0) epd--; }
+                        else if (ek == TK_COMMA && epd == 0) break;
                         ee++;
                     }
-                    int64_t v = 0;
-                    if (try_eval_simple_int_expr_dev(ts, env, es, ee, v)) {
-                        next_val = v;
-                    } else {
-                        TokCursor ec{&ts, es, ee, nullptr};
-                        next_val = parse_const_expr(ec, env, 1);
+                    if (ee >= es + 48u || epd != 0 || !eval_pure_lit_expr(es, ee, my_explicit)) {
+                        need_lane0 = true;
                     }
-                    p = ee;
                 }
-                if (next_val < 0) { has_neg = true; if (next_val < min_val) min_val = next_val; }
-                else if ((uint64_t)next_val > max_pos) max_pos = (uint64_t)next_val;
-                if (env.diags && tu_find_sym(env, ts.d_src, env.sym_hash, h, ts.d_src + o, l) >= 0) {
-                    tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, o, l,
-                                       "redeclaration of enumerator '", ts.d_src + o, l, "'");
+            }
+            uint32_t id_mask = __ballot_sync(0xFFFFFFFFu, is_id);
+            uint32_t cnt = __popc(id_mask);
+            if (cnt == 0u) continue;
+
+            if (__ballot_sync(0xFFFFFFFFu, need_lane0) == 0u) {
+                // 32-LANE PARALLEL FAST PATH (handles all plain items & BIT(n)/shift/literal-expr items!)
+                uint32_t base_sym = __shfl_sync(0xFFFFFFFFu, env.num_syms, 0);
+                uint32_t my_rank  = __popc(id_mask & below);
+                uint32_t my_sid   = base_sym + my_rank;
+                uint32_t exp_mask = __ballot_sync(0xFFFFFFFFu, has_val);
+                int64_t my_val = 0;
+                if (exp_mask == 0u) {
+                    int64_t nv0 = __shfl_sync(0xFFFFFFFFu, next_val, 0);
+                    my_val = nv0 + (int64_t)my_rank;
+                    if (lane == 0u) {
+                        int64_t last_v = nv0 + (int64_t)(cnt - 1u);
+                        if (nv0 < 0) { has_neg = true; if (nv0 < min_val) min_val = nv0; }
+                        if (last_v >= 0 && (uint64_t)last_v > max_pos) max_pos = (uint64_t)last_v;
+                        next_val = nv0 + (int64_t)cnt;
+                    }
+                } else {
+                    int64_t cur_v = __shfl_sync(0xFFFFFFFFu, next_val, 0);
+                    uint32_t rem = id_mask;
+                    while (rem != 0u) {
+                        int b = __ffs(rem) - 1;
+                        rem &= rem - 1u;
+                        bool b_exp = ((exp_mask >> b) & 1u) != 0u;
+                        int64_t b_ev = __shfl_sync(0xFFFFFFFFu, my_explicit, b);
+                        if (b_exp) cur_v = b_ev;
+                        if ((int)lane == b) my_val = cur_v;
+                        if (lane == 0u) {
+                            if (cur_v < 0) { has_neg = true; if (cur_v < min_val) min_val = cur_v; }
+                            else if ((uint64_t)cur_v > max_pos) max_pos = (uint64_t)cur_v;
+                        }
+                        cur_v++;
+                    }
+                    if (lane == 0u) next_val = cur_v;
                 }
-                SymRec es{};
-                es.name_hash = h; es.name_off = o; es.name_len = l;
-                es.type_id = TID_I32; es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
-                tu_add_sym(env, env.sym_hash, es);
-                next_val++;
-                if (p < rb && __ldg(kinds + p) == TK_COMMA) p++;
+                bool my_dup = false;
+                if (is_id && env.diags != nullptr) {
+                    if (tu_find_sym_ro(env, ts.d_src, env.sym_hash, my_h, ts.d_src + my_o, my_l) >= 0) my_dup = true;
+                }
+                if (is_id && my_sid < env.max_syms) {
+                    SymRec sr{};
+                    sr.name_hash  = my_h; sr.name_off = my_o; sr.name_len = my_l;
+                    sr.type_id    = TID_I32; sr.kind = SYM_ENUMVAL; sr.val = my_val;
+                    sr.is_defined = 1; sr.next_hash = -1;
+                    env.syms[my_sid] = sr;
+                }
+                uint32_t dup_mask = __ballot_sync(0xFFFFFFFFu, my_dup);
+                __syncwarp();
+                if (lane == 0u) {
+                    DeclHotCache* hc = env.hot_cache;
+                    uint32_t rem = id_mask;
+                    uint32_t rk = 0u;
+                    while (rem != 0u) {
+                        int b = __ffs(rem) - 1;
+                        rem &= rem - 1u;
+                        uint32_t sid = base_sym + rk++;
+                        if (sid >= env.max_syms) break;
+                        uint32_t tp = p + (uint32_t)b;
+                        uint64_t h = __ldg(tvals + tp);
+                        if (env.diags) {
+                            bool is_d = ((dup_mask >> b) & 1u) != 0u;
+                            if (!is_d && rk > 1u) {
+                                for (uint32_t ps = base_sym; ps < sid; ps++) {
+                                    if (env.syms[ps].name_hash == h && env.syms[ps].name_len == env.syms[sid].name_len &&
+                                        dev_streq(ts.d_src + env.syms[ps].name_off, env.syms[ps].name_len,
+                                                  ts.d_src + env.syms[sid].name_off, env.syms[sid].name_len)) {
+                                        is_d = true; break;
+                                    }
+                                }
+                            }
+                            if (is_d) {
+                                uint32_t o = __ldg(ts.d_off + tp), l = __ldg(ts.d_len + tp);
+                                tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, o, l,
+                                                   "redeclaration of enumerator '", ts.d_src + o, l, "'");
+                            }
+                        }
+                        uint32_t slot = (uint32_t)(h & (TU_SYM_HASH_CAP - 1u));
+                        env.syms[sid].next_hash = env.sym_hash[slot];
+                        env.sym_hash[slot] = (int32_t)sid;
+                        if (hc) {
+                            uint32_t cs = (uint32_t)(h & (DHC_SYM_CAP - 1u));
+                            if (hc->sym_h[cs] == h) hc->sym_meta[cs] = 0u;
+                        }
+                    }
+                    env.num_syms = (base_sym + cnt <= env.max_syms) ? (base_sym + cnt) : env.max_syms;
+                }
+                __syncwarp();
+            } else {
+                // Window contains an identifier-referencing expression (e.g. `B = A + 1`): evaluate ONLY this window on lane 0!
+                // First run 32-lane parallel duplicate check for all enumerators in this window.
+                bool my_dup = false;
+                if (is_id && env.diags != nullptr) {
+                    if (tu_find_sym_ro(env, ts.d_src, env.sym_hash, my_h, ts.d_src + my_o, my_l) >= 0) my_dup = true;
+                }
+                uint32_t dup_mask = __ballot_sync(0xFFFFFFFFu, my_dup);
+                if (lane == 0u) {
+                    uint32_t rem = id_mask;
+                    while (rem != 0u) {
+                        int b = __ffs(rem) - 1;
+                        rem &= rem - 1u;
+                        uint32_t tp = p + (uint32_t)b;
+                        uint64_t h = __ldg(tvals + tp);
+                        uint32_t o = __ldg(ts.d_off + tp);
+                        uint32_t l = __ldg(ts.d_len + tp);
+                        if (tp + 1u < rb && __ldg(kinds + tp + 1u) == TK_ASSIGN) {
+                            uint32_t es = tp + 2u, ee = es;
+                            int epd = 0;
+                            while (ee < rb) {
+                                uint8_t ek = __ldg(kinds + ee);
+                                if (ek == TK_LPAREN) epd++;
+                                else if (ek == TK_RPAREN) { if (epd > 0) epd--; }
+                                else if (ek == TK_COMMA && epd == 0) break;
+                                ee++;
+                            }
+                            int64_t v = 0;
+                            if (try_eval_simple_int_expr_dev(ts, env, es, ee, v)) {
+                                next_val = v;
+                            } else {
+                                TokCursor ec{&ts, es, ee, nullptr};
+                                next_val = parse_const_expr(ec, env, 1);
+                            }
+                        }
+                        if (next_val < 0) { has_neg = true; if (next_val < min_val) min_val = next_val; }
+                        else if ((uint64_t)next_val > max_pos) max_pos = (uint64_t)next_val;
+                        if (env.diags && (((dup_mask >> b) & 1u) != 0u ||
+                                          tu_find_sym(env, ts.d_src, env.sym_hash, h, ts.d_src + o, l) >= 0)) {
+                            tu_emit_diag_slice(env, DIAG_ERROR, DSTG_DECL, o, l,
+                                               "redeclaration of enumerator '", ts.d_src + o, l, "'");
+                        }
+                        SymRec es{};
+                        es.name_hash = h; es.name_off = o; es.name_len = l;
+                        es.type_id = TID_I32; es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
+                        tu_add_sym(env, env.sym_hash, es);
+                        next_val++;
+                    }
+                }
+                __syncwarp();
             }
         }
     }

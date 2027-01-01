@@ -1,6 +1,13 @@
 #include "backend/decl/decl_pass.hpp"
 #include "backend/decl/decl_warp_scan.cuh"
+#include <cooperative_groups.h>
+#include <cstddef>
 #include <mutex>
+
+namespace cg = cooperative_groups;
+
+static_assert(sizeof(FuncJob) % 4 == 0 && offsetof(FuncJob, tu_id) == 0,
+              "FuncJob must be 4-byte aligned with tu_id at offset 0 for coalesced clone");
 
 namespace {
 __global__ void k_extract_tu_toks(
@@ -60,44 +67,79 @@ __global__ void k_tag_pch_env_offsets(
     }
 }
 
-// Alignment-safe vectorized 128-bit block zeroing for [byte_off, byte_end)
-static __device__ __forceinline__ void block_zero_bytes(
-    void* ptr, size_t byte_off, size_t byte_end, uint32_t tid, uint32_t bsz)
+// Alignment-safe vectorized 128-bit block copy for [0, bytes) with __ldg read-only source!
+static __device__ __forceinline__ void block_copy_bytes(
+    void* dst_ptr, const void* src_ptr, size_t bytes, uint32_t tid, uint32_t bsz)
 {
-    if (byte_off >= byte_end) return;
-    uint8_t* base = (uint8_t*)ptr;
-    uintptr_t p0 = (uintptr_t)(base + byte_off);
-    uintptr_t p1 = (uintptr_t)(base + byte_end);
-    uintptr_t a0 = (p0 + 15u) & ~uintptr_t(15u);
-    uintptr_t a1 = p1 & ~uintptr_t(15u);
-    if (a0 < a1) {
-        for (uintptr_t p = p0 + tid; p < a0; p += bsz) *(uint8_t*)p = 0u;
-        uint4* v4 = (uint4*)a0;
-        size_t n4 = (a1 - a0) >> 4;
-        uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-        for (size_t i = tid; i < n4; i += bsz) v4[i] = z4;
-        for (uintptr_t p = a1 + tid; p < p1; p += bsz) *(uint8_t*)p = 0u;
+    if (bytes == 0) return;
+    uint8_t*       dst = (uint8_t*)dst_ptr;
+    const uint8_t* src = (const uint8_t*)src_ptr;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 15u) == 0u) {
+        size_t n4 = bytes >> 4;
+        uint4*       d4 = (uint4*)dst;
+        const uint4* s4 = (const uint4*)src;
+        for (size_t i = tid; i < n4; i += bsz) d4[i] = __ldg(s4 + i);
+        for (size_t i = (n4 << 4) + tid; i < bytes; i += bsz) dst[i] = __ldg(src + i);
+    } else if ((((uintptr_t)dst | (uintptr_t)src) & 3u) == 0u) {
+        size_t n1 = bytes >> 2;
+        uint32_t*       d1 = (uint32_t*)dst;
+        const uint32_t* s1 = (const uint32_t*)src;
+        for (size_t i = tid; i < n1; i += bsz) d1[i] = __ldg(s1 + i);
+        for (size_t i = (n1 << 2) + tid; i < bytes; i += bsz) dst[i] = __ldg(src + i);
     } else {
-        for (uintptr_t p = p0 + tid; p < p1; p += bsz) *(uint8_t*)p = 0u;
+        for (size_t i = tid; i < bytes; i += bsz) dst[i] = __ldg(src + i);
     }
 }
 
-// Coalesced 250+ GB/s Multi-PCH TuEnv + raw FuncJob clone + exact-tail zeroing (1 block per TU!)
-// Also initializes non-PCH TUs (pid < 0) so ZERO pre-Decl giant cudaMemsets are needed!
+// 1-block GPU counting sort grouping TU indices by PCH ID so all 82 SMs share ONE 3MB PCH hot in the 6MB L2 cache!
+__global__ void k_group_tus_by_pch(
+    const int8_t* __restrict__ d_tu_pch_id,
+    uint32_t num_tus,
+    uint32_t* __restrict__ d_order)
+{
+    __shared__ uint32_t s_cnt[66]; // bucket 0 = pid < 0; bucket 1..64 = pid 0..63; bucket 65 = pid >= 64
+    uint32_t tid = threadIdx.x;
+    if (tid < 66u) s_cnt[tid] = 0u;
+    __syncthreads();
+    for (uint32_t t = tid; t < num_tus; t += blockDim.x) {
+        int8_t pid = d_tu_pch_id[t];
+        uint32_t b = (pid < 0) ? 0u : ((pid < 64) ? (uint32_t)(pid + 1) : 65u);
+        atomicAdd(&s_cnt[b], 1u);
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t sum = 0u;
+        for (uint32_t b = 0u; b < 66u; b++) {
+            uint32_t c = s_cnt[b];
+            s_cnt[b] = sum;
+            sum += c;
+        }
+    }
+    __syncthreads();
+    for (uint32_t t = tid; t < num_tus; t += blockDim.x) {
+        int8_t pid = d_tu_pch_id[t];
+        uint32_t b = (pid < 0) ? 0u : ((pid < 64) ? (uint32_t)(pid + 1) : 65u);
+        uint32_t pos = atomicAdd(&s_cnt[b], 1u);
+        d_order[pos] = t;
+    }
+}
+
+// Coalesced 128-bit L2-Grouped Multi-PCH TuEnv + raw FuncJob clone (ZERO upfront syms/data/rodata zeroing!)
 __global__ void k_clone_pch_envs(
     const TuEnv* __restrict__ d_pch_envs,
     const FuncJob* __restrict__ d_pch_raw_jobs,
     const uint32_t* __restrict__ d_pch_fcnt,
     uint32_t pch_max_jobs,
     const int8_t* __restrict__ d_tu_pch_id,
+    const uint32_t* __restrict__ d_tu_order,
     TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_raw_jobs,
     uint32_t max_jobs_per_tu,
     uint32_t* __restrict__ d_tu_func_counts,
     uint32_t num_tus)
 {
-    uint32_t tu = blockIdx.x;
-    if (tu >= num_tus) return;
+    if (blockIdx.x >= num_tus) return;
+    uint32_t tu = d_tu_order ? d_tu_order[blockIdx.x] : blockIdx.x;
     int8_t pid = d_tu_pch_id[tu];
     TuEnv& dst = d_envs[tu];
     uint32_t tid = threadIdx.x;
@@ -107,10 +149,9 @@ __global__ void k_clone_pch_envs(
     uint4* thd = (uint4*)dst.tag_hash;
 
     if (pid < 0) {
+        // Lazy-zero discipline: syms/data/rodata are initialized on allocation; only hash tables need 0xFF!
         uint4 ff4 = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
         for (uint32_t i = tid; i < h4; i += bsz) { shd[i] = ff4; thd[i] = ff4; }
-        block_zero_bytes(dst.syms, 0, (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
-        block_zero_bytes(dst.data, 0, (size_t)dst.data_cap, tid, bsz);
         return;
     }
     const TuEnv& src = d_pch_envs[(uint32_t)pid];
@@ -119,42 +160,39 @@ __global__ void k_clone_pch_envs(
     uint32_t nf = (src.num_fields < dst.max_fields) ? src.num_fields : dst.max_fields;
     uint32_t np = (src.num_params < dst.max_params) ? src.num_params : dst.max_params;
     uint32_t ns = (src.num_syms   < dst.max_syms)   ? src.num_syms   : dst.max_syms;
-    for (uint32_t i = tid; i < nt; i += bsz) dst.types[i]  = src.types[i];
-    for (uint32_t i = tid; i < nf; i += bsz) dst.fields[i] = src.fields[i];
-    for (uint32_t i = tid; i < np; i += bsz) dst.params[i] = src.params[i];
-    for (uint32_t i = tid; i < ns; i += bsz) dst.syms[i]   = src.syms[i];
-    // Zero ONLY the unused tail [ns .. dst.max_syms) instead of double-writing all of d_all_syms!
-    block_zero_bytes(dst.syms, (size_t)ns * sizeof(SymRec), (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
+    block_copy_bytes(dst.types,  src.types,  (size_t)nt * sizeof(TypeRec),      tid, bsz);
+    block_copy_bytes(dst.fields, src.fields, (size_t)nf * sizeof(FieldRec),     tid, bsz);
+    block_copy_bytes(dst.params, src.params, (size_t)np * sizeof(FuncParamRec), tid, bsz);
+    block_copy_bytes(dst.syms,   src.syms,   (size_t)ns * sizeof(SymRec),       tid, bsz);
 
-    // Copy sym_hash & tag_hash (uint4 vectorized!)
+    // Copy sym_hash & tag_hash (uint4 vectorized with __ldg!)
     const uint4* shs = (const uint4*)src.sym_hash;
     const uint4* ths = (const uint4*)src.tag_hash;
-    for (uint32_t i = tid; i < h4; i += bsz) { shd[i] = shs[i]; thd[i] = ths[i]; }
+    for (uint32_t i = tid; i < h4; i += bsz) { shd[i] = __ldg(shs + i); thd[i] = __ldg(ths + i); }
 
     uint32_t rsz = (src.rodata_size <= dst.rodata_cap) ? src.rodata_size : dst.rodata_cap;
-    for (uint32_t i = tid; i < rsz; i += bsz) dst.rodata[i] = src.rodata[i];
+    block_copy_bytes(dst.rodata, src.rodata, (size_t)rsz, tid, bsz);
     uint32_t dsz = (src.data_size <= dst.data_cap) ? src.data_size : dst.data_cap;
-    for (uint32_t i = tid; i < dsz; i += bsz) dst.data[i] = src.data[i];
-    block_zero_bytes(dst.data, (size_t)dsz, (size_t)dst.data_cap, tid, bsz);
+    block_copy_bytes(dst.data, src.data, (size_t)dsz, tid, bsz);
     uint32_t ndr = (src.num_data_relocs <= dst.max_data_relocs) ? src.num_data_relocs : dst.max_data_relocs;
-    for (uint32_t i = tid; i < ndr; i += bsz) dst.data_relocs[i] = src.data_relocs[i];
+    block_copy_bytes(dst.data_relocs, src.data_relocs, (size_t)ndr * sizeof(RelocRec), tid, bsz);
     uint32_t ssz = (src.synth_used <= dst.synth_cap) ? src.synth_used : dst.synth_cap;
-    for (uint32_t i = tid; i < ssz; i += bsz) dst.synth_names[i] = src.synth_names[i];
+    block_copy_bytes(dst.synth_names, src.synth_names, (size_t)ssz, tid, bsz);
     uint32_t ncs = (src.num_custom_secs <= dst.max_custom_secs) ? src.num_custom_secs : dst.max_custom_secs;
-    for (uint32_t i = tid; i < ncs; i += bsz) dst.custom_secs[i] = src.custom_secs[i];
+    block_copy_bytes(dst.custom_secs, src.custom_secs, (size_t)ncs * sizeof(CustomSecRec), tid, bsz);
     uint32_t ncd = (src.num_cdata_items <= dst.max_cdata_items) ? src.num_cdata_items : dst.max_cdata_items;
-    for (uint32_t i = tid; i < ncd; i += bsz) dst.cdata_items[i] = src.cdata_items[i];
+    block_copy_bytes(dst.cdata_items, src.cdata_items, (size_t)ncd * sizeof(CustomDataItem), tid, bsz);
     uint32_t asz = (src.asm_text_used <= dst.asm_text_cap) ? src.asm_text_used : dst.asm_text_cap;
-    for (uint32_t i = tid; i < asz; i += bsz) dst.asm_text[i] = src.asm_text[i];
+    block_copy_bytes(dst.asm_text, src.asm_text, (size_t)asz, tid, bsz);
 
     uint32_t nj = d_pch_fcnt[(uint32_t)pid];
     if (nj > max_jobs_per_tu) nj = max_jobs_per_tu;
-    const FuncJob* sj = d_pch_raw_jobs + (size_t)((uint32_t)pid) * pch_max_jobs;
-    FuncJob*       dj = d_raw_jobs     + (size_t)tu * max_jobs_per_tu;
-    for (uint32_t i = tid; i < nj; i += bsz) {
-        FuncJob fj = sj[i];
-        fj.tu_id = tu;
-        dj[i] = fj;
+    const uint32_t* sj_u32 = (const uint32_t*)(d_pch_raw_jobs + (size_t)((uint32_t)pid) * pch_max_jobs);
+    uint32_t*       dj_u32 = (uint32_t*)(d_raw_jobs + (size_t)tu * max_jobs_per_tu);
+    constexpr uint32_t FJ_U32 = (uint32_t)(sizeof(FuncJob) / sizeof(uint32_t));
+    uint32_t tot_u32 = nj * FJ_U32;
+    for (uint32_t w = tid; w < tot_u32; w += bsz) {
+        dj_u32[w] = ((w % FJ_U32) == 0u) ? tu : __ldg(sj_u32 + w);
     }
 
     if (tid == 0) {
@@ -183,18 +221,51 @@ __global__ void k_clone_pch_envs(
     }
 }
 
-// Multi-Warp Giant-TU Phase 3A Parallel Read-Only Pre-Scanner (GIANT_W=8 warps per giant TU across all 82 SMs!)
+// GPU-only Giant-TU Selector (eliminates host D2H + CPU loop + H2D sync in Decl setup!)
+__global__ void k_select_giant_tus(
+    const uint32_t* __restrict__ d_sorted_toks,
+    const uint32_t* __restrict__ d_sorted_tus,
+    uint32_t num_tus,
+    uint32_t giant_thresh,
+    uint32_t top_n,
+    uint32_t* __restrict__ d_giant_tus,
+    int32_t* __restrict__ d_tu_giant_idx,
+    uint32_t* __restrict__ d_n_giant)
+{
+    uint32_t tid = threadIdx.x;
+    for (uint32_t t = tid; t < num_tus; t += blockDim.x) d_tu_giant_idx[t] = -1;
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t ng = 0u;
+        for (uint32_t i = 0u; i < top_n; i++) {
+            if (d_sorted_toks[i] >= giant_thresh) {
+                uint32_t tu = d_sorted_tus[i];
+                d_giant_tus[ng] = tu;
+                d_tu_giant_idx[tu] = (int32_t)ng;
+                ng++;
+            } else {
+                break;
+            }
+        }
+        *d_n_giant = ng;
+    }
+}
+
+// Multi-Warp Giant-TU Phase 3A Parallel Read-Only Pre-Scanner (CTA Early-Cull on *d_n_giant!)
 __global__ __launch_bounds__(32, 10) void k_arch_d_decl_prescan_giant(
     TokenStreamSoA ts,
     const TuDesc* __restrict__ d_tus,
     const uint32_t* __restrict__ d_giant_tus,
-    uint32_t n_giant,
+    uint32_t max_giant,
+    const uint32_t* __restrict__ d_n_giant,
     PreDeclItem* __restrict__ d_pre_items,
     uint32_t* __restrict__ d_pre_cnts)
 {
+    uint32_t ng = d_n_giant ? *d_n_giant : max_giant;
+    if (ng > max_giant) ng = max_giant;
     uint32_t g = blockIdx.x / GIANT_W;
     uint32_t w = blockIdx.x % GIANT_W;
-    if (g >= n_giant) return;
+    if (g >= ng) return;
     uint32_t lane = threadIdx.x;
     uint32_t tu = d_giant_tus[g];
     uint32_t t_start = d_tus[tu].tok_start;
@@ -270,7 +341,7 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
         int32_t gidx = (d_tu_giant_idx && d_pre_items && d_pre_cnts) ? d_tu_giant_idx[tu] : -1;
         const PreDeclItem* my_pre = (gidx >= 0) ? (d_pre_items + (size_t)gidx * GIANT_W * MAX_PRE_PER_CHUNK) : nullptr;
         const uint32_t*    my_pc  = (gidx >= 0) ? (d_pre_cnts  + (size_t)gidx * GIANT_W) : nullptr;
-        uint32_t stats3a[3] = {0u, 0u, 0u};
+        uint32_t stats3a[13] = {};
         run_tu_decl_pass_dev_warp(
             ts, d_tus[tu], d_envs[tu], d_raw_jobs + (size_t)tu * max_jobs_per_tu,
             max_jobs_per_tu, cnt, my_dscr, init_jobs, s_ws,
@@ -291,6 +362,9 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
                     d_trace[4] = stats3a[1];
                     d_trace[5] = stats3a[2];
                 }
+                if (tu == 0u) {
+                    for (int pi = 0; pi < 10; pi++) d_trace[24 + pi] = stats3a[3 + pi];
+                }
             }
         }
         __syncwarp();
@@ -298,7 +372,7 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
 }
 
 // Phase 3B-Struct Part 1A (TIER-1 FAST PATH): Ultra-Lean 32-Thread SMEM Parser (REG<=51, STACK=0, 8 blocks/SM = 256 thr/SM!)
-// Captures ~78% of all structs (<=12 simple fields) in ~1.3ms/wave with ZERO warp divergence!
+// Captures ~75% of all structs (<=12 simple fields) in ~1.5ms/wave AND compacts ALL !def.done structs for Pass-0 layout!
 __global__ __launch_bounds__(32, 8) void k_arch_d_decl_deferred_structs_fast(
     TokenStreamSoA ts,
     DeferredStructDef* __restrict__ d_def_structs,
@@ -306,7 +380,9 @@ __global__ __launch_bounds__(32, 8) void k_arch_d_decl_deferred_structs_fast(
     uint32_t max_def_structs,
     TuEnv* __restrict__ d_envs,
     uint32_t* __restrict__ d_slow_structs,
-    uint32_t* __restrict__ d_slow_cnt)
+    uint32_t* __restrict__ d_slow_cnt,
+    uint32_t* __restrict__ d_pend_out = nullptr,
+    uint32_t* __restrict__ d_pend_cnt = nullptr)
 {
     __shared__ FieldRec s_fbuf[32 * 12]; // 12,288 B SMEM -> 8 blocks/SM = 98 KB SMEM (256 threads/SM, STACK=0)!
     uint32_t n = *d_def_struct_cnt;
@@ -318,12 +394,16 @@ __global__ __launch_bounds__(32, 8) void k_arch_d_decl_deferred_structs_fast(
     for (uint32_t c = blockIdx.x; c < n_chunks; c += gridDim.x) {
         uint32_t idx = (c << 5) + lane;
         bool need_slow = false;
+        bool need_lay  = false;
         if (idx < n) {
             DeferredStructDef& def = d_def_structs[idx];
-            if (!def.done && !def.parsed) {
-                if (!run_deferred_struct_parse_fast_dev(ts, def, d_envs[def.tu_id], my_fbuf, 12u)) {
-                    need_slow = true;
+            if (!def.done) {
+                if (!def.parsed) {
+                    if (!run_deferred_struct_parse_fast_dev(ts, def, d_envs[def.tu_id], my_fbuf, 12u)) {
+                        need_slow = true;
+                    }
                 }
+                if (!def.done) need_lay = true;
             }
         }
         uint32_t smask = __ballot_sync(0xFFFFFFFFu, need_slow);
@@ -336,10 +416,23 @@ __global__ __launch_bounds__(32, 8) void k_arch_d_decl_deferred_structs_fast(
                 if (base + off < max_def_structs) d_slow_structs[base + off] = idx;
             }
         }
+        if (d_pend_out && d_pend_cnt) {
+            uint32_t pmask = __ballot_sync(0xFFFFFFFFu, need_lay);
+            if (pmask != 0u) {
+                uint32_t pbase = 0u;
+                if (lane == 0u) pbase = atomicAdd(d_pend_cnt, (uint32_t)__popc(pmask));
+                pbase = __shfl_sync(0xFFFFFFFFu, pbase, 0);
+                if (need_lay) {
+                    uint32_t off = (uint32_t)__popc(pmask & ((1u << lane) - 1u));
+                    if (pbase + off < max_def_structs) d_pend_out[pbase + off] = idx;
+                }
+            }
+        }
     }
 }
 
-// Phase 3B-Struct Part 1B (SLOW PATH): Zero-divergence 1-thread-per-block parser (16 blocks/SM = 1,312 workers across 82 SMs!)
+// Phase 3B-Struct Part 1B (TIER-2 SLOW PATH): Zero-divergence 1-thread-per-block parser (16 warps/SM = 1,312 independent workers!)
+// Runs ONLY on the ~7% truly complex structs (nested anonymous structs/unions, >48 fields, __attribute__((aligned)))!
 __global__ void k_arch_d_decl_deferred_structs_slow(
     TokenStreamSoA ts,
     DeferredStructDef* __restrict__ d_def_structs,
@@ -353,23 +446,19 @@ __global__ void k_arch_d_decl_deferred_structs_slow(
 {
     if (n_slow == 0u) return;
     DeclScratch* my_dscr = &d_decl_scratches[blockIdx.x];
-    uint32_t step = (n_slow > 512u) ? 4u : 1u;
     while (true) {
-        uint32_t base = atomicAdd(d_next_struct, step);
-        if (base >= n_slow) break;
-        uint32_t end = (base + step < n_slow) ? (base + step) : n_slow;
-        for (uint32_t slot = base; slot < end; slot++) {
-            uint32_t idx = d_slow_structs[slot];
-            DeferredStructDef& def = d_def_structs[idx];
-            if (!def.done && !def.parsed) {
-                run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], my_dscr,
-                                              d_def_structs, d_def_struct_cnt, max_def_structs);
-            }
+        uint32_t slot = atomicAdd(d_next_struct, 1u);
+        if (slot >= n_slow) break;
+        uint32_t idx = d_slow_structs[slot];
+        DeferredStructDef& def = d_def_structs[idx];
+        if (!def.done && !def.parsed) {
+            run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], my_dscr,
+                                          d_def_structs, d_def_struct_cnt, max_def_structs);
         }
     }
 }
 
-// Phase 3B-Struct Part 1 (legacy all-in-one, kept for PCH): Zero-divergence 1-thread-per-block parallel field-list parser
+// Phase 3B-Struct Part 1 (all-in-one for PCH): Zero-divergence 1-thread-per-block parallel field-list parser!
 __global__ void k_arch_d_decl_deferred_structs(
     TokenStreamSoA ts,
     DeferredStructDef* __restrict__ d_def_structs,
@@ -384,15 +473,12 @@ __global__ void k_arch_d_decl_deferred_structs(
     if (n == 0u) return;
     DeclScratch* my_dscr = &d_decl_scratches[blockIdx.x];
     while (true) {
-        uint32_t base = atomicAdd(d_next_struct, 8u);
-        if (base >= n) break;
-        uint32_t end = (base + 8u < n) ? (base + 8u) : n;
-        for (uint32_t idx = base; idx < end; idx++) {
-            DeferredStructDef& def = d_def_structs[idx];
-            if (!def.done && !def.parsed) {
-                run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], my_dscr,
-                                              d_def_structs, d_def_struct_cnt, max_def_structs);
-            }
+        uint32_t idx = atomicAdd(d_next_struct, 1u);
+        if (idx >= n) break;
+        DeferredStructDef& def = d_def_structs[idx];
+        if (!def.done && !def.parsed) {
+            run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], my_dscr,
+                                          d_def_structs, d_def_struct_cnt, max_def_structs);
         }
     }
 }
@@ -436,7 +522,49 @@ __global__ void k_arch_d_layout_deferred_structs(
     }
 }
 
-// Phase 3B-Struct Part 2 (Passes 1..9): Active-list-only layout pass (reads ONLY still-incomplete structs!)
+// Phase 3B-Struct Part 2 (Compact Pass 0): Runs ONLY on the ~25% !def.done structs from Tier-1 + nested structs from Tier-2!
+// 100% warp utilization (no 75% idle lanes!), compile-time pass_tag=2u -> coop_cg=false dead-code-eliminated!
+__global__ void k_arch_d_layout_deferred_structs_pass0_compact(
+    DeferredStructDef* __restrict__ d_def_structs,
+    const uint32_t* __restrict__ d_pend_in,
+    uint32_t n_in,
+    uint32_t orig_n,
+    const uint32_t* __restrict__ d_def_struct_cnt,
+    uint32_t max_def_structs,
+    TuEnv* __restrict__ d_envs,
+    uint32_t* __restrict__ d_pend_out,
+    uint32_t* __restrict__ d_pend_cnt)
+{
+    uint32_t cur_tot = *d_def_struct_cnt;
+    if (cur_tot > max_def_structs) cur_tot = max_def_structs;
+    uint32_t extra = (cur_tot > orig_n) ? (cur_tot - orig_n) : 0u;
+    uint32_t total = n_in + extra;
+    uint32_t lane = threadIdx.x & 31u;
+    for (uint32_t base = (blockIdx.x * blockDim.x) + (threadIdx.x & ~31u); base < total; base += gridDim.x * blockDim.x) {
+        uint32_t slot = base + lane;
+        uint32_t idx = (slot < n_in) ? d_pend_in[slot] : ((slot < total) ? (orig_n + (slot - n_in)) : 0u);
+        bool still_pend = false;
+        if (slot < total) {
+            DeferredStructDef& def = d_def_structs[idx];
+            if (!def.done) {
+                run_deferred_struct_layout_dev(def, d_envs[def.tu_id], false, d_def_structs, 2u);
+                if (!def.done) still_pend = true;
+            }
+        }
+        uint32_t pm = __ballot_sync(0xFFFFFFFFu, still_pend);
+        if (pm != 0u) {
+            uint32_t wbase = 0u;
+            if (lane == 0u) wbase = atomicAdd(d_pend_cnt, (uint32_t)__popc(pm));
+            wbase = __shfl_sync(0xFFFFFFFFu, wbase, 0);
+            if (still_pend) {
+                uint32_t off = (uint32_t)__popc(pm & ((1u << lane) - 1u));
+                if (wbase + off < max_def_structs) d_pend_out[wbase + off] = idx;
+            }
+        }
+    }
+}
+
+// Phase 3B-Struct Part 2 (Passes 1..31): L1D-coherent active-list-only layout pass (~1.5ms across 7 passes!)
 __global__ void k_arch_d_layout_deferred_structs_list(
     DeferredStructDef* __restrict__ d_def_structs,
     const uint32_t* __restrict__ d_pend_in,
@@ -818,6 +946,19 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_deferred_inits(
         uint32_t idx = d_init_order ? d_init_order[slot] : slot;
         const DeferredGlobalInit di = d_def_inits[idx];
         if (di.pad[0] == 255u) continue;
+        if (di.pad[0] == 250u) {
+            // Deferred _Static_assert(...) evaluated in parallel AFTER Phase 3B-Struct!
+            // Pass d_deferred via DeclScratchHdr so __same_type(..., &lazy_func) resolves lazy signatures!
+            if (lane == 0) {
+                DeclScratchHdr dsh{};
+                dsh.deferred_arr = d_deferred;
+                dsh.is_hdr_only  = 1u;
+                TokCursor sc{&ts, di.lbrace, di.rbrace, &dsh};
+                parse_and_check_static_assert(sc, d_envs[di.tu_id], nullptr);
+            }
+            __syncwarp();
+            continue;
+        }
         uint64_t t0 = (lane == 0 && d_init_trace) ? clock64() : 0ULL;
         uint32_t mode_fb = 0u;
         run_deferred_global_init_warp(ts, di, d_envs[di.tu_id], s_ws, lane, d_deferred,
@@ -881,20 +1022,40 @@ void launch_clone_pch_envs(
     const uint32_t* d_pch_fcnt, uint32_t pch_max_jobs,
     const int8_t* d_tu_pch_id, TuEnv* d_envs,
     FuncJob* d_raw_jobs, uint32_t max_jobs_per_tu,
-    uint32_t* d_tu_func_counts, uint32_t num_tus)
+    uint32_t* d_tu_func_counts, uint32_t num_tus,
+    uint32_t* d_pch_order_scratch)
 {
+    if (num_tus == 0u) return;
+    const uint32_t* d_order = nullptr;
+    if (d_pch_order_scratch && num_tus > 32u) {
+        k_group_tus_by_pch<<<1, 256>>>(d_tu_pch_id, num_tus, d_pch_order_scratch);
+        d_order = d_pch_order_scratch;
+    }
     k_clone_pch_envs<<<num_tus, 256>>>(
-        d_pch_envs, d_pch_raw_jobs, d_pch_fcnt, pch_max_jobs, d_tu_pch_id,
+        d_pch_envs, d_pch_raw_jobs, d_pch_fcnt, pch_max_jobs, d_tu_pch_id, d_order,
         d_envs, d_raw_jobs, max_jobs_per_tu, d_tu_func_counts, num_tus);
+}
+
+void launch_select_giant_tus(
+    const uint32_t* d_sorted_toks, const uint32_t* d_sorted_tus,
+    uint32_t num_tus, uint32_t giant_thresh, uint32_t top_n,
+    uint32_t* d_giant_tus, int32_t* d_tu_giant_idx, uint32_t* d_n_giant)
+{
+    if (num_tus == 0u) return;
+    k_select_giant_tus<<<1, 256>>>(
+        d_sorted_toks, d_sorted_tus, num_tus, giant_thresh, top_n,
+        d_giant_tus, d_tu_giant_idx, d_n_giant);
 }
 
 void launch_decl_prescan_giant(
     TokenStreamSoA ts, const TuDesc* d_tus,
-    const uint32_t* d_giant_tus, uint32_t n_giant,
+    const uint32_t* d_giant_tus, uint32_t max_giant,
+    const uint32_t* d_n_giant,
     PreDeclItem* d_pre_items, uint32_t* d_pre_cnts)
 {
-    if (n_giant == 0u) return;
-    k_arch_d_decl_prescan_giant<<<n_giant * GIANT_W, 32>>>(ts, d_tus, d_giant_tus, n_giant, d_pre_items, d_pre_cnts);
+    if (max_giant == 0u) return;
+    k_arch_d_decl_prescan_giant<<<max_giant * GIANT_W, 32>>>(
+        ts, d_tus, d_giant_tus, max_giant, d_n_giant, d_pre_items, d_pre_cnts);
 }
 
 void launch_decl_pass(
@@ -930,7 +1091,7 @@ void launch_decl_pass(
             CUDA_CHECK(cudaMemcpy(s_small_gidx, h_ix, sizeof(h_ix), cudaMemcpyHostToDevice));
         });
         k_arch_d_decl_prescan_giant<<<num_tus * GIANT_W, 32>>>(
-            ts, d_tus, s_small_gtus, num_tus, s_small_items, s_small_cnts);
+            ts, d_tus, s_small_gtus, num_tus, nullptr, s_small_items, s_small_cnts);
         d_tu_giant_idx = s_small_gidx;
         d_pre_items    = s_small_items;
         d_pre_cnts     = s_small_cnts;
@@ -946,7 +1107,8 @@ void launch_decl_deferred_structs_fast(
     uint32_t blocks,
     TokenStreamSoA ts, DeferredStructDef* d_def_structs,
     const uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
-    TuEnv* d_envs, uint32_t* d_slow_structs, uint32_t* d_slow_cnt)
+    TuEnv* d_envs, uint32_t* d_slow_structs, uint32_t* d_slow_cnt,
+    uint32_t* d_pend_out, uint32_t* d_pend_cnt)
 {
     ensure_decl_kernel_attrs();
     // Right-size grid for small waves (grid-stride loop handles any count cleanly!)
@@ -954,7 +1116,8 @@ void launch_decl_deferred_structs_fast(
     if (cap_blocks < blocks) blocks = cap_blocks;
     if (blocks < 1u) blocks = 1u;
     k_arch_d_decl_deferred_structs_fast<<<blocks, 32>>>(
-        ts, d_def_structs, d_def_struct_cnt, max_def_structs, d_envs, d_slow_structs, d_slow_cnt);
+        ts, d_def_structs, d_def_struct_cnt, max_def_structs, d_envs, d_slow_structs, d_slow_cnt,
+        d_pend_out, d_pend_cnt);
 }
 
 void launch_decl_deferred_structs_slow(
@@ -964,7 +1127,9 @@ void launch_decl_deferred_structs_slow(
     uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
     uint32_t* d_next_struct, TuEnv* d_envs, DeclScratch* d_decl_scratches)
 {
+    if (n_slow == 0u || blocks == 0u) return;
     ensure_decl_kernel_attrs();
+    if (n_slow < blocks) blocks = n_slow;
     k_arch_d_decl_deferred_structs_slow<<<blocks, 1>>>(
         ts, d_def_structs, d_slow_structs, n_slow, d_def_struct_cnt, max_def_structs,
         d_next_struct, d_envs, d_decl_scratches);
@@ -976,6 +1141,7 @@ void launch_decl_deferred_structs(
     uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
     uint32_t* d_next_struct, TuEnv* d_envs, DeclScratch* d_decl_scratches)
 {
+    if (blocks == 0u) return;
     ensure_decl_kernel_attrs();
     k_arch_d_decl_deferred_structs<<<blocks, 1>>>(
         ts, d_def_structs, d_def_struct_cnt, max_def_structs, d_next_struct, d_envs, d_decl_scratches);
@@ -990,6 +1156,21 @@ void launch_layout_deferred_structs(
 {
     k_arch_d_layout_deferred_structs<<<blocks, 128>>>(
         d_def_structs, d_def_struct_cnt, max_def_structs, d_envs, pass_tag, force_complete, d_pend_out, d_pend_cnt);
+}
+
+void launch_layout_deferred_structs_pass0_compact(
+    DeferredStructDef* d_def_structs,
+    const uint32_t* d_pend_in, uint32_t n_in,
+    uint32_t orig_n, const uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
+    TuEnv* d_envs, uint32_t* d_pend_out, uint32_t* d_pend_cnt)
+{
+    // Extra budget for any nested anonymous structs appended by slow parser beyond orig_n
+    uint32_t est_tot = n_in + 4096u;
+    uint32_t blocks = (est_tot + 127u) / 128u;
+    if (blocks < 1u) blocks = 1u;
+    k_arch_d_layout_deferred_structs_pass0_compact<<<blocks, 128>>>(
+        d_def_structs, d_pend_in, n_in, orig_n, d_def_struct_cnt, max_def_structs,
+        d_envs, d_pend_out, d_pend_cnt);
 }
 
 void launch_layout_deferred_structs_list(

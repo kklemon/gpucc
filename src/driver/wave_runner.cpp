@@ -788,7 +788,12 @@ int run_compile_impl(
     if (!daemon) {
         cuda_init_thr = std::thread([]() {
             cudaFree(0);
-            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 57344));
+            size_t stsz = 28672u;
+            if (const char* s = getenv("GPUCC_STACK_SIZE"); s && s[0]) {
+                unsigned long v = strtoul(s, nullptr, 10);
+                if (v >= 4096ul && v <= 131072ul) stsz = (size_t)v;
+            }
+            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, stsz));
             (void)gpu_dev_info();
             gpucc::cache::warm_wc_h2d_pool();
         });

@@ -2,6 +2,8 @@
 #include "backend/decl/decl_top_fast.cuh"
 #include "backend/decl/decl_deferred.cuh"
 
+static constexpr uint8_t PRE_STATIC_ASSERT = 11u;
+
 // ============================================================
 // Multi-Warp Giant-TU Phase 3A Read-Only Parallel Pre-Scanner
 // Splits giant TUs (>=180K toks or <=8 TUs >=32K toks) across GIANT_W=8 warps in parallel!
@@ -69,10 +71,12 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
             break;
         }
 
-        // 1. _Static_assert(...); -> emit PRE_SERIAL span so it is evaluated & diagnosed!
+        // 1. _Static_assert(...); -> emit PRE_STATIC_ASSERT (deferred to post-3B-Struct parallel check -> ZERO ensure_type_complete cascades on tu=0!)
         if (fk == TK_STATIC_ASSERT) {
             uint32_t nxt = warp_skip_static_assert(kinds, cur_pos, chunk_e, lane);
-            emit_serial_span(cur_pos, nxt);
+            if (lane == 0 && nxt > cur_pos) {
+                out_items[n_out++] = { cur_pos, nxt, 0u, 0u, ((uint32_t)PRE_STATIC_ASSERT << 24), 0u };
+            }
             cur_pos = nxt;
             continue;
         }
@@ -475,6 +479,9 @@ static __device__ __noinline__ void warp_exec_pre_stream(
     DeferredStructDef* deferred_structs,
     uint32_t* deferred_struct_cnt,
     uint32_t max_deferred_structs,
+    DeferredGlobalInit* deferred_inits,
+    uint32_t* deferred_init_cnt,
+    uint32_t max_deferred_inits,
     const PreDeclItem* pre_items,
     const uint32_t* pre_cnts,
     uint32_t& io_pre_chunk,
@@ -486,11 +493,13 @@ static __device__ __noinline__ void warp_exec_pre_stream(
     uint32_t& io_dstr_rem,
     uint8_t&  io_cached_addr_vsec,
     uint32_t& io_n_decls,
-    uint32_t lane)
+    uint32_t lane,
+    uint64_t* prof_clk = nullptr)
 {
     uint32_t pc  = __shfl_sync(0xFFFFFFFFu, io_pre_chunk, 0);
     uint32_t pi  = __shfl_sync(0xFFFFFFFFu, io_pre_idx, 0);
     uint32_t pcn = __shfl_sync(0xFFFFFFFFu, io_pre_cn, 0);
+    uint32_t pf_end = 0u;
     if (lane == 0) {
         ws.fb_n = 0u;
         ws.out_ok = 0u;
@@ -500,18 +509,22 @@ static __device__ __noinline__ void warp_exec_pre_stream(
     auto flush_funcs = [&]() {
         uint32_t fbn = __shfl_sync(0xFFFFFFFFu, ws.fb_n, 0);
         if (fbn > 0u) {
+            uint64_t tf0 = (lane == 0 && prof_clk) ? clock64() : 0ULL;
             warp_flush_func_batch_inline(ts, tu_id, env, my_jobs, max_jobs_per_tu, io_n_jobs, ws,
                                          deferred_arr, deferred_count, max_deferred,
                                          io_chunk_base, io_chunk_rem, lane);
             __syncwarp();
+            if (lane == 0 && prof_clk) prof_clk[0] += (clock64() - tf0);
         }
     };
 
     while (pc < GIANT_W) {
+        pf_end = 0u;
         while (pi < pcn) {
             const PreDeclItem* base = pre_items + pc * MAX_PRE_PER_CHUNK + pi;
             uint32_t first_meta = __ldg(&base[0].meta);
             uint8_t pk = (uint8_t)(first_meta >> 24);
+            uint64_t it_t0 = (lane == 0 && prof_clk) ? clock64() : 0ULL;
 
             // Fast 32-lane coalesced PRE_FUNC batch load!
             if (pk == PRE_FUNC) {
@@ -538,6 +551,7 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                 if (lane == 0) {
                     ws.fb_n = fbn + bn;
                     io_n_decls += bn;
+                    if (prof_clk) prof_clk[0] += (clock64() - it_t0);
                 }
                 pi += bn;
                 __syncwarp();
@@ -545,31 +559,159 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                 continue;
             }
 
-            // PRE_FWD_TAG: ONLY touches env.tag_hash -> keep PRE_FUNC batch open!
-            if (pk == PRE_FWD_TAG) {
+            // PRE_STATIC_ASSERT: Defer to Phase 3B-Init (runs across all 82 SMs AFTER Phase 3B-Struct completes all structs!)
+            // Eliminates synchronous `ensure_type_complete` cascades on `tu=0` during Phase 3A!
+            if (pk == PRE_STATIC_ASSERT) {
+                uint32_t fb_s = 0u, fb_e = 0u;
                 if (lane == 0) {
                     const PreDeclItem it = base[0];
-                    uint8_t fk = (uint8_t)it.start_pos;
-                    uint32_t tt = it.aux0;
-                    uint64_t h = __ldg(ts.d_val + tt);
-                    uint32_t o = __ldg(ts.d_off + tt);
-                    uint32_t l = __ldg(ts.d_len + tt);
-                    uint32_t tid = 0;
-                    if (!tu_lookup_tag_tid(env, ts.d_src, h, ts.d_src + o, l, tid)) {
+                    bool deferred_ok = false;
+                    if (deferred_inits && deferred_init_cnt && it.end_pos > it.start_pos &&
+                        (it.end_pos - it.start_pos) <= 4096u) {
+                        uint32_t di = atomicAdd(deferred_init_cnt, 1u);
+                        if (di < max_deferred_inits) {
+                            deferred_inits[di] = { tu_id, 0u, 0u, 0u, 0u, 0u, it.start_pos, it.end_pos, 0u, {250u, 0u, 0u} };
+                            deferred_ok = true;
+                            io_n_decls++;
+                        }
+                    }
+                    if (!deferred_ok) { fb_s = it.start_pos; fb_e = it.end_pos; }
+                    if (prof_clk) prof_clk[6] += (clock64() - it_t0);
+                }
+                pi++;
+                fb_e = __shfl_sync(0xFFFFFFFFu, fb_e, 0);
+                if (fb_e != 0u) {
+                    flush_funcs();
+                    if (lane == 0) {
+                        ws.out_ok = 1u; ws.out_count = fb_s; ws.out_extra0 = fb_e;
+                        io_pre_chunk = pc; io_pre_idx = pi; io_pre_cn = pcn;
+                    }
+                    return;
+                }
+                continue;
+            }
+
+            // 32-lane Lookahead Hash Prefetcher for upcoming PRE_FWD_TAG / PRE_STRUCT / PRE_TYPEDEF / PRE_EXTERN_VAR!
+            if (pi >= pf_end && (pk == PRE_FWD_TAG || pk == PRE_STRUCT || pk == PRE_TYPEDEF || pk == PRE_EXTERN_VAR)) {
+                uint32_t avail = pcn - pi;
+                if (lane < avail) {
+                    const PreDeclItem pit = base[lane];
+                    uint8_t ppk = (uint8_t)(pit.meta >> 24);
+                    if (ppk == PRE_FWD_TAG) {
+                        uint64_t h = __ldg(ts.d_val + pit.aux0);
+                        volatile int32_t pf = env.tag_hash[h & (TU_SYM_HASH_CAP - 1u)]; (void)pf;
+                    } else if (ppk == PRE_STRUCT) {
+                        uint32_t psub = (pit.meta >> 16) & 0xFFu;
+                        if (psub & 2u) {
+                            uint32_t tt = (psub & 4u) ? pit.extra : pit.aux1;
+                            uint64_t th = __ldg(ts.d_val + tt);
+                            volatile int32_t pf = env.tag_hash[th & (TU_SYM_HASH_CAP - 1u)]; (void)pf;
+                        }
+                        if (psub & 4u) {
+                            uint64_t nh = __ldg(ts.d_val + pit.aux1);
+                            volatile int32_t pf = env.sym_hash[nh & (TU_SYM_HASH_CAP - 1u)]; (void)pf;
+                        }
+                    } else if (ppk == PRE_TYPEDEF && pit.end_pos > pit.start_pos + 1u) {
+                        uint64_t nh = __ldg(ts.d_val + pit.end_pos - 1u);
+                        volatile int32_t pf = env.sym_hash[nh & (TU_SYM_HASH_CAP - 1u)]; (void)pf;
+                        uint32_t bt = pit.start_pos + 1u;
+                        if (__ldg(ts.d_kind + bt) == TK_IDENT) {
+                            uint64_t bh = __ldg(ts.d_val + bt);
+                            volatile int32_t pf2 = env.sym_hash[bh & (TU_SYM_HASH_CAP - 1u)]; (void)pf2;
+                        }
+                    } else if (ppk == PRE_EXTERN_VAR && pit.end_pos > pit.start_pos + 1u) {
+                        uint64_t nh = __ldg(ts.d_val + pit.end_pos - 1u);
+                        volatile int32_t pf = env.sym_hash[nh & (TU_SYM_HASH_CAP - 1u)]; (void)pf;
+                    }
+                }
+                pf_end = pi + 32u;
+            }
+
+            // 32-Lane Batched PRE_FWD_TAG (ONLY touches env.tag_hash -> 32x MLP tag lookup + parallel TypeRec/SymRec write!)
+            if (pk == PRE_FWD_TAG) {
+                uint32_t avail = pcn - pi;
+                uint32_t take  = (avail < 32u) ? avail : 32u;
+                PreDeclItem my_it{};
+                uint8_t my_k = 0u;
+                if (lane < take) {
+                    my_it = base[lane];
+                    my_k  = (uint8_t)(my_it.meta >> 24);
+                }
+                uint32_t stop_m = __ballot_sync(0xFFFFFFFFu, lane >= take || my_k != PRE_FWD_TAG);
+                uint32_t bn = (stop_m != 0u) ? (uint32_t)(__ffs(stop_m) - 1) : take;
+                bool act = (lane < bn);
+                uint8_t fk = act ? (uint8_t)my_it.start_pos : 0u;
+                uint32_t tt = act ? my_it.aux0 : 0u;
+                uint64_t h  = act ? __ldg(ts.d_val + tt) : 0ULL;
+                uint32_t o  = act ? __ldg(ts.d_off + tt) : 0u;
+                uint32_t l  = act ? __ldg(ts.d_len + tt) : 0u;
+                // Check intra-batch duplicate tag hash via warp shuffle!
+                bool dup_in_b = false;
+                for (uint32_t j = 0u; j < bn; j++) {
+                    uint64_t hj = __shfl_sync(0xFFFFFFFFu, h, j);
+                    if (act && j < lane && hj == h) dup_in_b = true;
+                }
+                uint32_t dup_m = __ballot_sync(0xFFFFFFFFu, dup_in_b);
+                if (dup_m != 0u) {
+                    bn = (uint32_t)(__ffs(dup_m) - 1);
+                    if (bn == 0u) bn = 1u;
+                    act = (lane < bn);
+                }
+                bool need_new = act && (tu_find_sym_ro(env, ts.d_src, env.tag_hash, h, ts.d_src + o, l) < 0);
+                uint32_t new_m = __ballot_sync(0xFFFFFFFFu, need_new);
+                uint32_t tot_new = __popc(new_m);
+                if (tot_new > 0u) {
+                    uint32_t base_ty = __shfl_sync(0xFFFFFFFFu, env.num_types, 0);
+                    uint32_t base_sy = __shfl_sync(0xFFFFFFFFu, env.num_syms, 0);
+                    uint32_t rk = __popc(new_m & ((1u << lane) - 1u));
+                    uint32_t my_tid = base_ty + rk;
+                    uint32_t my_sid = base_sy + rk;
+                    bool ok_w = need_new && (my_tid < env.max_types) && (my_sid < env.max_syms);
+                    if (ok_w) {
                         TypeRec tr{};
                         tr.kind = (fk == TK_ENUM) ? TY_ENUM : ((fk == TK_UNION) ? TY_UNION : TY_STRUCT);
                         tr.is_complete = (fk == TK_ENUM) ? 1 : 0;
                         tr.align = (fk == TK_ENUM) ? 4 : 1;
                         tr.size  = (fk == TK_ENUM) ? 4 : 0;
-                        tid = tu_alloc_type(env, tr);
+                        tr.ptr_tid = UINT32_MAX;
+                        env.types[my_tid] = tr;
                         SymRec sr{};
                         sr.name_hash = h; sr.name_off = o; sr.name_len = l;
-                        sr.type_id = tid; sr.kind = SYM_TAG; sr.is_defined = (fk == TK_ENUM) ? 1 : 0;
-                        tu_add_sym(env, env.tag_hash, sr);
+                        sr.type_id = my_tid; sr.kind = SYM_TAG; sr.is_defined = (fk == TK_ENUM) ? 1 : 0;
+                        sr.next_hash = -1;
+                        env.syms[my_sid] = sr;
                     }
-                    io_n_decls++;
+                    uint32_t ok_m = __ballot_sync(0xFFFFFFFFu, ok_w);
+                    __syncwarp();
+                    if (lane == 0u) {
+                        DeclHotCache* hc = env.hot_cache;
+                        uint32_t rem = ok_m;
+                        uint32_t kr = 0u;
+                        while (rem != 0u) {
+                            int b = __ffs(rem) - 1;
+                            rem &= rem - 1u;
+                            uint32_t sid = base_sy + kr++;
+                            uint64_t bh  = env.syms[sid].name_hash;
+                            uint32_t slot = (uint32_t)(bh & (TU_SYM_HASH_CAP - 1u));
+                            env.syms[sid].next_hash = env.tag_hash[slot];
+                            env.tag_hash[slot] = (int32_t)sid;
+                            if (hc) {
+                                uint32_t cs = (uint32_t)(bh & (DHC_TAG_CAP - 1u));
+                                if (hc->tag_h[cs] == bh) hc->tag_len[cs] = 0u;
+                            }
+                        }
+                        if (base_ty + tot_new <= env.max_types) env.num_types = base_ty + tot_new;
+                        else env.num_types = env.max_types;
+                        if (base_sy + tot_new <= env.max_syms) env.num_syms = base_sy + tot_new;
+                        else env.num_syms = env.max_syms;
+                    }
+                    __syncwarp();
                 }
-                pi++;
+                if (lane == 0u) {
+                    io_n_decls += bn;
+                    if (prof_clk) prof_clk[2] += (clock64() - it_t0);
+                }
+                pi += bn;
                 continue;
             }
 
@@ -656,6 +798,7 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                         fb_s = it.start_pos;
                         fb_e = is_td ? (it.aux1 + 2u) : it.extra;
                     }
+                    if (prof_clk) prof_clk[1] += (clock64() - it_t0);
                 }
                 pi++;
                 fb_e = __shfl_sync(0xFFFFFFFFu, fb_e, 0);
@@ -677,7 +820,10 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                 uint32_t ttok = __ldg(&base[0].aux0);
                 bool is_expr  = ((first_meta >> 16) & 0xFFu) != 0u;
                 exec_fast_enum_warp_dev(ts, env, lb, rb, ttok, is_expr, lane);
-                if (lane == 0) io_n_decls++;
+                if (lane == 0) {
+                    io_n_decls++;
+                    if (prof_clk) prof_clk[3] += (clock64() - it_t0);
+                }
                 pi++;
                 continue;
             }
@@ -689,9 +835,11 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                     if (pk == PRE_TYPEDEF) {
                         if (try_exec_fast_typedef_dev(ts, env, it.start_pos, it.end_pos)) io_n_decls++;
                         else { fb_s = it.start_pos; fb_e = it.end_pos + 1u; }
+                        if (prof_clk) prof_clk[4] += (clock64() - it_t0);
                     } else {
                         if (try_exec_fast_extern_var_dev(ts, env, it.start_pos, it.end_pos)) io_n_decls++;
                         else { fb_s = it.start_pos; fb_e = it.end_pos + 1u; }
+                        if (prof_clk) prof_clk[5] += (clock64() - it_t0);
                     }
                 }
                 pi++;
@@ -713,6 +861,7 @@ static __device__ __noinline__ void warp_exec_pre_stream(
             if (pk == PRE_ADDRESSABLE || pk == PRE_TOP_ASM || pk == PRE_EXTERN_TYPEOF) {
                 uint32_t fb_s = 0u, fb_e = 0u;
                 if (lane == 0) {
+                    uint64_t to0 = prof_clk ? clock64() : 0ULL;
                     const PreDeclItem it = base[0];
                     if (pk == PRE_ADDRESSABLE) {
                         if (try_exec_addressable_dev(ts, env, it.start_pos, it.end_pos, it.aux0, io_cached_addr_vsec)) io_n_decls++;
@@ -727,6 +876,7 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                         exec_top_asm_fast_dev(ts, env, it.aux0, it.aux1);
                         io_n_decls++;
                     }
+                    if (prof_clk) prof_clk[6] += (clock64() - to0);
                 }
                 pi++;
                 fb_e = __shfl_sync(0xFFFFFFFFu, fb_e, 0);
@@ -797,6 +947,13 @@ __device__ inline void run_tu_decl_pass_dev_warp(
     uint64_t clk_scan = 0ULL;
     uint32_t n_breaks = 0u;
     uint32_t n_decls_tot = 0u;
+    uint64_t pre_prof[7] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+    uint64_t ser_t0 = 0ULL;
+    uint32_t ser_toks_cur = 0u;
+    uint32_t ser_pos_cur = 0u;
+    uint32_t max_ser_kclk = 0u;
+    uint32_t max_ser_toks = 0u;
+    uint32_t max_ser_pos = 0u;
 
     // Contiguous 32-slot per-TU deferred chunk allocators (cuts L2 atomic contention 32x across all 82 SMs!)
     uint32_t def_chunk_base = 0;
@@ -846,6 +1003,11 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                 cur.end = ws.out_extra0;
                 ws.st_skip_defer = 1u;
                 n_breaks++;
+                if (out_3a_stats) {
+                    ser_t0 = clock64();
+                    ser_toks_cur = (cur.end > cur.pos) ? (cur.end - cur.pos) : 0u;
+                    ser_pos_cur  = cur.pos;
+                }
             }
             // State 5: Resume after 32-lane flat incomplete-array counter (`CMD = 8`) -> enqueue DeferredGlobalInit!
             else if (ws.state == 5u) {
@@ -994,9 +1156,15 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             // CMD=6 already called tu_alloc_data before running parallel emit_global_init!
                             ws.st_doff = ws.p2;
                         } else {
+                            uint32_t old_dsz = env.data_size;
                             uint32_t padded = (ws.st_sz + ws.st_al - 1u) & ~(ws.st_al - 1u);
                             if (padded == 0) padded = ws.st_al;
-                            if (ws.st_doff + padded <= env.data_cap) env.data_size = ws.st_doff + padded;
+                            if (ws.st_doff + padded <= env.data_cap) {
+                                // Lazy-zero alignment gap [old_dsz, ws.st_doff) & trailing pad [ws.st_doff + ws.st_sz, ws.st_doff + padded)
+                                tu_zero_bytes(env.data, old_dsz, ws.st_doff, env.data_cap);
+                                tu_zero_bytes(env.data, ws.st_doff + ws.st_sz, ws.st_doff + padded, env.data_cap);
+                                env.data_size = ws.st_doff + padded;
+                            }
                         }
                     }
                     cur.pos = ws.st_rbrace + 1u;
@@ -1092,6 +1260,11 @@ __device__ inline void run_tu_decl_pass_dev_warp(
             // Main top-level declaration loop (runs until TU done or warp-parallel op queued!)
             while (true) {
                 if (use_pre && !ws.st_in_decl_list && cur.pos >= cur.end) {
+                    if (out_3a_stats && ser_t0 != 0ULL) {
+                        uint32_t sk = (uint32_t)((clock64() - ser_t0) >> 10);
+                        if (sk > max_ser_kclk) { max_ser_kclk = sk; max_ser_toks = ser_toks_cur; max_ser_pos = ser_pos_cur; }
+                        ser_t0 = 0ULL;
+                    }
                     if (pre_chunk >= GIANT_W) break;
                     ws.cmd   = 9u;
                     ws.state = 6u;
@@ -2067,9 +2240,11 @@ __device__ inline void run_tu_decl_pass_dev_warp(
             warp_exec_pre_stream(ts, td.tu_id, env, my_jobs, max_jobs_per_tu, n_jobs, ws,
                                  deferred_arr, deferred_count, max_deferred,
                                  deferred_structs, deferred_struct_cnt, max_deferred_structs,
+                                 deferred_inits, deferred_init_cnt, max_deferred_inits,
                                  pre_items, pre_cnts, pre_chunk, pre_idx, pre_cn,
                                  def_chunk_base, def_chunk_rem, dstr_chunk_base, dstr_chunk_rem,
-                                 cached_addr_vsec, n_decls_tot, lane);
+                                 cached_addr_vsec, n_decls_tot, lane,
+                                 (out_3a_stats && td.tu_id == 0u) ? pre_prof : nullptr);
             if (lane == 0 && out_3a_stats) clk_scan += (clock64() - ts0);
         }
         __syncwarp();
@@ -2083,6 +2258,12 @@ __device__ inline void run_tu_decl_pass_dev_warp(
             out_3a_stats[0] = (uint32_t)(clk_scan >> 10);
             out_3a_stats[1] = n_breaks;
             out_3a_stats[2] = n_decls_tot;
+            if (td.tu_id == 0u) {
+                for (int pi = 0; pi < 7; pi++) out_3a_stats[3 + pi] = (uint32_t)(pre_prof[pi] >> 10);
+                out_3a_stats[10] = max_ser_kclk;
+                out_3a_stats[11] = max_ser_toks;
+                out_3a_stats[12] = max_ser_pos;
+            }
         }
     }
 }
