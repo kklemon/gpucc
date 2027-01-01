@@ -769,17 +769,23 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
     }
 }
 
+__device__ __forceinline__ void tu_note_align(TuEnv& env, uint32_t align) {
+    if (align > 16u && align > env.max_align) { if (env.single_threaded) env.max_align = align; else atomicMax(&env.max_align, align); }
+}
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
     if (bytes >= 16u && align < 16u) align = 16u;  // SysV AMD64 ABI 3.1.2
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
     if (bytes >= 16u && align < 16u) align = 16u;
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
 }
 

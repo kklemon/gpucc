@@ -243,6 +243,7 @@ __global__ void k_clone_pch_envs(
         dst.num_syms        = ns;
         dst.rodata_size     = rsz;
         dst.data_size       = dsz;
+        dst.max_align       = src.max_align;
         dst.bss_size        = src.bss_size;
         dst.num_data_relocs = ndr;
         dst.synth_used      = ssz;
