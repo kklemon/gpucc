@@ -823,13 +823,14 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             if (out && out != stdout) fclose(out);
             if (!failed) continue;
         }
-        if (failed) {
+        auto give_up = [&]() {
             if (writer_thr.joinable()) writer_thr.join();
             precreator.join_all();
             join_bg_pin();
             if (out_dir_fd >= 0) ::close(out_dir_fd);
             return 1;
-        }
+        };
+        if (failed) return give_up();
 
         CompiledObjResult obj_out;
         if (daemon) {
@@ -858,6 +859,16 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                                                             (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id); break;
         }
         auto tw_s3 = std::chrono::high_resolution_clock::now();
+        if (!obj_out.failed_funcs.empty()) {
+            for (const FailedFunc& f : obj_out.failed_funcs) {
+                const char* why = "is too large";
+                if (f.error == FERR_CASES)   why = "has too many case labels";
+                if (f.error == FERR_NESTING) why = "is nested too deeply";
+                if (f.error == FERR_ARGS)    why = "has a call with too many arguments";
+                fprintf(stderr, "%s: error: function '%s' %s\n", wave_names[f.tu_id].c_str(), f.name, why);
+            }
+            return give_up();
+        }
 
         double this_join_ms = 0.0;
         if (writer_thr.joinable()) {

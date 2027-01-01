@@ -107,7 +107,14 @@ inline bool write_gnu_ar_archive(
     return true;
 }
 
+struct FailedFunc {
+    uint32_t tu_id;
+    int32_t  error;      // FuncError
+    char     name[56];
+};
+
 struct CompiledObjResult {
+    std::vector<FailedFunc> failed_funcs;  // live functions without code; the object is not usable then
     std::vector<uint8_t> elf_buf;
     uint8_t* pinned_buf = nullptr;   // optional caller-owned cudaMallocHost buffer!
     size_t   pinned_cap = 0;

@@ -4570,6 +4570,29 @@ __global__ void k_post_ir_mark(
     }
 }
 
+static constexpr uint32_t MAX_FAILED_FUNCS = 16;
+struct FailedFuncList { uint32_t count; FailedFunc func[MAX_FAILED_FUNCS]; };
+
+// Collects the live functions whose code generation failed
+__global__ void k_find_failed_funcs(const char* __restrict__ d_src, const TuEnv* __restrict__ d_envs, const FuncJob* __restrict__ d_jobs,
+                                    uint32_t total_funcs, FailedFuncList* __restrict__ d_failed) {
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= total_funcs) return;
+    const FuncJob& fj = d_jobs[jid];
+    if (fj.error_code == 0 || (fj.func_flags & (512u | 64u)) || ((fj.func_flags & 16u) && !(fj.func_flags & 1024u))) return;
+    uint32_t i = atomicAdd(&d_failed->count, 1u);
+    if (i >= MAX_FAILED_FUNCS) return;
+    FailedFunc& out = d_failed->func[i];
+    const TuEnv& env = d_envs[fj.tu_id];
+    const SymRec& sym = env.syms[fj.sym_id];
+    const char* name = tu_str_ptr(env, d_src, sym.name_off);
+    uint32_t n = (sym.name_len < sizeof(out.name)) ? sym.name_len : sizeof(out.name) - 1u;
+    for (uint32_t c = 0; c < n; c++) out.name[c] = name[c];
+    out.name[n] = 0;
+    out.tu_id = fj.tu_id;
+    out.error = fj.error_code;
+}
+
 __global__ void k_post_ir_finalize(
     const TuDesc* __restrict__ d_tus,
     TuEnv* __restrict__ d_envs,
@@ -6144,6 +6167,18 @@ void gpu_run_backend_arch_d(
             k_icf_mark_keep<<<icf_blocks, 256>>>(d_jobs, d_icf_canon, total_funcs);
         }
         k_post_ir_finalize<<<num_tus, 128>>>(d_tus, d_envs, d_jobs, d_meta, num_tus);
+
+        static FailedFuncList* d_failed = nullptr;
+        if (!d_failed) CUDA_CHECK(cudaMalloc(&d_failed, sizeof(FailedFuncList)));
+        uint32_t n_failed = 0;
+        CUDA_CHECK(cudaMemsetAsync(d_failed, 0, sizeof(uint32_t)));
+        k_find_failed_funcs<<<mark_blocks, 256>>>(ts.d_src, d_envs, d_jobs, total_funcs, d_failed);
+        CUDA_CHECK(cudaMemcpy(&n_failed, &d_failed->count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (n_failed > 0) {
+            out.failed_funcs.resize(n_failed < MAX_FAILED_FUNCS ? n_failed : MAX_FAILED_FUNCS);
+            CUDA_CHECK(cudaMemcpy(out.failed_funcs.data(), d_failed->func, sizeof(FailedFunc) * out.failed_funcs.size(), cudaMemcpyDeviceToHost));
+            return;
+        }
     }
     CUDA_CHECK(cudaEventRecord(P.ev1));
     CUDA_CHECK(cudaEventSynchronize(P.ev1));

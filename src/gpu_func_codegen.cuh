@@ -12,15 +12,15 @@
 // (zero large stack arrays -> tiny CUDA stack, handles giant functions like sqlite3VdbeExec!).
 
 static constexpr uint32_t FC_MAX_LOCALS   = 2048;
-static constexpr uint32_t FC_MAX_SCOPES   = 64;
-static constexpr uint32_t FC_MAX_BREAKS   = 1024;
+static constexpr uint32_t FC_MAX_SCOPES   = 128;
+static constexpr uint32_t FC_MAX_BREAKS   = 4096;
 static constexpr uint32_t FC_MAX_CONTS    = 512;
 static constexpr uint32_t FC_MAX_CASES    = 3072;
 static constexpr uint32_t FC_MAX_SWITCHES = 32;
-static constexpr uint32_t FC_MAX_LOOPS    = 64;
+static constexpr uint32_t FC_MAX_LOOPS    = 128;
 static constexpr uint32_t FC_MAX_LABELS   = 512;
 static constexpr uint32_t FC_MAX_GOTOS    = 1024;
-static constexpr uint32_t FC_MAX_RETS     = 512;
+static constexpr uint32_t FC_MAX_RETS     = 4096;
 
 struct SwitchCaseRec {
     int64_t  val;
@@ -317,7 +317,7 @@ struct FuncCompilerT {
     uint32_t     last_inval_end;      // exclusive token end already scanned for last_inval_gen
     uint32_t     const_memo_epoch;    // bumped whenever cur.ts or any known_kind==1 local changes
     uint32_t     cache_epoch;         // epoch for field_cache & sym_cache (zero per-func clears!)
-    int32_t      err_code;
+    int32_t      err_code;      // FuncError
     FuncProf*    prof;
 #ifdef GPUCC_ARCH_D_ONLY
     ParFuncDesc*             par_desc;
@@ -468,6 +468,8 @@ struct FuncCompilerT {
             lv.known_sym_id = known_sym_id;
             lv.enum_val     = eval;
             local_hash_ptr[b] = (int16_t)idx;
+        } else {
+            err_code = FERR_LIMIT;
         }
     }
 
@@ -507,6 +509,8 @@ struct FuncCompilerT {
             sc->scope_frame_base[scope_depth] = frame_used;
             sc->scope_label_base[scope_depth] = num_labels;
             scope_depth++;
+        } else {
+            err_code = FERR_NESTING;
         }
     }
     __device__ inline void pop_scope(bool run_cleanups = true, bool reclaim_frame = true) {
@@ -3540,7 +3544,7 @@ struct FuncCompilerT {
                         dup_lbl = true; break;
                     }
                 }
-                if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id, num_locals};
+                if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id, num_locals}; else err_code = FERR_LIMIT;
                 if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
                 cur.pos += 2;
             }
@@ -6715,6 +6719,8 @@ struct FuncCompilerT {
                     add_local(nh, no, nl, decl_tid, 0, 2);
                     if (num_ltypedefs < 128) {
                         sc->ltypedefs[num_ltypedefs++] = {nh, tag_cur_off(no), nl, decl_tid};
+                    } else {
+                        err_code = FERR_LIMIT;
                     }
                 } else if (flags & SF_EXTERN || env->types[decl_tid].kind == TY_FUNC) {
                     // Extern local declaration -> ensure global sym exists
@@ -8136,7 +8142,7 @@ struct FuncCompilerT {
                 uint32_t pick = (match_pos != UINT32_MAX) ? match_pos : def_pos;
                 if (!nested_case) {
                 uint32_t b_start = num_breaks;
-                if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
+                if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals}; else err_code = FERR_LIMIT;
                 if (pick != UINT32_MAX) {
                     TokCursor saved = cur;
                     cur.pos = pick;
@@ -8193,8 +8199,10 @@ struct FuncCompilerT {
 
         if (switch_depth < FC_MAX_SWITCHES) {
             sc->switches[switch_depth++] = {j_disp, c_start, 0, -1, b_start, etid, slot};
+        } else {
+            err_code = FERR_LIMIT;
         }
-        if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
+        if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals}; else err_code = FERR_LIMIT;
 
         invalidate_mutated_locals(cur.pos, cur.end);
 #ifdef GPUCC_ARCH_D_ONLY
@@ -8228,11 +8236,11 @@ struct FuncCompilerT {
             }
             par_desc->has_outer_loop = has_ol ? 1u : 0u;
             uint32_t d_brk = a.jmp_rel32();
-            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk; else err_code = FERR_LIMIT;
             uint32_t d_cnt = a.jmp_rel32();
-            if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+            if (has_ol) { if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt; else err_code = FERR_LIMIT; }
             uint32_t d_ret = a.jmp_rel32();
-            if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+            if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret; else err_code = FERR_LIMIT;
             par_desc->suffix_skel_pos = a.pos;
             par_desc->skel_ok = (!has_any_cleanup && num_locals < FC_MAX_LOCALS) ? 1u : 0u;
             pop_scope(false);
@@ -8352,11 +8360,11 @@ struct FuncCompilerT {
                         bool has_ol = (loop_depth > 0);
                         par_desc->has_outer_loop = has_ol ? 1u : 0u;
                         uint32_t d_brk = a.jmp_rel32();
-                        if (has_ol && num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+                        if (has_ol) { if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk; else err_code = FERR_LIMIT; }
                         uint32_t d_cnt = a.jmp_rel32();
-                        if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+                        if (has_ol) { if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt; else err_code = FERR_LIMIT; }
                         uint32_t d_ret = a.jmp_rel32();
-                        if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+                        if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret; else err_code = FERR_LIMIT;
                         par_desc->suffix_skel_pos = a.pos;
                         par_desc->skel_brk_pos = a.pos;
                         par_desc->skel_ok = 1;
@@ -8427,6 +8435,8 @@ struct FuncCompilerT {
                     }
                     if (num_labels < FC_MAX_LABELS) {
                         sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id, num_locals};
+                    } else {
+                        err_code = FERR_LIMIT;
                     }
                     if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
                     // A label may be a backward goto target: invalidate ONLY locals mutated after this label!
@@ -8450,7 +8460,7 @@ struct FuncCompilerT {
                     cur.match(TK_COLON);
                     if (switch_depth > 0) {
                         if (num_cases >= FC_MAX_CASES) {
-                            err_code = 1;
+                            err_code = FERR_CASES;
                         } else if (!empty_range) {
                             sc->cases[num_cases++] = {val, span, a.pos};
                             sc->switches[switch_depth - 1].case_count++;
@@ -8489,11 +8499,11 @@ struct FuncCompilerT {
                     bool has_ol = (loop_depth > 0);
                     par_desc->has_outer_loop = has_ol ? 1u : 0u;
                     uint32_t d_brk = a.jmp_rel32();
-                    if (has_ol && num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+                    if (has_ol) { if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk; else err_code = FERR_LIMIT; }
                     uint32_t d_cnt = a.jmp_rel32();
-                    if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+                    if (has_ol) { if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt; else err_code = FERR_LIMIT; }
                     uint32_t d_ret = a.jmp_rel32();
-                    if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+                    if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret; else err_code = FERR_LIMIT;
                     par_desc->suffix_skel_pos = a.pos;
                     par_desc->skel_brk_pos = a.pos;
                     par_desc->skel_ok = 1;
@@ -8622,6 +8632,8 @@ struct FuncCompilerT {
                     if (sc->if_jmp_sp < 512) {
                         sc->if_end_jmps[sc->if_jmp_sp++] = j_end;
                         n_end_jmps++;
+                    } else {
+                        err_code = FERR_LIMIT;
                     }
                     a.patch_branch(j_else, a.pos);
                     if (cur.kind() == TK_IF && (sc->if_jmp_sp < 511
@@ -8665,7 +8677,7 @@ struct FuncCompilerT {
             uint32_t j_exit = emit_branch_cond(ty_decay(*env, cv.type_id), true);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else err_code = FERR_LIMIT;
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
@@ -8688,7 +8700,7 @@ struct FuncCompilerT {
             cur.pos++;
             uint32_t loop_top = a.pos;
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else err_code = FERR_LIMIT;
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
@@ -8744,7 +8756,7 @@ struct FuncCompilerT {
             cur.match(TK_RPAREN);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals}; else err_code = FERR_LIMIT;
             branch_depth++;
             gen_stmt(depth + 1);
             if (loop_depth > 0) loop_depth--;
@@ -8784,7 +8796,7 @@ struct FuncCompilerT {
             if (loop_depth > 0 && has_cleanup_in(sc->loops[loop_depth - 1].local_base)) {
                 emit_cleanups_down_to(sc->loops[loop_depth - 1].local_base);
             }
-            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = a.jmp_rel32();
+            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = a.jmp_rel32(); else err_code = FERR_LIMIT;
             stmt_terminated = true;
             return;
         }
@@ -8796,7 +8808,7 @@ struct FuncCompilerT {
                     break;
                 }
             }
-            if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = a.jmp_rel32();
+            if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = a.jmp_rel32(); else err_code = FERR_LIMIT;
             stmt_terminated = true;
             return;
         }
@@ -8807,7 +8819,7 @@ struct FuncCompilerT {
                 gen_expr(depth + 1);
                 if (cgoto_slot == 0) cgoto_slot = alloc_stack(8, 8);
                 a.mov_mr64(RBP, cgoto_slot, RAX);
-                if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {0ULL, 0u, 0u, a.jmp_rel32(), 0u};
+                if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {0ULL, 0u, 0u, a.jmp_rel32(), 0u}; else err_code = FERR_LIMIT;
             }
             if (cur.kind() == TK_IDENT) {
                 // Backwards out of the scope of a VLA or of a variable with a cleanup
@@ -8818,7 +8830,7 @@ struct FuncCompilerT {
                     break;
                 }
                 uint32_t jp = a.jmp_rel32();
-                if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, cur_inline_id};
+                if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, cur_inline_id}; else err_code = FERR_LIMIT;
                 cur.pos++;
             }
             cur.match(TK_SEMI);
@@ -8893,7 +8905,7 @@ struct FuncCompilerT {
                     emit_cleanups_down_to(fn_local_base);
                 }
             }
-            if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = a.jmp_rel32();
+            if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = a.jmp_rel32(); else err_code = FERR_LIMIT;
             stmt_terminated = true;
             return;
         }
@@ -9106,7 +9118,7 @@ struct FuncCompilerT {
         // Dispatch of `goto *`: compare with the label numbers of label_address_value()
         if (cgoto_slot != 0) {
             uint32_t j_skip = a.jmp_rel32();
-            if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {0ULL, 0u, 0u, a.pos, 0u, 0u};
+            if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {0ULL, 0u, 0u, a.pos, 0u, 0u}; else err_code = FERR_LIMIT;
             a.mov_rm64(RAX, RBP, cgoto_slot);
             int32_t n = 0;
             for (uint32_t p = fn_tok_s + 1u; p < fn_tok_e; p++) {
