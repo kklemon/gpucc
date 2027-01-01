@@ -3272,11 +3272,12 @@ __device__ inline void opt_regalloc_warp(
                         RaOpEff ef = regalloc_op_effects_exact(o, env, func_ret_rdx, func_ret_xmm1);
                         uint32_t um = (uint32_t)ef.gu | ((uint32_t)ef.xu << 16);
                         uint32_t dm = (uint32_t)ef.gd | ((uint32_t)ef.xd << 16);
+                        uint32_t km = (op == IR_SETCC) ? 0u : dm;
                         l_touch |= (um | dm);
                         if (!l_has_rst) l_use_pre  |= (um & ~l_def);
                         else            l_use_post |= (um & ~l_def);
-                        l_def |= dm;
-                        if (!l_has_cf) l_def_cf |= dm;
+                        l_def |= km;
+                        if (!l_has_cf) l_def_cf |= km;
                         if (is_uncond) { l_has_rst = 1u; l_def = 0u; }
 
                         if (op == IR_CALL_SYM || (op == IR_CALL_R64 && o.r2 == 0u)) {
@@ -3379,10 +3380,11 @@ __device__ inline void opt_regalloc_warp(
                         RaOpEff ef = regalloc_op_effects_exact(o, env, func_ret_rdx, func_ret_xmm1);
                         uint32_t um = (uint32_t)ef.gu | ((uint32_t)ef.xu << 16);
                         uint32_t dm = (uint32_t)ef.gd | ((uint32_t)ef.xd << 16);
+                        uint32_t km = (op == IR_SETCC) ? 0u : dm;
                         touch   |= (um | dm);
                         bwd_use |= (um & ~bb_def);
-                        bb_def  |= dm;
-                        if (before_first_cf) bwd_kill |= dm;
+                        bb_def  |= km;
+                        if (before_first_cf) bwd_kill |= km;
                         if (is_uncond) bb_def = 0u;
                         if (op == IR_CALL_SYM || (op == IR_CALL_R64 && o.r2 == 0u)) {
                             uint32_t ret_m = (uint32_t)ef.crg | ((uint32_t)ef.crx << 16);
@@ -4131,7 +4133,46 @@ __device__ inline void opt_regalloc_warp(
                             }
                         }
                     }
-                    if (b_hi > b_lo &&
+                    if (b_lo == b_hi) {
+                        // Intra-bucket sub-interval [lo, hi]: capture registers defined before `lo`
+                        // (in prior buckets or [bs, lo)) and still live after `hi` (in (hi, be) or live-out of `b_lo`)!
+                        uint32_t bs = b_lo << bshift;
+                        uint32_t be = (b_lo + 1u) << bshift;
+                        if (be > n) be = n;
+                        uint32_t live_out_b = ws.bkt_live_out[b_lo] |
+                            (((gws.bkt_flags[b_lo] & 16u) == 0u && (b_lo + 1u) < num_bkts) ? ws.bkt_live_bwd[b_lo + 1u] : 0u);
+                        if (((ws.bkt_touch[b_lo] | live_out_b) & ~busy_m) != 0u) {
+                            // `ws.bkt_def_fwd[b_lo]` is `in | out` of bucket `b_lo`; refine exact `def_pre` up to `lo`
+                            // and `live_post` after `hi` within bucket `b_lo`!
+                            uint32_t use_pre = ws.bkt_live_bwd[b_lo];
+                            for (uint32_t k = bs; k < lo; k++) {
+                                const IrOp& ok = ops[k];
+                                if (ok.op == IR_NOP) continue;
+                                RaOpEff ef = regalloc_op_effects_exact(ok, env, func_ret_rdx, func_ret_xmm1);
+                                use_pre |= (uint32_t)ef.gu | ((uint32_t)ef.xu << 16);
+                            }
+                            uint32_t live_post = live_out_b;
+                            bool straight_post = ((gws.bkt_flags[b_lo] & (4u | 8u)) == 0u);
+                            for (int32_t k = (int32_t)be - 1; k > (int32_t)hi; k--) {
+                                const IrOp& ok = ops[k];
+                                if (ok.op == IR_NOP) continue;
+                                if (!straight_post && (ok.op == IR_JMP || ok.op == IR_JCC) &&
+                                    (uint32_t)ok.imm >= bs && (uint32_t)ok.imm <= lo) {
+                                    live_post |= use_pre;
+                                }
+                                RaOpEff ef = regalloc_op_effects_exact(ok, env, func_ret_rdx, func_ret_xmm1);
+                                uint32_t um = (uint32_t)ef.gu | ((uint32_t)ef.xu << 16);
+                                uint32_t dm = (uint32_t)ef.gd | ((uint32_t)ef.xd << 16);
+                                if (straight_post) {
+                                    uint32_t km = (ok.op == IR_SETCC) ? 0u : dm;
+                                    live_post = um | (live_post & ~km);
+                                } else {
+                                    live_post |= um;
+                                }
+                            }
+                            busy_m |= (ws.bkt_def_fwd[b_lo] & live_post);
+                        }
+                    } else if (
                         (((ws.bkt_touch[b_hi] & ~busy_m) != 0u) ||
                          (((gws.bkt_flags[b_hi] & 1u) != 0u) && has_c == 0u))) {
                         uint32_t s1 = b_hi << bshift;
