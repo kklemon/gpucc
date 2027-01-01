@@ -6266,6 +6266,7 @@ struct FuncCompilerT {
                     ExprVal ev = gen_assign(depth + 1);
                     emit_cast(ty_decay(*env, ev.type_id), tid);
                     emit_store(tid, RBP, base_rbp_off);
+                    cur.match(TK_COMMA);
                 }
             }
             cur.match(TK_RBRACE);
