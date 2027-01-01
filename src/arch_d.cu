@@ -2480,6 +2480,8 @@ __device__ inline bool icf_compute_key(
                             }
                         } else if (sr.kind == SYM_VAR) {
                             if (sr.type_id >= env.max_types || env.types[sr.type_id].addr_space != 0) return false;
+                            TokCursor here{&ts, p, p + 1u, nullptr}, init = here;
+                            if (find_const_init(here, env, sr.name_off, sr.type_id, init)) return false;  // the code can contain its value
                             uint64_t vmeta = ((uint64_t)sr.linkage << 8) |
                                              ((sr.is_defined && sr.section != SEC_UNDEF) ? 1ULL : 0ULL) | 0xB1000000ULL;
                             icf_mix(h0, h1, vmeta);
@@ -5198,6 +5200,7 @@ void gpu_build_multi_pch(
         e.asm_text        = (char*)out_pch.d_slab_asmtxt       + (size_t)k * P_ASMTXT;  e.asm_text_cap    = P_ASMTXT;
         e.wave_src        = out_pch.pch_ts.d_src;
         e.pch_src         = out_pch.pch_ts.d_src;
+        e.pch_toks        = out_pch.pch_ts;
     }
     CUDA_CHECK(cudaMemcpy(out_pch.d_pch_envs, hp.data(), sizeof(TuEnv) * K, cudaMemcpyHostToDevice));
 
@@ -5387,6 +5390,7 @@ void gpu_run_backend_arch_d(
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.wave_src        = ts.d_src;
         e.pch_src         = pch_ts.d_src;
+        e.pch_toks        = pch_ts;
     }
     CUDA_CHECK(cudaMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
 

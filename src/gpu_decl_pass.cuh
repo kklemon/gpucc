@@ -1217,6 +1217,7 @@ struct ConstEval {
     int        depth;
     const LocalTypedefTable* ltabs = nullptr;
     bool       failed = false;
+    bool       unknown = false;  // used a name that is no constant
     uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64
 
     // The fast paths below look up names at file scope only
@@ -1581,6 +1582,19 @@ struct ConstEval {
                     last_ct = ce_enum_ct(ev);
                     return ev;
                 }
+                int64_t cv = 0;
+                if (li >= 0 && ltabs->locals[li].kind == 1 &&
+                    const_object_value(cur, env, ltabs->locals[li].name_off, ltabs->locals[li].type_id, ltabs, depth + 1, cv, last_ct)) {
+                    cur.pos++;
+                    return cv;
+                }
+                if (li >= 0) {
+                    cur.pos++;
+                    if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    unknown = true;
+                    last_ct = 0;
+                    return 0;
+                }
             }
             uint64_t ih = cur.tok_val();
             int32_t sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, ih, cur.tok_str(), cur.tok_len());
@@ -1590,6 +1604,10 @@ struct ConstEval {
                 last_ct = ce_enum_ct(ev);
                 return ev;
             }
+            int64_t cv = 0;
+            if (sid >= 0 && env.syms[sid].kind == SYM_VAR &&
+                const_object_value(cur, env, env.syms[sid].name_off, env.syms[sid].type_id, nullptr, depth + 1, cv, last_ct)) return cv;
+            unknown = true;
             if (sid >= 0 && env.syms[sid].kind == SYM_FUNC && env.syms[sid].is_inline_asm == 2 && cur.kind() == TK_LPAREN) {
                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                 last_ct = 2;
@@ -2671,6 +2689,16 @@ static __device__ __noinline__ FpConst eval_fp_const_unary(TokCursor& cur, TuEnv
         if (k == TK_IDENT) {
             int32_t li = ltabs ? ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len()) : -1;
             int32_t sid = (li >= 0) ? -1 : tu_find_sym(env, cur.ts->d_src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
+            TokCursor ic{cur.ts, 0, 0, cur.dscr};
+            bool obj = (li >= 0) ? (ltabs->locals[li].kind == 1) : (sid >= 0 && env.syms[sid].kind == SYM_VAR);
+            if (obj && depth < 32) {
+                uint32_t otid = (li >= 0) ? ltabs->locals[li].type_id : env.syms[sid].type_id;
+                if (find_const_init(cur, env, (li >= 0) ? ltabs->locals[li].name_off : env.syms[sid].name_off, otid, ic)) {
+                    cur.pos++;
+                    v = eval_fp_const(ic, env, (li >= 0) ? ltabs : nullptr, 1, depth + 1, failed);
+                    return cast_const(v, env, env.types[otid], failed);
+                }
+            }
             if (li >= 0 ? (ltabs->locals[li].kind != 3) : (sid < 0 || env.syms[sid].kind != SYM_ENUMVAL)) { failed = true; return v; }
         }
         ConstEval ev{cur, env, depth + 1};
@@ -4625,7 +4653,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         if (cur.match(TK_PLUS)) res.ival = eval_const_expr_lt(cur, env, ltabs, depth + 1);
         return res;
     }
-    if (cur.kind() == TK_AMP || cur.kind() == TK_IDENT) {
+    if (cur.kind() == TK_AMP || (cur.kind() == TK_IDENT && !names_const_object(cur, cur.pos, env, ltabs))) {
         bool had_amp = (cur.kind() == TK_AMP);
         uint32_t save = cur.pos;
         int inner_parens = 0;
@@ -4816,6 +4844,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         if (k == TK_IDENT && p > 0 && cur.kinds[p - 1] == TK_LPAREN && p + 1 < cur.end && cur.kinds[p + 1] == TK_RPAREN &&
             tu_lookup_typedef_tid(env, cur.src, cur.vals[p], cur.src + cur.offs[p], cur.lens[p], cast_tid) &&
             ty_is_wide(env.types[cast_tid])) { has_fp = true; break; }
+        if (k == TK_IDENT && names_const_object(cur, p, env, ltabs)) { has_fp = true; break; }
         if (k == TK_LPAREN) bd++;
         else if (k == TK_RPAREN) { if (bd == 0) break; bd--; }
         else if (k == TK_SEMI || k == TK_LBRACE || k == TK_RBRACE || (k == TK_COMMA && bd == 0)) break;
@@ -7327,10 +7356,13 @@ static __device__ __noinline__ void warp_exec_sym_ptr_array(
         if (vs >= ee) return false;
         uint8_t k0 = __ldg(kinds + vs);
         if (vs + 1u == ee && k0 == TK_INT && __ldg(tvals + vs) == 0ULL) return true; // NULL
+        bool k_amp = (k0 == TK_AMP);
         if (k0 == TK_AMP) { vs++; if (vs >= ee) return false; k0 = __ldg(kinds + vs); }
         if (vs + 1u == ee && k0 == TK_IDENT) {
             int32_t sid = tu_find_sym_ro(env, src, env.sym_hash, __ldg(tvals + vs),
                                          src + __ldg(ts.d_off + vs), __ldg(ts.d_len + vs));
+            TokCursor vc{&ts, vs, ee, nullptr};
+            if (!k_amp && names_const_object(vc, vs, env, nullptr)) return false;
             if (sid >= 0 && (env.syms[sid].kind == SYM_VAR || env.syms[sid].kind == SYM_FUNC)) {
                 out_sid = sid;
                 return true;

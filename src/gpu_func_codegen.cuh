@@ -589,6 +589,12 @@ struct FuncCompilerT {
         for (uint32_t i = 0; i < num_locals; i++) if (sc->locals[i].kind == 3) return true;
         return false;
     }
+    // Value of a `static const` or `constexpr` integer object
+    __device__ __noinline__ bool const_object(const TokCursor& c, uint32_t off, uint32_t tid, int64_t& v) const {
+        LocalTypedefTable lt = get_ltabs();
+        uint8_t ct = 0;
+        return const_object_value(c, *env, off, tid, &lt, 0, v, ct);
+    }
     // Constant expression, in which local enumerators and types are visible
     __device__ __noinline__ int64_t const_expr(TokCursor& c) {
         LocalTypedefTable lt = get_ltabs();
@@ -896,11 +902,11 @@ struct FuncCompilerT {
                 if (li >= 0) {
                     if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
-                    return false;
+                    return sc->locals[li].kind == 1 && const_object(cur, sc->locals[li].name_off, sc->locals[li].type_id, out_val);
                 }
                 int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
-                return false;
+                return sid >= 0 && env->syms[sid].kind == SYM_VAR && const_object(cur, env->syms[sid].name_off, env->syms[sid].type_id, out_val);
             }
             return false;
         }
@@ -914,11 +920,11 @@ struct FuncCompilerT {
                 if (li >= 0) {
                     if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
-                    return false;
+                    return sc->locals[li].kind == 1 && const_object(cur, sc->locals[li].name_off, sc->locals[li].type_id, out_val);
                 }
                 int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
-                return false;
+                return sid >= 0 && env->syms[sid].kind == SYM_VAR && const_object(cur, env->syms[sid].name_off, env->syms[sid].type_id, out_val);
             }
             return false;
         }
@@ -1237,11 +1243,11 @@ struct FuncCompilerT {
                 if (li >= 0) {
                     if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
-                    return false;
+                    return sc->locals[li].kind == 1 && const_object(cur, sc->locals[li].name_off, sc->locals[li].type_id, out_val);
                 }
                 int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
-                return false;
+                return sid >= 0 && env->syms[sid].kind == SYM_VAR && const_object(cur, env->syms[sid].name_off, env->syms[sid].type_id, out_val);
             }
             return false;
         }
@@ -1255,11 +1261,11 @@ struct FuncCompilerT {
                 if (li >= 0) {
                     if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
-                    return false;
+                    return sc->locals[li].kind == 1 && const_object(cur, sc->locals[li].name_off, sc->locals[li].type_id, out_val);
                 }
                 int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
-                return false;
+                return sid >= 0 && env->syms[sid].kind == SYM_VAR && const_object(cur, env->syms[sid].name_off, env->syms[sid].type_id, out_val);
             }
             return false;
         }
@@ -7107,10 +7113,12 @@ struct FuncCompilerT {
                     }
                     else if (pk == TK_IDENT) {
                         int32_t li = find_local(cur.ts->d_val[p], cur.ts->d_src + cur.ts->d_off[p], cur.ts->d_len[p]);
-                        if (li >= 0 && sc->locals[li].kind != 2 && sc->locals[li].kind != 3) is_vla = true;
+                        int64_t cv = 0;
+                        if (li >= 0 && sc->locals[li].kind == 1 && const_object(cur, sc->locals[li].name_off, sc->locals[li].type_id, cv)) {
+                        } else if (li >= 0 && sc->locals[li].kind != 2 && sc->locals[li].kind != 3) is_vla = true;
                         else {
                             int32_t gs = tu_find_sym(*env, cur.ts->d_src, env->sym_hash, cur.ts->d_val[p], cur.ts->d_src + cur.ts->d_off[p], cur.ts->d_len[p]);
-                            if (gs >= 0 && env->syms[gs].kind == SYM_VAR) is_vla = true;
+                            if (gs >= 0 && env->syms[gs].kind == SYM_VAR && !const_object(cur, env->syms[gs].name_off, env->syms[gs].type_id, cv)) is_vla = true;
                         }
                     }
                     p++;
