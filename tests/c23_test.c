@@ -16,6 +16,14 @@ constexpr auto AUTO_N = N + 1;
 constexpr int M = N * 2;
 int global_array[N], global_array2[M][AUTO_N];
 static_assert(N == 3 && BYTE == 44 && AUTO_N == 4);
+static_assert(sizeof((int[]){ 1, 2, 3 }) == 12 && 0.1f != 0.1 && (1 ? 1 : 1 / 0));
+static_assert((1 ? 0 : 0xFFFFFFFFu) - 1 == 0xFFFFFFFFu && sizeof(u8'a') == 1 && sizeof(u'a') == 2);
+enum Big { BIG_A = 1, BIG_B = 0xFFFFFFFFFFFFFFFFULL, BIG_DURING = sizeof(BIG_A) };
+enum Mid { MID_A = 0x7FFFFFFF, MID_B, MID_SIGNED = (typeof(MID_B))-1 < 0 };
+static_assert(BIG_B > 0 && sizeof(BIG_A) == 8 && BIG_DURING == 4 && MID_SIGNED == 1 && MID_B == 0x80000000u);
+static_assert(!__builtin_types_compatible_p(enum Big, enum { OTHER = 0xFFFFFFFFFFFFFFFFULL }));
+static void with_int(int), with_ptr(char *);
+static_assert(_Generic(with_ptr, void (*)(int): 1, void (*)(char *): 2) == 2);
 struct sized { char a[N]; int b : N; };
 enum { FROM_CONST = N + M };
 static int from_const = N, tab[] = { [N] = 1 };
@@ -189,6 +197,9 @@ static void generic_types(void) {
     CHECK(COUNT0 == 0 && COUNT1 == 1 && counted[0] == 2 && counted[1] == 3 && counted[2] == 4);
     CHECK(counter_5 == 1 && !strcmp(STR(__COUNTER__), "9") && !strcmp(STR2(v __COUNTER__ w), "v 10 w"));
     CHECK(_Generic(int, int: 1, default: 0) && _Generic(char *, int: 1, char *: 2) == 2);
+    CHECK(_Generic(typeof(N), const int: 1, int: 2) == 1 && _Generic(const int, int: 1, const int: 2) == 2 && _Generic(N, const int: 1, int: 2) == 2);
+    CHECK(_Generic(with_ptr, void (*)(int): 1, void (*)(char *): 2) == 2 && _Generic(with_int, void (*)(int): 1, default: 2) == 1);
+    CHECK(_Generic(MID_A, unsigned: 1, default: 2) == 1 && BIG_B / 2 == 0x7FFFFFFFFFFFFFFFULL);
     static int g = _Generic(double, float: 1, double: 2);
     CHECK(g == 2);
 }
