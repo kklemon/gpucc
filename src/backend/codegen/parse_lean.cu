@@ -117,7 +117,10 @@ struct LeanCompiler {
     X64IrRec        a;
     LeanType        ret_ty;
     int32_t         frame_used;
+    int32_t         max_frame_used;
+    int32_t         escaped_frame_hwm;
     uint32_t        rt_ops;
+    uint8_t         opt_lvl;
     bool            is_kern;
     bool            ext_mode;
     bool            no_emit;
@@ -166,7 +169,14 @@ struct LeanCompiler {
         if (al < 8u) al = 8u;
         if (sz == 0u) sz = 8u;
         frame_used = (int32_t)(((uint32_t)frame_used + sz + al - 1u) & ~(al - 1u));
+        if (frame_used > max_frame_used) max_frame_used = frame_used;
         return -frame_used;
+    }
+
+    __device__ __forceinline__ int32_t alloc_stack_escaped(uint32_t sz, uint32_t al = 8u) {
+        int32_t slot = alloc_stack(sz, al);
+        if (frame_used > escaped_frame_hwm) escaped_frame_hwm = frame_used;
+        return slot;
     }
 
     __device__ __forceinline__ LeanType norm_tid(uint32_t tid) {
@@ -1167,6 +1177,7 @@ struct LeanCompiler {
         bool got_explicit = false;
         while (pos < end) {
             uint8_t k = kind();
+            if (k == TK_VOLATILE && opt_lvl >= 2u) { fail(6u); return ty; }
             if (k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT || k == TK_REGISTER || k == TK_INLINE) { pos++; continue; }
             if (k == TK_ATTRIBUTE) { skip_attrs(); continue; }
             if (k == TK_ENUM && !got_explicit) {
@@ -1236,7 +1247,10 @@ struct LeanCompiler {
             while (pos < end && kind() == TK_STAR) {
                 pos++;
                 ty.ptr++;
-                while (kind() == TK_CONST || kind() == TK_VOLATILE || kind() == TK_RESTRICT) pos++;
+                while (kind() == TK_CONST || kind() == TK_VOLATILE || kind() == TK_RESTRICT) {
+                    if (kind() == TK_VOLATILE && opt_lvl >= 2u) { fail(6u); return ty; }
+                    pos++;
+                }
             }
             if (ty.ptr > 4u) fail(6u);
         }
@@ -1300,7 +1314,11 @@ struct LeanCompiler {
         uint32_t ir0 = a.pos;
         LeanVal v = gen_unary(depth + 1);
         if (bail || !v.is_lval) { fail(7u); return v; }
-        if (v.local_idx_p1 != 0u) clear_local_const((uint32_t)(v.local_idx_p1 - 1u));
+        if (v.local_idx_p1 != 0u) {
+            clear_local_const((uint32_t)(v.local_idx_p1 - 1u));
+            int32_t slot_end = -wb->locs[v.local_idx_p1 - 1u].rbp_off;
+            if (slot_end > escaped_frame_hwm) escaped_frame_hwm = slot_end;
+        }
         rt_ops++;
         lval_to_addr(v, ir0);
         return v;
@@ -1313,6 +1331,8 @@ struct LeanCompiler {
         LeanType rty = norm_tid(ft.base);
         if (rty.ptr == 0u && env->types[rty.tid].kind != TY_VOID && !is_scalar(rty)) { fail(11u); return {{TID_I32, 0}, false, 0}; }
 
+        int32_t f_before_args = frame_used;
+        uint32_t nloc_before_args = nloc;
         int32_t fn_slot = 0;
         if (direct_sid == UINT32_MAX) {
             fn_slot = alloc_stack(8u, 8u);
@@ -1370,6 +1390,11 @@ struct LeanCompiler {
         }
         if (stk_bytes > 0) a.add_ri64(RSP, stk_bytes);
         a.mov_rm64(RSP, RSP, 0);
+        if (nloc == nloc_before_args) {
+            int32_t rewind_to = f_before_args;
+            if (opt_lvl >= 2u && !is_kern && escaped_frame_hwm > rewind_to) rewind_to = escaped_frame_hwm;
+            if (frame_used > rewind_to) frame_used = rewind_to;
+        }
         if (rty.ptr == 0u && env->types[rty.tid].kind != TY_VOID) {
             const TypeRec& rt = env->types[rty.tid];
             if (rt.size == 1u) { if (rt.is_unsigned || rt.kind == TY_BOOL) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
@@ -2168,6 +2193,12 @@ struct LeanCompiler {
             uint32_t ir_r0 = a.pos;
             LeanVal rhs = gen_binop(prec + 1, depth + 1);
             if (bail) return lhs;
+            if (opt_lvl >= 2u && (op == TK_SLASH || op == TK_PERCENT) && rt_ops == rt_r0) {
+                int64_t rv_div = 0;
+                if (a.try_get_single_imm(ir_r0, rv_div) && rv_div != 0) {
+                    fail(14u); return lhs;
+                }
+            }
             if (is_kern && op == TK_AMP && rt_ops == rt_r0) {
                 int64_t rv = 1;
                 if ((a.try_get_single_imm(ir_r0, rv) && rv == 0) ||
@@ -2258,8 +2289,13 @@ struct LeanCompiler {
         lval_to_addr(lhs, ir0);
         if (bail) return lhs;
         a.push(RAX);
+        uint32_t rhs_rt0 = rt_ops, rhs_ir0 = a.pos;
         LeanVal rhs = gen_assign(depth + 1);
         if (bail || !is_scalar(rhs.ty)) { fail(7u); return lhs; }
+        if (opt_lvl >= 2u && (op == TK_DIV_ASSIGN || op == TK_MOD_ASSIGN) && rt_ops == rhs_rt0) {
+            int64_t rv_div = 0;
+            if (a.try_get_single_imm(rhs_ir0, rv_div) && rv_div != 0) { fail(14u); return lhs; }
+        }
         if (op == TK_ASSIGN) {
             emit_cast(rhs.ty, lhs.ty);
             a.pop(RCX);
@@ -2294,7 +2330,10 @@ struct LeanCompiler {
         uint32_t loc_lim = ext_mode ? LEAN_MAX_LOCALS : LEAN_BASE_LOCALS;
         if (ext_mode && kind() == TK_AUTO_TYPE) {
             pos++;
-            while (kind() == TK_CONST || kind() == TK_VOLATILE || kind() == TK_RESTRICT || kind() == TK_REGISTER) pos++;
+            while (kind() == TK_CONST || kind() == TK_VOLATILE || kind() == TK_RESTRICT || kind() == TK_REGISTER) {
+                if (kind() == TK_VOLATILE && opt_lvl >= 2u) { fail(6u); return; }
+                pos++;
+            }
             if (kind() != TK_IDENT) { fail(6u); return; }
             uint64_t nh = __ldg(vals + pos);
             pos++;
@@ -2324,7 +2363,10 @@ struct LeanCompiler {
             LeanType dty = base_ty;
             while (kind() == TK_STAR) {
                 pos++; dty.ptr++;
-                while (kind() == TK_CONST || kind() == TK_VOLATILE || kind() == TK_RESTRICT) pos++;
+                while (kind() == TK_CONST || kind() == TK_VOLATILE || kind() == TK_RESTRICT) {
+                    if (kind() == TK_VOLATILE && opt_lvl >= 2u) { fail(6u); return; }
+                    pos++;
+                }
             }
             if (dty.ptr > 4u || kind() != TK_IDENT) { fail(6u); return; }
             uint64_t nh = __ldg(vals + pos);
@@ -2363,7 +2405,8 @@ struct LeanCompiler {
             uint32_t dup_base = (sdep > 1u) ? wb->sbase[sdep - 1u] : 0u;
             if (find_local_nh(nh) >= (int32_t)dup_base) { fail(6u); return; }
             if (nloc >= loc_lim) { fail(6u); return; }
-            int32_t slot = alloc_stack(alloc_sz, alloc_al);
+            int32_t slot = (is_arr || !is_scalar(dty)) ? alloc_stack_escaped(alloc_sz, alloc_al)
+                                                       : alloc_stack(alloc_sz, alloc_al);
             add_local_lean(nh, dty, slot, alloc_sz, is_arr);
             if (match_tk(TK_ASSIGN)) {
                 if (kind() == TK_LBRACE) {
@@ -2701,6 +2744,7 @@ struct LeanCompiler {
             ldep--;
             stmt_term = false;
             if (bail) return;
+            if (opt_lvl >= 2u && nsw_cases >= 6u) { fail(9u); return; }
             uint32_t j_end = a.jmp_rel32();
             a.patch_branch(j_disp, a.pos);
             a.mov_rm64(RAX, RBP, sw_slot);
@@ -2826,6 +2870,7 @@ struct LeanCompiler {
                 int bd = 0;
                 for (uint32_t q = lp + 1u; q < rp; q++) {
                     uint8_t qk = __ldg(kinds + q);
+                    if (opt_lvl >= 2u && qk == TK_VOLATILE) { fail(16u); return false; }
                     if (qk == TK_LBRACK) bd++;
                     else if (qk == TK_RBRACK && bd > 0) bd--;
                     else if (bd > 0 && (qk == TK_INC || qk == TK_DEC || (qk >= TK_ASSIGN && qk <= TK_OR_ASSIGN))) {
@@ -2844,6 +2889,8 @@ struct LeanCompiler {
         uint32_t ir_lim = ext_mode ? LEAN_MAX_IR_OPS : LEAN_BASE_IR_OPS;
         a = {wb->ops, 0u, ir_lim, 0u, false};
         frame_used = 0;
+        max_frame_used = 0;
+        escaped_frame_hwm = 0;
         rt_ops = 0;
         no_emit = false;
         saw_const_local = false;
@@ -2868,22 +2915,30 @@ struct LeanCompiler {
         a.push(RBP);
         a.mov_rr64(RBP, RSP);
         uint32_t sub_idx = a.pos;
-        a.sub_ri64(RSP, 0);
+        a.emit_ir(IR_PROLOGUE_SUB_RSP, RSP, (ft.members_count > 6u) ? 1u : 0u, 0ULL);
 
         static const uint8_t GP_REGS[6] = {RDI, RSI, RDX, RCX, R8, R9};
         for (uint32_t i = 0; i < ft.members_count; i++) {
             const FuncParamRec& pr = env->params[ft.members_start + i];
             LeanType pty = norm_tid(pr.type_id);
             if (bail || !is_scalar(pty)) { fail(1u); return false; }
-            int32_t slot = alloc_stack(8u, 8u);
+            uint32_t psz = type_size(pty);
+            int32_t slot = alloc_stack(psz ? psz : 8u, 8u);
             if (i < 6u) {
-                a.mov_mr64(RBP, slot, GP_REGS[i]);
+                uint8_t gr = GP_REGS[i];
+                if (psz == 1u) a.mov_mr8(RBP, slot, gr);
+                else if (psz == 2u) a.mov_mr16(RBP, slot, gr);
+                else if (psz == 4u) a.mov_mr32(RBP, slot, gr);
+                else a.mov_mr64(RBP, slot, gr);
             } else {
-                a.mov_rm64(RAX, RBP, 16 + (int32_t)(i - 6u) * 8);
-                a.mov_mr64(RBP, slot, RAX);
+                a.mov_rm64(R10, R11, 16 + (int32_t)(i - 6u) * 8);
+                if (psz == 1u) a.mov_mr8(RBP, slot, R10);
+                else if (psz == 2u) a.mov_mr16(RBP, slot, R10);
+                else if (psz == 4u) a.mov_mr32(RBP, slot, R10);
+                else a.mov_mr64(RBP, slot, R10);
             }
             if (pr.name_len > 0u) {
-                add_local_lean(pr.name_hash, pty, slot, type_size(pty), 0u);
+                add_local_lean(pr.name_hash, pty, slot, psz, 0u);
             }
         }
 
@@ -2913,9 +2968,8 @@ struct LeanCompiler {
         a.leave();
         a.ret();
 
-        int32_t fsz = (frame_used + 15) & ~15;
-        if (fsz > 0) a.patch32(sub_idx, (uint32_t)fsz);
-        else a.ops[sub_idx].op = IR_NOP;
+        int32_t fsz = (max_frame_used + 15) & ~15;
+        a.patch32(sub_idx, (uint32_t)fsz);
         return !a.overflow && a.pos > 0u && a.pos <= ir_lim;
     }
 };
@@ -2948,7 +3002,14 @@ __device__ __forceinline__ bool lean_asm_is_empty_barrier(
     return (nk == TK_RPAREN || nk == TK_COLON); // rejects input operands!
 }
 
-__device__ __forceinline__ bool lean_tok_unsupported(uint8_t k, bool ext_mode = false) {
+__device__ __forceinline__ bool lean_tok_unsupported(uint8_t k, bool ext_mode = false, bool opt_o2_plus = false) {
+    if (opt_o2_plus && (k == TK_FOR || k == TK_WHILE || k == TK_DO ||
+                        k == TK_VOLATILE || k == TK_SHL || k == TK_SHR)) {
+        // Under -O2/-O3/-Os, route loop-bearing, volatile, and shift/rotate bit-twiddling functions
+        // to full ParseIR so front-end SIB/rotate/div-magic folding, AVX2 vectorization, unrolling,
+        // and volatile sentinels preserve 100% runtime parity and compact .text size!
+        return true;
+    }
     if (ext_mode && (k == TK_TYPEOF || k == TK_TYPEOF_UNQUAL || k == TK_AUTO_TYPE ||
                      k == TK_GENERIC || k == TK_STATIC_ASSERT || k == TK_EXTERN ||
                      k == TK_REGISTER || k == TK_ALIGNOF || k == TK_BUILTIN_TYPES_COMPAT ||
@@ -3110,10 +3171,12 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                 continue;
             }
             // O(1) signature pre-filter before touching LeanCompiler or claiming CAS!
+            uint32_t is_o2p = 0u;
             {
                 uint32_t sig_ok = 1u;
                 if (lane == 0u) {
                     const TuEnv& e = d_envs[fj_ro.tu_id];
+                    is_o2p = (cf_opt_level(e.compile_flags) >= 2u) ? 1u : 0u;
                     if (tu_is_strict_c99(e) || fj_ro.type_id >= e.max_types) sig_ok = 0u;
                     else {
                         const TypeRec& ft = e.types[fj_ro.type_id];
@@ -3122,6 +3185,7 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                     if (!sig_ok && d_lean_rej) d_lean_rej[jid] = 3u;
                 }
                 if (!__shfl_sync(0xFFFFFFFFu, sig_ok, 0)) continue;
+                is_o2p = __shfl_sync(0xFFFFFFFFu, is_o2p, 0);
             }
 
             bool in_pch = ((fj_ro.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
@@ -3132,7 +3196,7 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
             for (uint32_t p = bs + lane; p <= be; p += 32u) {
                 uint8_t pk = __ldg(cts.d_kind + p);
                 if (pk == TK_ASM && ext_mode && lean_asm_is_empty_barrier(cts, p, be)) continue;
-                if (lean_tok_unsupported(pk, ext_mode)) { my_bad = lean_classify_pre_tok(pk); break; }
+                if (lean_tok_unsupported(pk, ext_mode, is_o2p != 0u)) { my_bad = lean_classify_pre_tok(pk); break; }
                 if (lean_tok_extra_unsupported(cts, p, be, pk, ext_mode)) { my_bad = 10u; break; }
             }
             uint32_t bad_mask = __ballot_sync(0xFFFFFFFFu, my_bad != 0u);
@@ -3169,6 +3233,7 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                 lc.end      = be + 1u;
                 lc.env      = &d_envs[fj_ro.tu_id];
                 lc.wb       = my_wb;
+                lc.opt_lvl  = (uint8_t)cf_opt_level(lc.env->compile_flags);
                 lc.is_kern  = (lc.env->compile_flags & CF_KERNEL_MODEL) != 0;
                 lc.ext_mode = ext_mode;
                 lc.bail     = false;
@@ -3258,8 +3323,10 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
             if (d_lean_rej) d_lean_rej[jid] = 2u;
             continue;
         }
+        bool is_o2p = false;
         {
             const TuEnv& e = d_envs[fj_ro.tu_id];
+            is_o2p = (cf_opt_level(e.compile_flags) >= 2u);
             if (tu_is_strict_c99(e) || fj_ro.type_id >= e.max_types) {
                 if (d_lean_rej) d_lean_rej[jid] = 3u;
                 continue;
@@ -3279,7 +3346,7 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
         for (uint32_t p = bs; p <= be; p++) {
             uint8_t pk = __ldg(cts.d_kind + p);
             if (pk == TK_ASM && ext_mode && lean_asm_is_empty_barrier(cts, p, be)) continue;
-            if (lean_tok_unsupported(pk, ext_mode)) { bad_rc = lean_classify_pre_tok(pk); break; }
+            if (lean_tok_unsupported(pk, ext_mode, is_o2p)) { bad_rc = lean_classify_pre_tok(pk); break; }
             if (lean_tok_extra_unsupported(cts, p, be, pk, ext_mode)) { bad_rc = 10u; break; }
         }
         if (bad_rc != 0u) {
@@ -3305,6 +3372,7 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
         lc.end      = be + 1u;
         lc.env      = &d_envs[fj_ro.tu_id];
         lc.wb       = my_wb;
+        lc.opt_lvl  = (uint8_t)cf_opt_level(lc.env->compile_flags);
         lc.is_kern  = (lc.env->compile_flags & CF_KERNEL_MODEL) != 0;
         lc.ext_mode = ext_mode;
         lc.bail     = false;

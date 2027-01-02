@@ -1445,13 +1445,29 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     const bool exp_parse = has_exp("parse");
     const uint32_t lean_ext_flags = exp_parse ? 1u : 0u;
 
+    // Empirically, at -O2/-O3/-Os, bulk parse_ir is straggler-bound on single large functions
+    // (e.g., yyjson:read_number 26.6ms, sqlite3:sqlite3RegisterBuiltinFunctions 18.9ms,
+    // Linux-683:mtrr_ioctl 74.2ms), so a serialized pre-pass parse_lean adds +lean_ms while
+    // saving <lean_ms in bulk and increasing downstream OptRA IR volume (+1.5..8.6ms, +2.1% .text).
+    // Keep parse_lean opt-in at -O2/-O3/-Os via GPUCC_ENABLE_LEAN=1 (now 100% semantically safe
+    // and unlocked down to >=16 funcs with right-sized lean_lpw), while default -O0/-O1 uses >=256.
+    const bool no_o3_fast = (getenv("GPUCC_NO_O3_FAST") != nullptr);
+    const bool explicit_lean = (getenv("GPUCC_ENABLE_LEAN") != nullptr);
     const bool enable_dual_lean = (getenv("GPUCC_DUAL_LEAN") != nullptr) && (S.total_funcs >= 256u);
-    const bool enable_lean = !enable_dual_lean && (getenv("GPUCC_NO_LEAN") == nullptr) && (S.total_funcs >= 256u) &&
-                             (cf_opt_level(S.compile_flags) < 2u || getenv("GPUCC_ENABLE_LEAN") != nullptr);
+    const bool enable_lean = !enable_dual_lean && (getenv("GPUCC_NO_LEAN") == nullptr) &&
+                             (explicit_lean
+                                  ? (S.total_funcs >= (no_o3_fast ? 256u : 16u))
+                                  : (S.total_funcs >= 256u && cf_opt_level(S.compile_flags) < 2u));
     uint32_t lean_lpw = enable_dual_lean ? 4u : 8u;
     if (const char* llpw = getenv("GPUCC_LEAN_LPW")) {
         int v = atoi(llpw);
         if (v >= 1 && v <= 32) lean_lpw = (uint32_t)v;
+    } else if (!no_o3_fast && !enable_dual_lean) {
+        // Right-size lanes-per-warp so ALL SMs are saturated with minimal SIMT divergence:
+        // < 4 funcs/SM -> 1 lane/warp (32-lane cooperative pre-filter + coalesced IR copy, 0 divergence!)
+        // < 16 funcs/SM -> 4 lanes/warp; >= 16 funcs/SM -> 8 lanes/warp (Linux kernel bulk throughput).
+        if (S.total_funcs < S.sm_cnt * 4u)       lean_lpw = 1u;
+        else if (S.total_funcs < S.sm_cnt * 16u) lean_lpw = 4u;
     }
     uint32_t dual_lean_max_toks = exp_parse ? 768u : 640u;
     if (const char* dmt = getenv("GPUCC_DUAL_LEAN_TOKS")) {
