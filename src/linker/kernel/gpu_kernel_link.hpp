@@ -43,6 +43,8 @@ struct KernelLinkOptions {
     TriState kallsyms_absolute_percpu = TriState::Auto;
     bool enable_sorttable = true;
     bool emit_symtab = false;          // false = stripped ELF ready for vmlinux.bin / fast_bzimage
+    bool strip_debug = false;          // true = omit .debug_* sections (-S / --strip-debug)
+    bool strip_all = false;            // true = omit .debug_* and .symtab/-strtab (-s / --strip-all)
     bool reuse_pinned_out = false;     // true = zero-copy result in persistent pinned host buffer (res.elf_ptr/elf_size)
     bool keep_vmlinux_in_vram = false; // true = patch ELF headers/shdrs in d_out_img + async D2H for GPU bzImage
     // Optional: keep exact VMA layout for this output section, but skip allocating/copying its file bytes

@@ -468,14 +468,17 @@ bool host_scatter_and_patch(
         if (tsec.merged_sec_idx == INVALID_U32 || tsec.sh_type == elf64::SHT_NOBITS ||
             tsec.out_file_off == INVALID_U64) continue;
 
+        const bool is_non_alloc = ((tsec.sh_flags & elf64::SHF_ALLOC) == 0);
+
         uint64_t P       = tsec.out_vaddr + w.r_offset;
         uint64_t out_off = tsec.out_file_off + w.r_offset;
         int64_t  A       = w.r_addend;
 
         const auto& sym = idx.h_in_syms[w.in_sym_idx];
         uint64_t S = 0, L = 0, G = 0, GT = 0, sym_size = 0;
-        bool is_static_def = false;
-        bool is_tls        = false;
+        bool is_static_def          = false;
+        bool is_tls                 = false;
+        bool sym_undef_or_discarded = false;
 
         if (sym.global_sym_idx < 0) {
             sym_size = sym.st_size;
@@ -488,10 +491,19 @@ bool host_scatter_and_patch(
                 const auto& obj = idx.h_objs[sym.obj_idx];
                 if (sym.st_shndx_full < obj.num_secs) {
                     const auto& dsec = idx.h_in_secs[obj.sec_base + sym.st_shndx_full];
-                    S = L = dsec.out_vaddr + sym.st_value;
-                    is_tls = (sym.st_type == elf64::STT_TLS) || ((dsec.sh_flags & elf64::SHF_TLS) != 0);
-                    is_static_def = !is_tls && (sym.st_type != STT_GNU_IFUNC);
+                    if (dsec.merged_sec_idx == INVALID_U32) {
+                        S = L = 0;
+                        sym_undef_or_discarded = true;
+                    } else {
+                        S = L = dsec.out_vaddr + sym.st_value;
+                        is_tls = (sym.st_type == elf64::STT_TLS) || ((dsec.sh_flags & elf64::SHF_TLS) != 0);
+                        is_static_def = !is_tls && (sym.st_type != STT_GNU_IFUNC);
+                    }
+                } else {
+                    sym_undef_or_discarded = true;
                 }
+            } else {
+                sym_undef_or_discarded = true;
             }
         } else {
             const auto& g = gsyms[sym.global_sym_idx];
@@ -501,14 +513,20 @@ bool host_scatter_and_patch(
             is_tls   = (g.flags & GSYM_IS_TLS) != 0;
             bool is_ifunc = (g.flags & GSYM_IS_IFUNC) != 0;
             if (g.state == SYM_UNDEF) {
-                record_err(r, RELOC_ERR_UNDEF_SYM, 0, P);
-                continue;
+                if (!is_non_alloc) {
+                    record_err(r, RELOC_ERR_UNDEF_SYM, 0, P);
+                    continue;
+                }
+                S = L = 0;
+                sym_undef_or_discarded = true;
             } else if (g.state == SYM_DYNAMIC) {
                 if (g.copy_vaddr != 0)     S = g.copy_vaddr;
                 else if (g.plt_vaddr != 0) S = g.plt_vaddr;
+                else if (is_non_alloc)     sym_undef_or_discarded = true;
                 L = (g.plt_vaddr != 0) ? g.plt_vaddr : S;
             } else if (g.state == SYM_WEAK_UNDEF) {
                 S = L = 0;
+                sym_undef_or_discarded = true;
             } else {
                 S = (is_ifunc && g.plt_vaddr != 0) ? g.plt_vaddr : g.resolved_vaddr;
                 L = (g.plt_vaddr != 0) ? g.plt_vaddr : S;
@@ -525,6 +543,42 @@ bool host_scatter_and_patch(
         };
 
         uint8_t* dst = d_out + out_off;
+        if (is_non_alloc && sym_undef_or_discarded) {
+            switch (w.r_type) {
+                case R_X86_64_64:
+                case R_X86_64_PC64:
+                case R_X86_64_DTPOFF64:
+                case R_X86_64_TPOFF64:
+                case R_X86_64_SIZE64:
+                    if (check_oob(8)) continue;
+                    write_le64(dst, 0ULL);
+                    break;
+                case R_X86_64_32:
+                case R_X86_64_32S:
+                case R_X86_64_PC32:
+                case R_X86_64_PLT32:
+                case R_X86_64_DTPOFF32:
+                case R_X86_64_TPOFF32:
+                case R_X86_64_SIZE32:
+                    if (check_oob(4)) continue;
+                    write_le32(dst, 0u);
+                    break;
+                case R_X86_64_16:
+                case R_X86_64_PC16:
+                    if (check_oob(2)) continue;
+                    write_le16(dst, 0u);
+                    break;
+                case R_X86_64_8:
+                case R_X86_64_PC8:
+                    if (check_oob(1)) continue;
+                    dst[0] = 0u;
+                    break;
+                default:
+                    break;
+            }
+            patch_stats.num_relocs_patched++;
+            continue;
+        }
         switch (w.r_type) {
             case R_X86_64_64:
                 if (check_oob(8)) continue;
@@ -624,6 +678,19 @@ bool host_scatter_and_patch(
                 int64_t val = (int64_t)S + A - (int64_t)P;
                 if (val < -128LL || val > 127LL) { record_err(r, RELOC_ERR_OVERFLOW_8, (uint64_t)val, P); continue; }
                 dst[0] = (uint8_t)(int8_t)val;
+                break;
+            }
+            case R_X86_64_DTPOFF64: {
+                if (check_oob(8)) continue;
+                int64_t dtpoff = (int64_t)(S - params.tls_vaddr) + A;
+                write_le64(dst, (uint64_t)dtpoff);
+                break;
+            }
+            case R_X86_64_DTPOFF32: {
+                if (check_oob(4)) continue;
+                int64_t dtpoff = (int64_t)(S - params.tls_vaddr) + A;
+                if (dtpoff < INT32_MIN || dtpoff > INT32_MAX) { record_err(r, RELOC_ERR_OVERFLOW_32S, (uint64_t)dtpoff, P); continue; }
+                write_le32(dst, (uint32_t)(int32_t)dtpoff);
                 break;
             }
             case R_X86_64_TPOFF64: {
@@ -750,6 +817,7 @@ std::string canonical_merged_sec_name(const std::string& nm, uint32_t sh_type, u
 }
 
 GpuSegKind classify_seg_kind(const std::string& name, uint32_t sh_type, uint64_t sh_flags) {
+    if ((sh_flags & elf64::SHF_ALLOC) == 0) return SEG_NON_ALLOC;
     if (sh_flags & elf64::SHF_TLS) return SEG_RW_TLS;
     if (sh_flags & elf64::SHF_EXECINSTR) return SEG_RX_CODE;
     if (sh_flags & elf64::SHF_WRITE) {
@@ -1073,6 +1141,7 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
     GpuSymResolveOutput sym_out;
     ObjStringReader     str_reader;
     std::vector<uint8_t> sec_live;
+    std::vector<uint8_t> discarded_comdat;
     std::vector<std::string> sec_names;
 
     auto release_all_gpu = [&]() {
@@ -1193,8 +1262,8 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
 
         // Compute COMDAT deduplication and live SHF_ALLOC section mask
         sec_live.assign(idx_out.total_secs, 0);
+        discarded_comdat.assign(idx_out.total_secs, 0);
         sec_names.resize(idx_out.total_secs);
-        std::vector<uint8_t> discarded_comdat(idx_out.total_secs, 0);
         std::unordered_set<std::string> seen_comdat;
 
         for (uint32_t oi = 0; oi < idx_out.num_objs; oi++) {
@@ -1370,6 +1439,22 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
         msecs[mid].input_secs.push_back(flat);
     }
 
+    // Collect non-SHF_ALLOC .debug_* sections (concatenated outside PT_LOAD with vaddr = 0)
+    if (!req.strip_debug && !req.strip_all) {
+        for (uint32_t flat = 0; flat < idx_out.total_secs; flat++) {
+            if (discarded_comdat[flat]) continue;
+            auto& sc = idx_out.h_in_secs[flat];
+            if ((sc.sh_flags & elf64::SHF_ALLOC) != 0) continue;
+            if ((sc.sh_flags & SHF_COMPRESSED) != 0) continue;
+            if (sc.sh_type != elf64::SHT_PROGBITS && sc.sh_type != SHT_X86_64_UNWIND) continue;
+            if (!starts_with(sec_names[flat], ".debug_")) continue;
+            uint64_t al = (sec_names[flat] == ".debug_frame") ? ((sc.sh_addralign > 0) ? sc.sh_addralign : 1ULL) : 1ULL;
+            uint32_t mid = get_or_create_msec(sec_names[flat], elf64::SHT_PROGBITS, 0ULL, al);
+            sc.merged_sec_idx = mid;
+            msecs[mid].input_secs.push_back(flat);
+        }
+    }
+
     // Sort .init_array / .fini_array / .preinit_array inputs by GNU priority if suffixed
     for (auto& ms : msecs) {
         if (ms.name == ".init_array" || ms.name == ".fini_array" || ms.name == ".preinit_array") {
@@ -1383,9 +1468,10 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
     // Compute input section offsets inside each merged section
     for (auto& ms : msecs) {
         uint64_t cur = 0;
+        const bool tight_dwarf = (ms.seg_kind == SEG_NON_ALLOC && ms.name != ".debug_frame");
         for (uint32_t flat : ms.input_secs) {
             auto& sc = idx_out.h_in_secs[flat];
-            uint64_t al = (sc.sh_addralign > 0) ? sc.sh_addralign : 1ULL;
+            uint64_t al = tight_dwarf ? 1ULL : ((sc.sh_addralign > 0) ? sc.sh_addralign : 1ULL);
             cur = align_up(cur, al);
             sc.out_sec_offset = cur;
             cur += sc.sh_size;
@@ -2023,6 +2109,18 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
 
     uint64_t load_file_end = cur_off;
 
+    // --- Non-ALLOC sections (.debug_*): placed after load_file_end with vaddr = 0 ---
+    uint64_t non_alloc_off = load_file_end;
+    for (uint32_t mid : ordered_mids) {
+        auto& ms = msecs[mid];
+        if (ms.seg_kind != SEG_NON_ALLOC) continue;
+        non_alloc_off = align_up(non_alloc_off, ms.align);
+        ms.file_off   = non_alloc_off;
+        ms.vaddr      = 0ULL;
+        non_alloc_off += ms.size;
+    }
+    uint64_t non_alloc_file_end = non_alloc_off;
+
     // --------------------------------------------------------
     // Propagate Final Virtual Addresses & File Offsets to All Input Sections & Symbols
     // --------------------------------------------------------
@@ -2177,7 +2275,7 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
     patch_params.got_base_vaddr = got_sym_vaddr;
     patch_params.tls_vaddr      = tls_vaddr;
     patch_params.tls_block_size = tls_block_size;
-    patch_params.out_image_size = load_file_end;
+    patch_params.out_image_size = non_alloc_file_end;
     patch_params.relax_got      = req.relax_got ? 1u : 0u;
 
     std::vector<uint8_t>& out_image = s_host_bufs.out_image;
@@ -2496,7 +2594,145 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
 
     memcpy(out_image.data() + phoff, phdrs.data(), phdrs.size() * sizeof(Elf64_Phdr));
 
-    // 5. Append .shstrtab + Section Headers (makes readelf/objdump/gdb work seamlessly!)
+    // 5. Append optional .symtab + .strtab, then .shstrtab + Section Headers
+    const bool emit_symtab_now = req.emit_symtab && !req.strip_all;
+    std::vector<elf64::Sym> out_symtab;
+    std::string out_strtab;
+    uint32_t symtab_first_global = 1;
+    uint64_t symtab_file_off = 0, strtab_file_off = 0;
+
+    if (emit_symtab_now) {
+        out_strtab.push_back('\0');
+        auto add_str = [&](const std::string& s) -> uint32_t {
+            uint32_t off = (uint32_t)out_strtab.size();
+            out_strtab.append(s);
+            out_strtab.push_back('\0');
+            return off;
+        };
+
+        out_symtab.reserve(sym_out.num_global_syms + 256);
+        out_symtab.push_back(elf64::Sym{}); // STN_UNDEF = 0
+
+        // Local symbols (STB_LOCAL): STT_FILE + defined local symbols from live SHF_ALLOC sections
+        for (uint32_t i = 0; i < idx_out.total_syms; i++) {
+            const auto& s = idx_out.h_in_syms[i];
+            if (s.st_bind != elf64::STB_LOCAL || s.sym_idx == 0) continue;
+            if (s.st_type == elf64::STT_SECTION || s.name_len == 0) continue;
+
+            std::string nm = str_reader.sym_name(idx_out.h_objs, s.obj_idx, s.name_off, s.name_len);
+            if (nm.empty()) continue;
+
+            if (s.st_type == STT_FILE) {
+                elf64::Sym es{};
+                es.st_name  = add_str(nm);
+                es.st_info  = (uint8_t)((elf64::STB_LOCAL << 4) | STT_FILE);
+                es.st_other = STV_DEFAULT;
+                es.st_shndx = SHN_ABS;
+                es.st_value = 0;
+                es.st_size  = 0;
+                out_symtab.push_back(es);
+                continue;
+            }
+
+            // Skip assembler temporary labels (.L*)
+            if (nm.size() >= 2 && nm[0] == '.' && nm[1] == 'L') continue;
+
+            uint16_t shndx = 0;
+            uint64_t val   = 0;
+            if (s.st_shndx_full == SHN_ABS) {
+                shndx = SHN_ABS;
+                val   = s.st_value;
+            } else if (s.st_shndx_full != elf64::SHN_UNDEF) {
+                const auto& om = idx_out.h_objs[s.obj_idx];
+                if (s.st_shndx_full >= om.num_secs) continue;
+                uint32_t flat = om.sec_base + s.st_shndx_full;
+                if (!sec_live[flat]) continue;
+                const auto& dsec = idx_out.h_in_secs[flat];
+                if (dsec.merged_sec_idx == INVALID_U32) continue;
+                shndx = (uint16_t)mid_to_shndx[dsec.merged_sec_idx];
+                bool is_tls = (s.st_type == elf64::STT_TLS) || ((dsec.sh_flags & elf64::SHF_TLS) != 0);
+                val = is_tls ? (dsec.out_vaddr + s.st_value - tls_vaddr) : (dsec.out_vaddr + s.st_value);
+            } else {
+                continue;
+            }
+
+            elf64::Sym es{};
+            es.st_name  = add_str(nm);
+            es.st_info  = (uint8_t)((elf64::STB_LOCAL << 4) | (s.st_type & 0xFu));
+            es.st_other = s.st_other;
+            es.st_shndx = shndx;
+            es.st_value = val;
+            es.st_size  = s.st_size;
+            out_symtab.push_back(es);
+        }
+
+        symtab_first_global = (uint32_t)out_symtab.size();
+
+        // Global symbols (STB_GLOBAL / STB_WEAK)
+        uint16_t bss_shndx = msec_by_name.count(".bss") ? (uint16_t)mid_to_shndx[msec_by_name[".bss"]] : SHN_ABS;
+        for (uint32_t gid = 0; gid < sym_out.num_global_syms; gid++) {
+            const auto& g = sym_out.h_global_syms[gid];
+            const std::string& nm = gsym_names[gid];
+            if (nm.empty()) continue;
+
+            uint8_t bind = (g.st_bind == elf64::STB_WEAK) ? elf64::STB_WEAK : elf64::STB_GLOBAL;
+            elf64::Sym es{};
+            if (g.state == SYM_STRONG_DEF || g.state == SYM_WEAK_DEF) {
+                if (g.is_abs) {
+                    es.st_shndx = SHN_ABS;
+                    es.st_value = g.resolved_vaddr;
+                } else if (g.def_in_sec_idx < idx_out.total_secs) {
+                    const auto& dsec = idx_out.h_in_secs[g.def_in_sec_idx];
+                    if (dsec.merged_sec_idx == INVALID_U32) continue;
+                    es.st_shndx = (uint16_t)mid_to_shndx[dsec.merged_sec_idx];
+                    es.st_value = (g.flags & GSYM_IS_TLS) ? (g.resolved_vaddr - tls_vaddr) : g.resolved_vaddr;
+                } else {
+                    continue;
+                }
+                es.st_size = g.st_size;
+                es.st_info = (uint8_t)((bind << 4) | (g.st_type & 0xFu));
+            } else if (g.state == SYM_COMMON) {
+                es.st_shndx = bss_shndx;
+                es.st_value = g.resolved_vaddr;
+                es.st_size  = g.st_size;
+                es.st_info  = (uint8_t)((bind << 4) | elf64::STT_OBJECT);
+            } else if (g.state == SYM_SYNTHETIC) {
+                es.st_shndx = SHN_ABS;
+                es.st_value = g.resolved_vaddr;
+                es.st_size  = 0;
+                es.st_info  = (uint8_t)((elf64::STB_GLOBAL << 4) | elf64::STT_NOTYPE);
+            } else if (g.state == SYM_DYNAMIC) {
+                if (g.copy_vaddr != 0) {
+                    es.st_shndx = (uint16_t)shndx_dynbss;
+                    es.st_value = g.copy_vaddr;
+                    es.st_size  = g.st_size;
+                    es.st_info  = (uint8_t)((bind << 4) | (g.st_type & 0xFu));
+                } else if (g.plt_vaddr != 0 && (g.flags & GSYM_ADDR_TAKEN)) {
+                    es.st_shndx = elf64::SHN_UNDEF;
+                    es.st_value = g.plt_vaddr;
+                    es.st_size  = 0;
+                    es.st_info  = (uint8_t)((bind << 4) | elf64::STT_FUNC);
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+
+            es.st_name  = add_str(nm);
+            es.st_other = STV_DEFAULT;
+            out_symtab.push_back(es);
+        }
+
+        symtab_file_off = align_up(out_image.size(), 8ULL);
+        out_image.resize((size_t)symtab_file_off, 0);
+        const uint8_t* sym_bytes = reinterpret_cast<const uint8_t*>(out_symtab.data());
+        out_image.insert(out_image.end(), sym_bytes, sym_bytes + out_symtab.size() * sizeof(elf64::Sym));
+
+        strtab_file_off = out_image.size();
+        out_image.insert(out_image.end(), out_strtab.begin(), out_strtab.end());
+    }
+
     std::string shstrtab;
     shstrtab.push_back('\0');
     auto add_shstr = [&](const std::string& s) -> uint32_t {
@@ -2506,7 +2742,8 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
         return off;
     };
 
-    std::vector<elf64::Shdr> shdrs(1 + ordered_mids.size() + 1);
+    const size_t extra_shdrs = emit_symtab_now ? 3u : 1u;
+    std::vector<elf64::Shdr> shdrs(1 + ordered_mids.size() + extra_shdrs);
     memset(shdrs.data(), 0, shdrs.size() * sizeof(elf64::Shdr));
 
     uint32_t shndx_dynsym = (mid_dynsym != INVALID_U32) ? mid_to_shndx[mid_dynsym] : 0u;
@@ -2540,7 +2777,27 @@ bool gpu_link_elf64(const GpuLinkRequest& req, GpuLinkResult& res) {
         }
     }
 
-    uint32_t shstr_shndx = (uint32_t)(1 + ordered_mids.size());
+    uint32_t next_shndx = (uint32_t)(1 + ordered_mids.size());
+    if (emit_symtab_now) {
+        uint32_t symtab_shndx = next_shndx++;
+        uint32_t strtab_shndx = next_shndx++;
+        shdrs[symtab_shndx].sh_name      = add_shstr(".symtab");
+        shdrs[symtab_shndx].sh_type      = elf64::SHT_SYMTAB;
+        shdrs[symtab_shndx].sh_offset    = symtab_file_off;
+        shdrs[symtab_shndx].sh_size      = out_symtab.size() * sizeof(elf64::Sym);
+        shdrs[symtab_shndx].sh_link      = strtab_shndx;
+        shdrs[symtab_shndx].sh_info      = symtab_first_global;
+        shdrs[symtab_shndx].sh_addralign = 8;
+        shdrs[symtab_shndx].sh_entsize   = sizeof(elf64::Sym);
+
+        shdrs[strtab_shndx].sh_name      = add_shstr(".strtab");
+        shdrs[strtab_shndx].sh_type      = elf64::SHT_STRTAB;
+        shdrs[strtab_shndx].sh_offset    = strtab_file_off;
+        shdrs[strtab_shndx].sh_size      = out_strtab.size();
+        shdrs[strtab_shndx].sh_addralign = 1;
+    }
+
+    uint32_t shstr_shndx = next_shndx;
     shdrs[shstr_shndx].sh_name      = add_shstr(".shstrtab");
     shdrs[shstr_shndx].sh_type      = elf64::SHT_STRTAB;
     shdrs[shstr_shndx].sh_addralign = 1;

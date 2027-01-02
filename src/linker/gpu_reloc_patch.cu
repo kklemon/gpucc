@@ -163,6 +163,8 @@ __global__ void k_patch_relocs(
         return;
     }
 
+    const bool is_non_alloc = ((tsec.sh_flags & elf64::SHF_ALLOC) == 0);
+
     uint64_t P       = tsec.out_vaddr + w.r_offset;
     uint64_t out_off = tsec.out_file_off + w.r_offset;
     int64_t  A       = w.r_addend;
@@ -174,8 +176,9 @@ __global__ void k_patch_relocs(
     uint64_t G        = 0;
     uint64_t GT       = 0;
     uint64_t sym_size = 0;
-    bool is_static_def = false;
-    bool is_tls        = false;
+    bool is_static_def          = false;
+    bool is_tls                 = false;
+    bool sym_undef_or_discarded = false;
 
     if (sym.global_sym_idx < 0) {
         // Local symbol
@@ -190,14 +193,24 @@ __global__ void k_patch_relocs(
             S = 0;
             L = 0;
             is_static_def = false;
+            sym_undef_or_discarded = true;
         } else {
             const GpuObjMeta& obj = d_objs[sym.obj_idx];
             if (sym.st_shndx_full < obj.num_secs) {
                 const GpuInSec& dsec = d_in_secs[obj.sec_base + sym.st_shndx_full];
-                S = dsec.out_vaddr + sym.st_value;
-                L = S;
-                is_tls = (sym.st_type == elf64::STT_TLS) || ((dsec.sh_flags & elf64::SHF_TLS) != 0);
-                is_static_def = !is_tls && (sym.st_type != STT_GNU_IFUNC);
+                if (dsec.merged_sec_idx == INVALID_U32) {
+                    S = 0;
+                    L = 0;
+                    is_static_def = false;
+                    sym_undef_or_discarded = true;
+                } else {
+                    S = dsec.out_vaddr + sym.st_value;
+                    L = S;
+                    is_tls = (sym.st_type == elf64::STT_TLS) || ((dsec.sh_flags & elf64::SHF_TLS) != 0);
+                    is_static_def = !is_tls && (sym.st_type != STT_GNU_IFUNC);
+                }
+            } else {
+                sym_undef_or_discarded = true;
             }
         }
     } else {
@@ -210,18 +223,27 @@ __global__ void k_patch_relocs(
         bool is_ifunc = (g.flags & GSYM_IS_IFUNC) != 0;
 
         if (g.state == SYM_UNDEF) {
-            record_reloc_err(d_errs, d_err_cnt, r, RELOC_ERR_UNDEF_SYM, 0, P);
-            return;
+            if (!is_non_alloc) {
+                record_reloc_err(d_errs, d_err_cnt, r, RELOC_ERR_UNDEF_SYM, 0, P);
+                return;
+            }
+            S = 0;
+            L = 0;
+            sym_undef_or_discarded = true;
         } else if (g.state == SYM_DYNAMIC) {
             if (g.copy_vaddr != 0)     S = g.copy_vaddr;
             else if (g.plt_vaddr != 0) S = g.plt_vaddr;
-            else                       S = 0;
+            else {
+                S = 0;
+                if (is_non_alloc) sym_undef_or_discarded = true;
+            }
             L = (g.plt_vaddr != 0) ? g.plt_vaddr : S;
             is_static_def = false;
         } else if (g.state == SYM_WEAK_UNDEF) {
             S = 0;
             L = 0;
             is_static_def = false;
+            sym_undef_or_discarded = true;
         } else {
             // SYM_STRONG_DEF, SYM_WEAK_DEF, SYM_COMMON, SYM_SYNTHETIC
             S = (is_ifunc && g.plt_vaddr != 0) ? g.plt_vaddr : g.resolved_vaddr;
@@ -240,6 +262,45 @@ __global__ void k_patch_relocs(
 
     uint8_t* dst = d_out + out_off;
     uint64_t GOT = params.got_base_vaddr;
+
+    // For non-SHF_ALLOC (.debug_*) sections referencing undefined or discarded symbols,
+    // write 0 cleanly without error or overflow (matches GNU ld / lld DWARF semantics).
+    if (is_non_alloc && sym_undef_or_discarded) {
+        switch (w.r_type) {
+            case R_X86_64_64:
+            case R_X86_64_PC64:
+            case R_X86_64_DTPOFF64:
+            case R_X86_64_TPOFF64:
+            case R_X86_64_SIZE64:
+                if (check_oob(8)) return;
+                dev_store_u64(dst, 0ULL);
+                break;
+            case R_X86_64_32:
+            case R_X86_64_32S:
+            case R_X86_64_PC32:
+            case R_X86_64_PLT32:
+            case R_X86_64_DTPOFF32:
+            case R_X86_64_TPOFF32:
+            case R_X86_64_SIZE32:
+                if (check_oob(4)) return;
+                dev_store_u32(dst, 0u);
+                break;
+            case R_X86_64_16:
+            case R_X86_64_PC16:
+                if (check_oob(2)) return;
+                dev_store_u16(dst, 0u);
+                break;
+            case R_X86_64_8:
+            case R_X86_64_PC8:
+                if (check_oob(1)) return;
+                dev_store_u8(dst, 0u);
+                break;
+            default:
+                break;
+        }
+        atomicAdd(d_patched_cnt, 1u);
+        return;
+    }
 
     switch (w.r_type) {
         case R_X86_64_64: {
@@ -386,6 +447,22 @@ __global__ void k_patch_relocs(
                 return;
             }
             dev_store_u8(dst, (uint8_t)(int8_t)val);
+            break;
+        }
+        case R_X86_64_DTPOFF64: {
+            if (check_oob(8)) return;
+            int64_t dtpoff = (int64_t)(S - params.tls_vaddr) + A;
+            dev_store_u64(dst, (uint64_t)dtpoff);
+            break;
+        }
+        case R_X86_64_DTPOFF32: {
+            if (check_oob(4)) return;
+            int64_t dtpoff = (int64_t)(S - params.tls_vaddr) + A;
+            if (dtpoff < INT32_MIN || dtpoff > INT32_MAX) {
+                record_reloc_err(d_errs, d_err_cnt, r, RELOC_ERR_OVERFLOW_32S, (uint64_t)dtpoff, P);
+                return;
+            }
+            dev_store_u32(dst, (uint32_t)(int32_t)dtpoff);
             break;
         }
         case R_X86_64_TPOFF64: {

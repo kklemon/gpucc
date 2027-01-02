@@ -673,6 +673,22 @@ struct PinnedArenaMirror {
     }
 };
 
+void detect_strip_flags(const LinkInvocationSpec& spec, bool& strip_all, bool& strip_debug) {
+    strip_all   = false;
+    strip_debug = false;
+    auto check_tok = [&](const std::string& f) {
+        if (f == "-s" || f == "--strip-all" || f == "-Wl,-s" || f == "-Wl,--strip-all") {
+            strip_all = true;
+        } else if (f == "-S" || f == "--strip-debug" || f == "-Wl,-S" || f == "-Wl,--strip-debug") {
+            strip_debug = true;
+        }
+    };
+    for (const auto& f : spec.extra_wl_flags) check_tok(f);
+    if (spec.opt) {
+        for (const auto& f : spec.opt->link_flags) check_tok(f);
+    }
+}
+
 int run_gpu_userspace_link_impl(LinkInvocationSpec& spec, LinkProfile& /*prof*/) {
     using namespace gpu_linker;
     GpuLinkRequest req;
@@ -683,6 +699,8 @@ int run_gpu_userspace_link_impl(LinkInvocationSpec& spec, LinkProfile& /*prof*/)
     req.nostdlib      = spec.nostdlib || spec.nolibc;
     req.nodefaultlibs = spec.nodefaultlibs;
     req.relocatable   = spec.is_relocatable;
+    detect_strip_flags(spec, req.strip_all, req.strip_debug);
+    if (req.strip_all) req.emit_symtab = false;
 
     auto add_vram_obj = [&](const VramObjDesc& d) {
         uint32_t idx = (uint32_t)req.in_mem_objs.size();
@@ -776,6 +794,8 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
                             (spec.linker_script.find("vmlinux.lds") != std::string::npos);
     opts.max_page_size   = is_linux_vmlinux ? 0x200000ULL : 0x1000ULL;
     opts.emit_symtab     = !is_linux_vmlinux;
+    detect_strip_flags(spec, opts.strip_all, opts.strip_debug);
+    if (opts.strip_all) opts.emit_symtab = false;
     opts.reuse_pinned_out = true;
     const bool use_gpu_bz = !spec.emit_bzimage.empty() && (getenv("GPUCC_NO_GPU_BZIMAGE") == nullptr);
     opts.keep_vmlinux_in_vram = use_gpu_bz;

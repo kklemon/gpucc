@@ -47,6 +47,8 @@ static void print_usage() {
         "  --absolute-percpu           Use absolute percpu kallsyms encoding\n"
         "  --sorttable / --no-sorttable GPU __ex_table + ORC sort (default: on)\n"
         "  --symtab / --strip          Emit or strip .symtab/.strtab (default: strip)\n"
+        "  -s / --strip-all            Strip .symtab/.strtab and .debug_* sections\n"
+        "  -S / --strip-debug          Strip .debug_* sections\n"
         "  -z max-page-size=<N>        PT_LOAD alignment (default: 0x200000)\n"
         "  -pie / --pie                Emit ET_DYN\n"
         "  -j <N>                      CPU thread count (default: auto)\n"
@@ -117,6 +119,11 @@ int main(int argc, char** argv) {
             opts.emit_symtab = true;
         } else if (a == "--strip") {
             opts.emit_symtab = false;
+        } else if (a == "-s" || a == "--strip-all") {
+            opts.strip_all = true;
+            opts.emit_symtab = false;
+        } else if (a == "-S" || a == "--strip-debug") {
+            opts.strip_debug = true;
         } else if (a == "-pie" || a == "--pie") {
             opts.is_pie = true;
         } else if (a == "-j") {
