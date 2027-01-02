@@ -30,7 +30,20 @@ static constexpr uint64_t H_SEG_GS   = fnv1a_cstr("__seg_gs");
 static constexpr uint64_t H_SEG_FS   = fnv1a_cstr("__seg_fs");
 static constexpr uint64_t H_TRANSP_UNION  = fnv1a_cstr("transparent_union");
 static constexpr uint64_t H_PTRANSP_UNION = fnv1a_cstr("__transparent_union__");
+static constexpr uint64_t H_VISIBILITY    = fnv1a_cstr("visibility");
+static constexpr uint64_t H_PVISIBILITY   = fnv1a_cstr("__visibility__");
 } // namespace decl_attr_hash
+
+__device__ __forceinline__ bool parse_vis_str_dev(const char* s, uint32_t len, uint8_t& out_vis) {
+    if (len < 2u || s[0] != '"' || s[len - 1u] != '"') return false;
+    const char* p = s + 1u;
+    uint32_t n = len - 2u;
+    if (n == 7u && dev_streq_cstr(p, 7u, "default"))   { out_vis = 0u; return true; }
+    if (n == 8u && dev_streq_cstr(p, 8u, "internal"))  { out_vis = 1u; return true; }
+    if (n == 6u && dev_streq_cstr(p, 6u, "hidden"))    { out_vis = 2u; return true; }
+    if (n == 9u && dev_streq_cstr(p, 9u, "protected")) { out_vis = 3u; return true; }
+    return false;
+}
 
 struct TokCursor {
     const TokenStreamSoA* ts;
@@ -126,6 +139,8 @@ struct DeclAttrInfo {
     uint32_t cleanup_len;
     uint8_t  mode_bytes; // 0 = none, 1=QI, 2=HI, 4=SI, 8=DI, 16=TI
     uint8_t  is_transparent_union;
+    uint8_t  vis;        // ELF STV_* (0=default, 1=internal, 2=hidden, 3=protected)
+    uint8_t  has_vis;    // 1 if explicit visibility(...) attribute seen
 };
 
 // Apply GNU `__attribute__((mode(QI/HI/SI/DI/TI)))` (including trailing attrs after declarator name)
@@ -396,6 +411,13 @@ __device__ inline void skip_gnu_attrs(
                             else if (mh == fnv1a_cstr("SI") || mh == fnv1a_cstr("__SI__")) attr->mode_bytes = 4;
                             else if (mh == fnv1a_cstr("DI") || mh == fnv1a_cstr("__DI__") || mh == fnv1a_cstr("word") || mh == fnv1a_cstr("__word__")) attr->mode_bytes = 8;
                             else if (mh == fnv1a_cstr("TI") || mh == fnv1a_cstr("__TI__")) attr->mode_bytes = 16;
+                        } else if ((h == H_VISIBILITY || h == H_PVISIBILITY) && attr &&
+                                   i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN && cur.ts->d_kind[i+2] == TK_STR) {
+                            uint8_t v = 0u;
+                            if (parse_vis_str_dev(cur.ts->d_src + cur.ts->d_off[i+2], cur.ts->d_len[i+2], v)) {
+                                attr->vis = v;
+                                attr->has_vis = 1u;
+                            }
                         } else if ((h == H_ALIGNED || h == H_PALIGNED) &&
                                    i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN) {
                             if (cur.ts->d_kind[i+2] == TK_INT && i + 3 < cur.pos && cur.ts->d_kind[i+3] == TK_RPAREN) {

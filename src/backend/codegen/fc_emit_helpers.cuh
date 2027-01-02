@@ -1154,12 +1154,13 @@ __device__ __forceinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNE
 }
 
 
-// Emit symbol address into `dst_reg` (PIE-safe GOTPCREL for userspace, direct PC32 under -mcmodel=kernel/-fno-PIE, LE/IE TLS for SYMF_TLS!)
+// Emit symbol address into `dst_reg` (PIE/PIC-safe GOTPCREL for preemptible/external globals, direct PC32 for local/non-preemptible, LE/IE TLS for SYMF_TLS!)
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::emit_sym_addr(uint8_t dst_reg, uint32_t sid) {
     const SymRec& s = env->syms[sid];
     if ((s.sym_flags & SYMF_TLS) != 0u) {
-        bool is_ie = !(s.is_defined && (s.linkage == LINK_STATIC || s.linkage == LINK_LOCAL || is_kernel_model()));
+        bool is_ie = cf_is_shared_pic(env->compile_flags) ||
+                     !(s.is_defined && (s.linkage == LINK_STATIC || s.linkage == LINK_LOCAL || is_kernel_model()));
         if (dst_reg != RAX) {
             a.push(RAX);
             emit_lea_tls(dst_reg, is_ie ? 1u : 0u, sid, 0);
@@ -1173,11 +1174,12 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         // -mcmodel=kernel: sign-extended 32-bit absolute virtual address (`movq $sym, %dst`, R_X86_64_32S)!
         // Required by early boot (.head.text __startup_64) where RIP is physical while _text/_end are virtual!
         a.mov_sym_32s(dst_reg, sid);
-    } else if (s.linkage == LINK_STATIC || (s.is_defined && s.section != SEC_UNDEF)) {
-        // Local/defined symbol in this TU -> direct RIP-relative LEA (R_X86_64_PC32)!
+    } else if (!sym_is_pic_preemptible(s, env->compile_flags) &&
+               (s.linkage == LINK_STATIC || (s.is_defined && s.section != SEC_UNDEF))) {
+        // Local or non-preemptible defined symbol in this TU -> direct RIP-relative LEA (R_X86_64_PC32)!
         a.lea_rip_reloc(dst_reg, sid, 0, REL_SYM);
     } else {
-        // External symbol (e.g., stdout, errno, malloc, external globals) -> PIE-safe GOT load!
+        // External or -fPIC interposable STV_DEFAULT symbol -> PIC-safe GOT load (R_X86_64_GOTPCREL)!
         a.mov_rip_got(dst_reg, sid);
     }
 }

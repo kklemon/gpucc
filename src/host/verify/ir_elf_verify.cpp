@@ -1085,6 +1085,13 @@ bool verify_elf64_obj(
                     return false;
                 }
                 uint16_t shndx = syms[s].st_shndx;
+                if ((syms[s].st_other & ~0x03u) != 0u) {
+                    snprintf(msg, sizeof(msg),
+                             "ELF64 symtab %u sym[%zu] invalid st_other 0x%x (reserved upper bits set)",
+                             (unsigned)i, s, (unsigned)syms[s].st_other);
+                    err_out = msg;
+                    return false;
+                }
                 if (shndx != elf64::SHN_UNDEF && shndx < elf64::SHN_LORESERVE && shndx >= eh->e_shnum) {
                     snprintf(msg, sizeof(msg),
                              "ELF64 symtab %u sym[%zu] st_shndx %u >= e_shnum %u",

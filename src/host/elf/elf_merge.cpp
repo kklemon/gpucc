@@ -267,6 +267,19 @@ static void merge_content_sections(const ParsedElf& A, const ParsedElf& B, Merge
     }
 }
 
+static inline uint8_t merge_st_other(uint8_t a, uint8_t b) {
+    auto rank = [](uint8_t v) -> uint8_t {
+        switch (v & 3u) {
+            case 1u: return 3u; // STV_INTERNAL
+            case 2u: return 2u; // STV_HIDDEN
+            case 3u: return 1u; // STV_PROTECTED
+            default: return 0u; // STV_DEFAULT
+        }
+    };
+    uint8_t va = a & 3u, vb = b & 3u;
+    return (rank(vb) > rank(va)) ? vb : va;
+}
+
 static void build_unified_symtab(const ParsedElf& A, const ParsedElf& B, MergeCtx& ctx) {
     ctx.locals.reserve(A.nsyms + B.nsyms);
     ctx.globals.reserve(A.nsyms + B.nsyms);
@@ -315,14 +328,20 @@ static void build_unified_symtab(const ParsedElf& A, const ParsedElf& B, MergeCt
             uint32_t bi = 0;
             if (!nsv.empty() && b_def_by_name.find(nsv, bi)) {
                 if (b_def_emitted[bi]) {
-                    ctx.a_sym_tag[i] = ctx.b_sym_tag[bi];
+                    uint32_t tag = ctx.b_sym_tag[bi];
+                    ctx.a_sym_tag[i] = tag;
+                    if ((tag >> 30) == 2u) {
+                        uint32_t gi = tag & 0x3FFFFFFFu;
+                        ctx.globals[gi].other = merge_st_other(ctx.globals[gi].other, s.st_other);
+                    }
                 } else {
                     const Sym& bs = B.syms[bi];
                     uint8_t bbind = bs.st_info >> 4;
                     uint8_t bstt  = bs.st_info & 0xf;
                     uint16_t msh = (bs.st_shndx >= SHN_LORESERVE) ? bs.st_shndx : (uint16_t)ctx.map_sec_B[bs.st_shndx];
                     uint64_t val = bs.st_value + ((bs.st_shndx < B.nsh) ? ctx.b_delta[bs.st_shndx] : 0ULL);
-                    OutSym os{nsv, bbind, bstt, bs.st_other, msh, val, bs.st_size};
+                    uint8_t merged_other = (bbind == STB_LOCAL) ? 0u : merge_st_other(s.st_other, bs.st_other);
+                    OutSym os{nsv, bbind, bstt, merged_other, msh, val, bs.st_size};
                     uint32_t tag = (bbind == STB_LOCAL)
                                        ? (ctx.locals.push_back(os), enc_loc((uint32_t)ctx.locals.size() - 1))
                                        : (ctx.globals.push_back(os), enc_glb((uint32_t)ctx.globals.size() - 1));
@@ -334,6 +353,10 @@ static void build_unified_symtab(const ParsedElf& A, const ParsedElf& B, MergeCt
                 uint32_t etag = 0;
                 if (!nsv.empty() && ext_sym_tag.find(nsv, etag)) {
                     ctx.a_sym_tag[i] = etag;
+                    if ((etag >> 30) == 2u) {
+                        uint32_t gi = etag & 0x3FFFFFFFu;
+                        ctx.globals[gi].other = merge_st_other(ctx.globals[gi].other, s.st_other);
+                    }
                 } else {
                     uint8_t ebind = (bind == STB_WEAK) ? STB_WEAK : STB_GLOBAL;
                     OutSym os{nsv, ebind, 0, s.st_other, SHN_UNDEF, 0, 0};
@@ -364,8 +387,22 @@ static void build_unified_symtab(const ParsedElf& A, const ParsedElf& B, MergeCt
             if (nsv == "__gpucc_data"   && ctx.msec_data)   { ctx.b_sym_tag[i] = ctx.msec_data;   continue; }
             if (nsv == "__gpucc_bss"    && ctx.msec_bss)    { ctx.b_sym_tag[i] = ctx.msec_bss;    continue; }
             uint32_t ftag = 0;
-            if (!nsv.empty() && a_def_tag.find(nsv, ftag))   { ctx.b_sym_tag[i] = ftag; continue; }
-            if (!nsv.empty() && ext_sym_tag.find(nsv, ftag)) { ctx.b_sym_tag[i] = ftag; continue; }
+            if (!nsv.empty() && a_def_tag.find(nsv, ftag)) {
+                ctx.b_sym_tag[i] = ftag;
+                if ((ftag >> 30) == 2u) {
+                    uint32_t gi = ftag & 0x3FFFFFFFu;
+                    ctx.globals[gi].other = merge_st_other(ctx.globals[gi].other, bs.st_other);
+                }
+                continue;
+            }
+            if (!nsv.empty() && ext_sym_tag.find(nsv, ftag)) {
+                ctx.b_sym_tag[i] = ftag;
+                if ((ftag >> 30) == 2u) {
+                    uint32_t gi = ftag & 0x3FFFFFFFu;
+                    ctx.globals[gi].other = merge_st_other(ctx.globals[gi].other, bs.st_other);
+                }
+                continue;
+            }
             uint8_t ebind = (bbind == STB_WEAK) ? STB_WEAK : STB_GLOBAL;
             OutSym os{nsv, ebind, 0, bs.st_other, SHN_UNDEF, 0, 0};
             uint32_t tag = enc_glb((uint32_t)ctx.globals.size());

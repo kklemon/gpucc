@@ -308,6 +308,13 @@ static __global__ void k_elf_layout_tus(
                 sym_id = fj.sym_id;
                 if (ff & 64u) {
                     // Hybrid GPU-ELF + Mini-GAS: Mini-GAS defines this FJ_HAS_ASM function!
+                    // Preserve -fvisibility=* default before clearing is_defined so elf_merge carries st_other!
+                    if (env.syms[sym_id].is_defined && env.syms[sym_id].linkage != LINK_STATIC) {
+                        uint8_t dvis = cf_default_stv(env.compile_flags);
+                        if (dvis != 0u && (env.syms[sym_id].pad_sym[0] & SYMF2_VIS_EXPLICIT) == 0u) {
+                            sym_vis_apply(env.syms[sym_id].pad_sym[0], dvis, 1u);
+                        }
+                    }
                     env.syms[sym_id].is_defined = 0;
                     env.syms[sym_id].section = SEC_UNDEF;
                 } else {
@@ -860,7 +867,8 @@ static __global__ void k_elf_emit_tus(
             uint64_t shflags = cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL);
             if (cs.is_tls) shflags |= elf64::SHF_TLS;
             uint64_t shalign = cs.align ? (uint64_t)cs.align : 1ULL;
-            sh[5u + c] = {s_csec_shname[c], shtype, shflags, 0, s_csec_off[c], cs.size, 0, 0, shalign, 0};
+            uint64_t shentsz = (shtype == 14u || shtype == 15u) ? 8ULL : 0ULL;
+            sh[5u + c] = {s_csec_shname[c], shtype, shflags, 0, s_csec_off[c], cs.size, 0, 0, shalign, shentsz};
         }
         sh[sec_symtab] = {26, 2, 0,    0, s_symtab_off, symtab_sz, sec_strtab, n_local, 8, sizeof(Elf64_Sym_Dev)};
         sh[sec_strtab] = {34, 3, 0,    0, s_strtab_off, strtab_sz, 0, 0, 1, 0};
@@ -957,8 +965,9 @@ static __global__ void k_elf_emit_tus(
                 uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
                 uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
                                   ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
+                uint8_t st_other = is_local ? 0u : sym_vis_effective_stv(s, env.compile_flags);
 
-                elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), 0u, shndx, st_val, st_sz);
+                elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), st_other, shndx, st_val, st_sz);
             }
             loc_cur += (packed_tot >> 16);
             glb_cur += (packed_tot & 0xFFFFu);
@@ -1031,8 +1040,9 @@ static __global__ void k_elf_emit_tus(
                     uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
                     uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
                                       ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
+                    uint8_t st_other = is_local ? 0u : sym_vis_effective_stv(s, env.compile_flags);
 
-                    elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), 0u, shndx, st_val, st_sz);
+                    elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), st_other, shndx, st_val, st_sz);
                 }
             }
             loc_cur += (packed_tot >> 16);

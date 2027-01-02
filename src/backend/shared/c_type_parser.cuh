@@ -56,6 +56,13 @@ __device__ inline void skip_c23_attrs_only(
                            i + 2 < end_a && cur.ts->d_kind[i + 1] == TK_LPAREN && cur.ts->d_kind[i + 2] == TK_STR) {
                     uint32_t so = cur.ts->d_off[i + 2], sl = cur.ts->d_len[i + 2];
                     if (sl >= 2) { attr->sec_off = so + 1; attr->sec_len = sl - 2; }
+                } else if ((h == H_VISIBILITY || h == H_PVISIBILITY) && attr &&
+                           i + 2 < end_a && cur.ts->d_kind[i + 1] == TK_LPAREN && cur.ts->d_kind[i + 2] == TK_STR) {
+                    uint8_t v = 0u;
+                    if (parse_vis_str_dev(cur.ts->d_src + cur.ts->d_off[i + 2], cur.ts->d_len[i + 2], v)) {
+                        attr->vis = v;
+                        attr->has_vis = 1u;
+                    }
                 }
             }
         }
@@ -857,7 +864,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
     return enum_tid;
 }
 
-// Consume preserved `#pragma pack(...)` directive (returns true if consumed)
+// Consume preserved `#pragma pack(...)` or `#pragma GCC visibility push(...)|pop` directive (returns true if consumed)
 __device__ inline bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
     if (cur.kind() != TK_HASH || cur.kind(1) != TK_IDENT || cur.tok_len(1) != 6 ||
         cur.tok_val(1) != fnv1a_cstr("pragma")) return false;
@@ -889,6 +896,33 @@ __device__ inline bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
             }
             while (cur.pos < cur.end && cur.kind() != TK_RPAREN) cur.pos++;
             cur.match(TK_RPAREN);
+        }
+    } else if (cur.kind() == TK_IDENT && cur.tok_len() == 3 && cur.tok_val() == fnv1a_cstr("GCC") &&
+               cur.kind(1) == TK_IDENT && cur.tok_val(1) == decl_attr_hash::H_VISIBILITY) {
+        cur.pos += 2;
+        if (cur.kind() == TK_IDENT && cur.tok_len() == 4 && cur.tok_val() == fnv1a_cstr("push")) {
+            cur.pos++;
+            if (cur.match(TK_LPAREN)) {
+                uint8_t v = 0u;
+                bool ok_v = false;
+                if (cur.kind() == TK_IDENT) {
+                    uint64_t vh = cur.tok_val();
+                    if (vh == fnv1a_cstr("default"))        { v = 0u; ok_v = true; }
+                    else if (vh == fnv1a_cstr("internal"))  { v = 1u; ok_v = true; }
+                    else if (vh == fnv1a_cstr("hidden"))    { v = 2u; ok_v = true; }
+                    else if (vh == fnv1a_cstr("protected")) { v = 3u; ok_v = true; }
+                    cur.pos++;
+                } else if (cur.kind() == TK_STR) {
+                    ok_v = parse_vis_str_dev(cur.tok_str(), cur.tok_len(), v);
+                    cur.pos++;
+                }
+                if (ok_v && env.vis_sp < 8u) env.vis_stk[env.vis_sp++] = v;
+                while (cur.pos < cur.end && cur.kind() != TK_RPAREN) cur.pos++;
+                cur.match(TK_RPAREN);
+            }
+        } else if (cur.kind() == TK_IDENT && cur.tok_len() == 3 && cur.tok_val() == fnv1a_cstr("pop")) {
+            cur.pos++;
+            if (env.vis_sp > 0u) env.vis_sp--;
         }
     }
     return true;
