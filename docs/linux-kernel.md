@@ -1,6 +1,6 @@
 # Compiling, GPU-Linking & Booting Linux 6.12.6 in `< 50 ms` Warm (`< 440 ms` Uncached)
 
-`gpucc` compiles **100% of the C translation units**, performs **in-VRAM GPU ELF64 linking, `kallsyms` generation, `__ex_table` exception-table sorting, and GPU RFC-1952 Gzip+CRC32 `bzImage` packaging in a single command**, and boots both a uniprocessor (**27.5 ms** warm cached / **267.7 ms** uncached) and an expanded 1,473-C SMP (**48.8 ms** warm cached / **435.3 ms** uncached, QEMU `-smp 2`) Linux 6.12.6 `x86_64` kernel cleanly in QEMU — **>10× faster** than pre-push `gpucc` and **~1,000× faster** than `gcc -O2 -j32`.
+`gpucc` compiles **100% of the C translation units**, performs **in-VRAM GPU ELF64 linking, `kallsyms` generation, `__ex_table` exception-table sorting, optional DWARF v4 (`-g` / `-g1`) `.debug_*` preservation & relocation, and GPU RFC-1952 Gzip+CRC32 `bzImage` packaging in a single command**, and boots both a uniprocessor (**25.5 ms** warm cached / **269.6 ms** uncached) and an expanded 1,473-C SMP (**46.2 ms** warm cached / **442.0 ms** uncached, QEMU `-smp 2`) Linux 6.12.6 `x86_64` kernel cleanly in QEMU — **>10× faster** than pre-push `gpucc` and **>1,000× faster** than `gcc -O2 -j32`.
 
 ---
 
@@ -10,12 +10,12 @@ Measured via `scripts/bench_kernel_link.py --mode gpu-single-cmd --targets linux
 
 | Target & Mode | C Files + `.S` Objs | Cold Wall (Best / Med) | **Warm Wall (Best / Med)** | In-VRAM GPU Link | `readelf -h -l` | Live QEMU Boot | `< 500 ms` Gate |
 |---|---:|---:|---:|---:|:---:|:---:|:---:|
-| **`linux_boot_695` (UP, Cached)** | 680 C + 22 `.o` | 748.0 / 817.4 ms | **27.5 / 28.7 ms** | **15.1 ms** | `OK` | `OK` (`3.28 s`, UP) | **PASS (`10.75×`)** |
-| **`linux_boot_ext_1648` (SMP, Cached)** | 1,473 C + 23 `.o` | 869.8 / 933.5 ms | **48.8 / 52.0 ms** | **30.6 ms** | `OK` | `OK` (`10.74 s`, `-smp 2` + TCP ping) | **PASS (`10.21×`)** |
-| **`linux_boot_695` (UP, Uncached `GPUCC_NO_TU_CACHE=1`)** | 680 C + 22 `.o` | 1,325.7 / 1,390.8 ms | **267.7 / 270.8 ms** | **21.0 ms** | `OK` | `OK` (`3.22 s`, UP) | **PASS** |
-| **`linux_boot_ext_1648` (SMP, Uncached `GPUCC_NO_TU_CACHE=1`)** | 1,473 C + 23 `.o` | 1,782.5 / 1,839.8 ms | **435.3 / 438.8 ms** | **38.3 ms** | `OK` | `OK` (`10.77 s`, `-smp 2` + TCP ping) | **PASS** |
+| **`linux_boot_695` (UP, Cached)** | 680 C + 22 `.o` | 748.0 / 817.4 ms | **25.5 / 27.6 ms** | **12.4 ms** | `OK` | `OK` (`3.23 s`, UP) | **PASS (`11.57×`)** |
+| **`linux_boot_ext_1648` (SMP, Cached)** | 1,473 C + 23 `.o` | 869.8 / 933.5 ms | **46.2 / 47.6 ms** | **24.4 ms** | `OK` | `OK` (`10.34 s`, `-smp 2` + TCP ping) | **PASS (`10.79×`)** |
+| **`linux_boot_695` (UP, Uncached `GPUCC_NO_TU_CACHE=1`)** | 680 C + 22 `.o` | 1,325.7 / 1,390.8 ms | **269.6 / 273.4 ms** | **18.6 ms** | `OK` | `OK` (`3.19 s`, UP) | **PASS** |
+| **`linux_boot_ext_1648` (SMP, Uncached `GPUCC_NO_TU_CACHE=1`)** | 1,473 C + 23 `.o` | 1,782.5 / 1,839.8 ms | **442.0 / 444.6 ms** | **38.5 ms** | `OK` | `OK` (`10.74 s`, `-smp 2` + TCP ping) | **PASS** |
 
-For comparison, full parallel `gcc -O2 -j32` + 3-pass GNU `ld` Kbuild takes **~27.1 s** (UP, **~987× slower** than cached / **~101× slower** than uncached) and **~54.5 s** (SMP, **~1,116× slower** than cached / **~125× slower** than uncached).
+For comparison, full parallel `gcc -O2 -j32` + 3-pass GNU `ld` Kbuild takes **~27.1 s** (UP, **~1,062× slower** than cached / **~101× slower** than uncached) and **~54.5 s** (SMP, **~1,180× slower** than cached / **~123× slower** than uncached). Passing `-g1` / `-gline-tables-only` preserves and relocates DWARF v4 `.debug_line`, `.debug_info`, and `.debug_frame` into `vmlinux` in **`34.7 ms`** warm.
 
 ### Warm Per-Stage Breakdown (`linux_boot_ext_1648`, 1,473 C TUs, 62.29M Post-PCH Tokens [`-39.5%`], 117,187 Live Functions)
 - **Default Cached (`48.82 ms` Warm Best)**:
