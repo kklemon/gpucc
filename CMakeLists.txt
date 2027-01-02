@@ -307,6 +307,13 @@ add_test(NAME compile_manifest
 )
 set_tests_properties(compile_manifest PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
 
+add_test(NAME o3e_multi_manifest_lean
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_o3e_multi_manifest_lean.py
+        --gpucc-bin $<TARGET_FILE:gpucc>
+        --gpucc-client-bin $<TARGET_FILE:gpucc-client>
+)
+set_tests_properties(o3e_multi_manifest_lean PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
 add_test(NAME replay_patch COMMAND $<TARGET_FILE:test_replay_patch> $<TARGET_FILE:gpucc> $<TARGET_FILE:gpucc-client>)
 set_tests_properties(replay_patch PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
 
