@@ -1,6 +1,21 @@
 #pragma once
 #include "backend/shared/tok_cursor.cuh"
 
+// Is the operator at token `p` the start of a cast operand, as in `(T *)&x`, and not binary, as in `(a) & x`?
+__device__ __noinline__ static bool follows_cast(const TokCursor& cur, const TuEnv& env, const LocalTypedefTable* ltabs, uint32_t s, uint32_t p) {
+    if (p <= s || cur.kinds[p - 1] != TK_RPAREN) return false;
+    uint32_t o = p - 1;
+    int depth = 1;
+    while (o > s && depth > 0) {
+        o--;
+        if (cur.kinds[o] == TK_RPAREN) depth++;
+        else if (cur.kinds[o] == TK_LPAREN) depth--;
+    }
+    if (depth != 0 || (o > s && (cur.kinds[o - 1] == TK_SIZEOF || cur.kinds[o - 1] == TK_ALIGNOF))) return false;
+    TokCursor type{cur.ts, o + 1, p - 1, cur.dscr};
+    return is_type_start(type, env, ltabs);
+}
+
 // Read a compile-time constant scalar value from env.rodata (used for C23 constexpr objects, struct members & array elements!)
 __device__ inline bool read_constexpr_rodata_val(
     const TuEnv& env, uint32_t ro_off, uint32_t tid,
@@ -283,6 +298,7 @@ struct ConstEval {
                     uint8_t pk = cur.kinds[p - 1];
                     if (pk != TK_IDENT && pk != TK_INT && pk != TK_CHAR && pk != TK_RPAREN &&
                         pk != TK_RBRACK && pk != TK_RBRACE && pk != TK_INC && pk != TK_DEC) continue;
+                    if (follows_cast(cur, env, ltabs, arg_s, p)) continue;
                     int64_t rv = 0;
                     if (check_const_p_range(p + 1, arg_e, cdep + 1, &rv) && rv == 0) {
                         bool lhs_pure = true;
