@@ -891,6 +891,37 @@ static __device__ __noinline__ bool names_const_object(const TokCursor& cur, uin
     return find_const_init(cur, env, off, tid, init);
 }
 
+// Qualifiers of the type name at [s, e), 1: const, 2: volatile. Types do not have them.
+static __device__ __noinline__ uint8_t type_name_quals(const TokCursor& tc, const TuEnv& env, const LocalTypedefTable* ltabs, uint32_t s, uint32_t e) {
+    uint8_t q = 0;
+    for (uint32_t p = s; p < e; p++) {
+        uint8_t k = tc.kinds[p];
+        if (k == TK_TYPEOF && p + 3u < e && tc.lens[p] != 13u && tc.lens[p] != 17u &&  // not typeof_unqual
+            tc.kinds[p + 1u] == TK_LPAREN && tc.kinds[p + 2u] == TK_IDENT && tc.kinds[p + 3u] == TK_RPAREN) {  // typeof(object)
+            uint32_t n = p + 2u, off = UINT32_MAX;
+            int32_t i = ltabs ? ltabs->find_local_var(tc.src, tc.vals[n], tc.src + tc.offs[n], tc.lens[n]) : -1;
+            if (i >= 0) off = ltabs->locals[i].name_off;
+            else if ((i = tu_find_sym_ro(env, tc.src, env.sym_hash, tc.vals[n], tc.src + tc.offs[n], tc.lens[n])) >= 0 && env.syms[i].kind == SYM_VAR) off = env.syms[i].name_off;
+            p += 3u;
+            if (off & 0xC0000000u) continue;  // none, or in a precompiled header
+            uint32_t lo = 0, hi = tc.ts->total_tokens;
+            while (lo + 1u < hi) { uint32_t m = (lo + hi) / 2u; if (tc.offs[m] <= off) lo = m; else hi = m; }
+            for (uint32_t b = lo; b > 0 && lo - b < 64u; b--) {
+                uint8_t dk = tc.kinds[b - 1u];
+                if (dk == TK_CONST) q |= 1u;
+                else if (dk == TK_VOLATILE) q |= 2u;
+                else if (dk == TK_STAR || dk == TK_SEMI || dk == TK_LBRACE || dk == TK_RBRACE || dk == TK_LPAREN || dk == TK_COMMA || dk == TK_EOF) break;
+            }
+            continue;
+        }
+        if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) return 0;
+        if (k == TK_STAR) q = 0;
+        if (k == TK_CONST) q |= 1u;
+        if (k == TK_VOLATILE) q |= 2u;
+    }
+    return q;
+}
+
 // C11 `_Generic(ctrl, T1: e1, ..., default: ed)`: moves `tc` behind it and returns the selected expression, empty if none
 static __device__ __noinline__ TokCursor generic_selection(TokCursor& tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
     TokCursor none{tc.ts, tc.pos, tc.pos, tc.dscr};
@@ -910,7 +941,9 @@ static __device__ __noinline__ TokCursor generic_selection(TokCursor& tc, TuEnv&
     uint32_t ctrl_e = tc.pos;
     TokCursor csub{tc.ts, ctrl_s, ctrl_e, tc.dscr};
     uint32_t ctrl_tid;
+    uint8_t ctrl_quals = 0;  // the value of an expression has none
     if (is_type_start(csub, env, ltabs)) {  // C2y: a type
+        ctrl_quals = type_name_quals(tc, env, ltabs, ctrl_s, ctrl_e);
         ctrl_tid = parse_type_name(csub, env, depth + 1, ltabs);
     } else {
         ctrl_tid = resolve_expr_type_id(csub, env, ltabs, depth + 1);
@@ -922,7 +955,9 @@ static __device__ __noinline__ TokCursor generic_selection(TokCursor& tc, TuEnv&
     while (tc.pos < tc.end && tc.kind() != TK_RPAREN) {
         bool is_def = tc.match(TK_DEFAULT);
         uint32_t cand_tid = TID_VOID;
+        uint32_t name_s = tc.pos;
         if (!is_def) cand_tid = parse_type_name(tc, env, depth + 1, ltabs);
+        uint8_t cand_quals = is_def ? 0 : type_name_quals(tc, env, ltabs, name_s, tc.pos);
         tc.match(TK_COLON);
         uint32_t es = tc.pos;
         pd = 0; bd = 0;
@@ -937,7 +972,7 @@ static __device__ __noinline__ TokCursor generic_selection(TokCursor& tc, TuEnv&
         }
         uint32_t ee = tc.pos;
         if (is_def) { def_s = es; def_e = ee; }
-        else if (matched_s == UINT32_MAX && ctrl_tid != UINT32_MAX && ty_are_compatible(env, ctrl_tid, cand_tid)) {
+        else if (matched_s == UINT32_MAX && ctrl_tid != UINT32_MAX && cand_quals == ctrl_quals && ty_are_compatible(env, ctrl_tid, cand_tid)) {
             matched_s = es; matched_e = ee;
         }
         if (!tc.match(TK_COMMA)) break;

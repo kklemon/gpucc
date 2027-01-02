@@ -4285,8 +4285,11 @@ struct FuncCompilerT {
             bool save_ov = a.overflow;
             LocalTypedefTable lt = get_ltabs();
             uint32_t ctrl_tid;
+            uint8_t ctrl_quals = 0;  // the value of an expression has none
             if (is_local_or_global_type_start_at(cur)) {  // C2y: a type
+                uint32_t s = cur.pos;
                 ctrl_tid = parse_type_name(cur, *env, 0, &lt);
+                ctrl_quals = type_name_quals(cur, *env, &lt, s, cur.pos);
             } else {
                 ExprVal ctrl = gen_assign(depth + 1);
                 a.pos = save_a; a.num_relocs = save_r; a.overflow = save_ov;
@@ -4298,11 +4301,13 @@ struct FuncCompilerT {
             while (cur.pos < cur.end && cur.kind() != TK_RPAREN) {
                 bool is_def = cur.match(TK_DEFAULT);
                 uint32_t cand_tid = TID_VOID;
+                uint32_t name_s = cur.pos;
                 if (!is_def) cand_tid = parse_type_name(cur, *env, 0, &lt);
+                uint8_t cand_quals = is_def ? 0 : type_name_quals(cur, *env, &lt, name_s, cur.pos);
                 cur.match(TK_COLON);
                 uint32_t expr_pos = cur.pos;
                 if (is_def) { default_pos = expr_pos; }
-                else if (matched_pos == UINT32_MAX && ty_are_compatible(*env, ctrl_tid, cand_tid)) {
+                else if (matched_pos == UINT32_MAX && cand_quals == ctrl_quals && ty_are_compatible(*env, ctrl_tid, cand_tid)) {
                     matched_pos = expr_pos;
                 }
                 skip_dead_expr(TK_COMMA, TK_RPAREN);
