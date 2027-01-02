@@ -321,6 +321,7 @@ inline bool is_known_bool_env_key(const char* key) {
         "GPUCC_NO_ELASTIC_BATCH",
         "GPUCC_MANIFEST_SHADOW",
         "GPUCC_MANIFEST_FORCE_UNCERTAIN",
+        "GPUCC_FORCE_NO_REFLINK",
     };
     for (const char* k : kBoolKeys) {
         if (std::strcmp(key, k) == 0) return true;

@@ -1,5 +1,6 @@
 #include "linker/kernel/gpu_kernel_link.hpp"
 #include "linker/kernel/fast_bzimage.hpp"
+#include "linker/kernel/incremental_kernel_link.hpp"
 #include "linker/kernel/gpu_klink_pool.hpp"
 #include "linker/kernel/lds_parser.hpp"
 #include "linker/kernel/gpu_kallsyms.hpp"
@@ -3216,6 +3217,138 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     for (const char* nm : kExportSyms) {
         uint32_t gid = sym_map.find(nm);
         if (gid != FlatSymMap::kEmpty) res.symbols[nm] = gsyms[gid].final_vma;
+    }
+
+    // Optional: capture persistent incremental link plan (GPUCC_EXPERIMENTS=patch; zero cost when nullptr!)
+    if (opts.capture_plan_out && opts.compact_skip_section.empty()) {
+        IncrementalLinkPlan& plan = *opts.capture_plan_out;
+        plan.clear();
+        bool lds_ok = false;
+        klink_hash_lds_128(opts, plan.lds_hash_lo, plan.lds_hash_hi, lds_ok);
+        if (lds_ok) {
+            plan.valid = true;
+            plan.max_page_size = opts.max_page_size;
+            plan.is_pie = opts.is_pie;
+            plan.build_id_sha1 = opts.build_id_sha1;
+            plan.enable_kallsyms = opts.enable_kallsyms;
+            plan.kallsyms_all_symbols = opts.kallsyms_all_symbols;
+            plan.kallsyms_absolute_percpu = opts.kallsyms_absolute_percpu;
+            plan.enable_sorttable = opts.enable_sorttable;
+            plan.emit_symtab = opts.emit_symtab;
+            plan.do_kallsyms = do_kallsyms;
+            plan.has_lazy_archives = has_lazy_archives;
+            plan.included_obj_count = included_obj_count;
+            plan.total_r_hint = total_r_hint;
+            if (opts.build_id_sha1 && !has_input_build_id && !in_secs.empty() &&
+                !in_secs[0].discarded && in_secs[0].out_sec_idx >= 0) {
+                plan.has_synthesized_build_id = true;
+                plan.build_id_file_off = in_secs[0].out_file_off;
+            }
+            plan.entry_vaddr = entry_vaddr;
+            plan.load_img_end = load_img_end;
+            plan.total_elf_size = res.elf_size;
+            plan.out_sections = res.out_sections;
+            plan.exported_symbols = res.symbols;
+
+            plan.global_sym_vma.reserve(gsyms.size() * 2);
+            for (const auto& g : gsyms) {
+                if (!g.name.empty()) {
+                    plan.global_sym_vma[std::string(g.name)] = g.final_vma;
+                }
+            }
+
+            plan.objs.resize(objs.size());
+            struct CapTupleHash {
+                uint64_t lo = 14695981039346656037ULL;
+                uint64_t hi = 0x9e3779b97f4a7c15ULL;
+                void mix_u64(uint64_t v) {
+                    lo = (lo ^ v) * 0x9e3779b97f4a7c15ULL;
+                    lo ^= (lo >> 31);
+                    hi = (hi ^ (v + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
+                    hi ^= (hi >> 29);
+                }
+                void mix_sv(std::string_view sv) {
+                    mix_u64((uint64_t)sv.size());
+                    uint64_t slo = 0, shi = 0;
+                    klink_hash_bytes_128(reinterpret_cast<const uint8_t*>(sv.data()), sv.size(), slo, shi);
+                    mix_u64(slo);
+                    mix_u64(shi);
+                }
+            };
+
+            parallel_for(objs.size(), opts.num_threads, [&](size_t b, size_t e, int) {
+                for (size_t oi = b; oi < e; ++oi) {
+                    const auto& o = objs[oi];
+                    auto& rec = plan.objs[oi];
+                    rec.name = o.name;
+                    rec.whole_archive = tasks[oi].whole_archive;
+                    rec.group_id = tasks[oi].group_id;
+                    rec.included = o.included;
+                    rec.obj_size = o.size;
+                    if (o.data && o.size > 0) {
+                        klink_hash_bytes_128(o.data, o.size, rec.obj_hash_lo, rec.obj_hash_hi);
+                    }
+                    rec.rela_count = o.relas.size();
+
+                    CapTupleHash gdh, kch;
+                    for (const auto& d : o.global_defs) {
+                        rec.global_defs_count++;
+                        gdh.mix_sv(d.name);
+                        gdh.mix_u64(((uint64_t)d.shndx << 16) | ((uint64_t)d.bind << 8) | d.type);
+                        gdh.mix_u64(d.value);
+                        gdh.mix_u64(d.size);
+                        if (d.name == "main_extable_sort_needed") rec.touches_sorttable = true;
+                    }
+                    rec.global_defs_hash_lo = gdh.lo;
+                    rec.global_defs_hash_hi = gdh.hi;
+
+                    if (do_kallsyms) {
+                        for (const auto& c : o.ksym_cands) {
+                            rec.ksym_cands_count++;
+                            kch.mix_sv(c.name);
+                            kch.mix_u64(((uint64_t)c.shndx << 16) | ((uint64_t)c.bind << 8) | c.type);
+                            kch.mix_u64(c.value);
+                        }
+                        rec.ksym_cands_hash_lo = kch.lo;
+                        rec.ksym_cands_hash_hi = kch.hi;
+                    }
+
+                    if (o.included && o.shdrs) {
+                        rec.alloc_secs.reserve(8);
+                        for (uint32_t si = 1; si < o.shnum; ++si) {
+                            const auto& sh = o.shdrs[si];
+                            if (!(sh.sh_flags & elf64::SHF_ALLOC)) continue;
+                            const char* sn = (o.shstrtab && sh.sh_name < o.shstrtab_sz) ? (o.shstrtab + sh.sh_name) : "";
+                            if (std::strcmp(sn, ".note.gnu.build-id") == 0) rec.has_input_build_id = true;
+                            int32_t ii = (si < o.sec_to_insec.size()) ? o.sec_to_insec[si] : -1;
+                            RetainedSecRecord sr;
+                            sr.sec_idx = si;
+                            sr.name = sn;
+                            sr.sh_type = sh.sh_type;
+                            sr.sh_flags = sh.sh_flags;
+                            sr.size = sh.sh_size;
+                            sr.align = sh.sh_addralign ? sh.sh_addralign : 1;
+                            if (ii >= 0) {
+                                const InputSec& is = in_secs[ii];
+                                sr.discarded = is.discarded;
+                                sr.out_sec_idx = is.out_sec_idx;
+                                sr.out_vma = is.out_vma;
+                                sr.out_file_off = is.out_file_off;
+                                if (is.out_sec_idx >= 0) {
+                                    const OutSec& os = out_secs[is.out_sec_idx];
+                                    sr.out_is_nobits = (os.sh_type == elf64::SHT_NOBITS);
+                                    sr.out_is_skipped = os.skipped_payload;
+                                    if (os.name == "__ex_table" || os.name == ".orc_unwind_ip" || os.name == ".orc_unwind") {
+                                        rec.touches_sorttable = true;
+                                    }
+                                }
+                            }
+                            rec.alloc_secs.push_back(std::move(sr));
+                        }
+                    }
+                }
+            });
+        }
     }
 
     res.timings.d2h_finalize_ms = ms_since(t0);

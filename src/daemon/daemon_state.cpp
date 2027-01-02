@@ -80,6 +80,7 @@ DaemonPchSlot* DaemonState::pick_pch_victim() {
 void DaemonState::invalidate_vram_caches() {
     for (size_t i = 0; i < VFS_LRU_SLOTS; i++) {
         vfs_snaps[i].invalidate(true);
+        vfs_slot_gen[i] = 0;
     }
     for (size_t i = 0; i < PCH_LRU_SLOTS; i++) {
         pch_slots[i].release();
@@ -89,6 +90,7 @@ void DaemonState::invalidate_vram_caches() {
     last_validated_compile.invalidate();
     link_arena.release_all();
     link_cache.release_all();
+    image_replay_cache.clear();
     gpucc::tucache::release_tu_elf_cache();
 }
 

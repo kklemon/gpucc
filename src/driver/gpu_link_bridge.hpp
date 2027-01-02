@@ -13,6 +13,10 @@
 #endif
 
 struct DaemonLinkCache;
+namespace gpucc::replay {
+struct Digest256;
+class ImageReplayCache;
+}
 
 // Link timing & telemetry (kept outside core/types.hpp CompileProfile to avoid
 // triggering a parse_ir.cu rebuild!)
@@ -157,6 +161,13 @@ struct LinkInvocationSpec {
     const CliOpts*   opt        = nullptr;
     VramLinkArena*   arena      = nullptr; // Holds all compiled_tu_objs in VRAM
     DaemonLinkCache* link_cache = nullptr; // Optional persistent daemon external-object VRAM cache
+    gpucc::replay::ImageReplayCache* replay_cache = nullptr; // Optional completed-image replay cache
+    gpucc::replay::Digest256* post_replay_key_out = nullptr; // Optional out-param for post-compile replay key
+    bool*            post_replay_stored_out = nullptr;       // True if stored/hit in replay_cache
+    uint32_t         stat_total_tus = 0;
+    uint64_t         stat_total_tokens = 0;
+    uint64_t         stat_total_funcs = 0;
+    uint64_t         stat_total_code_bytes = 0;
 
     std::string output_path;         // Final output ELF path ("a.out" / "vmlinux" / -o <file>)
     std::string linker_script;       // -T <script>

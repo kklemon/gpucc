@@ -22,6 +22,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <poll.h>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -126,7 +127,8 @@ bool setup_vfs_and_snapshot(
     bool detailed_validation,
     std::thread& cuda_init_thr,
     Clock::time_point& wall_t0,
-    VfsSetupResult& res)
+    VfsSetupResult& res,
+    const VfsValidationReport* prevalidated_change_report = nullptr)
 {
     auto t0 = Clock::now();
     std::string env_key, req_key;
@@ -161,7 +163,7 @@ bool setup_vfs_and_snapshot(
                 res.pch_closure_sigs = hit_slot->pch_closure_sigs;
                 res.cur_pch_sig_lo   = hit_slot->pch_sig_lo;
                 res.cur_pch_sig_hi   = hit_slot->pch_sig_hi;
-                if (getenv("GPUCC_TRACE")) {
+                if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
                     fprintf(stderr, "[TRACE-VFS] Daemon Tier-1 VRAM VFS+Pass0 cache HIT (%zu files, %zu dirs validated)\n",
                             hit_slot->tracked_files.size(), hit_slot->tracked_dirs.size());
                     fflush(stderr);
@@ -179,6 +181,10 @@ bool setup_vfs_and_snapshot(
             // Disk changed: reuse this slot's slab after invalidating
             hit_slot->invalidate(false);
             target_slot = hit_slot;
+        } else if (detailed_validation && prevalidated_change_report) {
+            // Preserve exact change-set captured during Level-1 replay pre-check so manifest
+            // partial dirty-set detection stays intact even when replay+manifest are combined!
+            res.vfs_report = *prevalidated_change_report;
         }
     }
 
@@ -229,6 +235,7 @@ bool setup_vfs_and_snapshot(
                 target_slot->pch_sig_hi        = res.cur_pch_sig_hi;
                 target_slot->last_used         = ++daemon->lru_clock;
                 target_slot->valid             = true;
+                daemon->bump_vfs_slot_gen(target_slot);
                 gpu_frontend_invalidate_pp_cache();
                 daemon->clear_active_pp();
             }
@@ -311,6 +318,7 @@ bool setup_vfs_and_snapshot(
         target_slot->pch_sig_hi        = res.cur_pch_sig_hi;
         target_slot->last_used         = ++daemon->lru_clock;
         target_slot->valid             = true;
+        daemon->bump_vfs_slot_gen(target_slot);
     }
 
     auto t1 = Clock::now();
@@ -900,7 +908,8 @@ int run_compile_impl(
     const CliOpts& opt,
     DaemonState* daemon,
     VramLinkArena* vram_arena,
-    CompileRunSummary* summary_out)
+    CompileRunSummary* summary_out,
+    const VfsValidationReport* prevalidated_change_report = nullptr)
 {
     auto validate_inputs_fallback = [&]() -> bool {
         for (const auto& inp : opt.inputs) {
@@ -961,7 +970,7 @@ int run_compile_impl(
     const bool do_trace = gpucc::experiments::env_flag_enabled("GPUCC_TRACE");
 
     VfsSetupResult vfs_res;
-    if (!setup_vfs_and_snapshot(opt, daemon, enable_pch, max_pchs, manifest_enabled, cuda_init_thr, wall_t0, vfs_res) ||
+    if (!setup_vfs_and_snapshot(opt, daemon, enable_pch, max_pchs, manifest_enabled, cuda_init_thr, wall_t0, vfs_res, prevalidated_change_report) ||
         vfs_res.all_tu_fids.size() < opt.inputs.size()) {
         if (cuda_init_thr.joinable()) cuda_init_thr.join();
         if (out_dir_fd >= 0) ::close(out_dir_fd);
@@ -2461,6 +2470,10 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         int rc = 1;
         if (build_link_invocation_spec(opt, arena, daemon ? &daemon->link_cache : nullptr,
                                        resolve_vram, spec, link_prof)) {
+            if (daemon && gpucc::replay::is_replay_enabled() &&
+                gpucc::cache::is_cache_enabled() && !gpucc::cache::is_cold_cache()) {
+                spec.replay_cache = &daemon->image_replay_cache;
+            }
             rc = run_gpu_or_fallback_link(spec, link_prof);
         }
         if (opt.profile) {
@@ -2494,6 +2507,122 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     // Zero-D2H In-VRAM Compile->Link Pipeline (default when --gpu-ld is active and not -shared / -m elf_i386)
     if (should_use_gpu_linker(opt)) {
         auto wall_t0 = Clock::now();
+        const bool env_verify = gpucc::experiments::env_flag_enabled("GPUCC_VERIFY");
+        const bool is_kernel_gpu_link = (GPUCC_HAS_GPU_LINKER != 0) &&
+                                        (!opt.linker_script.empty() || opt.gpu_kallsyms ||
+                                         opt.gpu_sorttable || !opt.emit_bzimage.empty());
+        const bool allow_replay = daemon != nullptr &&
+                                  is_kernel_gpu_link &&
+                                  gpucc::replay::is_replay_enabled() &&
+                                  !opt.dump_ir && !opt.verify_ir && !opt.verify_elf &&
+                                  !opt.verify_braces && !env_verify &&
+                                  gpucc::cache::is_cache_enabled() && !gpucc::cache::is_cold_cache() &&
+                                  !gpucc::experiments::env_flag_enabled("GPUCC_NO_TU_CACHE");
+
+        // Level-1 Pre-Compile Replay Check (`GPUCC_EXPERIMENTS=manifest,replay`):
+        // Validates VFS + external .o/.a + linker script + boot tree BEFORE PP/PCH/compile/link!
+        std::string replay_req_key;
+        uint64_t replay_req_key_hash = 0;
+        VfsValidationReport pre_vfs_report{};
+        bool have_pre_vfs_change = false;
+        if (allow_replay) {
+            bool enable_pch = !opt.dump_pp && !opt.dump_tokens &&
+                              (opt.inputs.size() >= 16 && !gpucc::experiments::env_flag_enabled("GPUCC_NO_PCH"));
+            uint32_t max_pchs = compute_max_pchs(opt, daemon, enable_pch);
+            std::string env_key;
+            build_daemon_keys(opt, enable_pch, max_pchs, env_key, replay_req_key);
+            replay_req_key_hash = fnv1a_hash(replay_req_key.data(), (uint32_t)replay_req_key.size());
+
+            DaemonVfsSnapshot* hit_slot = daemon->find_vfs_slot(replay_req_key_hash, replay_req_key);
+            if (hit_slot) {
+                bool inotify_clean = false;
+                if (hit_slot->inotify_armed && hit_slot->inotify_fd >= 0) {
+                    struct pollfd pfd{};
+                    pfd.fd = hit_slot->inotify_fd;
+                    pfd.events = POLLIN;
+                    inotify_clean = (::poll(&pfd, 1, 0) == 0);
+                }
+                if (hit_slot->validate_disk_detailed(pre_vfs_report)) {
+                    uint64_t vfs_gen = daemon->get_vfs_slot_gen(hit_slot);
+                    std::string ltree = infer_linux_tree_from_opts(opt);
+                    std::string rerr;
+                    gpucc::replay::Digest256 pre_key{};
+                    if (daemon->image_replay_cache.compute_pre_compile_key(
+                            opt, replay_req_key, *hit_slot, vfs_gen, &daemon->link_cache, ltree, pre_key, rerr)) {
+                        double val_ms = std::chrono::duration<double, std::milli>(Clock::now() - wall_t0).count();
+                        std::string out_vm = opt.out_file.empty() ? "a.out" : opt.out_file;
+                        gpucc::replay::ReplayArtifactEntry meta;
+                        double pub_ms = 0.0;
+                        uint64_t cloned = 0, copied = 0;
+                        int rrc = daemon->image_replay_cache.try_pre_compile_replay(
+                            pre_key, *hit_slot, vfs_gen, inotify_clean, out_vm, opt.emit_bzimage,
+                            &meta, pub_ms, cloned, copied, rerr);
+                        if (rrc == 1) {
+                            hit_slot->last_used = ++daemon->lru_clock;
+                            double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - wall_t0).count();
+                            if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
+                                fprintf(stderr, "[TRACE-REPLAY] PRE-COMPILE HIT val=%.2fms pub=%.2fms total=%.2fms cloned=%lluB copied=%lluB (inotify_clean=%d)\n",
+                                        val_ms, pub_ms, total_ms,
+                                        (unsigned long long)cloned, (unsigned long long)copied,
+                                        inotify_clean ? 1 : 0);
+                                fflush(stderr);
+                            }
+                            if (opt.profile) {
+                                CompileProfile rprof{};
+                                rprof.total_tus        = meta.total_tus ? meta.total_tus : (uint32_t)opt.inputs.size();
+                                rprof.total_tokens     = meta.total_tokens;
+                                rprof.total_funcs      = meta.total_funcs;
+                                rprof.total_code_bytes = meta.total_code_bytes;
+                                rprof.host_vfs_ms      = val_ms;
+                                rprof.total_wall_ms    = total_ms;
+                                LinkProfile rlink{};
+                                rlink.used_gpu_linker  = true;
+                                rlink.link_mode        = "replay";
+                                rlink.link_executions  = 0;
+                                rlink.gpu_link_ms      = pub_ms;
+                                rlink.total_link_ms    = pub_ms;
+                                gpucc::experiments::CompilePathStats rstats{};
+                                rstats.requested       = (uint32_t)opt.inputs.size();
+                                print_compile_profile(rprof, 0, 0.0, 0, true, &rlink, &rstats);
+                            }
+                            fflush(stdout);
+                            fflush(stderr);
+                            return 0;
+                        }
+                        if (rrc < 0) {
+                            fprintf(stderr, "gpucc: link error: %s\n", rerr.c_str());
+                            fflush(stderr);
+                            return 1;
+                        }
+                        if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
+                            fprintf(stderr, "[TRACE-REPLAY] PRE-COMPILE MISS (rrc=0 vfs_gen=%llu inotify_clean=%d key=%s)\n",
+                                    (unsigned long long)vfs_gen, inotify_clean ? 1 : 0, pre_key.to_hex().substr(0, 16).c_str());
+                            fflush(stderr);
+                        }
+                    } else if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
+                        fprintf(stderr, "[TRACE-REPLAY] PRE-COMPILE KEY ERR: %s\n", rerr.c_str());
+                        fflush(stderr);
+                    }
+                } else {
+                    // Evict inotify-touched paths from host RAM file cache & hand off detailed
+                    // change report to setup_vfs_and_snapshot() so manifest partial reuse stays exact!
+                    for (const auto& tp : pre_vfs_report.inotify_touched_paths) {
+                        daemon->vfs_cache.erase_file(tp);
+                    }
+                    have_pre_vfs_change = true;
+                    hit_slot->invalidate(false);
+                    daemon->bump_vfs_slot_gen(hit_slot);
+                    if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
+                        fprintf(stderr, "[TRACE-REPLAY] PRE-COMPILE SKIP (vfs_changed)\n");
+                        fflush(stderr);
+                    }
+                }
+            } else if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
+                fprintf(stderr, "[TRACE-REPLAY] PRE-COMPILE SKIP (no_vfs_slot)\n");
+                fflush(stderr);
+            }
+        }
+
         VramLinkArena local_arena;
         if (!daemon) {
             local_arena.default_slab_bytes = (opt.inputs.size() <= 8) ? (4ULL << 20) : (64ULL << 20);
@@ -2503,13 +2632,13 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             // Free any prior wide-wave device link slab before single-wave Decl/ParseIR so full 24 GB VRAM is available
             arena.release_device_slabs();
         }
-        arena.skip_hybrid_h2d = (GPUCC_HAS_GPU_LINKER != 0) &&
-                                (!opt.linker_script.empty() || opt.gpu_kallsyms ||
-                                 opt.gpu_sorttable || !opt.emit_bzimage.empty());
+        arena.skip_hybrid_h2d = is_kernel_gpu_link;
 
         CompileRunSummary csum{};
-        int rc = run_compile_impl(opt, daemon, &arena, &csum);
+        int rc = run_compile_impl(opt, daemon, &arena, &csum, have_pre_vfs_change ? &pre_vfs_report : nullptr);
         LinkProfile link_prof{};
+        gpucc::replay::Digest256 post_key{};
+        bool post_stored = false;
         if (rc == 0) {
             LinkInvocationSpec spec;
             const bool resolve_vram = (GPUCC_HAS_GPU_LINKER != 0);
@@ -2517,7 +2646,29 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
                                             resolve_vram, spec, link_prof)) {
                 rc = 1;
             } else {
+                if (allow_replay) {
+                    spec.replay_cache           = &daemon->image_replay_cache;
+                    spec.post_replay_key_out    = &post_key;
+                    spec.post_replay_stored_out = &post_stored;
+                    spec.stat_total_tus         = csum.prof.total_tus;
+                    spec.stat_total_tokens      = csum.prof.total_tokens;
+                    spec.stat_total_funcs       = csum.prof.total_funcs;
+                    spec.stat_total_code_bytes  = csum.prof.total_code_bytes;
+                }
                 rc = run_gpu_or_fallback_link(spec, link_prof);
+            }
+        }
+        if (rc == 0 && allow_replay && post_stored) {
+            DaemonVfsSnapshot* cur_slot = daemon->find_vfs_slot(replay_req_key_hash, replay_req_key);
+            if (cur_slot) {
+                uint64_t vfs_gen = daemon->get_vfs_slot_gen(cur_slot);
+                std::string ltree = infer_linux_tree_from_opts(opt);
+                std::string rerr;
+                gpucc::replay::Digest256 pre_key{};
+                if (daemon->image_replay_cache.compute_pre_compile_key(
+                        opt, replay_req_key, *cur_slot, vfs_gen, &daemon->link_cache, ltree, pre_key, rerr)) {
+                    daemon->image_replay_cache.bind_pre_key(pre_key, post_key, cur_slot, vfs_gen);
+                }
             }
         }
         if (rc == 0 && opt.profile) {

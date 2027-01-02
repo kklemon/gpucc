@@ -68,6 +68,7 @@ add_library(gpucc_host OBJECT
     src/backend/arch_d/arch_d_driver.cpp
     src/daemon/compile_manifest.cpp
     src/daemon/daemon_link_cache.cpp
+    src/daemon/image_replay_cache.cpp
     src/daemon/daemon_state.cpp
     src/daemon/daemon_ipc.cpp
     src/driver/cli.cpp
@@ -153,6 +154,7 @@ set_source_files_properties(src/linker/gpu_ld_main.cpp PROPERTIES
 add_library(gpucc_kernel_linker STATIC
     src/linker/kernel/lds_parser.cpp
     src/linker/kernel/fast_bzimage.cpp
+    src/linker/kernel/incremental_kernel_link.cpp
     src/linker/kernel/gpu_kallsyms.cu
     src/linker/kernel/gpu_sorttable.cu
     src/linker/kernel/gpu_kernel_link.cu
@@ -163,6 +165,7 @@ set_target_properties(gpucc_kernel_linker PROPERTIES CUDA_SEPARABLE_COMPILATION 
 set_source_files_properties(
     src/linker/kernel/lds_parser.cpp
     src/linker/kernel/fast_bzimage.cpp
+    src/linker/kernel/incremental_kernel_link.cpp
     src/linker/kernel/gpu_kernel_ld_main.cpp
     PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-Wall;-Wextra;-Wno-unused-parameter"
 )
@@ -256,6 +259,19 @@ target_compile_options(test_compile_manifest_unit PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O2;-Wall;-Wextra;-Wno-unused-parameter>
 )
 
+# Completed-Image Replay Cache + BzImageCache Validation + Incremental Kernel Linker test suite
+add_executable(test_replay_patch
+    tests/test_replay_patch.cpp
+    src/host/elf/ar_reader.cpp
+    src/daemon/daemon_link_cache.cpp
+    src/daemon/image_replay_cache.cpp
+    src/driver/cli.cpp
+    src/core/gpu_primitives.cu
+)
+target_include_directories(test_replay_patch PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_replay_patch PRIVATE gpucc_kernel_linker CUDA::cudart Threads::Threads)
+target_compile_options(test_replay_patch PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2;-Wall;-Wextra;-Wno-unused-parameter>)
+
 # CTest integration (Fast PR Tier + Custom Thorough/Fuzz Targets)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 enable_testing()
@@ -290,6 +306,9 @@ add_test(NAME compile_manifest
         --gpucc-client $<TARGET_FILE:gpucc-client>
 )
 set_tests_properties(compile_manifest PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
+add_test(NAME replay_patch COMMAND $<TARGET_FILE:test_replay_patch> $<TARGET_FILE:gpucc> $<TARGET_FILE:gpucc-client>)
+set_tests_properties(replay_patch PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
 
 add_test(NAME c99_torture
     COMMAND sh -c "$<TARGET_FILE:gpucc> --verify ${CMAKE_SOURCE_DIR}/tests/c99_torture.c -lm -o ${CMAKE_BINARY_DIR}/test_c99_torture && ${CMAKE_BINARY_DIR}/test_c99_torture"

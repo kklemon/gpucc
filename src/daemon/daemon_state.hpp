@@ -2,6 +2,7 @@
 #include "core/compiler_api.hpp"
 #include "daemon/compile_manifest.hpp"
 #include "daemon/daemon_link_cache.hpp"
+#include "daemon/image_replay_cache.hpp"
 #include "driver/gpu_link_bridge.hpp"
 #include "host/vfs/vfs_cache.hpp"
 #include <cstddef>
@@ -64,6 +65,27 @@ struct DaemonState {
     // Pre-PP Compile Manifest & Validated Request Generation (consumed by incremental link / replay)
     gpucc::manifest::CompileManifest        compile_manifest;
     gpucc::manifest::ValidatedCompileResult last_validated_compile;
+
+    // Persistent Completed-Image Replay Cache (GPUCC_EXPERIMENTS=manifest,replay) + VFS slot generations
+    gpucc::replay::ImageReplayCache image_replay_cache;
+    uint64_t          vfs_slot_gen[VFS_LRU_SLOTS] = {0, 0, 0, 0};
+
+    size_t vfs_slot_index(const DaemonVfsSnapshot* s) const {
+        if (!s || s < &vfs_snaps[0] || s >= &vfs_snaps[VFS_LRU_SLOTS]) return VFS_LRU_SLOTS;
+        return (size_t)(s - &vfs_snaps[0]);
+    }
+    uint64_t get_vfs_slot_gen(const DaemonVfsSnapshot* s) const {
+        size_t idx = vfs_slot_index(s);
+        return (idx < VFS_LRU_SLOTS) ? vfs_slot_gen[idx] : 0;
+    }
+    uint64_t bump_vfs_slot_gen(const DaemonVfsSnapshot* s) {
+        size_t idx = vfs_slot_index(s);
+        if (idx < VFS_LRU_SLOTS) {
+            vfs_slot_gen[idx] = ++vfs_gen_clock;
+            return vfs_slot_gen[idx];
+        }
+        return 0;
+    }
 
     void clear_active_pp();
     bool active_pp_pch_matches(const char* vfs_data, uint32_t npchs, uint32_t cflags, uint64_t lo, uint64_t hi) const;

@@ -33,6 +33,8 @@ inline bool gpucc_experiment_enabled(const char* name) {
     return matched;
 }
 
+struct IncrementalLinkPlan;
+
 // ============================================================
 // GPU-Native Linux Kernel Linker Engine
 // ============================================================
@@ -78,6 +80,7 @@ struct KernelLinkOptions {
     // Optional: keep exact VMA layout for this output section, but skip allocating/copying its file bytes
     // (used by fast_bzimage to link compressed/vmlinux in <0.5ms without copying 40MB .rodata..compressed!)
     std::string compact_skip_section;
+    IncrementalLinkPlan* capture_plan_out = nullptr; // Optional: populate plan for GPUCC_EXPERIMENTS=patch
     bool verbose = false;
     int num_threads = 0;               // 0 = auto
 };
