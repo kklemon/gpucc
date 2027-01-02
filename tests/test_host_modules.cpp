@@ -551,6 +551,85 @@ static int test_cli_parser() {
             CHECK(x86_reg_to_dwarf_reg(16u, false) == 0xFFu);
             CHECK(x86_reg_to_dwarf_reg(16u, true) == 0xFFu);
         }
+
+        // Depfile flags (-MD, -MMD, -M, -MM, -MP, -MG, -MF, -MT, -MQ, attached & separated)
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-MMD", "-MP", "-MG", "-MF", "a.d", "-MT", "t1.o", "-MQ", "t$2.o"}, o));
+            CHECK(o.dep_gen && !o.dep_only && o.dep_exclude_sys && o.dep_phony && o.dep_missing_gen);
+            CHECK(o.dep_file == "a.d");
+            CHECK(o.dep_targets.size() == 2u);
+            CHECK(o.dep_targets[0].target == "t1.o" && !o.dep_targets[0].quote);
+            CHECK(o.dep_targets[1].target == "t$2.o" && o.dep_targets[1].quote);
+            CHECK(replace_ext_with_d("outdir/bar.o") == "outdir/bar.d");
+            CHECK(replace_ext_with_d("outdir/baz.obj") == "outdir/baz.d");
+            CHECK(replace_ext_with_d("outdir/app") == "outdir/app.d");
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-MM", "-MFatt.d", "-MTatt1.o", "-MQatt$2.o"}, o));
+            CHECK(o.dep_gen && o.dep_only && o.dep_exclude_sys && o.dump_pp);
+            CHECK(o.dep_file == "att.d");
+            CHECK(o.dep_targets.size() == 2u && o.dep_targets[0].target == "att1.o" && o.dep_targets[1].quote);
+        }
+
+        // Driver query flags (no inputs required!)
+        auto parse_bare = [](std::initializer_list<const char*> args_list, CliOpts& out) -> bool {
+            std::vector<char*> av;
+            av.push_back(const_cast<char*>("gpucc"));
+            for (const char* s : args_list) av.push_back(const_cast<char*>(s));
+            out = CliOpts{};
+            return parse_cli_opts((int)av.size(), av.data(), out);
+        };
+        {
+            CliOpts o;
+            CHECK(parse_bare({"--version"}, o) && o.query_version && o.has_immediate_query());
+            CHECK(parse_bare({"-v"}, o) && o.query_verbose && o.has_immediate_query());
+            CHECK(parse_bare({"-dumpversion"}, o) && o.query_dumpversion && o.has_immediate_query());
+            CHECK(parse_bare({"-dumpfullversion"}, o) && o.query_dumpversion && o.has_immediate_query());
+            CHECK(parse_bare({"-dumpmachine"}, o) && o.query_dumpmachine && o.has_immediate_query());
+            CHECK(parse_bare({"-print-multiarch"}, o) && o.query_print_multiarch && o.has_immediate_query());
+            CHECK(parse_bare({"-print-search-dirs"}, o) && o.query_print_search_dirs && o.has_immediate_query());
+            CHECK(parse_bare({"-print-libgcc-file-name"}, o) && o.query_print_libgcc && o.has_immediate_query());
+            CHECK(parse_bare({"-print-file-name=crti.o"}, o) && o.query_print_file_name == "crti.o" && o.has_immediate_query());
+            CHECK(parse_bare({"-print-prog-name=ld"}, o) && o.query_print_prog_name == "ld" && o.has_immediate_query());
+        }
+
+        // -fPIC / -fPIE / -fvisibility=* / -E -dM / -D & -U order / -iquote & -isystem / -x c & -x none
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-fPIC", "-fvisibility=hidden", "-E", "-dM"}, o));
+            CHECK((o.compile_flags & CF_PIC) != 0u && (o.compile_flags & CF_PIE) == 0u);
+            CHECK((o.compile_flags & CF_VISIBILITY_HIDDEN) != 0u && cf_default_stv(o.compile_flags) == 2u);
+            CHECK(o.dump_pp && o.dump_macros_dM);
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-fPIC", "-fPIE", "-fvisibility=protected"}, o));
+            CHECK((o.compile_flags & CF_PIE) != 0u && (o.compile_flags & CF_PIC) == 0u);
+            CHECK((o.compile_flags & CF_VISIBILITY_PROTECTED) != 0u && cf_default_stv(o.compile_flags) == 3u);
+        }
+        {
+            CliOpts o;
+            CHECK(parse_with_flags({"-DFOO=1", "-UFOO", "-DFOO=42", "-iquote", "q1", "-I", "i1", "-isystemsys1", "-idirafter", "a1"}, o));
+            CHECK(o.macro_ops.size() == 3u);
+            CHECK(!o.macro_ops[0].is_undef && o.macro_ops[0].spec == "FOO=1");
+            CHECK(o.macro_ops[1].is_undef && o.macro_ops[1].spec == "FOO");
+            CHECK(!o.macro_ops[2].is_undef && o.macro_ops[2].spec == "FOO=42");
+            CHECK(o.iquote_dirs.size() == 1u && o.iquote_dirs[0] == "q1");
+            CHECK(o.inc_dirs.size() == 1u && o.inc_dirs[0] == "i1");
+            CHECK(o.isystem_dirs.size() == 1u && o.isystem_dirs[0] == "sys1");
+            CHECK(o.idirafter_dirs.size() == 1u && o.idirafter_dirs[0] == "a1");
+        }
+        {
+            CliOpts o;
+            CHECK(parse_bare({"-x", "c", "alt.c_src", "-x", "none", "helper.o", "-Wl,-soname,libfoo.so.1,-rpath,/opt/lib,-Bsymbolic,-E,--no-undefined"}, o));
+            CHECK(o.inputs.size() == 1u && o.inputs[0] == "alt.c_src");
+            CHECK(o.link_inputs.size() == 1u && o.link_inputs[0] == "helper.o");
+            CHECK(o.soname == "libfoo.so.1");
+            CHECK(o.rpaths.size() == 1u && o.rpaths[0] == "/opt/lib");
+            CHECK(o.bsymbolic && o.is_rdynamic && o.no_undefined);
+        }
     }
     return 0;
 }

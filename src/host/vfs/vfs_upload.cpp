@@ -118,8 +118,11 @@ bool HostVfsBuilder::collect_tracking_and_pch_sig(
     out_pch_sig_hi = 0;
 
     std::unordered_set<std::string> dir_set;
-    dir_set.reserve(inc_dirs.size() + 64);
+    dir_set.reserve(inc_dirs.size() + iquote_dirs.size() + 64);
     for (const auto& d : inc_dirs) {
+        if (!is_immutable_sys_path(d, cached_builtin_inc_dir)) dir_set.insert(d);
+    }
+    for (const auto& d : iquote_dirs) {
         if (!is_immutable_sys_path(d, cached_builtin_inc_dir)) dir_set.insert(d);
     }
     for (size_t s = 0; s < DIR_SHARDS; s++) {

@@ -633,7 +633,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
     uint32_t once_words,
     uint32_t* __restrict__ d_fb_tus,
     uint32_t* __restrict__ d_num_fb,
-    uint32_t* __restrict__ d_fb_diag = nullptr)
+    uint32_t* __restrict__ d_fb_diag = nullptr,
+    uint32_t* __restrict__ d_tu_inc_bits = nullptr,
+    uint32_t inc_words_per_tu = 0u)
 {
     __shared__ alignas(16) uint16_t s_hash_head[8192];
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
@@ -853,7 +855,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 total_includes++;
                 const VfsFileEntry& f = vfs.d_files[fid];
                 uint32_t ds = d_fdir_start[fid], de = d_fdir_end[fid];
-                if (p1h.state && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
+                if (p1h.state && !d_tu_inc_bits && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
                     uint32_t base_sl = (uint32_t)fid * 2u;
                     if (warp_hit_way >= 0) {
                         PpP1HdrMeta meta = p1h.meta[base_sl + (uint32_t)warp_hit_way];
@@ -1399,6 +1401,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                             break;
                         }
                         if (target >= 0) {
+                            if (d_tu_inc_bits && (uint32_t)target < inc_words_per_tu * 32u) {
+                                d_tu_inc_bits[(size_t)tu * inc_words_per_tu + ((uint32_t)target >> 5)] |= (1u << ((uint32_t)target & 31u));
+                            }
                             bool rec_here = rec_is_active_here();
                             uint32_t word = (uint32_t)target >> 5;
                             uint32_t bit  = 1u << ((uint32_t)target & 31);
@@ -1698,6 +1703,10 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 }
                 if (abort_fb) {
                     rec_release_all((fb_reason == 4u) ? 3u : 0u);
+                    if (d_tu_inc_bits) {
+                        uint32_t* row = d_tu_inc_bits + (size_t)tu * inc_words_per_tu;
+                        for (uint32_t w = 0u; w < inc_words_per_tu; w++) row[w] = 0u;
+                    }
                     uint32_t fpos = atomicAdd(d_num_fb, 1u);
                     d_fb_tus[fpos] = tu;
                     if (d_fb_diag && fpos == 0u) {
@@ -1787,7 +1796,7 @@ void launch_pp_save_pch_states(uint32_t num_pchs, const PpTuState* d_src_states,
     k_pp_save_pch_states<<<num_pchs, 256>>>(d_src_states, d_pch_states, num_pchs, once_words);
 }
 
-void launch_pp_skeleton_fast(uint32_t skel_workers, GpuVfs vfs, PpVfsShared sh, const TuDesc* d_tus, uint32_t num_tus, uint32_t* d_next_tu, PpTuState* d_states, char* d_scratch_all, uint32_t scratch_per_worker, const VfsDirEntry* d_dirs, uint32_t total_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_fbase_nl, const uint8_t* d_pure_g, PpChunk* d_chunks, uint32_t* d_tu_ccnt, uint32_t max_chunks_per_tu, const int8_t* d_tu_pch_id, uint32_t* d_p1_prof, PpP1HdrCache p1h, PpIfFbCache iffb, uint32_t once_words, uint32_t* d_fb_tus, uint32_t* d_num_fb, uint32_t* d_fb_diag) {
+void launch_pp_skeleton_fast(uint32_t skel_workers, GpuVfs vfs, PpVfsShared sh, const TuDesc* d_tus, uint32_t num_tus, uint32_t* d_next_tu, PpTuState* d_states, char* d_scratch_all, uint32_t scratch_per_worker, const VfsDirEntry* d_dirs, uint32_t total_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_fbase_nl, const uint8_t* d_pure_g, PpChunk* d_chunks, uint32_t* d_tu_ccnt, uint32_t max_chunks_per_tu, const int8_t* d_tu_pch_id, uint32_t* d_p1_prof, PpP1HdrCache p1h, PpIfFbCache iffb, uint32_t once_words, uint32_t* d_fb_tus, uint32_t* d_num_fb, uint32_t* d_fb_diag, uint32_t* d_tu_inc_bits, uint32_t inc_words_per_tu) {
     static std::once_flag s_attr_once;
     std::call_once(s_attr_once, []() {
         cudaFuncSetAttribute(k_pp_skeleton_fast, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -1796,7 +1805,7 @@ void launch_pp_skeleton_fast(uint32_t skel_workers, GpuVfs vfs, PpVfsShared sh, 
         vfs, sh, d_tus, num_tus, d_next_tu, d_states, d_scratch_all, scratch_per_worker,
         d_dirs, total_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, d_pure_g,
         d_chunks, d_tu_ccnt, max_chunks_per_tu, d_tu_pch_id, d_p1_prof,
-        p1h, iffb, once_words, d_fb_tus, d_num_fb, d_fb_diag);
+        p1h, iffb, once_words, d_fb_tus, d_num_fb, d_fb_diag, d_tu_inc_bits, inc_words_per_tu);
 }
 
 } // namespace pp

@@ -52,6 +52,10 @@ void HostVfsBuilder::close_inc_dir_fds() {
         if (fd >= 0) ::close(fd);
     }
     inc_dir_fds.clear();
+    for (int fd : iquote_dir_fds) {
+        if (fd >= 0) ::close(fd);
+    }
+    iquote_dir_fds.clear();
 }
 
 HostVfsBuilder::DirStatInfo HostVfsBuilder::get_dir_stat(const std::string& dir) {
@@ -182,7 +186,12 @@ void HostVfsBuilder::scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector
         if (p >= le) return;
         char open_ch = *p;
         char close_ch = (open_ch == '"') ? '"' : (open_ch == '<' ? '>' : 0);
-        if (!close_ch) return;
+        if (!close_ch) {
+            if (is_ident_start_ch((unsigned char)open_ch)) {
+                reqs.push_back({true, is_next, false, std::string(1, '\x01')});
+            }
+            return;
+        }
         p++;
         const char* ns = p;
         const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
@@ -671,6 +680,9 @@ void HostVfsBuilder::process_bfs_level(const std::vector<int32_t>& level, std::q
     job_dedup.reserve(L * 4 + 64);
     std::vector<std::vector<int64_t>> req_ref(L);
 
+    std::vector<std::string> computed_inc_dirs;
+    std::unordered_set<std::string> computed_inc_dir_set;
+
     for (size_t i = 0; i < L; i++) {
         int32_t fid = level[i];
         const VfsFileEntry& f = files[fid];
@@ -679,6 +691,12 @@ void HostVfsBuilder::process_bfs_level(const std::vector<int32_t>& level, std::q
         req_ref[i].resize(rq_vec.size(), -1);
         for (size_t r = 0; r < rq_vec.size(); r++) {
             const auto& rq = rq_vec[r];
+            if (rq.rel.size() == 1 && rq.rel[0] == '\x01') {
+                if (!cur_dir.empty() && computed_inc_dir_set.insert(cur_dir).second) {
+                    computed_inc_dirs.push_back(cur_dir);
+                }
+                continue;
+            }
             if (!rq.is_quoted && !rq.is_next) {
                 auto ait = angle_inc_cache.find(rq.rel);
                 if (ait != angle_inc_cache.end()) { req_ref[i][r] = ait->second; continue; }
@@ -686,7 +704,7 @@ void HostVfsBuilder::process_bfs_level(const std::vector<int32_t>& level, std::q
                 std::string qcand = norm_path(cur_dir + "/" + rq.rel);
                 auto pit = path_to_id.find(qcand);
                 if (pit != path_to_id.end()) { req_ref[i][r] = pit->second; continue; }
-                if (missing_paths.count(qcand)) {
+                if (iquote_dirs.empty() && missing_paths.count(qcand)) {
                     auto ait = angle_inc_cache.find(rq.rel);
                     if (ait != angle_inc_cache.end()) { req_ref[i][r] = ait->second; continue; }
                 }
@@ -712,6 +730,8 @@ void HostVfsBuilder::process_bfs_level(const std::vector<int32_t>& level, std::q
         int32_t existing_fid = -1;
         RawFileBuf rf;
         bool used_angle_fallback = false;
+        bool matched_iquote = false;
+        std::string iquote_alias_key;
         std::string missed_quoted;
     };
     std::vector<LookupRes> jres(nj);
@@ -740,7 +760,29 @@ void HostVfsBuilder::process_bfs_level(const std::vector<int32_t>& level, std::q
             if (!missing_paths.count(qnp)) {
                 RawFileBuf rf = read_and_guard_file(qnp, jb.inc_dir_id, true);
                 if (rf.ok) { out.rf = std::move(rf); return; }
-                out.missed_quoted = std::move(qnp);
+                out.missed_quoted = qnp;
+            }
+            for (size_t q = 0; q < iquote_dirs.size(); q++) {
+                std::string iqnp = norm_path(iquote_dirs[q] + "/" + jb.rel);
+                auto iqpit = path_to_id.find(iqnp);
+                if (iqpit != path_to_id.end()) {
+                    out.existing_fid = iqpit->second;
+                    out.matched_iquote = true;
+                    out.iquote_alias_key = std::move(qnp);
+                    return;
+                }
+                if (missing_paths.count(iqnp)) continue;
+                int dfd = (q < iquote_dir_fds.size()) ? iquote_dir_fds[q] : -1;
+                bool simple_rel = (dfd >= 0 && !jb.rel.empty() && jb.rel[0] != '/');
+                RawFileBuf rf = read_and_guard_file(iqnp, -1, true,
+                                                    simple_rel ? dfd : -1,
+                                                    simple_rel ? jb.rel.c_str() : nullptr);
+                if (rf.ok) {
+                    out.rf = std::move(rf);
+                    out.matched_iquote = true;
+                    out.iquote_alias_key = std::move(qnp);
+                    return;
+                }
             }
         }
         if (!jb.is_next) {
@@ -774,6 +816,11 @@ void HostVfsBuilder::process_bfs_level(const std::vector<int32_t>& level, std::q
             fid = commit_raw_file(res.rf, bfs);
         }
         job_fid[j] = fid;
+        if (res.matched_iquote && fid >= 0 && !res.iquote_alias_key.empty()) {
+            if (iquote_alias_keys.insert(res.iquote_alias_key).second) {
+                iquote_aliases.emplace_back(std::move(res.iquote_alias_key), fid);
+            }
+        }
         if (res.used_angle_fallback) {
             angle_inc_cache.emplace(jobs[j].rel, fid);
         }
@@ -795,6 +842,10 @@ void HostVfsBuilder::process_bfs_level(const std::vector<int32_t>& level, std::q
         }
         file_direct_incs[fid] = std::move(resolved_all);
         file_pre_def_incs[fid] = std::move(resolved_pre);
+    }
+
+    if (!computed_inc_dirs.empty()) {
+        preload_project_headers(computed_inc_dirs, -1, bfs);
     }
 }
 
@@ -910,11 +961,22 @@ void HostVfsBuilder::preload_project_headers(const std::vector<std::string>& dir
 std::string HostVfsBuilder::build_predefs_string(
     const std::vector<std::string>& cli_defines,
     uint32_t compile_flags,
-    bool is_c11)
+    bool is_c11,
+    const std::vector<std::pair<bool, std::string>>& macro_ops)
 {
     bool is_kernel = (compile_flags & CF_KERNEL_MODEL) != 0;
-    for (const auto& d : cli_defines) {
-        if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
+    if (!macro_ops.empty()) {
+        for (const auto& op : macro_ops) {
+            if (!op.first) {
+                if (op.second == "__KERNEL__" || op.second.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
+            } else {
+                if (op.second == "__KERNEL__") is_kernel = false;
+            }
+        }
+    } else {
+        for (const auto& d : cli_defines) {
+            if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
+        }
     }
 
     std::string pd;
@@ -1149,7 +1211,88 @@ std::string HostVfsBuilder::build_predefs_string(
     if ((compile_flags & CF_FAST_MATH) != 0u) {
         pd += "#define __FAST_MATH__ 1\n";
     }
-    for (const auto& def : cli_defines) {
+    if ((compile_flags & CF_PIE) != 0u) {
+        pd += "#define __PIC__ 2\n"
+              "#define __pic__ 2\n"
+              "#define __PIE__ 2\n"
+              "#define __pie__ 2\n";
+    } else if ((compile_flags & CF_PIC) != 0u) {
+        pd += "#define __PIC__ 2\n"
+              "#define __pic__ 2\n";
+    }
+
+    auto extract_macro_name = [](const std::string& spec) -> std::string {
+        size_t s = 0;
+        while (s < spec.size() && (spec[s] == ' ' || spec[s] == '\t')) s++;
+        size_t e = s;
+        while (e < spec.size() && spec[e] != '=' && spec[e] != '(' && spec[e] != ' ' && spec[e] != '\t') e++;
+        return spec.substr(s, e - s);
+    };
+
+    bool has_undef = false;
+    for (const auto& op : macro_ops) {
+        if (op.first) { has_undef = true; break; }
+    }
+
+    if (!macro_ops.empty() && has_undef) {
+        // Apply built-in predefs + ordered -D/-U operations on host so k_vfs_parse_predefs
+        // receives the exact final active #define table with zero #undef drift!
+        std::vector<std::string> lines;
+        lines.reserve(256 + macro_ops.size());
+        std::unordered_map<std::string, size_t> name_to_idx;
+        name_to_idx.reserve(512);
+
+        size_t pos = 0;
+        while (pos < pd.size()) {
+            size_t nl = pd.find('\n', pos);
+            if (nl == std::string::npos) nl = pd.size();
+            std::string line = pd.substr(pos, nl - pos);
+            pos = (nl < pd.size()) ? (nl + 1) : pd.size();
+            if (line.empty()) continue;
+            if (line.rfind("#define ", 0) == 0) {
+                std::string nm = extract_macro_name(line.substr(8));
+                auto it = name_to_idx.find(nm);
+                if (it != name_to_idx.end()) lines[it->second].clear();
+                name_to_idx[nm] = lines.size();
+            }
+            lines.push_back(std::move(line));
+        }
+
+        for (const auto& op : macro_ops) {
+            std::string nm = extract_macro_name(op.second);
+            if (nm.empty()) continue;
+            auto it = name_to_idx.find(nm);
+            if (it != name_to_idx.end()) {
+                lines[it->second].clear();
+                name_to_idx.erase(it);
+            }
+            if (!op.first) {
+                const std::string& def = op.second;
+                auto eq = def.find('=');
+                std::string line = "#define ";
+                if (eq == std::string::npos) {
+                    line += def; line += " 1";
+                } else {
+                    line.append(def.data(), eq); line.push_back(' ');
+                    line.append(def.data() + eq + 1, def.size() - eq - 1);
+                }
+                name_to_idx[nm] = lines.size();
+                lines.push_back(std::move(line));
+            }
+        }
+
+        std::string rebuilt;
+        rebuilt.reserve(pd.size() + macro_ops.size() * 32u);
+        for (const auto& line : lines) {
+            if (!line.empty()) {
+                rebuilt.append(line);
+                rebuilt.push_back('\n');
+            }
+        }
+        return rebuilt;
+    }
+
+    auto append_def = [&](const std::string& def) {
         auto eq = def.find('=');
         pd += "#define ";
         if (eq == std::string::npos) {
@@ -1158,14 +1301,43 @@ std::string HostVfsBuilder::build_predefs_string(
             pd.append(def.data(), eq); pd.push_back(' ');
             pd.append(def.data() + eq + 1, def.size() - eq - 1); pd.push_back('\n');
         }
+    };
+    if (!macro_ops.empty()) {
+        for (const auto& op : macro_ops) {
+            if (!op.first) append_def(op.second);
+        }
+    } else {
+        for (const auto& def : cli_defines) append_def(def);
     }
     return pd;
 }
 
 void HostVfsBuilder::assemble_upload_slab() {
+    // Filter iquote aliases so real files are never shadowed
+    struct AliasSlot {
+        uint64_t hash;
+        uint32_t off;
+        uint32_t len;
+        int32_t  fid;
+    };
+    std::vector<AliasSlot> valid_aliases;
+    if (!iquote_aliases.empty()) {
+        valid_aliases.reserve(iquote_aliases.size());
+        for (const auto& kv : iquote_aliases) {
+            if (kv.second < 0 || (size_t)kv.second >= files.size()) continue;
+            if (path_to_id.find(kv.first) != path_to_id.end()) continue;
+            uint32_t aoff = (uint32_t)paths_buf.size();
+            uint32_t alen = (uint32_t)kv.first.size();
+            paths_buf.append(kv.first);
+            paths_buf.push_back('\0');
+            valid_aliases.push_back({fnv1a_hash(kv.first.c_str(), alen), aoff, alen, kv.second});
+        }
+    }
+
     // Build open-addressing hash table
     uint32_t cap = 64;
-    while (cap < files.size() * 4) cap <<= 1;
+    size_t total_htab_entries = files.size() + valid_aliases.size();
+    while (cap < total_htab_entries * 4) cap <<= 1;
     built_hash_cap = cap;
     built_htab.assign(cap, VfsLookupSlot{0, 0, 0, -1});
     for (uint32_t i = 0; i < files.size(); i++) {
@@ -1176,6 +1348,14 @@ void HostVfsBuilder::assemble_upload_slab() {
         built_htab[slot].key_off  = files[i].path_off;
         built_htab[slot].key_len  = files[i].path_len;
         built_htab[slot].file_id  = (int32_t)i;
+    }
+    for (const auto& al : valid_aliases) {
+        uint32_t slot = (uint32_t)(al.hash & (cap - 1));
+        while (built_htab[slot].file_id != -1) slot = (slot + 1) & (cap - 1);
+        built_htab[slot].key_hash = al.hash;
+        built_htab[slot].key_off  = al.off;
+        built_htab[slot].key_len  = al.len;
+        built_htab[slot].file_id  = al.fid;
     }
 
     built_inc_off.resize(inc_dirs.size());
@@ -1247,32 +1427,48 @@ std::vector<int32_t> HostVfsBuilder::build_host(
     bool is_c11,
     MultiPchPlan* out_pch_plan,
     uint32_t max_pchs,
-    DaemonVfsCache* dcache)
+    DaemonVfsCache* dcache,
+    const std::vector<std::string>& iquote_dirs_in,
+    const std::vector<std::string>& isystem_dirs_in,
+    const std::vector<std::string>& idirafter_dirs_in,
+    const std::vector<std::pair<bool, std::string>>& macro_ops_in)
 {
     daemon_cache = dcache;
     close_inc_dir_fds();
     cur_data_off = 0;
     payloads.clear();
+    iquote_dirs.clear();
+    iquote_aliases.clear();
+    iquote_alias_keys.clear();
 
     char cwdbuf[4096];
     if (::getcwd(cwdbuf, sizeof(cwdbuf))) cached_cwd = cwdbuf;
     else cached_cwd.clear();
 
+    for (const auto& d : iquote_dirs_in) iquote_dirs.push_back(norm_path(make_abs(d)));
+    iquote_dir_fds.resize(iquote_dirs.size(), -1);
+    for (size_t q = 0; q < iquote_dirs.size(); q++) {
+        iquote_dir_fds[q] = ::open(iquote_dirs[q].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+
     inc_dirs.clear();
     for (const auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
+    for (const auto& d : isystem_dirs_in) inc_dirs.push_back(norm_path(make_abs(d)));
     cached_builtin_inc_dir = norm_path(builtin_inc_dir);
     inc_dirs.push_back(cached_builtin_inc_dir);
     if (!nostdinc) {
         inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
         inc_dirs.push_back("/usr/include");
     }
+    for (const auto& d : idirafter_dirs_in) inc_dirs.push_back(norm_path(make_abs(d)));
+
     inc_dir_fds.resize(inc_dirs.size(), -1);
     for (size_t k = 0; k < inc_dirs.size(); k++) {
         if (daemon_cache && is_immutable_sys_path(inc_dirs[k], cached_builtin_inc_dir)) continue;
         inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     }
 
-    predefs = build_predefs_string(cli_defines, compile_flags, is_c11);
+    predefs = build_predefs_string(cli_defines, compile_flags, is_c11, macro_ops_in);
 
     paths_buf.reserve(tu_paths.size() >= 256 ? (1024 * 1024) : (128 * 1024));
     files.reserve(tu_paths.size() + 512);
@@ -1297,6 +1493,12 @@ std::vector<int32_t> HostVfsBuilder::build_host(
     for (const auto& fi : force_includes) {
         int32_t fid = load_file(make_abs(fi), -1, bfs);
         if (fid < 0) {
+            for (const auto& qd : iquote_dirs) {
+                fid = load_file(qd + "/" + fi, -1, bfs);
+                if (fid >= 0) break;
+            }
+        }
+        if (fid < 0) {
             for (int k = 0; k < (int)inc_dirs.size(); k++) {
                 fid = load_file(inc_dirs[k] + "/" + fi, k, bfs);
                 if (fid >= 0) break;
@@ -1305,11 +1507,15 @@ std::vector<int32_t> HostVfsBuilder::build_host(
         if (fid >= 0) built_force_fids.push_back(fid);
     }
 
+    // Preload -I, -isystem, and builtin_inc_dir (indices 0 .. user_inc + isystem)
+    size_t preload_count = user_inc_dirs.size() + isystem_dirs_in.size() + 1;
     std::vector<std::string> preload_list;
-    preload_list.reserve(user_inc_dirs.size() + 1);
-    for (size_t k = 0; k < user_inc_dirs.size(); k++) preload_list.push_back(inc_dirs[k]);
-    preload_list.push_back(inc_dirs[user_inc_dirs.size()]);
+    preload_list.reserve(preload_count);
+    for (size_t k = 0; k < preload_count && k < inc_dirs.size(); k++) preload_list.push_back(inc_dirs[k]);
     preload_project_headers(preload_list, 0, bfs);
+    if (!iquote_dirs.empty()) {
+        preload_project_headers(iquote_dirs, -1, bfs);
+    }
 
     while (!bfs.empty()) {
         std::vector<int32_t> level;
@@ -1322,6 +1528,31 @@ std::vector<int32_t> HostVfsBuilder::build_host(
     }
 
     close_inc_dir_fds();
+
+    // Ensure computed #include MACRO -> "..." also resolves against -iquote dirs for all TU dirs
+    if (!iquote_dirs.empty()) {
+        std::unordered_set<std::string> tu_dirs;
+        for (int32_t tfid : tu_file_ids) {
+            if (tfid >= 0 && (size_t)tfid < files.size()) {
+                tu_dirs.emplace(paths_buf.data() + files[tfid].dir_off, files[tfid].dir_len);
+            }
+        }
+        for (size_t fid = 0; fid < files.size(); fid++) {
+            std::string fp(paths_buf.data() + files[fid].path_off, files[fid].path_len);
+            for (const auto& qd : iquote_dirs) {
+                if (fp.size() > qd.size() + 1 && fp.compare(0, qd.size(), qd) == 0 && fp[qd.size()] == '/') {
+                    std::string rel = fp.substr(qd.size() + 1);
+                    for (const auto& td : tu_dirs) {
+                        std::string akey = norm_path(td + "/" + rel);
+                        if (path_to_id.find(akey) == path_to_id.end() && iquote_alias_keys.insert(akey).second) {
+                            iquote_aliases.emplace_back(std::move(akey), (int32_t)fid);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     if (out_pch_plan && max_pchs > 0) {
         plan_multi_pch(tu_file_ids, built_force_fids, max_pchs, *out_pch_plan);

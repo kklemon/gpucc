@@ -180,7 +180,9 @@ bool is_batchable_compile(const CliOpts& o) {
     return o.compile_only &&
            o.inputs.size() == 1 &&
            !o.dump_pp && !o.dump_tokens && !o.dump_ir &&
+           !o.dep_only && !o.dump_macros_dM &&
            !o.show_help && !o.profile &&
+           !o.query_verbose && !o.has_immediate_query() &&
            o.emit_archive.empty() &&
            !o.has_link_payload_items() &&
            (o.compile_flags & CF_SYNTAX_ONLY) == 0u;
@@ -192,9 +194,18 @@ bool batch_opts_compatible(const CliOpts& a, const CliOpts& b) {
            a.nostdinc == b.nostdinc &&
            a.builtin_inc == b.builtin_inc &&
            a.inc_dirs == b.inc_dirs &&
+           a.iquote_dirs == b.iquote_dirs &&
+           a.isystem_dirs == b.isystem_dirs &&
+           a.idirafter_dirs == b.idirafter_dirs &&
            a.defines == b.defines &&
+           a.macro_ops == b.macro_ops &&
            a.force_includes == b.force_includes &&
            a.out_dir == b.out_dir &&
+           a.dep_gen == b.dep_gen &&
+           a.dep_only == b.dep_only &&
+           a.dep_exclude_sys == b.dep_exclude_sys &&
+           a.dep_phony == b.dep_phony &&
+           a.dep_missing_gen == b.dep_missing_gen &&
            a.verify_ir == b.verify_ir &&
            a.verify_elf == b.verify_elf &&
            a.verify_braces == b.verify_braces;
@@ -205,6 +216,11 @@ std::string resolve_single_out_path(const CliOpts& o) {
     std::string full, rel;
     make_obj_names(o.inputs[0], o.out_dir, 0, false, full, rel);
     return full;
+}
+
+std::string resolve_single_dep_path(const CliOpts& o, const std::string& out_o) {
+    if (!o.dep_file.empty()) return o.dep_file;
+    return replace_ext_with_d(out_o);
 }
 
 bool poll_fd_readable_us(int fd, int64_t wait_us) {
@@ -492,8 +508,12 @@ int run_daemon_server(const std::string& sock_path) {
         std::vector<DaemonReq> batch;
         batch.reserve(MAX_MICROBATCH);
         std::unordered_set<std::string> seen_outs;
+        std::unordered_set<std::string> seen_deps;
         seen_outs.reserve(MAX_MICROBATCH * 2u);
-        seen_outs.insert(resolve_single_out_path(first.opt));
+        seen_deps.reserve(MAX_MICROBATCH * 2u);
+        std::string first_out = resolve_single_out_path(first.opt);
+        seen_outs.insert(first_out);
+        if (first.opt.dep_gen) seen_deps.insert(resolve_single_dep_path(first.opt, first_out));
         batch.push_back(std::move(first));
 
         // 1. First coalesce any compatible already-queued requests from pending_reqs
@@ -510,7 +530,10 @@ int run_daemon_server(const std::string& sock_path) {
                     if (cand.opt_ok && is_batchable_compile(cand.opt) &&
                         batch_opts_compatible(batch[0].opt, cand.opt)) {
                         std::string co = resolve_single_out_path(cand.opt);
-                        if (seen_outs.insert(co).second) {
+                        std::string cd = cand.opt.dep_gen ? resolve_single_dep_path(cand.opt, co) : std::string();
+                        bool dep_ok = !cand.opt.dep_gen || (cd != "-" && seen_deps.find(cd) == seen_deps.end());
+                        if (dep_ok && seen_outs.insert(co).second) {
+                            if (cand.opt.dep_gen) seen_deps.insert(std::move(cd));
                             batch.push_back(std::move(cand));
                             continue;
                         }
@@ -548,7 +571,10 @@ int run_daemon_server(const std::string& sock_path) {
                 if (cand.opt_ok && is_batchable_compile(cand.opt) &&
                     batch_opts_compatible(batch[0].opt, cand.opt)) {
                     std::string co = resolve_single_out_path(cand.opt);
-                    if (seen_outs.insert(co).second) {
+                    std::string cd = cand.opt.dep_gen ? resolve_single_dep_path(cand.opt, co) : std::string();
+                    bool dep_ok = !cand.opt.dep_gen || (cd != "-" && seen_deps.find(cd) == seen_deps.end());
+                    if (dep_ok && seen_outs.insert(co).second) {
+                        if (cand.opt.dep_gen) seen_deps.insert(std::move(cd));
                         batch.push_back(std::move(cand));
                         auto next_end = SteadyClock::now() + std::chrono::microseconds(SLIDING_WAIT_US);
                         cur_end = (next_end < hard_end) ? next_end : hard_end;
@@ -579,13 +605,30 @@ int run_daemon_server(const std::string& sock_path) {
         // Coalesced Multi-TU Wave Execution!
         CliOpts merged = batch[0].opt;
         merged.out_file.clear();
+        merged.dep_file.clear();
+        merged.dep_targets.clear();
         merged.inputs.clear();
         merged.inputs.reserve(batch.size());
         merged.batch_out_files.clear();
         merged.batch_out_files.reserve(batch.size());
+        merged.batch_dep_files.clear();
+        merged.batch_dep_targets.clear();
+        if (merged.dep_gen) {
+            merged.batch_dep_files.reserve(batch.size());
+            merged.batch_dep_targets.reserve(batch.size());
+        }
         for (const auto& r : batch) {
             merged.inputs.push_back(r.opt.inputs[0]);
-            merged.batch_out_files.push_back(resolve_single_out_path(r.opt));
+            std::string out_o = resolve_single_out_path(r.opt);
+            merged.batch_out_files.push_back(out_o);
+            if (merged.dep_gen) {
+                merged.batch_dep_files.push_back(resolve_single_dep_path(r.opt, out_o));
+                if (!r.opt.dep_targets.empty()) {
+                    merged.batch_dep_targets.push_back(r.opt.dep_targets);
+                } else {
+                    merged.batch_dep_targets.push_back({DepTargetSpec{out_o, true}});
+                }
+            }
         }
         if (merged.batch_size < (uint32_t)merged.inputs.size()) {
             merged.batch_size = (uint32_t)merged.inputs.size();

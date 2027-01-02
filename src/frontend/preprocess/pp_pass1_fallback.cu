@@ -81,7 +81,9 @@ __device__ __noinline__ void run_pp_skeleton_one(
     PpP1HdrCache p1h = {},
     int64_t* s_if_vals = nullptr,
     PpIfFbCache iffb = {},
-    PpMacroPushEntry* push_stk = nullptr)
+    PpMacroPushEntry* push_stk = nullptr,
+    uint32_t* d_tu_inc_bits = nullptr,
+    uint32_t inc_words_per_tu = 0u)
 {
     uint32_t nchunks = 0;
     int      push_sp = 0;
@@ -316,7 +318,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (d_tmpl_fids && fid >= 0) d_tmpl_fids[(uint32_t)fid >> 5] |= (1u << ((uint32_t)fid & 31));
             const VfsFileEntry& f = vfs.d_files[fid];
             uint32_t ds = d_fdir_start[fid], de = d_fdir_end[fid];
-            if (!is_template_build && p1h.state && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
+            if (!is_template_build && p1h.state && !d_tu_inc_bits && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
                 uint32_t base_sl = (uint32_t)fid * 2u;
                 for (uint32_t w = 0u; w < 2u; w++) {
                     if (ld_acquire_u32(p1h.state + base_sl + w) == 2u) {
@@ -618,6 +620,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 scr.restore(sm);
             }
             if (target >= 0) {
+                if (is_template_build && d_tmpl_fids) {
+                    d_tmpl_fids[(uint32_t)target >> 5] |= (1u << ((uint32_t)target & 31u));
+                } else if (!is_template_build && d_tu_inc_bits && (uint32_t)target < inc_words_per_tu * 32u) {
+                    d_tu_inc_bits[(size_t)tu * inc_words_per_tu + ((uint32_t)target >> 5)] |= (1u << ((uint32_t)target & 31u));
+                }
                 if (rec_ok && inc_sp - 1 == rec_sp) {
                     rec_push_act((uint64_t)(uint32_t)target, 0u, ((uint32_t)P1ACT_INC << 28));
                 }
@@ -1223,7 +1230,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     uint32_t once_words = 0u,
     PpIfFbCache iffb = {},
     const uint32_t* __restrict__ d_tu_list = nullptr,
-    const uint32_t* __restrict__ d_tu_list_cnt = nullptr)
+    const uint32_t* __restrict__ d_tu_list_cnt = nullptr,
+    uint32_t* __restrict__ d_tu_inc_bits = nullptr,
+    uint32_t inc_words_per_tu = 0u)
 {
     uint32_t eff_tus = d_tu_list_cnt ? *d_tu_list_cnt : num_tus;
     if (eff_tus == 0u) return; // Warp-0 CTA Early-Cull (zero SMEM init when 0 fallback TUs!)
@@ -1281,7 +1290,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
                                 d_dirs, total_dirs, d_fdir_start, d_fdir_end, d_fbase_nl, d_file_pure_guard,
                                 nullptr, 0,
                                 d_chunks + (size_t)tu * max_chunks_per_tu, max_chunks_per_tu, nc,
-                                inc_stk, if_endif_stk, nullptr, skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb, s_push_stk);
+                                inc_stk, if_endif_stk, nullptr, skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb, s_push_stk,
+                                d_tu_inc_bits, inc_words_per_tu);
             d_tu_chunk_counts[tu]   = nc;
             d_states[tu].num_macros = lst.num_macros;
             d_states[tu].epoch      = lst.epoch;
@@ -1330,7 +1340,7 @@ void launch_vfs_fold_tmpl_ifs(uint32_t fw, GpuVfs vfs, PpVfsShared sh, const PpT
         d_if_list, num_ifs, d_next_if, d_scr_all, scr_per_worker, d_folded_cnt);
 }
 
-void launch_pp_skeleton(uint32_t workers, GpuVfs vfs, PpVfsShared sh, const TuDesc* d_tus, uint32_t num_tus, uint32_t* d_next_tu, PpTuState* d_states, char* d_scratch_all, uint32_t scratch_per_worker, const VfsDirEntry* d_dirs, uint32_t total_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_fbase_nl, const uint8_t* d_pure_g, PpChunk* d_chunks, uint32_t* d_tu_ccnt, uint32_t max_chunks_per_tu, const int8_t* d_tu_pch_id, uint32_t* d_p1_prof, PpP1HdrCache p1h, uint32_t once_words, PpIfFbCache iffb, const uint32_t* d_tu_list, const uint32_t* d_tu_list_cnt) {
+void launch_pp_skeleton(uint32_t workers, GpuVfs vfs, PpVfsShared sh, const TuDesc* d_tus, uint32_t num_tus, uint32_t* d_next_tu, PpTuState* d_states, char* d_scratch_all, uint32_t scratch_per_worker, const VfsDirEntry* d_dirs, uint32_t total_dirs, const uint32_t* d_fdir_s, const uint32_t* d_fdir_e, const uint32_t* d_fbase_nl, const uint8_t* d_pure_g, PpChunk* d_chunks, uint32_t* d_tu_ccnt, uint32_t max_chunks_per_tu, const int8_t* d_tu_pch_id, uint32_t* d_p1_prof, PpP1HdrCache p1h, uint32_t once_words, PpIfFbCache iffb, const uint32_t* d_tu_list, const uint32_t* d_tu_list_cnt, uint32_t* d_tu_inc_bits, uint32_t inc_words_per_tu) {
     if (workers == 0u) return;
     static std::once_flag s_attr_once;
     std::call_once(s_attr_once, []() {
@@ -1340,7 +1350,7 @@ void launch_pp_skeleton(uint32_t workers, GpuVfs vfs, PpVfsShared sh, const TuDe
         vfs, sh, d_tus, num_tus, d_next_tu, d_states, d_scratch_all, scratch_per_worker,
         d_dirs, total_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, d_pure_g,
         d_chunks, d_tu_ccnt, max_chunks_per_tu, d_tu_pch_id, d_p1_prof,
-        p1h, once_words, iffb, d_tu_list, d_tu_list_cnt);
+        p1h, once_words, iffb, d_tu_list, d_tu_list_cnt, d_tu_inc_bits, inc_words_per_tu);
 }
 
 } // namespace pp

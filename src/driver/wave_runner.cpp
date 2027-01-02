@@ -102,7 +102,18 @@ void build_daemon_keys(
     env_key.push_back('\0');
     env_key.append(opt.builtin_inc); env_key.push_back('\0');
     for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
-    for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
+    for (const auto& s : opt.iquote_dirs) { env_key.append("Q:"); env_key.append(s); env_key.push_back('\0'); }
+    for (const auto& s : opt.isystem_dirs) { env_key.append("S:"); env_key.append(s); env_key.push_back('\0'); }
+    for (const auto& s : opt.idirafter_dirs) { env_key.append("A:"); env_key.append(s); env_key.push_back('\0'); }
+    if (!opt.macro_ops.empty()) {
+        for (const auto& op : opt.macro_ops) {
+            env_key.append(op.is_undef ? "U:" : "D:");
+            env_key.append(op.spec);
+            env_key.push_back('\0');
+        }
+    } else {
+        for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
+    }
     for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
 
     req_key.reserve(env_key.size() + opt.inputs.size() * 64 + 64);
@@ -221,11 +232,17 @@ bool setup_vfs_and_snapshot(
 
     // Cold Miss: full HostVfsBuilder scan + assembly + H2D upload
     HostVfsBuilder vfs_b;
+    std::vector<std::pair<bool, std::string>> vfs_macro_ops;
+    if (!opt.macro_ops.empty()) {
+        vfs_macro_ops.reserve(opt.macro_ops.size());
+        for (const auto& op : opt.macro_ops) vfs_macro_ops.emplace_back(op.is_undef, op.spec);
+    }
     res.all_tu_fids = vfs_b.build_host(
         opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
         opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
         enable_pch ? &res.pch_plan : nullptr, max_pchs,
-        daemon ? &daemon->vfs_cache : nullptr);
+        daemon ? &daemon->vfs_cache : nullptr,
+        opt.iquote_dirs, opt.isystem_dirs, opt.idirafter_dirs, vfs_macro_ops);
     if (res.all_tu_fids.empty() && !opt.inputs.empty()) {
         return false;
     }
@@ -744,6 +761,252 @@ bool upload_hybrid_ram_objs_to_arena(
     return true;
 }
 
+std::string escape_make_token(const std::string& s, bool is_target_mq) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (c == '$') {
+            out.append("$$");
+        } else if (c == ' ' || c == '\t') {
+            for (size_t b = i; b > 0 && s[b - 1] == '\\'; b--) out.push_back('\\');
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (c == '#') {
+            out.push_back('\\');
+            out.push_back('#');
+        } else if (is_target_mq && c == ':') {
+            out.push_back('\\');
+            out.push_back(':');
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string format_depfile_content(
+    const std::vector<std::string>& formatted_targets,
+    const std::string& primary_src,
+    const std::vector<std::string>& headers,
+    bool emit_phony)
+{
+    std::string out;
+    out.reserve(256 + headers.size() * 64);
+
+    size_t col = 0;
+    for (size_t i = 0; i < formatted_targets.size(); i++) {
+        if (i > 0) { out.push_back(' '); col++; }
+        out.append(formatted_targets[i]);
+        col += formatted_targets[i].size();
+    }
+    out.push_back(':');
+    col++;
+
+    auto emit_prereq = [&](const std::string& raw_p) {
+        std::string esc = escape_make_token(raw_p, false);
+        if (col + 1 + esc.size() > 75 && col > 2) {
+            out.append(" \\\n ");
+            col = 1;
+        }
+        out.push_back(' ');
+        out.append(esc);
+        col += 1 + esc.size();
+    };
+
+    emit_prereq(primary_src);
+    for (const auto& h : headers) emit_prereq(h);
+    out.push_back('\n');
+
+    if (emit_phony) {
+        for (const auto& h : headers) {
+            out.append(escape_make_token(h, true));
+            out.append(":\n");
+        }
+    }
+    return out;
+}
+
+struct DepVfsHelper {
+    bool ready = false;
+    std::vector<VfsFileEntry> files;
+    std::vector<char>         paths;
+    std::vector<std::string>  sys_prefixes;
+    std::string               cwd_prefix;
+    size_t                    num_user_inc_dirs = 0;
+    std::unordered_map<std::string, int> stem_counts;
+
+    void init(const CliOpts& opt, const GpuVfs& vfs) {
+        if (ready) return;
+        ready = true;
+        num_user_inc_dirs = opt.inc_dirs.size();
+        if (vfs.num_files > 0u && vfs.d_files) {
+            files.resize(vfs.num_files);
+            CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files,
+                                  sizeof(VfsFileEntry) * vfs.num_files, cudaMemcpyDeviceToHost));
+        }
+        if (vfs.paths_size > 0u && vfs.d_paths) {
+            paths.resize(vfs.paths_size);
+            CUDA_CHECK(cudaMemcpy(paths.data(), vfs.d_paths,
+                                  vfs.paths_size, cudaMemcpyDeviceToHost));
+        }
+        char cwdbuf[4096];
+        std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : "";
+        if (!cwd.empty()) {
+            cwd_prefix = cwd;
+            if (cwd_prefix.back() != '/') cwd_prefix.push_back('/');
+        }
+        auto add_sys = [&](const std::string& raw) {
+            if (raw.empty()) return;
+            std::string p = raw;
+            if (p[0] != '/' && !cwd_prefix.empty()) p = cwd_prefix + p;
+            p = HostVfsBuilder::norm_path(p);
+            while (p.size() > 1 && p.back() == '/') p.pop_back();
+            if (!p.empty()) sys_prefixes.push_back(std::move(p));
+        };
+        for (const auto& d : opt.isystem_dirs) add_sys(d);
+        for (const auto& d : opt.idirafter_dirs) add_sys(d);
+        add_sys(opt.builtin_inc);
+        add_sys("/usr/include");
+        add_sys("/usr/local/include");
+        add_sys("/usr/lib/gcc");
+
+        stem_counts.reserve(opt.inputs.size() * 2 + 16);
+        for (const auto& inp : opt.inputs) stem_counts[fast_stem(inp)]++;
+    }
+
+    bool is_sys_file(uint32_t fid, const std::string& fpath) const {
+        if (fid < files.size() && files[fid].include_dir_id >= 0) {
+            return (size_t)files[fid].include_dir_id >= num_user_inc_dirs;
+        }
+        for (const auto& pfx : sys_prefixes) {
+            if (fpath.size() >= pfx.size() && fpath.compare(0, pfx.size(), pfx) == 0 &&
+                (fpath.size() == pfx.size() || fpath[pfx.size()] == '/')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool emit_tu(
+        const CliOpts& opt,
+        uint32_t orig_idx,
+        int32_t root_fid,
+        const uint32_t* bits_row,
+        uint32_t inc_words,
+        FILE* override_fp = nullptr) const
+    {
+        if (orig_idx >= opt.inputs.size()) return false;
+        const std::string& src = opt.inputs[orig_idx];
+        bool primary_is_rel = (!src.empty() && src[0] != '/');
+
+        std::vector<std::string> headers;
+        std::unordered_set<std::string> seen_hdrs;
+        if (bits_row && inc_words > 0u) {
+            uint32_t nfiles = (uint32_t)files.size();
+            for (uint32_t w = 0u; w < inc_words; w++) {
+                uint32_t mask = bits_row[w];
+                while (mask != 0u) {
+                    uint32_t b = (uint32_t)__builtin_ctz(mask);
+                    mask &= mask - 1u;
+                    uint32_t fid = (w << 5) | b;
+                    if (fid >= nfiles || (int32_t)fid == root_fid) continue;
+                    const VfsFileEntry& fe = files[fid];
+                    if (fe.path_len == 0u || fe.path_off + fe.path_len > paths.size()) continue;
+                    std::string fp(paths.data() + fe.path_off, fe.path_len);
+                    if (fp.empty() || fp[0] == '<') continue;
+                    if (opt.dep_exclude_sys && is_sys_file(fid, fp)) continue;
+                    if (!seen_hdrs.insert(fp).second) continue;
+                    if (primary_is_rel && !cwd_prefix.empty() && fp.rfind(cwd_prefix, 0) == 0) {
+                        headers.push_back(fp.substr(cwd_prefix.size()));
+                    } else {
+                        headers.push_back(std::move(fp));
+                    }
+                }
+            }
+        }
+
+        // Resolve output artifact path for default target / default .d filename
+        std::string tu_out_path;
+        if (!opt.batch_out_files.empty() && orig_idx < opt.batch_out_files.size() &&
+            !opt.batch_out_files[orig_idx].empty()) {
+            tu_out_path = opt.batch_out_files[orig_idx];
+        } else if (opt.compile_only) {
+            if (opt.inputs.size() == 1u && !opt.out_file.empty()) {
+                tu_out_path = opt.out_file;
+            } else {
+                auto it = stem_counts.find(fast_stem(src));
+                bool dup = (it != stem_counts.end() && it->second > 1);
+                std::string full, rel;
+                make_obj_names(src, opt.out_dir, orig_idx, dup, full, rel);
+                tu_out_path = full;
+            }
+        } else {
+            if (opt.inputs.size() == 1u && !opt.out_file.empty()) {
+                tu_out_path = opt.out_file;
+            } else {
+                tu_out_path = fast_stem(src) + ".o";
+            }
+        }
+
+        // Resolve target list (-MT / -MQ / default)
+        const std::vector<DepTargetSpec>* exp_mts = nullptr;
+        if (!opt.batch_dep_targets.empty() && orig_idx < opt.batch_dep_targets.size() &&
+            !opt.batch_dep_targets[orig_idx].empty()) {
+            exp_mts = &opt.batch_dep_targets[orig_idx];
+        } else if (!opt.dep_targets.empty()) {
+            exp_mts = &opt.dep_targets;
+        }
+        std::vector<std::string> fmt_targets;
+        if (exp_mts) {
+            fmt_targets.reserve(exp_mts->size());
+            for (const auto& t : *exp_mts) {
+                fmt_targets.push_back(t.quote ? escape_make_token(t.target, true) : t.target);
+            }
+        } else if (opt.dep_only) {
+            fmt_targets.push_back(escape_make_token(fast_stem(src) + ".o", true));
+        } else {
+            fmt_targets.push_back(escape_make_token(tu_out_path, true));
+        }
+
+        std::string content = format_depfile_content(fmt_targets, src, headers, opt.dep_phony);
+
+        if (override_fp) {
+            if (!content.empty() && fwrite(content.data(), 1, content.size(), override_fp) != content.size()) {
+                return false;
+            }
+            return true;
+        }
+
+        std::string dep_path;
+        if (!opt.batch_dep_files.empty() && orig_idx < opt.batch_dep_files.size() &&
+            !opt.batch_dep_files[orig_idx].empty()) {
+            dep_path = opt.batch_dep_files[orig_idx];
+        } else if (!opt.dep_file.empty()) {
+            dep_path = opt.dep_file;
+        } else {
+            dep_path = replace_ext_with_d(tu_out_path);
+        }
+
+        if (dep_path == "-") {
+            if (!content.empty() && fwrite(content.data(), 1, content.size(), stdout) != content.size()) {
+                return false;
+            }
+            fflush(stdout);
+            return true;
+        }
+
+        FILE* fp = fopen(dep_path.c_str(), "wb");
+        if (!fp) {
+            fprintf(stderr, "gpucc: error: cannot open dependency output file '%s'\n", dep_path.c_str());
+            return false;
+        }
+        bool ok = content.empty() || (fwrite(content.data(), 1, content.size(), fp) == content.size());
+        if (fclose(fp) != 0) ok = false;
+        return ok;
+    }
+};
+
 struct CompileRunSummary {
     CompileProfile prof{};
     uint32_t num_waves = 0;
@@ -807,7 +1070,7 @@ int run_compile_impl(
     CompileProfile tot{};
     tot.total_tus = (uint32_t)opt.inputs.size();
 
-    bool enable_pch = !opt.dump_pp && !opt.dump_tokens &&
+    bool enable_pch = !opt.dump_pp && !opt.dump_tokens && !opt.dep_gen &&
                       (opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = compute_max_pchs(opt, daemon, enable_pch);
 
@@ -1037,14 +1300,30 @@ int run_compile_impl(
         return rc;
     };
 
-    // Stage dump mode 1: -E / --dump-pp (Preprocess only, skip lexer/backend/linker)
+    DepVfsHelper dep_helper;
+    auto ensure_dep_helper = [&]() -> const DepVfsHelper& {
+        if (!dep_helper.ready) dep_helper.init(opt, vfs_res.vfs);
+        return dep_helper;
+    };
+
+    // Stage dump mode 1: -E / --dump-pp / -E -dM / -M / -MM (Preprocess only, skip lexer/backend/linker)
     if (opt.dump_pp) {
         FILE* out_fp = stdout;
         bool close_out_fp = false;
-        if (!opt.out_file.empty() && opt.out_file != "-") {
-            out_fp = fopen(opt.out_file.c_str(), "wb");
+        std::string opened_out_path;
+        if (opt.dep_only) {
+            if (!opt.dep_file.empty() && opt.dep_file != "-") {
+                opened_out_path = opt.dep_file;
+            } else if (!opt.out_file.empty() && opt.out_file != "-") {
+                opened_out_path = opt.out_file;
+            }
+        } else if (!opt.out_file.empty() && opt.out_file != "-") {
+            opened_out_path = opt.out_file;
+        }
+        if (!opened_out_path.empty()) {
+            out_fp = fopen(opened_out_path.c_str(), "wb");
             if (!out_fp) {
-                fprintf(stderr, "gpucc: error: cannot open output file '%s'\n", opt.out_file.c_str());
+                fprintf(stderr, "gpucc: error: cannot open output file '%s'\n", opened_out_path.c_str());
                 return finish_and_return(1);
             }
             close_out_fp = true;
@@ -1065,7 +1344,12 @@ int run_compile_impl(
             CUDA_CHECK(cudaMemcpy(d_tus, h_tus.data(), sizeof(TuDesc) * w_count, cudaMemcpyHostToDevice));
             reset_diag();
             double pp_ms = 0.0;
-            run_gpu_preprocessor(vfs_res.vfs, d_tus, w_count, ts, pp_ms, false, nullptr, &diag_arena, opt.compile_flags);
+            PpDepCapture dep_cap{};
+            dep_cap.record_includes    = opt.dep_gen;
+            dep_cap.keep_macros_for_dM = opt.dump_macros_dM;
+            PpDepCapture* dep_cap_ptr  = (opt.dep_gen || opt.dump_macros_dM) ? &dep_cap : nullptr;
+            run_gpu_preprocessor(vfs_res.vfs, d_tus, w_count, ts, pp_ms, false, nullptr,
+                                 &diag_arena, opt.compile_flags, dep_cap_ptr);
             uint32_t h_pp_cnt = read_diag_cnt();
             if (h_pp_cnt > 0u) {
                 std::vector<uint8_t> tu_failed(w_count, 0u);
@@ -1073,6 +1357,46 @@ int run_compile_impl(
                                           opt.compile_flags, w_count, tu_failed)) {
                     pp_had_err = true;
                 }
+            }
+            if (opt.dep_only) {
+                if (!pp_had_err) {
+                    const auto& dh = ensure_dep_helper();
+                    for (uint32_t i = 0; i < w_count; i++) {
+                        uint32_t orig_idx = wave_order[w_start + i];
+                        const uint32_t* row = dep_cap.tu_inc_bits.empty()
+                                                  ? nullptr
+                                                  : (dep_cap.tu_inc_bits.data() + (size_t)i * dep_cap.inc_words_per_tu);
+                        if (!dh.emit_tu(opt, orig_idx, vfs_res.all_tu_fids[orig_idx],
+                                        row, dep_cap.inc_words_per_tu, out_fp)) {
+                            pp_had_err = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (opt.dump_macros_dM) {
+                if (!pp_had_err) {
+                    for (uint32_t i = 0; i < w_count; i++) {
+                        std::string mtxt;
+                        if (pp_dump_live_macros(i, mtxt) && !mtxt.empty()) {
+                            fwrite(mtxt.data(), 1, mtxt.size(), out_fp);
+                        }
+                    }
+                    if (opt.dep_gen) {
+                        const auto& dh = ensure_dep_helper();
+                        for (uint32_t i = 0; i < w_count; i++) {
+                            uint32_t orig_idx = wave_order[w_start + i];
+                            const uint32_t* row = dep_cap.tu_inc_bits.empty()
+                                                      ? nullptr
+                                                      : (dep_cap.tu_inc_bits.data() + (size_t)i * dep_cap.inc_words_per_tu);
+                            if (!dh.emit_tu(opt, orig_idx, vfs_res.all_tu_fids[orig_idx],
+                                            row, dep_cap.inc_words_per_tu, nullptr)) {
+                                pp_had_err = true;
+                            }
+                        }
+                    }
+                }
+                continue;
             }
             CUDA_CHECK(cudaMemcpy(h_tus.data(), d_tus, sizeof(TuDesc) * w_count, cudaMemcpyDeviceToHost));
             for (uint32_t i = 0; i < w_count; i++) {
@@ -1089,9 +1413,25 @@ int run_compile_impl(
                     fwrite(clean_buf.data(), 1, clean_buf.size(), out_fp);
                 }
             }
+            if (!pp_had_err && opt.dep_gen) {
+                const auto& dh = ensure_dep_helper();
+                for (uint32_t i = 0; i < w_count; i++) {
+                    uint32_t orig_idx = wave_order[w_start + i];
+                    const uint32_t* row = dep_cap.tu_inc_bits.empty()
+                                              ? nullptr
+                                              : (dep_cap.tu_inc_bits.data() + (size_t)i * dep_cap.inc_words_per_tu);
+                    if (!dh.emit_tu(opt, orig_idx, vfs_res.all_tu_fids[orig_idx],
+                                    row, dep_cap.inc_words_per_tu, nullptr)) {
+                        pp_had_err = true;
+                    }
+                }
+            }
         }
         fflush(out_fp);
-        if (close_out_fp) fclose(out_fp);
+        if (close_out_fp) {
+            fclose(out_fp);
+            if (pp_had_err && !opened_out_path.empty()) ::unlink(opened_out_path.c_str());
+        }
         return finish_and_return(pp_had_err ? 1 : 0);
     }
 
@@ -1383,10 +1723,13 @@ int run_compile_impl(
         std::vector<gpucc::tucache::TuDigest256> wave_digests;
         bool wave_allow_cache_store = false;
         bool wave_is_partial_subwave = false;
+        PpDepCapture wave_dep_cap{};
+        wave_dep_cap.record_includes = opt.dep_gen;
+        PpDepCapture* wave_dep_ptr = opt.dep_gen ? &wave_dep_cap : nullptr;
 
         if (use_tu_cache) {
             run_gpu_preprocessor(vfs_res.vfs, d_tus, w_count, ts, wp.gpu_preprocess_ms, false,
-                                 d_tu_pch_id, &diag_arena, opt.compile_flags);
+                                 d_tu_pch_id, &diag_arena, opt.compile_flags, wave_dep_ptr);
             wp.total_pp_bytes = ts.src_size;
             uint32_t h_pp_cnt = read_diag_cnt();
             if (h_pp_cnt == 0u) {
@@ -1430,6 +1773,21 @@ int run_compile_impl(
                             return finish_and_return(1);
                         }
                     }
+                    if (opt.dep_gen) {
+                        const auto& dh = ensure_dep_helper();
+                        for (uint32_t i = 0; i < w_count; i++) {
+                            uint32_t orig_idx = wave_orig_idx[i];
+                            const uint32_t* row = wave_dep_cap.tu_inc_bits.empty()
+                                                      ? nullptr
+                                                      : (wave_dep_cap.tu_inc_bits.data() + (size_t)i * wave_dep_cap.inc_words_per_tu);
+                            if (!dh.emit_tu(opt, orig_idx, vfs_res.all_tu_fids[orig_idx],
+                                            row, wave_dep_cap.inc_words_per_tu, nullptr)) {
+                                precreator.join_all();
+                                pin_mgr.join();
+                                return finish_and_return(1);
+                            }
+                        }
+                    }
                     wp.host_write_ms       += std::chrono::duration<double, std::milli>(Clock::now() - tw0).count();
                     tot.gpu_preprocess_ms  += wp.gpu_preprocess_ms;
                     tot.host_write_ms      += wp.host_write_ms;
@@ -1458,6 +1816,19 @@ int run_compile_impl(
                             wp.total_tokens     += wave_hits[i]->tok_count;
                             wp.total_funcs      += wave_hits[i]->func_count;
                             wp.total_code_bytes += wave_hits[i]->text_size;
+                            if (opt.dep_gen) {
+                                const auto& dh = ensure_dep_helper();
+                                uint32_t orig_idx = wave_orig_idx[i];
+                                const uint32_t* row = wave_dep_cap.tu_inc_bits.empty()
+                                                          ? nullptr
+                                                          : (wave_dep_cap.tu_inc_bits.data() + (size_t)i * wave_dep_cap.inc_words_per_tu);
+                                if (!dh.emit_tu(opt, orig_idx, vfs_res.all_tu_fids[orig_idx],
+                                                row, wave_dep_cap.inc_words_per_tu, nullptr)) {
+                                    precreator.join_all();
+                                    pin_mgr.join();
+                                    return finish_and_return(1);
+                                }
+                            }
                             if (in_vram_mode) {
                                 if (!install_vram_hit(wave_orig_idx[i], wave_hits[i])) {
                                     return finish_and_return(1);
@@ -1511,7 +1882,7 @@ int run_compile_impl(
                     }
                     double sub_pp_ms = 0.0;
                     run_gpu_preprocessor(vfs_res.vfs, d_tus, w_count, ts, sub_pp_ms, false,
-                                         d_tu_pch_id, &diag_arena, opt.compile_flags);
+                                         d_tu_pch_id, &diag_arena, opt.compile_flags, wave_dep_ptr);
                     wp.gpu_preprocess_ms += sub_pp_ms;
                     run_gpu_data_parallel_lexer(ts, d_tus, w_count, wp.gpu_lex_dfa_ms, wp.gpu_lex_tok_ms,
                                                 &diag_arena, opt.compile_flags);
@@ -1534,6 +1905,14 @@ int run_compile_impl(
                 run_gpu_structural_indexer(ts, d_tus, w_count, wp.gpu_struct_idx_ms, &diag_arena);
                 wp.total_tokens = ts.total_tokens;
             }
+        } else if (opt.dep_gen) {
+            run_gpu_preprocessor(vfs_res.vfs, d_tus, w_count, ts, wp.gpu_preprocess_ms, false,
+                                 d_tu_pch_id, &diag_arena, opt.compile_flags, wave_dep_ptr);
+            wp.total_pp_bytes = ts.src_size;
+            run_gpu_data_parallel_lexer(ts, d_tus, w_count, wp.gpu_lex_dfa_ms, wp.gpu_lex_tok_ms,
+                                        &diag_arena, opt.compile_flags);
+            run_gpu_structural_indexer(ts, d_tus, w_count, wp.gpu_struct_idx_ms, &diag_arena);
+            wp.total_tokens = ts.total_tokens;
         } else {
             gpu_run_frontend(vfs_res.vfs, d_tus, w_count, ts, wp, d_tu_pch_id, &diag_arena, opt.compile_flags);
         }
@@ -1654,6 +2033,19 @@ int run_compile_impl(
         }
 
         if (skip_elf || wave_has_err || had_error) {
+            if (opt.dep_gen && !wave_has_err && !had_error) {
+                const auto& dh = ensure_dep_helper();
+                for (uint32_t i = 0; i < w_count; i++) {
+                    uint32_t orig_idx = wave_orig_idx[i];
+                    const uint32_t* row = wave_dep_cap.tu_inc_bits.empty()
+                                              ? nullptr
+                                              : (wave_dep_cap.tu_inc_bits.data() + (size_t)i * wave_dep_cap.inc_words_per_tu);
+                    if (!dh.emit_tu(opt, orig_idx, vfs_res.all_tu_fids[orig_idx],
+                                    row, wave_dep_cap.inc_words_per_tu, nullptr)) {
+                        had_error = true;
+                    }
+                }
+            }
             tot.gpu_preprocess_ms      += wp.gpu_preprocess_ms;
             tot.gpu_lex_dfa_ms         += wp.gpu_lex_dfa_ms;
             tot.gpu_lex_tok_ms         += wp.gpu_lex_tok_ms;
@@ -1667,6 +2059,22 @@ int run_compile_impl(
             tot.total_tokens           += wp.total_tokens;
             tot.total_pp_bytes         += wp.total_pp_bytes;
             continue;
+        }
+
+        if (opt.dep_gen && !wave_has_err && !had_error) {
+            const auto& dh = ensure_dep_helper();
+            for (uint32_t i = 0; i < w_count; i++) {
+                uint32_t orig_idx = wave_orig_idx[i];
+                const uint32_t* row = wave_dep_cap.tu_inc_bits.empty()
+                                          ? nullptr
+                                          : (wave_dep_cap.tu_inc_bits.data() + (size_t)i * wave_dep_cap.inc_words_per_tu);
+                if (!dh.emit_tu(opt, orig_idx, vfs_res.all_tu_fids[orig_idx],
+                                row, wave_dep_cap.inc_words_per_tu, nullptr)) {
+                    precreator.join_all();
+                    pin_mgr.join();
+                    return finish_and_return(1);
+                }
+            }
         }
 
         double this_join_ms = 0.0;
@@ -2109,6 +2517,14 @@ int run_compile(const CliOpts& opt, DaemonState* daemon) {
 }
 
 int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
+    if (opt.has_immediate_query()) {
+        return handle_driver_query(opt);
+    }
+    if (opt.query_verbose) {
+        print_driver_verbose_banner(stderr);
+        fflush(stderr);
+    }
+
     bool syntax_only = (opt.compile_flags & CF_SYNTAX_ONLY) != 0;
     bool skip_link_for_dump = opt.dump_pp || opt.dump_tokens || syntax_only ||
                               (opt.dump_ir && !opt.compile_only && opt.out_file.empty() &&
@@ -2215,6 +2631,15 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
                           std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
     CliOpts comp_opt = opt;
     comp_opt.compile_only = true;
+    if (opt.dep_gen && !opt.dep_only && opt.inputs.size() == 1u) {
+        std::string tgt = opt.out_file.empty() ? (fast_stem(opt.inputs[0]) + ".o") : opt.out_file;
+        if (comp_opt.dep_file.empty()) {
+            comp_opt.dep_file = opt.out_file.empty() ? (fast_stem(opt.inputs[0]) + ".d") : replace_ext_with_d(opt.out_file);
+        }
+        if (comp_opt.dep_targets.empty()) {
+            comp_opt.dep_targets.push_back(DepTargetSpec{tgt, true});
+        }
+    }
     comp_opt.out_file.clear();
     comp_opt.out_dir = tmp_dir;
 

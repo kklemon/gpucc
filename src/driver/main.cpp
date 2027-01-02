@@ -3,7 +3,40 @@
 #include "driver/wave_runner.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <errno.h>
+#include <fcntl.h>
 #include <string>
+#include <sys/file.h>
+#include <unistd.h>
+
+namespace {
+
+// Bound concurrent standalone CUDA processes (e.g. `make -j24 CC=gpucc` without daemon)
+// so simultaneous CUDA context allocations never exhaust GPU VRAM.
+int acquire_standalone_gpu_slot() {
+    static constexpr int N_SLOTS = 2;
+    const char* dir = (::access("/dev/shm", W_OK | X_OK) == 0) ? "/dev/shm" : "/tmp";
+    unsigned uid = (unsigned)::getuid();
+    int start = (int)((unsigned)::getpid() % (unsigned)N_SLOTS);
+    for (int k = 0; k < N_SLOTS; k++) {
+        int slot = (start + k) % N_SLOTS;
+        char path[128];
+        snprintf(path, sizeof(path), "%s/.gpucc_standalone_slot_%u_%d.lock", dir, uid, slot);
+        int fd = ::open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) continue;
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        ::close(fd);
+    }
+    char path[128];
+    snprintf(path, sizeof(path), "%s/.gpucc_standalone_slot_%u_%d.lock", dir, uid, start);
+    int fd = ::open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        while (::flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+    }
+    return fd;
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     // Check daemon / client / stop mode BEFORE any CUDA initialization (client takes <0.5ms)
@@ -25,14 +58,22 @@ int main(int argc, char** argv) {
     if (is_client) return run_daemon_client(argc, argv, sock_path, false);
     if (is_daemon) return run_daemon_server(sock_path);
 
-    // Enable lazy CUDA module loading BEFORE first CUDA runtime call
-    setenv("CUDA_MODULE_LOADING", "LAZY", 0);
-
     CliOpts opt;
     if (!parse_cli_opts(argc, argv, opt)) {
         print_usage(opt.show_help ? stdout : stderr);
         return opt.show_help ? 0 : 1;
     }
 
-    return run_compile_and_link(opt, nullptr);
+    if (opt.has_immediate_query()) {
+        return handle_driver_query(opt);
+    }
+
+    int slot_fd = acquire_standalone_gpu_slot();
+
+    // Enable lazy CUDA module loading BEFORE first CUDA runtime call
+    setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+
+    int rc = run_compile_and_link(opt, nullptr);
+    if (slot_fd >= 0) ::close(slot_fd);
+    return rc;
 }

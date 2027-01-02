@@ -16,6 +16,10 @@
 struct HostVfsBuilder {
     std::vector<std::string> inc_dirs;
     std::vector<int>         inc_dir_fds;
+    std::vector<std::string> iquote_dirs;
+    std::vector<int>         iquote_dir_fds;
+    std::vector<std::pair<std::string, int32_t>> iquote_aliases;
+    std::unordered_set<std::string> iquote_alias_keys;
     std::string predefs;
     std::string cached_cwd;
     std::string cached_builtin_inc_dir;
@@ -149,7 +153,11 @@ struct HostVfsBuilder {
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
-        DaemonVfsCache* dcache = nullptr);
+        DaemonVfsCache* dcache = nullptr,
+        const std::vector<std::string>& iquote_dirs_in = {},
+        const std::vector<std::string>& isystem_dirs_in = {},
+        const std::vector<std::string>& idirafter_dirs_in = {},
+        const std::vector<std::pair<bool, std::string>>& macro_ops_in = {});
 
     // Phase 0B & helpers (implemented in vfs_upload.cpp)
     void upload_to_gpu(GpuVfs& out_vfs, PersistentVfsSlab* slab = nullptr);
@@ -180,6 +188,7 @@ private:
     static std::string build_predefs_string(
         const std::vector<std::string>& cli_defines,
         uint32_t compile_flags,
-        bool is_c11);
+        bool is_c11,
+        const std::vector<std::pair<bool, std::string>>& macro_ops = {});
     void assemble_upload_slab();
 };

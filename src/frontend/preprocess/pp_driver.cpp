@@ -3,12 +3,14 @@
 #include "frontend/preprocess/pp_stages.hpp"
 #include "core/gpu_primitives.hpp"
 #include "host/vfs/persistent_cache.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -47,6 +49,8 @@ static void pp_release_pooled(DevBuf& b) {
 
 GpuPpCache g_pp_cache;
 uint32_t   g_pp_max_seen_tus = 0;
+DevBuf     g_pp_tu_inc_bits;
+std::vector<uint32_t> g_pp_tmpl_fids_host;
 
 // Helper to build the device PpVfsShared descriptor from GpuPpCache
 PpVfsShared make_vfs_shared(const GpuPpCache& C, const GpuDiagArena* diag = nullptr, uint32_t compile_flags = 0) {
@@ -439,6 +443,13 @@ void run_pass0_template_and_fold(
         vfs, sh, d_tstate, d_tscr, 65536,
         d_dirs, total_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, d_pure_g,
         (const uint32_t*)C.predef_ids.ptr, num_predefs, d_tchunks, 4096, d_cnts + 4, d_tmpl_fids);
+    if (vfs.num_force_inc > 0u) {
+        g_pp_tmpl_fids_host.resize(once_words);
+        CUDA_CHECK(cudaMemcpy(g_pp_tmpl_fids_host.data(), d_tmpl_fids,
+                              sizeof(uint32_t) * once_words, cudaMemcpyDeviceToHost));
+    } else {
+        g_pp_tmpl_fids_host.clear();
+    }
     if (tr0) cudaEventRecord(p0e5);
 
     out_h_folded = 0;
@@ -556,7 +567,7 @@ void init_pass0_caches(GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs) {
 }
 
 static constexpr uint32_t PP_SNAP_FLAG_MASK =
-    CF_STD_MASK | CF_PEDANTIC_ERRORS | CF_WERROR | CF_KERNEL_MODEL | CF_STRICT_C99;
+    CF_STD_MASK | CF_PEDANTIC_ERRORS | CF_WERROR | CF_KERNEL_MODEL | CF_STRICT_C99 | CF_PIC | CF_PIE;
 
 bool try_incremental_hdr_suffix_pass0(
     GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs, bool linux_hdrs,
@@ -695,15 +706,16 @@ bool try_incremental_hdr_suffix_pass0(
     return true;
 }
 
-void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_hdrs, uint32_t compile_flags = 0) {
+void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_hdrs, uint32_t compile_flags = 0, bool skip_inc_pass0 = false) {
     GpuPpCache& C = g_pp_cache;
     uint32_t want_hash_cap = linux_hdrs ? 8192u : 4096u;
     if (C.cached_vfs_data == vfs.d_data && C.cached_num_files == vfs.num_files &&
-        C.cached_predefs_len == vfs.predefs_len && C.tmpl_hash_cap == want_hash_cap) {
+        C.cached_predefs_len == vfs.predefs_len && C.tmpl_hash_cap == want_hash_cap &&
+        (!skip_inc_pass0 || C.hc_skip_fid0 == 0u)) {
         return;
     }
 
-    if (try_incremental_hdr_suffix_pass0(C, vfs, heavy_hdrs, linux_hdrs, want_hash_cap, compile_flags)) {
+    if (!skip_inc_pass0 && try_incremental_hdr_suffix_pass0(C, vfs, heavy_hdrs, linux_hdrs, want_hash_cap, compile_flags)) {
         return;
     }
 
@@ -845,13 +857,130 @@ void pp_invalidate_cache() {
     g_pp_cache.cached_num_files = 0;
     g_pp_cache.cached_predefs_len = 0;
     g_pp_cache.num_pch_states = 0;
+    g_pp_tmpl_fids_host.clear();
 }
 
 void pp_release_cache() {
     g_pp_cache.last_num_tus = 0;
     g_pp_cache.last_total_chunks = 0;
     g_pp_max_seen_tus = 0;
+    g_pp_tu_inc_bits.release();
+    g_pp_tmpl_fids_host.clear();
     g_pp_cache.release_all();
+}
+
+bool pp_dump_live_macros(uint32_t tu_idx, std::string& out_text) {
+    out_text.clear();
+    const GpuPpCache& C = g_pp_cache;
+    if (!C.states.ptr || !C.vmd_defs.ptr || !C.vmd_text.ptr) return false;
+    if (tu_idx >= C.last_num_tus) return false;
+
+    PpTuState h_st{};
+    CUDA_CHECK(cudaMemcpy(&h_st, (const PpTuState*)C.states.ptr + tu_idx, sizeof(PpTuState), cudaMemcpyDeviceToHost));
+    if (h_st.num_macros == 0 || !h_st.macros) return true;
+
+    std::vector<PpMacroVer> h_mvs(h_st.num_macros);
+    CUDA_CHECK(cudaMemcpy(h_mvs.data(), h_st.macros, sizeof(PpMacroVer) * h_st.num_macros, cudaMemcpyDeviceToHost));
+
+    uint32_t max_def_id = 0;
+    bool any_live = false;
+    for (const auto& mv : h_mvs) {
+        if (mv.undef_epoch == UINT32_MAX) {
+            any_live = true;
+            if (mv.def_id > max_def_id) max_def_id = mv.def_id;
+        }
+    }
+    if (!any_live) return true;
+
+    size_t cap_defs = C.vmd_defs.cap / sizeof(VfsMacroDef);
+    if (max_def_id >= cap_defs) return false;
+    std::vector<VfsMacroDef> h_defs((size_t)max_def_id + 1u);
+    CUDA_CHECK(cudaMemcpy(h_defs.data(), C.vmd_defs.ptr, sizeof(VfsMacroDef) * h_defs.size(), cudaMemcpyDeviceToHost));
+
+    uint32_t max_param_end = 0;
+    uint32_t max_text_end = 0;
+    for (const auto& mv : h_mvs) {
+        if (mv.undef_epoch != UINT32_MAX || mv.def_id > max_def_id) continue;
+        const VfsMacroDef& d = h_defs[mv.def_id];
+        if (d.name_off + d.name_len > max_text_end) max_text_end = d.name_off + d.name_len;
+        if (d.body_len > 0 && d.body_off + d.body_len > max_text_end) max_text_end = d.body_off + d.body_len;
+        if (d.num_params >= 0) {
+            uint32_t tot_p = (uint32_t)d.num_params + (d.has_named_va ? 1u : 0u);
+            if (tot_p > 0 && d.param_start + tot_p > max_param_end) max_param_end = d.param_start + tot_p;
+        }
+    }
+
+    std::vector<VfsMacroParam> h_params;
+    if (max_param_end > 0 && C.vmd_params.ptr) {
+        h_params.resize(max_param_end);
+        CUDA_CHECK(cudaMemcpy(h_params.data(), C.vmd_params.ptr, sizeof(VfsMacroParam) * max_param_end, cudaMemcpyDeviceToHost));
+        for (const auto& p : h_params) {
+            if (p.off + p.len > max_text_end) max_text_end = p.off + p.len;
+        }
+    }
+
+    std::vector<char> h_text;
+    if (max_text_end > 0) {
+        h_text.resize((size_t)max_text_end + 1u, '\0');
+        CUDA_CHECK(cudaMemcpy(h_text.data(), C.vmd_text.ptr, max_text_end, cudaMemcpyDeviceToHost));
+    }
+
+    // Deduplicate active macros by name (keeping latest def_epoch)
+    struct LiveMacro {
+        uint32_t def_id;
+        uint32_t def_epoch;
+    };
+    std::unordered_map<std::string, LiveMacro> live_by_name;
+    live_by_name.reserve(h_mvs.size());
+    for (const auto& mv : h_mvs) {
+        if (mv.undef_epoch != UINT32_MAX || mv.def_id > max_def_id) continue;
+        const VfsMacroDef& d = h_defs[mv.def_id];
+        if (d.name_len == 0 || d.name_off + d.name_len > max_text_end) continue;
+        std::string nm(h_text.data() + d.name_off, d.name_len);
+        auto it = live_by_name.find(nm);
+        if (it == live_by_name.end() || mv.def_epoch >= it->second.def_epoch) {
+            live_by_name[std::move(nm)] = {mv.def_id, mv.def_epoch};
+        }
+    }
+
+    std::vector<std::string> lines;
+    lines.reserve(live_by_name.size());
+    for (const auto& kv : live_by_name) {
+        const VfsMacroDef& d = h_defs[kv.second.def_id];
+        std::string line = "#define ";
+        line.append(kv.first);
+        if (d.num_params >= 0) {
+            line.push_back('(');
+            uint32_t tot_p = (uint32_t)d.num_params + (d.has_named_va ? 1u : 0u);
+            for (uint32_t p = 0; p < tot_p; p++) {
+                if (p > 0) line.append(", ");
+                if (d.param_start + p < h_params.size()) {
+                    const auto& pr = h_params[d.param_start + p];
+                    if (pr.off + pr.len <= max_text_end) {
+                        line.append(h_text.data() + pr.off, pr.len);
+                    }
+                }
+                if (d.has_named_va && p + 1u == tot_p) line.append("...");
+            }
+            if (d.is_variadic && !d.has_named_va) {
+                if (tot_p > 0) line.append(", ");
+                line.append("...");
+            }
+            line.push_back(')');
+        }
+        if (d.body_len > 0 && d.body_off + d.body_len <= max_text_end) {
+            line.push_back(' ');
+            line.append(h_text.data() + d.body_off, d.body_len);
+        }
+        line.push_back('\n');
+        lines.push_back(std::move(line));
+    }
+    std::sort(lines.begin(), lines.end());
+    size_t tot_sz = 0;
+    for (const auto& l : lines) tot_sz += l.size();
+    out_text.reserve(tot_sz);
+    for (const auto& l : lines) out_text.append(l);
+    return true;
 }
 
 bool pp_fetch_source_map_snapshot(PpSourceMapSnapshot& out) {
@@ -902,20 +1031,23 @@ void run_gpu_preprocessor(
     bool save_as_pchs,
     const int8_t* d_tu_pch_id,
     const GpuDiagArena* diag,
-    uint32_t compile_flags)
+    uint32_t compile_flags,
+    PpDepCapture* dep_cap)
 {
     GpuPpCache& C = g_pp_cache;
     C.init_events();
 
     bool linux_hdrs = (vfs.num_force_inc > 0);
     bool heavy_hdrs = (vfs.num_files > 400 || linux_hdrs);
+    const bool keep_macros = (dep_cap && dep_cap->keep_macros_for_dM);
+    const bool rec_incs    = (dep_cap && dep_cap->record_includes && !save_as_pchs);
     CUDA_CHECK(cudaEventRecord(C.e0));
 
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     cudaEvent_t et0{}, et1{}, et2{}, et3{};
     if (tr) { cudaEventCreate(&et0); cudaEventCreate(&et1); cudaEventCreate(&et2); cudaEventCreate(&et3); }
 
-    pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs, compile_flags);
+    pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs, compile_flags, keep_macros);
     if (tr) cudaEventRecord(et0);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
@@ -955,6 +1087,14 @@ void run_gpu_preprocessor(
     // Pass 1: Lean ~30KB SASS k_pp_skeleton_fast + zero-sync CTA-early-cull fallback for rare TUs
     uint32_t* d_p1_prof = nullptr;
     uint32_t* d_fb_diag = nullptr;
+    uint32_t* d_inc_bits = nullptr;
+    uint32_t  inc_words  = 0u;
+    if (rec_incs) {
+        inc_words = (vfs.num_files + 31u) / 32u;
+        if (inc_words == 0u) inc_words = 1u;
+        d_inc_bits = g_pp_tu_inc_bits.ensure<uint32_t>((size_t)num_tus * inc_words);
+        CUDA_CHECK(cudaMemsetAsync(d_inc_bits, 0, sizeof(uint32_t) * (size_t)num_tus * inc_words, 0));
+    }
     if (tr) {
         d_p1_prof = C.p1_prof.ensure<uint32_t>(16);
         d_fb_diag = C.fb_diag.ensure<uint32_t>(4);
@@ -968,7 +1108,7 @@ void run_gpu_preprocessor(
         (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
         (const uint8_t*)C.file_pure_guard.ptr,
         d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
-        d_p1_prof, p1h, iffb, once_words, d_fb_tus, d_cnts + 16, d_fb_diag);
+        d_p1_prof, p1h, iffb, once_words, d_fb_tus, d_cnts + 16, d_fb_diag, d_inc_bits, inc_words);
     if (tr) {
         uint32_t h_num_fb = 0;
         CUDA_CHECK(cudaMemcpy(&h_num_fb, d_cnts + 16, sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -1001,7 +1141,7 @@ void run_gpu_preprocessor(
                 (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
                 (const uint8_t*)C.file_pure_guard.ptr,
                 d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
-                d_p1_prof, p1h, once_words, iffb, d_fb_tus);
+                d_p1_prof, p1h, once_words, iffb, d_fb_tus, nullptr, d_inc_bits, inc_words);
         }
     } else {
         // Zero-sync GPU CTA Early-Cull: when *d_num_fb == 0 (99.9% of warm waves), both kernels exit in <2us!
@@ -1015,7 +1155,7 @@ void run_gpu_preprocessor(
             (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
             (const uint8_t*)C.file_pure_guard.ptr,
             d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
-            nullptr, p1h, once_words, iffb, d_fb_tus, d_cnts + 16);
+            nullptr, p1h, once_words, iffb, d_fb_tus, d_cnts + 16, d_inc_bits, inc_words);
     }
     if (save_as_pchs && num_tus > 0) {
         save_pch_tu_states(C, d_states, num_tus, hash_cap_per_tu, max_macros_per_tu, once_words);
@@ -1240,8 +1380,24 @@ void run_gpu_preprocessor(
     CUDA_CHECK(cudaEventSynchronize(C.e1));
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, C.e0, C.e1));
+
+    if (rec_incs && d_inc_bits && dep_cap) {
+        dep_cap->inc_words_per_tu = inc_words;
+        dep_cap->tu_inc_bits.resize((size_t)num_tus * inc_words);
+        CUDA_CHECK(cudaMemcpy(dep_cap->tu_inc_bits.data(), d_inc_bits,
+                              sizeof(uint32_t) * (size_t)num_tus * inc_words, cudaMemcpyDeviceToHost));
+        if (!g_pp_tmpl_fids_host.empty()) {
+            uint32_t copy_w = (inc_words < (uint32_t)g_pp_tmpl_fids_host.size())
+                                  ? inc_words : (uint32_t)g_pp_tmpl_fids_host.size();
+            for (uint32_t t = 0; t < num_tus; t++) {
+                uint32_t* row = dep_cap->tu_inc_bits.data() + (size_t)t * inc_words;
+                for (uint32_t w = 0; w < copy_w; w++) row[w] |= g_pp_tmpl_fids_host[w];
+            }
+        }
+    }
+
     // Reclaim large PP-only transient scratch buffers asynchronously via CUDA mempool (zero OS page teardown!)
-    if (!save_as_pchs && num_tus >= 256u) {
+    if (!save_as_pchs && !keep_macros && num_tus >= 256u) {
         pp_release_pooled(C.all_macros);
         pp_release_pooled(C.all_hash);
         pp_release_pooled(C.raw_chunks);

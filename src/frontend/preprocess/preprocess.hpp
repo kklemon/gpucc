@@ -3,6 +3,7 @@
 #include "core/diag.hpp"
 #include "frontend/preprocess/pp_types.cuh"
 #include <cstdint>
+#include <string>
 #include <vector>
 
 struct PpSourceMapSnapshot {
@@ -16,7 +17,15 @@ struct PpSourceMapSnapshot {
     std::vector<char>         vfile_text;  // [vfile_text_used]
 };
 
+struct PpDepCapture {
+    bool                  record_includes    = false;
+    bool                  keep_macros_for_dM = false;
+    uint32_t              inc_words_per_tu   = 0;
+    std::vector<uint32_t> tu_inc_bits; // [num_tus * inc_words_per_tu]
+};
+
 bool pp_fetch_source_map_snapshot(PpSourceMapSnapshot& out);
+bool pp_dump_live_macros(uint32_t tu_idx, std::string& out_text);
 
 void pp_invalidate_cache();
 void pp_release_cache();
@@ -29,7 +38,8 @@ void run_gpu_preprocessor(
     bool save_as_pchs = false,
     const int8_t* d_tu_pch_id = nullptr,
     const GpuDiagArena* diag = nullptr,
-    uint32_t compile_flags = 0);
+    uint32_t compile_flags = 0,
+    PpDepCapture* dep_cap = nullptr);
 
 void run_gpu_pp_refresh_pch_states(
     const GpuVfs& vfs,
