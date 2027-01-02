@@ -74,6 +74,8 @@ __global__ __launch_bounds__(256, 3) void k_merkle_sha256_pp_tus(
     uint32_t num_tus,
     uint64_t salt0, uint64_t salt1, uint64_t salt2, uint64_t salt3,
     uint64_t pch_sig_lo, uint64_t pch_sig_hi,
+    const uint64_t* __restrict__ d_pch_closure_sigs,
+    uint32_t num_pch_closure_sigs,
     TuDigest256* __restrict__ d_out_digests)
 {
     // Reuse single 17.4 KB SMEM union across tile staging and Merkle tree reduction!
@@ -202,8 +204,19 @@ __global__ __launch_bounds__(256, 3) void k_merkle_sha256_pp_tus(
         }
 
         int32_t pid = d_tu_pch_id ? (int32_t)d_tu_pch_id[tu_idx] : -1;
-        uint64_t plo = (pid >= 0) ? pch_sig_lo : 0ULL;
-        uint64_t phi = (pid >= 0) ? pch_sig_hi : 0ULL;
+        uint64_t plo = 0ULL;
+        uint64_t phi = 0ULL;
+        uint32_t pid_tag = (uint32_t)pid;
+        if (pid >= 0) {
+            if (d_pch_closure_sigs != nullptr && (uint32_t)pid < num_pch_closure_sigs) {
+                plo = d_pch_closure_sigs[(uint32_t)pid * 2u + 0u];
+                phi = d_pch_closure_sigs[(uint32_t)pid * 2u + 1u];
+                pid_tag = 0x50434832u; // "PCH2": slot-independent per-PCH-closure signature domain
+            } else {
+                plo = pch_sig_lo;
+                phi = pch_sig_hi;
+            }
+        }
 
         uint32_t mw[16];
         mw[0]  = (uint32_t)(salt0 >> 32); mw[1]  = (uint32_t)salt0;
@@ -212,7 +225,7 @@ __global__ __launch_bounds__(256, 3) void k_merkle_sha256_pp_tus(
         mw[6]  = (uint32_t)(salt3 >> 32); mw[7]  = (uint32_t)salt3;
         mw[8]  = (uint32_t)(plo   >> 32); mw[9]  = (uint32_t)plo;
         mw[10] = (uint32_t)(phi   >> 32); mw[11] = (uint32_t)phi;
-        mw[12] = (uint32_t)pid;
+        mw[12] = pid_tag;
         mw[13] = len;
         mw[14] = 0x80000000u;
         mw[15] = (uint32_t)((1024u + 56u) * 8u);
@@ -236,7 +249,9 @@ void launch_merkle_sha256_pp_tus(
     uint32_t num_tus,
     uint64_t salt0, uint64_t salt1, uint64_t salt2, uint64_t salt3,
     uint64_t pch_sig_lo, uint64_t pch_sig_hi,
-    TuDigest256* d_out_digests)
+    TuDigest256* d_out_digests,
+    const uint64_t* d_pch_closure_sigs,
+    uint32_t num_pch_closure_sigs)
 {
     if (num_tus == 0u || !d_out_digests) return;
     static bool s_carveout_set = false;
@@ -246,7 +261,8 @@ void launch_merkle_sha256_pp_tus(
     }
     k_merkle_sha256_pp_tus<<<num_tus, 256>>>(
         d_src, d_tus, d_tu_pch_id, num_tus,
-        salt0, salt1, salt2, salt3, pch_sig_lo, pch_sig_hi, d_out_digests);
+        salt0, salt1, salt2, salt3, pch_sig_lo, pch_sig_hi,
+        d_pch_closure_sigs, num_pch_closure_sigs, d_out_digests);
 }
 
 } // namespace tucache

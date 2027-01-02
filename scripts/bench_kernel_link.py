@@ -18,7 +18,9 @@ Supported --mode values:
 import argparse
 import concurrent.futures
 import glob
+import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -34,7 +36,13 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import bench_edit_scenarios as edit_mod
+
+REPO_ROOT = SCRIPT_DIR.parent
 
 # Resolve benchmarks directory (works both in main checkout and git worktrees)
 BENCH_DIR = REPO_ROOT / "benchmarks"
@@ -46,6 +54,80 @@ if not BENCH_DIR.is_dir():
 ALL_TARGETS = ["zlib", "lua", "sqlite", "linux_boot_695", "linux_boot_ext_1648"]
 KERNEL_TARGETS = {"linux_boot_695", "linux_boot_ext_1648"}
 USERSPACE_TARGETS = {"zlib", "lua", "sqlite"}
+ALL_SCENARIOS = ("default", "full", "objects", "unchanged", "leaf", "resize", "header", "config", "repair")
+EDIT_SCENARIOS = set(edit_mod.EDIT_SCENARIOS)
+
+CANONICAL_EXPERIMENTS = (
+    "manifest",
+    "replay",
+    "patch",
+    "parse",
+    "inline",
+    "decl",
+    "bfs",
+    "headers",
+    "views",
+    "writev",
+    "pipeline",
+    "startup",
+)
+_EXP_ORDER = {name: i for i, name in enumerate(CANONICAL_EXPERIMENTS)}
+
+
+def env_flag_truthy(val: Optional[str]) -> bool:
+    if val is None or val == "":
+        return False
+    return val.strip().lower() not in ("0", "false", "off", "no")
+
+
+def parse_experiments_spec(raw: Optional[str]) -> Tuple[bool, List[str], str]:
+    """Parse GPUCC_EXPERIMENTS matching src/core/experiments.hpp semantics."""
+    if raw is None or not raw.strip():
+        return True, [], ""
+    parts = [p.strip() for p in raw.strip().split(",")]
+    if any(not p for p in parts):
+        return False, [], f"empty token in GPUCC_EXPERIMENTS ({raw!r})"
+    if "none" in parts:
+        if len(parts) > 1:
+            return False, [], f"'none' cannot be combined with other tokens ({raw!r})"
+        return True, [], ""
+    seen = set()
+    for tok in parts:
+        if tok not in _EXP_ORDER:
+            return False, [], f"unknown experiment {tok!r}"
+        seen.add(tok)
+    if "replay" in seen and "manifest" not in seen:
+        return False, [], "experiment 'replay' requires 'manifest'"
+    if "patch" in seen and "manifest" not in seen:
+        return False, [], "experiment 'patch' requires 'manifest'"
+    ordered = sorted(seen, key=lambda x: _EXP_ORDER[x])
+    return True, ordered, ""
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect_output_file(path: Path, min_mtime_ns: int = 0) -> Dict[str, Any]:
+    if not path.is_file():
+        return {"path": str(path), "exists": False, "bytes": 0, "sha256": None, "mtime_ns": 0, "stale": False}
+    st = path.stat()
+    stale = bool(min_mtime_ns > 0 and st.st_mtime_ns < min_mtime_ns)
+    return {
+        "path": str(path),
+        "exists": True,
+        "bytes": int(st.st_size),
+        "sha256": sha256_file(path) if st.st_size > 0 else "",
+        "mtime_ns": int(st.st_mtime_ns),
+        "stale": stale,
+    }
 
 
 def resolve_bin(name: str) -> str:
@@ -80,6 +162,21 @@ def parse_gpu_profile(out_text: str) -> Dict[str, Any]:
     for k, v in re.findall(r"([A-Za-z0-9_+()]+)=([\d.]+)ms", out_text):
         res[k] = float(v)
     return res
+
+
+def parse_gpu_stats(out_text: str) -> Optional[Dict[str, Any]]:
+    """Parse structured `[gpucc stats] {...}` JSON line emitted by --profile."""
+    last_obj: Optional[Dict[str, Any]] = None
+    for line in out_text.splitlines():
+        if line.startswith("[gpucc stats] "):
+            payload = line[len("[gpucc stats] "):].strip()
+            try:
+                parsed = json.loads(payload)
+                if isinstance(parsed, dict):
+                    last_obj = parsed
+            except json.JSONDecodeError:
+                continue
+    return last_obj
 
 
 def run_cmd(
@@ -174,11 +271,12 @@ def discover_kernel_non_c_objects(src_root: str, ref_dir: str, cfiles: List[str]
     group_non_c: List[str] = []
 
     def ar_members(ar_rel: str) -> List[str]:
-        arp = os.path.join(src_root, ar_rel)
-        if not os.path.exists(arp):
-            return []
-        out = subprocess.check_output(["ar", "t", ar_rel], cwd=src_root, text=True)
-        return [m.strip() for m in out.splitlines() if m.strip()]
+        for base in (ref_dir, src_root):
+            arp = os.path.join(base, ar_rel)
+            if os.path.exists(arp):
+                out = subprocess.check_output(["ar", "t", ar_rel], cwd=base, text=True)
+                return [m.strip() for m in out.splitlines() if m.strip()]
+        return []
 
     for m in ar_members("vmlinux.a"):
         if m not in c_objs:
@@ -565,12 +663,236 @@ def verify_qemu_boot(
 # Benchmark Executors
 # ---------------------------------------------------------------------------
 
-def summarize_times(samples_ms: List[float]) -> Dict[str, float]:
-    return {
-        "best_ms": round(min(samples_ms), 2),
-        "median_ms": round(statistics.median(samples_ms), 2),
+def nearest_rank_p95(samples_ms: List[float]) -> float:
+    if not samples_ms:
+        return 0.0
+    xs = sorted(samples_ms)
+    idx = max(0, min(len(xs) - 1, math.ceil(0.95 * len(xs)) - 1))
+    return xs[idx]
+
+
+def summarize_times(
+    samples_ms: List[float],
+    sample_records: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {
+        "best_ms": round(min(samples_ms), 2) if samples_ms else 0.0,
+        "median_ms": round(statistics.median(samples_ms), 2) if samples_ms else 0.0,
+        "p95_ms": round(nearest_rank_p95(samples_ms), 2) if samples_ms else 0.0,
         "samples_ms": [round(x, 2) for x in samples_ms],
     }
+    if sample_records is not None:
+        summary["samples"] = sample_records
+        if sample_records:
+            best_rec = min(
+                sample_records,
+                key=lambda r: (float(r.get("wall_ms", float("inf"))), int(r.get("sample_id", 0))),
+            )
+            summary["best_sample_id"] = best_rec.get("sample_id")
+            summary["best_profile"] = best_rec.get("profile", {})
+        else:
+            summary["best_sample_id"] = None
+            summary["best_profile"] = {}
+    return summary
+
+
+def build_sample_record(
+    sample_id: int,
+    scenario: str,
+    wall_ms: float,
+    rc: int,
+    timed_out: bool,
+    out_text: str,
+    outputs: Optional[Dict[str, Dict[str, Any]]] = None,
+    stderr_file: Optional[str] = None,
+    vmlinux_elf_ok: Optional[bool] = None,
+    vmlinux_elf_errors: Optional[List[str]] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    prof = parse_gpu_profile(out_text)
+    stats = parse_gpu_stats(out_text)
+    rec: Dict[str, Any] = {
+        "sample_id": sample_id,
+        "scenario": scenario,
+        "wall_ms": round(wall_ms, 2),
+        "exit_code": rc,
+        "timed_out": timed_out,
+        "profile": prof,
+        "stats": stats,
+        "effective_experiments": stats.get("effective_experiments") if stats else None,
+        "experiments_spec": stats.get("experiments_spec") if stats else None,
+        "requested": stats.get("requested") if stats else None,
+        "dirty": stats.get("dirty") if stats else None,
+        "preprocessed": stats.get("preprocessed") if stats else None,
+        "pp_visits": stats.get("pp_visits") if stats else None,
+        "compiled": stats.get("compiled") if stats else None,
+        "reused": stats.get("reused") if stats else None,
+        "restored_disk": stats.get("restored_disk") if stats else None,
+        "non_c_objs": stats.get("non_c_objs") if stats else None,
+        "link_mode": stats.get("link_mode") if stats else None,
+        "link_executions": stats.get("link_executions") if stats else None,
+        "waves": stats.get("waves") if stats else None,
+        "fallbacks": stats.get("fallbacks", []) if stats else [],
+        "h2d_bytes": stats.get("h2d_bytes") if stats else None,
+        "d2h_bytes": stats.get("d2h_bytes") if stats else None,
+        "effective_env": stats.get("effective_env") if stats else None,
+    }
+    if outputs is not None:
+        rec["outputs"] = outputs
+        if "vmlinux" in outputs:
+            rec["vmlinux_bytes"] = outputs["vmlinux"].get("bytes", 0)
+            rec["vmlinux_sha256"] = outputs["vmlinux"].get("sha256")
+        if "bzImage" in outputs:
+            rec["bzimage_bytes"] = outputs["bzImage"].get("bytes", 0)
+            rec["bzimage_sha256"] = outputs["bzImage"].get("sha256")
+    if vmlinux_elf_ok is not None:
+        rec["vmlinux_elf_ok"] = vmlinux_elf_ok
+    if vmlinux_elf_errors:
+        rec["vmlinux_elf_errors"] = vmlinux_elf_errors
+    if stderr_file:
+        rec["stderr_file"] = stderr_file
+    if extra:
+        rec.update(extra)
+    return rec
+
+
+def check_sample_path(
+    sample: Dict[str, Any],
+    scenario: str,
+    expected_requested: int,
+    expected_experiments: List[str],
+    prev_outputs: Optional[Dict[str, Optional[str]]] = None,
+    require_outputs: bool = True,
+    strict_determinism: bool = False,
+) -> List[str]:
+    """Validate strict scenario path invariants for one timed sample."""
+    errs: List[str] = []
+    sid = sample.get("sample_id")
+    prefix = f"sample {sid} ({scenario})"
+
+    if sample.get("timed_out"):
+        errs.append(f"{prefix}: timed out")
+    if sample.get("exit_code") != 0:
+        errs.append(f"{prefix}: nonzero exit_code={sample.get('exit_code')}")
+
+    stats = sample.get("stats")
+    if not isinstance(stats, dict):
+        errs.append(f"{prefix}: missing [gpucc stats] counters")
+        return errs
+
+    eff_exp = sample.get("effective_experiments")
+    if eff_exp != expected_experiments:
+        errs.append(
+            f"{prefix}: effective_experiments={eff_exp!r} != expected={expected_experiments!r}"
+        )
+
+    req = sample.get("requested")
+    dirty = sample.get("dirty")
+    pp = sample.get("preprocessed")
+    pp_visits = sample.get("pp_visits")
+    comp = sample.get("compiled")
+    reused = sample.get("reused")
+    link_mode = sample.get("link_mode")
+    link_execs = sample.get("link_executions")
+
+    if req != expected_requested:
+        errs.append(f"{prefix}: requested={req} != expected={expected_requested}")
+
+    if require_outputs:
+        outputs = sample.get("outputs") or {}
+        for name in ("vmlinux", "bzImage"):
+            info = outputs.get(name)
+            if not info or not info.get("exists"):
+                errs.append(f"{prefix}: missing output {name}")
+            elif info.get("bytes", 0) <= 0:
+                errs.append(f"{prefix}: empty output {name}")
+            elif info.get("stale"):
+                errs.append(f"{prefix}: stale output {name}")
+        if sample.get("vmlinux_elf_ok") is False:
+            errs.append(f"{prefix}: vmlinux ELF validation failed: {sample.get('vmlinux_elf_errors')}")
+
+    if scenario == "full":
+        if comp != req:
+            errs.append(f"{prefix}: full requires compiled==requested (got compiled={comp}, requested={req})")
+        if reused != 0:
+            errs.append(f"{prefix}: full requires reused==0 (got reused={reused})")
+        if link_mode not in ("full", "host"):
+            errs.append(f"{prefix}: full requires link_mode in ('full','host'), got {link_mode!r}")
+        if (link_execs or 0) < 1:
+            errs.append(f"{prefix}: full requires link_executions>=1 (got {link_execs})")
+        prof = sample.get("profile") or {}
+        if req and req > 0 and prof and float(prof.get("ParseIR", 0.0)) <= 0.0:
+            errs.append(f"{prefix}: full requires nonzero ParseIR profile time")
+
+    elif scenario == "objects":
+        if "replay" in expected_experiments or "patch" in expected_experiments:
+            errs.append(f"{prefix}: objects scenario excludes replay/patch experiments")
+        if comp != 0:
+            errs.append(f"{prefix}: objects requires compiled==0 (got compiled={comp})")
+        if reused != req:
+            errs.append(f"{prefix}: objects requires reused==requested (got reused={reused}, requested={req})")
+        if link_mode != "full":
+            errs.append(f"{prefix}: objects requires link_mode=='full' (got {link_mode!r})")
+        if (link_execs or 0) < 1:
+            errs.append(f"{prefix}: objects requires link_executions>=1 (got {link_execs})")
+        if "manifest" in expected_experiments:
+            if pp != 0 or pp_visits != 0:
+                errs.append(
+                    f"{prefix}: objects with manifest requires preprocessed==0 and pp_visits==0 "
+                    f"(got preprocessed={pp}, pp_visits={pp_visits})"
+                )
+
+    elif scenario == "unchanged":
+        if "replay" in expected_experiments:
+            if link_mode != "replay":
+                errs.append(f"{prefix}: unchanged+replay requires link_mode=='replay' (got {link_mode!r})")
+            if pp != 0 or pp_visits != 0 or comp != 0 or (link_execs or 0) != 0:
+                errs.append(
+                    f"{prefix}: unchanged+replay requires zero PP/compile/link "
+                    f"(pp={pp}, pp_visits={pp_visits}, compiled={comp}, link_executions={link_execs})"
+                )
+        elif "manifest" in expected_experiments:
+            if comp != 0 or reused != req or pp != 0 or pp_visits != 0:
+                errs.append(
+                    f"{prefix}: unchanged+manifest requires compiled==0, reused==requested, zero PP "
+                    f"(comp={comp}, reused={reused}, pp={pp}, pp_visits={pp_visits})"
+                )
+        else:
+            if comp != 0 or reused != req:
+                errs.append(
+                    f"{prefix}: unchanged requires compiled==0 and reused==requested "
+                    f"(got compiled={comp}, reused={reused}, requested={req})"
+                )
+        if prev_outputs:
+            drifted = False
+            for k in ("vmlinux_sha256", "bzimage_sha256"):
+                if prev_outputs.get(k) and sample.get(k) != prev_outputs.get(k):
+                    drifted = True
+                    if strict_determinism or "replay" in expected_experiments:
+                        errs.append(f"{prefix}: unchanged output {k} drifted across repeats")
+            if drifted:
+                sample["output_hash_drifted"] = True
+
+    elif scenario in ("leaf", "resize", "header", "config"):
+        if (dirty or 0) < 1 or (comp or 0) < 1:
+            errs.append(f"{prefix}: edit scenario requires dirty>=1 and compiled>=1 (dirty={dirty}, compiled={comp})")
+        if (comp or 0) + (reused or 0) != req:
+            errs.append(f"{prefix}: compiled+reused != requested ({comp}+{reused}!={req})")
+        if link_mode not in ("patch", "full", "host"):
+            errs.append(f"{prefix}: unexpected link_mode={link_mode!r}")
+        if prev_outputs:
+            if prev_outputs.get("vmlinux_sha256") and sample.get("vmlinux_sha256") == prev_outputs.get("vmlinux_sha256"):
+                errs.append(f"{prefix}: vmlinux SHA-256 unchanged after edit (stale output or dead edit)")
+            if prev_outputs.get("bzimage_sha256") and sample.get("bzimage_sha256") == prev_outputs.get("bzimage_sha256"):
+                errs.append(f"{prefix}: bzImage SHA-256 unchanged after edit (stale output or dead edit)")
+
+    elif scenario == "repair":
+        if (comp or 0) < 1:
+            errs.append(f"{prefix}: repair valid step requires compiled>=1 (got {comp})")
+        if (comp or 0) + (reused or 0) != req:
+            errs.append(f"{prefix}: compiled+reused != requested ({comp}+{reused}!={req})")
+
+    return errs
 
 
 def bench_userspace(
@@ -739,25 +1061,127 @@ def bench_kernel(
     skip_qemu: bool,
     budget_ms: float,
     dry_run: bool,
+    scenario: str = "default",
+    check_path: bool = False,
+    max_median_ms: Optional[float] = None,
+    save_stderr: bool = False,
+    stderr_dir: Optional[Path] = None,
+    edit_root: Optional[Path] = None,
+    verify_edit_ref: bool = False,
+    cmd_timeout: float = 180.0,
+    keep_tmp: bool = False,
+    strict_determinism: bool = False,
+) -> Dict[str, Any]:
+    orig_src_root = spec["src_root"]
+    orig_ref_dir = spec["ref_dir"]
+    tdir = workdir / f"{target}_{mode}"
+    tdir.mkdir(parents=True, exist_ok=True)
+
+    edit_tree_dir: Optional[Path] = None
+    edit_recipe: Optional[edit_mod.EditRecipe] = None
+    edit_target_file: Optional[Path] = None
+    edit_orig_readonly_file: Optional[Path] = None
+    edit_orig_text: Optional[str] = None
+    edit_mtime_ns: int = 0
+
+    if scenario in EDIT_SCENARIOS and mode == "gpu-single-cmd" and not dry_run:
+        eroot = edit_root if edit_root is not None else Path(f"/dev/shm/gpucc_edit_bench_{os.getpid()}")
+        edit_tree_dir = eroot / f"{target}_{scenario}"
+        spec, _ = edit_mod.prepare_isolated_edit_tree(spec, edit_tree_dir)
+        edit_recipe = edit_mod.get_kernel_edit_recipe(scenario, Path(spec["src_root"]))
+        edit_target_file = Path(spec["src_root"]) / edit_recipe.rel_path
+        edit_orig_readonly_file = Path(orig_src_root) / edit_recipe.rel_path
+        edit_orig_text = edit_target_file.read_text(encoding="utf-8")
+        edit_mtime_ns = os.lstat(edit_target_file).st_mtime_ns
+
+    try:
+        return _bench_kernel_inner(
+            target=target,
+            spec=spec,
+            mode=mode,
+            tdir=tdir,
+            gpucc_bin=gpucc_bin,
+            client_bin=client_bin,
+            sock=sock,
+            repeats=repeats,
+            jobs=jobs,
+            warm_only=warm_only,
+            skip_qemu=skip_qemu,
+            budget_ms=budget_ms,
+            dry_run=dry_run,
+            scenario=scenario,
+            check_path=check_path,
+            max_median_ms=max_median_ms,
+            save_stderr=save_stderr,
+            stderr_dir=stderr_dir,
+            verify_edit_ref=verify_edit_ref,
+            cmd_timeout=cmd_timeout,
+            edit_tree_dir=edit_tree_dir,
+            edit_recipe=edit_recipe,
+            edit_target_file=edit_target_file,
+            edit_orig_readonly_file=edit_orig_readonly_file,
+            edit_orig_text=edit_orig_text,
+            edit_mtime_ns=edit_mtime_ns,
+            orig_src_root=orig_src_root,
+            orig_ref_dir=orig_ref_dir,
+            strict_determinism=strict_determinism,
+        )
+    finally:
+        if edit_tree_dir is not None and edit_tree_dir.exists() and not keep_tmp:
+            shutil.rmtree(edit_tree_dir, ignore_errors=True)
+
+
+def _bench_kernel_inner(
+    target: str,
+    spec: Dict[str, Any],
+    mode: str,
+    tdir: Path,
+    gpucc_bin: str,
+    client_bin: str,
+    sock: str,
+    repeats: int,
+    jobs: int,
+    warm_only: bool,
+    skip_qemu: bool,
+    budget_ms: float,
+    dry_run: bool,
+    scenario: str,
+    check_path: bool,
+    max_median_ms: Optional[float],
+    save_stderr: bool,
+    stderr_dir: Optional[Path],
+    verify_edit_ref: bool,
+    cmd_timeout: float,
+    edit_tree_dir: Optional[Path],
+    edit_recipe: Optional[edit_mod.EditRecipe],
+    edit_target_file: Optional[Path],
+    edit_orig_readonly_file: Optional[Path],
+    edit_orig_text: Optional[str],
+    edit_mtime_ns: int,
+    orig_src_root: str,
+    orig_ref_dir: str,
+    strict_determinism: bool = False,
 ) -> Dict[str, Any]:
     src_root = spec["src_root"]
     ref_dir = spec["ref_dir"]
     cfiles = load_list(spec["cfiles_list"])
     whole_non_c, group_non_c = discover_kernel_non_c_objects(src_root, ref_dir, cfiles)
 
-    tdir = workdir / f"{target}_{mode}"
-    tdir.mkdir(parents=True, exist_ok=True)
     res: Dict[str, Any] = {
         "target": target,
         "label": spec["label"],
         "mode": mode,
+        "scenario": scenario,
         "c_files": len(cfiles),
         "non_c_objs": len(whole_non_c) + len(group_non_c),
         "budget_ms": budget_ms,
     }
+    if max_median_ms is not None:
+        res["max_median_ms"] = max_median_ms
 
     vmlinux_path: Optional[Path] = None
     bzimage_path: Optional[Path] = None
+    path_check_errors: List[str] = []
 
     if mode == "gpu-single-cmd":
         vmlinux_path = tdir / "vmlinux"
@@ -768,9 +1192,10 @@ def bench_kernel(
         c_by_rel_o = {os.path.relpath(c, src_root)[:-2] + ".o": c for c in cfiles}
         ordered_inputs: List[str] = []
         used_c: set = set()
-        arp_vmlinux = os.path.join(src_root, "vmlinux.a")
+        ar_base = ref_dir if os.path.exists(os.path.join(ref_dir, "vmlinux.a")) else src_root
+        arp_vmlinux = os.path.join(ar_base, "vmlinux.a")
         if os.path.exists(arp_vmlinux):
-            ar_out = subprocess.check_output(["ar", "t", "vmlinux.a"], cwd=src_root, text=True)
+            ar_out = subprocess.check_output(["ar", "t", "vmlinux.a"], cwd=ar_base, text=True)
             for m in (x.strip() for x in ar_out.splitlines() if x.strip()):
                 if m in c_by_rel_o:
                     ordered_inputs.append(c_by_rel_o[m])
@@ -807,47 +1232,457 @@ def bench_kernel(
                 cmd += ["-Wl,--start-group"] + group_non_c + ["-Wl,--end-group"]
             return cmd
 
+        req_env = dict(os.environ)
+        env_overrides: Dict[str, str] = {}
+        if scenario == "full" and "GPUCC_NO_TU_CACHE" not in req_env:
+            req_env["GPUCC_NO_TU_CACHE"] = "1"
+            env_overrides["GPUCC_NO_TU_CACHE"] = "1"
+
+        exp_ok, expected_experiments, exp_err = parse_experiments_spec(req_env.get("GPUCC_EXPERIMENTS"))
+        res["repro"] = {
+            "cwd": src_root,
+            "standalone_argv": make_cmd(False),
+            "daemon_argv": make_cmd(True),
+            "ordered_inputs_rsp": str(ordered_rsp),
+            "ordered_inputs_count": len(ordered_inputs),
+            "scenario": scenario,
+            "env_overrides": env_overrides,
+            "experiments_raw": req_env.get("GPUCC_EXPERIMENTS", ""),
+        }
+
         if dry_run:
             res["dry_run_cmds"] = {
                 "cold_preview": make_cmd(False)[:28] + [f"... ({len(whole_non_c)} whole + {len(group_non_c)} group non-C .o)"],
                 "warm_preview": make_cmd(True)[:30] + [f"... ({len(whole_non_c)} whole + {len(group_non_c)} group non-C .o)"],
+                "standalone_argv": make_cmd(False),
+                "daemon_argv": make_cmd(True),
+                "cwd": src_root,
+                "ordered_inputs_rsp": str(ordered_rsp),
                 "qemu_initrd": spec["initrd"],
                 "qemu_smp": spec["smp"],
             }
             res["ok"] = True
             return res
 
-        if not warm_only:
+        if not exp_ok:
+            res["ok"] = False
+            res["error"] = f"invalid GPUCC_EXPERIMENTS: {exp_err}"
+            return res
+
+        capture_stderr = save_stderr or env_flag_truthy(req_env.get("GPUCC_TRACE"))
+        eff_stderr_dir = stderr_dir if stderr_dir is not None else (tdir / "stderr")
+        if capture_stderr:
+            eff_stderr_dir.mkdir(parents=True, exist_ok=True)
+
+        def write_stderr_log(tag: str, err_text: str) -> Optional[str]:
+            if not capture_stderr:
+                return None
+            p = eff_stderr_dir / f"{target}_{mode}_{scenario}_{tag}.stderr.log"
+            p.write_text(err_text, encoding="utf-8")
+            return str(p)
+
+        def inspect_kernel_outputs() -> Tuple[Dict[str, Dict[str, Any]], bool, List[str]]:
+            outs = {
+                "vmlinux": inspect_output_file(vmlinux_path),
+                "bzImage": inspect_output_file(bzimage_path),
+            }
+            ok_e, errs_e = verify_vmlinux_elf(vmlinux_path) if outs["vmlinux"]["exists"] else (False, ["vmlinux missing"])
+            return outs, ok_e, errs_e
+
+        if not warm_only and scenario not in EDIT_SCENARIOS:
             cold_ms: List[float] = []
-            for _ in range(repeats):
+            cold_samples: List[Dict[str, Any]] = []
+            for idx in range(1, repeats + 1):
                 for p in (vmlinux_path, bzimage_path):
                     if p.exists():
                         p.unlink()
-                rc, out, err, to, dt = run_cmd(make_cmd(False), cwd=src_root, timeout=180.0)
+                rc, out, err, to, dt = run_cmd(make_cmd(False), cwd=src_root, timeout=cmd_timeout, env=req_env)
+                wall_ms = dt * 1000.0
+                sfile = write_stderr_log(f"cold_{idx:03d}", err)
+                outs, ok_e, errs_e = inspect_kernel_outputs()
+                srec = build_sample_record(
+                    sample_id=idx,
+                    scenario=scenario,
+                    wall_ms=wall_ms,
+                    rc=rc,
+                    timed_out=to,
+                    out_text=out,
+                    outputs=outs,
+                    stderr_file=sfile,
+                    vmlinux_elf_ok=ok_e,
+                    vmlinux_elf_errors=errs_e if not ok_e else None,
+                )
+                cold_samples.append(srec)
                 if to or rc != 0:
+                    res["cold"] = summarize_times(cold_ms, cold_samples)
                     res["ok"] = False
-                    res["error"] = f"cold gpu-single-cmd failed (rc={rc}): {(out + err)[-800:]}"
+                    res["error"] = f"cold gpu-single-cmd failed (rc={rc}, timeout={to}): {(out + err)[-800:]}"
                     return res
-                cold_ms.append(dt * 1000.0)
-            res["cold"] = summarize_times(cold_ms)
+                cold_ms.append(wall_ms)
+            res["cold"] = summarize_times(cold_ms, cold_samples)
 
         warm_ms: List[float] = []
+        warm_samples: List[Dict[str, Any]] = []
         last_prof: Dict[str, Any] = {}
-        for idx in range(repeats + 1):
+        prev_hashes: Optional[Dict[str, Optional[str]]] = None
+        baseline_a_hashes: Optional[Dict[str, Optional[str]]] = None
+        edit_meta: Dict[str, Any] = {}
+
+        if scenario in EDIT_SCENARIOS:
+            assert edit_recipe is not None and edit_target_file is not None and edit_orig_text is not None
+            edit_meta = {
+                "scenario": scenario,
+                "edit_tree": str(edit_tree_dir),
+                "rel_path": edit_recipe.rel_path,
+                "description": edit_recipe.description,
+                "expected_min_compiled": edit_recipe.expected_min_compiled,
+            }
+
+            # Warmup on clean baseline state A
             for p in (vmlinux_path, bzimage_path):
                 if p.exists():
                     p.unlink()
-            rc, out, err, to, dt = run_cmd(make_cmd(True), cwd=src_root, timeout=180.0)
+            rc, out, err, to, dt = run_cmd(make_cmd(True), cwd=src_root, timeout=cmd_timeout, env=req_env)
+            write_stderr_log("warmup_state_a", err)
             if to or rc != 0:
                 res["ok"] = False
-                res["error"] = f"warm gpu-single-cmd failed (rc={rc}): {(out + err)[-800:]}"
+                res["error"] = f"warmup state A failed (rc={rc}, timeout={to}): {(out + err)[-800:]}"
                 return res
-            if idx > 0:
-                warm_ms.append(dt * 1000.0)
-                last_prof = parse_gpu_profile(out)
-        res["warm"] = summarize_times(warm_ms)
+            a_outs, a_elf_ok, a_elf_errs = inspect_kernel_outputs()
+            if not a_elf_ok or not a_outs["bzImage"]["exists"]:
+                res["ok"] = False
+                res["error"] = f"warmup state A output invalid: elf={a_elf_errs}, bz={a_outs['bzImage']}"
+                return res
+            baseline_a_hashes = {
+                "vmlinux_sha256": a_outs["vmlinux"]["sha256"],
+                "bzimage_sha256": a_outs["bzImage"]["sha256"],
+            }
+            baseline_a_vmlinux_bytes = vmlinux_path.read_bytes()
+            baseline_a_size = len(baseline_a_vmlinux_bytes)
+            prev_hashes = dict(baseline_a_hashes)
+            edit_meta["baseline_a_hashes"] = baseline_a_hashes
+            edit_meta["baseline_a_vmlinux_bytes"] = baseline_a_size
+            edit_meta["warmup_wall_ms"] = round(dt * 1000.0, 2)
+
+            last_edit_bz_copy: Optional[Path] = None
+
+            for seq in range(1, repeats + 1):
+                extra_fields: Dict[str, Any] = {"edit_seq": seq}
+
+                if scenario == "repair":
+                    assert edit_recipe.invalid_replacement is not None
+                    # Step 1 (untimed): inject invalid C and assert failure with zero published outputs
+                    edit_mtime_ns = edit_mod.apply_recipe_edit(
+                        edit_target_file,
+                        edit_orig_text,
+                        edit_recipe.anchor,
+                        edit_recipe.invalid_replacement,
+                        orig_readonly_file=edit_orig_readonly_file,
+                        prev_mtime_ns=edit_mtime_ns,
+                    )
+                    for p in (vmlinux_path, bzimage_path):
+                        if p.exists():
+                            p.unlink()
+                    irc, iout, ierr, ito, idt = run_cmd(make_cmd(True), cwd=src_root, timeout=cmd_timeout, env=req_env)
+                    write_stderr_log(f"repair_invalid_{seq:03d}", ierr)
+                    inv_vmlinux = vmlinux_path.exists()
+                    inv_bz = bzimage_path.exists()
+                    extra_fields["invalid_step"] = {
+                        "exit_code": irc,
+                        "timed_out": ito,
+                        "wall_ms": round(idt * 1000.0, 2),
+                        "has_diagnostic": bool((ierr + iout).strip()),
+                        "published_vmlinux": inv_vmlinux,
+                        "published_bzimage": inv_bz,
+                    }
+                    inv_errs: List[str] = []
+                    if ito:
+                        inv_errs.append(f"sample {seq} (repair invalid): timed out")
+                    if irc == 0:
+                        inv_errs.append(f"sample {seq} (repair invalid): unexpectedly succeeded (rc=0)")
+                    if not (ierr + iout).strip():
+                        inv_errs.append(f"sample {seq} (repair invalid): empty diagnostic output")
+                    if inv_vmlinux or inv_bz:
+                        inv_errs.append(
+                            f"sample {seq} (repair invalid): published stale/failed artifact "
+                            f"(vmlinux={inv_vmlinux}, bzImage={inv_bz})"
+                        )
+                    if inv_errs:
+                        path_check_errors.extend(inv_errs)
+
+                # Apply deterministic unseen valid edit B_seq (outside timer)
+                repl = edit_recipe.make_replacement(seq)
+                edit_mtime_ns = edit_mod.apply_recipe_edit(
+                    edit_target_file,
+                    edit_orig_text,
+                    edit_recipe.anchor,
+                    repl,
+                    orig_readonly_file=edit_orig_readonly_file,
+                    prev_mtime_ns=edit_mtime_ns,
+                )
+                for p in (vmlinux_path, bzimage_path):
+                    if p.exists():
+                        p.unlink()
+
+                rc, out, err, to, dt = run_cmd(make_cmd(True), cwd=src_root, timeout=cmd_timeout, env=req_env)
+                wall_ms = dt * 1000.0
+                sfile = write_stderr_log(f"warm_{seq:03d}", err)
+                outs, ok_e, errs_e = inspect_kernel_outputs()
+                srec = build_sample_record(
+                    sample_id=seq,
+                    scenario=scenario,
+                    wall_ms=wall_ms,
+                    rc=rc,
+                    timed_out=to,
+                    out_text=out,
+                    outputs=outs,
+                    stderr_file=sfile,
+                    vmlinux_elf_ok=ok_e,
+                    vmlinux_elf_errors=errs_e if not ok_e else None,
+                    extra=extra_fields,
+                )
+                warm_samples.append(srec)
+                if to or rc != 0:
+                    res["warm"] = summarize_times(warm_ms, warm_samples)
+                    res["edit"] = edit_meta
+                    res["ok"] = False
+                    res["error"] = f"edit sample {seq} failed (rc={rc}, timeout={to}): {(out + err)[-800:]}"
+                    return res
+
+                warm_ms.append(wall_ms)
+                last_prof = srec["profile"]
+                if check_path:
+                    perrs = check_sample_path(
+                        srec,
+                        scenario=scenario,
+                        expected_requested=len(cfiles),
+                        expected_experiments=expected_experiments,
+                        prev_outputs=prev_hashes,
+                        strict_determinism=strict_determinism,
+                    )
+                    if perrs:
+                        path_check_errors.extend(perrs)
+                prev_hashes = {
+                    "vmlinux_sha256": srec.get("vmlinux_sha256"),
+                    "bzimage_sha256": srec.get("bzimage_sha256"),
+                }
+
+            # Save last edited bzImage before restoring state A so QEMU validates edited kernel too
+            if bzimage_path.is_file():
+                last_edit_bz_copy = tdir / "bzImage_last_edit"
+                shutil.copyfile(bzimage_path, last_edit_bz_copy)
+            cand_last_v_bytes = vmlinux_path.read_bytes() if vmlinux_path.is_file() else b""
+            cand_last_v_sha = sha256_file(vmlinux_path) if vmlinux_path.is_file() else ""
+            cand_last_b_sha = sha256_file(bzimage_path) if bzimage_path.is_file() else ""
+
+            # Restore exact baseline state A on the same daemon and verify recovery!
+            edit_mtime_ns = edit_mod.restore_recipe_original(
+                edit_target_file,
+                edit_orig_text,
+                orig_readonly_file=edit_orig_readonly_file,
+                prev_mtime_ns=edit_mtime_ns,
+            )
+            for p in (vmlinux_path, bzimage_path):
+                if p.exists():
+                    p.unlink()
+            rrc, rout, rerr, rto, rdt = run_cmd(make_cmd(True), cwd=src_root, timeout=cmd_timeout, env=req_env)
+            write_stderr_log("restore_state_a", rerr)
+            rest_outs, rest_elf_ok, rest_elf_errs = inspect_kernel_outputs()
+            rest_v_bytes = vmlinux_path.read_bytes() if vmlinux_path.is_file() else b""
+            rest_diff_bytes = (
+                sum(1 for a, b in zip(baseline_a_vmlinux_bytes, rest_v_bytes) if a != b)
+                + abs(len(baseline_a_vmlinux_bytes) - len(rest_v_bytes))
+            )
+            restore_exact = (
+                not rto
+                and rrc == 0
+                and rest_elf_ok
+                and rest_outs["vmlinux"]["sha256"] == baseline_a_hashes["vmlinux_sha256"]
+                and rest_outs["bzImage"]["sha256"] == baseline_a_hashes["bzimage_sha256"]
+            )
+            rest_stats = parse_gpu_stats(rout) or {}
+            rest_compiled = rest_stats.get("compiled")
+            rest_link_mode = rest_stats.get("link_mode")
+            require_exact_restore = strict_determinism or (rest_link_mode in ("patch", "replay"))
+            restore_ok = restore_exact or (
+                not require_exact_restore
+                and not rto
+                and rrc == 0
+                and rest_elf_ok
+                and rest_outs["bzImage"]["exists"]
+                and len(rest_v_bytes) == baseline_a_size
+                and (rest_diff_bytes <= 16 if rest_compiled == 0 else True)
+            )
+            edit_meta["restore_exact_match"] = restore_exact
+            edit_meta["restore_diff_bytes"] = rest_diff_bytes
+            edit_meta["restore_compiled"] = rest_compiled
+            edit_meta["restore_check_ok"] = restore_ok
+            edit_meta["restore_wall_ms"] = round(rdt * 1000.0, 2)
+            if not restore_ok:
+                path_check_errors.append(
+                    f"restore to baseline state A failed "
+                    f"(rc={rrc}, elf_ok={rest_elf_ok}, diff_bytes={rest_diff_bytes}, "
+                    f"vmlinux={rest_outs['vmlinux']['sha256']} vs {baseline_a_hashes['vmlinux_sha256']})"
+                )
+
+            # Optional standalone fresh reference comparison on last edited state B.
+            # Stop the daemon first so standalone gpucc has the full GPU VRAM cleanly!
+            if verify_edit_ref and cand_last_v_bytes:
+                stop_daemon(client_bin, sock)
+                repl_last = edit_recipe.make_replacement(repeats)
+                edit_mtime_ns = edit_mod.apply_recipe_edit(
+                    edit_target_file,
+                    edit_orig_text,
+                    edit_recipe.anchor,
+                    repl_last,
+                    orig_readonly_file=edit_orig_readonly_file,
+                    prev_mtime_ns=edit_mtime_ns,
+                )
+                ref_out_dir = tdir / "edit_ref_check"
+                ref_out_dir.mkdir(parents=True, exist_ok=True)
+                ref_vmlinux = ref_out_dir / "vmlinux"
+                ref_bz = ref_out_dir / "bzImage"
+                ref_cache = ref_out_dir / "cache"
+                ref_mg = ref_out_dir / "minigas"
+                ref_cache.mkdir(parents=True, exist_ok=True)
+                ref_mg.mkdir(parents=True, exist_ok=True)
+                ref_env = dict(os.environ)
+                ref_env["GPUCC_NO_TU_CACHE"] = "1"
+                ref_env["GPUCC_EXPERIMENTS"] = "none"
+                ref_env["GPUCC_CACHE_DIR"] = str(ref_cache)
+                ref_env["GPUCC_MINIGAS_CACHE_DIR"] = str(ref_mg)
+                ref_cmd = [
+                    gpucc_bin,
+                    "--profile",
+                    "--batch-size", str(spec["batch_size"]),
+                    "--gpu-ld",
+                    "--gpu-kallsyms",
+                    "--gpu-sorttable",
+                    "-T", spec["lds_path"],
+                    "--emit-bzimage", str(ref_bz),
+                    "-o", str(ref_vmlinux),
+                ] + spec["gpu_flags"] + [f"@{ordered_rsp}"]
+                if group_non_c:
+                    ref_cmd += ["-Wl,--start-group"] + group_non_c + ["-Wl,--end-group"]
+                rrc, rout, rerr, rto, _ = run_cmd(ref_cmd, cwd=src_root, timeout=cmd_timeout, env=ref_env)
+                ref_v_bytes = ref_vmlinux.read_bytes() if ref_vmlinux.is_file() else b""
+                ref_diff_bytes = (
+                    sum(1 for a, b in zip(ref_v_bytes, cand_last_v_bytes) if a != b)
+                    + abs(len(ref_v_bytes) - len(cand_last_v_bytes))
+                )
+                ref_exact = (
+                    not rto
+                    and rrc == 0
+                    and ref_vmlinux.is_file()
+                    and ref_bz.is_file()
+                    and sha256_file(ref_vmlinux) == cand_last_v_sha
+                    and sha256_file(ref_bz) == cand_last_b_sha
+                )
+                edit_meta["ref_verify_exact"] = ref_exact
+                edit_meta["ref_verify_diff_bytes"] = ref_diff_bytes
+                edit_meta["ref_verify_ok"] = (
+                    not rto
+                    and rrc == 0
+                    and ref_vmlinux.is_file()
+                    and ref_bz.is_file()
+                    and (ref_exact or (not strict_determinism and len(ref_v_bytes) == len(cand_last_v_bytes)))
+                )
+                if not edit_meta["ref_verify_ok"]:
+                    path_check_errors.append(
+                        f"edit fresh reference mismatch (rc={rrc}, timeout={rto}, diff_bytes={ref_diff_bytes}, err={rerr[-300:]})"
+                    )
+                shutil.rmtree(ref_out_dir, ignore_errors=True)
+                edit_mtime_ns = edit_mod.restore_recipe_original(
+                    edit_target_file,
+                    edit_orig_text,
+                    orig_readonly_file=edit_orig_readonly_file,
+                    prev_mtime_ns=edit_mtime_ns,
+                )
+            res["edit"] = edit_meta
+
+            # Boot QEMU on last edited kernel if available (and not skipped)
+            if last_edit_bz_copy is not None and not skip_qemu:
+                q_edit_ok, q_edit_dt, q_edit_tail = verify_qemu_boot(
+                    last_edit_bz_copy,
+                    spec["initrd"],
+                    spec["smp"],
+                    spec["mem_mb"],
+                    spec["qemu_timeout"],
+                    spec["require_net_ping"],
+                    tdir / "qemu_serial_edit.log",
+                )
+                edit_meta["edit_qemu_boot_ok"] = q_edit_ok
+                edit_meta["edit_qemu_boot_s"] = round(q_edit_dt, 2)
+                if not q_edit_ok:
+                    path_check_errors.append(f"QEMU boot failed on edited kernel: {q_edit_tail[-5:]}")
+
+        else:
+            # Standard warm daemon series: 1 untimed warmup (idx=0) + repeats timed samples (1..repeats)
+            for idx in range(repeats + 1):
+                for p in (vmlinux_path, bzimage_path):
+                    if p.exists():
+                        p.unlink()
+                rc, out, err, to, dt = run_cmd(make_cmd(True), cwd=src_root, timeout=cmd_timeout, env=req_env)
+                wall_ms = dt * 1000.0
+                if idx == 0:
+                    write_stderr_log("warmup", err)
+                    if to or rc != 0:
+                        res["ok"] = False
+                        res["error"] = f"warmup gpu-single-cmd failed (rc={rc}, timeout={to}): {(out + err)[-800:]}"
+                        return res
+                    continue
+
+                sfile = write_stderr_log(f"warm_{idx:03d}", err)
+                outs, ok_e, errs_e = inspect_kernel_outputs()
+                srec = build_sample_record(
+                    sample_id=idx,
+                    scenario=scenario,
+                    wall_ms=wall_ms,
+                    rc=rc,
+                    timed_out=to,
+                    out_text=out,
+                    outputs=outs,
+                    stderr_file=sfile,
+                    vmlinux_elf_ok=ok_e,
+                    vmlinux_elf_errors=errs_e if not ok_e else None,
+                )
+                warm_samples.append(srec)
+                if to or rc != 0:
+                    res["warm"] = summarize_times(warm_ms, warm_samples)
+                    res["ok"] = False
+                    res["error"] = f"warm gpu-single-cmd sample {idx} failed (rc={rc}, timeout={to}): {(out + err)[-800:]}"
+                    return res
+                warm_ms.append(wall_ms)
+                last_prof = srec["profile"]
+                if check_path:
+                    perrs = check_sample_path(
+                        srec,
+                        scenario=scenario,
+                        expected_requested=len(cfiles),
+                        expected_experiments=expected_experiments,
+                        prev_outputs=prev_hashes,
+                        strict_determinism=strict_determinism,
+                    )
+                    if perrs:
+                        path_check_errors.extend(perrs)
+                prev_hashes = {
+                    "vmlinux_sha256": srec.get("vmlinux_sha256"),
+                    "bzimage_sha256": srec.get("bzimage_sha256"),
+                }
+
+        res["warm"] = summarize_times(warm_ms, warm_samples)
+        unique_v_hashes = {s.get("vmlinux_sha256") for s in warm_samples if s.get("vmlinux_sha256")}
+        res["unique_vmlinux_hashes"] = len(unique_v_hashes)
+        res["output_hashes_identical"] = (len(unique_v_hashes) == 1) if warm_samples else False
         res["profile"] = last_prof
+        res["best_profile"] = res["warm"].get("best_profile", {})
         res["budget_pass"] = res["warm"]["best_ms"] < budget_ms
+        if max_median_ms is not None:
+            res["median_budget_pass"] = res["warm"]["median_ms"] <= max_median_ms
+        if check_path or path_check_errors:
+            res["path_check_ok"] = len(path_check_errors) == 0
+            if path_check_errors:
+                res["path_check_errors"] = path_check_errors
 
     elif mode == "gpu-compile-host-ld":
         obj_dir = tdir / "gpucc_objs"
@@ -1028,7 +1863,7 @@ def bench_kernel(
     # Live QEMU boot check
     if skip_qemu:
         res["qemu_skipped"] = True
-        res["ok"] = ok_elf
+        final_ok = ok_elf
     else:
         q_ok, q_dt, q_tail = verify_qemu_boot(
             bzimage_path,
@@ -1042,7 +1877,16 @@ def bench_kernel(
         res["qemu_boot_ok"] = q_ok
         res["qemu_boot_s"] = round(q_dt, 2)
         res["qemu_tail"] = q_tail[-10:]
-        res["ok"] = ok_elf and q_ok
+        final_ok = ok_elf and q_ok
+
+    if path_check_errors:
+        final_ok = False
+        res.setdefault("error", "; ".join(path_check_errors[:5]))
+    if res.get("median_budget_pass") is False:
+        final_ok = False
+        med = res.get("warm", {}).get("median_ms")
+        res["error"] = f"median {med}ms exceeded --max-median-ms {max_median_ms}ms"
+    res["ok"] = final_ok
 
     return res
 
@@ -1127,18 +1971,46 @@ def main() -> int:
         default="all",
         help=f"Comma-separated targets from {ALL_TARGETS} or 'all' / 'kernel' / 'userspace'",
     )
-    ap.add_argument("--repeats", type=int, default=3, help="Timed repeats per measurement (best & median)")
+    ap.add_argument("--repeats", type=int, default=3, help="Timed repeats per measurement (best, median, p95)")
     ap.add_argument("--warm-only", action="store_true", help="Skip cold-start runs and measure warm daemon only")
     ap.add_argument("--jobs", type=int, default=16, help="Parallel GCC jobs for gcc-baseline mode")
     ap.add_argument("--budget-ms", type=float, default=500.0, help="Target compile+link wall budget in ms")
+    ap.add_argument(
+        "--scenario",
+        choices=list(ALL_SCENARIOS),
+        default="default",
+        help="Benchmark scenario contract (default, full, objects, unchanged, leaf, resize, header, config, repair)",
+    )
+    ap.add_argument(
+        "--check-path",
+        action="store_true",
+        help="Assert scenario path invariants, effective GPUCC_EXPERIMENTS, and fresh outputs per sample",
+    )
+    ap.add_argument(
+        "--max-median-ms",
+        type=float,
+        default=None,
+        help="Fail with nonzero exit code if warm median wall time exceeds this threshold (ms)",
+    )
+    ap.add_argument("--save-stderr", action="store_true", help="Save per-sample stderr logs (auto-on with GPUCC_TRACE=1)")
+    ap.add_argument("--stderr-dir", default=None, help="Directory for saved per-sample stderr logs")
+    ap.add_argument("--edit-root", default=None, help="Root directory for isolated mutable edit fixtures (default: /dev/shm)")
+    ap.add_argument("--verify-edit-ref", action="store_true", help="Compare final edit output byte-for-byte against fresh standalone build")
+    ap.add_argument("--strict-determinism", action="store_true", help="Fail --check-path on any byte drift across unchanged repeats or edit restores")
+    ap.add_argument("--cmd-timeout", type=float, default=180.0, help="Per-invocation compiler timeout in seconds")
+    ap.add_argument("--workdir", default=None, help="Optional explicit benchmark working directory")
     ap.add_argument("--gpucc-bin", default=None)
     ap.add_argument("--client-bin", default=None)
     ap.add_argument("--daemon-sock", default=None)
     ap.add_argument("--skip-qemu", action="store_true", help="Skip live QEMU boot check")
     ap.add_argument("--dry-run", action="store_true", help="Validate all paths and print commands without executing")
-    ap.add_argument("--keep-tmp", action="store_true", help="Preserve /tmp/gpucc_klink_bench_<pid>/ after exit")
+    ap.add_argument("--keep-tmp", action="store_true", help="Preserve working directory after exit")
     ap.add_argument("--json-out", default=None, help="Save JSON benchmark report to path")
     args = ap.parse_args()
+
+    if args.repeats < 1:
+        print("ERROR: --repeats must be >= 1", file=sys.stderr)
+        return 2
 
     if args.targets == "all":
         targets = list(ALL_TARGETS)
@@ -1164,8 +2036,13 @@ def main() -> int:
             print(f"  - {m}", file=sys.stderr)
         return 2
 
-    workdir = Path(f"/tmp/gpucc_klink_bench_{os.getpid()}")
+    workdir = Path(args.workdir) if args.workdir else Path(f"/tmp/gpucc_klink_bench_{os.getpid()}")
     workdir.mkdir(parents=True, exist_ok=True)
+    stderr_dir = Path(args.stderr_dir) if args.stderr_dir else None
+    if stderr_dir is None and args.json_out and (args.save_stderr or env_flag_truthy(os.environ.get("GPUCC_TRACE"))):
+        jp = Path(args.json_out)
+        stderr_dir = jp.parent / f"{jp.stem}_stderr"
+    edit_root = Path(args.edit_root) if args.edit_root else None
     owned_sock: Optional[str] = None
     sock = args.daemon_sock
     if not sock:
@@ -1174,8 +2051,11 @@ def main() -> int:
 
     results: List[Dict[str, Any]] = []
     meta = get_system_meta()
+    meta["scenario"] = args.scenario
+    meta["check_path"] = args.check_path
+    meta["max_median_ms"] = args.max_median_ms
     print(f"Workdir: {workdir} (isolated; /tmp/linux-boot* is read-only)")
-    print(f"GPU    : {meta['gpu']} | Commit: {meta['commit']} | Modes: {modes} | Targets: {targets}")
+    print(f"GPU    : {meta['gpu']} | Commit: {meta['commit']} | Modes: {modes} | Targets: {targets} | Scenario: {args.scenario}")
 
     try:
         for mode in modes:
@@ -1183,25 +2063,50 @@ def main() -> int:
                 if owned_sock and not args.dry_run and mode in ("gpu-single-cmd", "gpu-compile-host-ld"):
                     stop_daemon(client_bin, sock)
                 spec = get_target_spec(t)
-                print(f"\n>>> [{mode}] {t}: {spec['label']}", flush=True)
+                print(f"\n>>> [{mode}] {t} ({args.scenario}): {spec['label']}", flush=True)
                 if spec["kind"] == "userspace":
                     r = bench_userspace(
                         t, spec, mode, workdir, gpucc_bin, client_bin, sock,
                         args.repeats, args.jobs, args.warm_only, args.dry_run,
                     )
+                    if args.max_median_ms is not None and "warm" in r and isinstance(r["warm"], dict):
+                        med_ok = r["warm"]["median_ms"] <= args.max_median_ms
+                        r["max_median_ms"] = args.max_median_ms
+                        r["median_budget_pass"] = med_ok
+                        if not med_ok:
+                            r["ok"] = False
+                            r["error"] = f"median {r['warm']['median_ms']}ms exceeded --max-median-ms {args.max_median_ms}ms"
                 else:
                     r = bench_kernel(
                         t, spec, mode, workdir, gpucc_bin, client_bin, sock,
                         args.repeats, args.jobs, args.warm_only, args.skip_qemu,
                         args.budget_ms, args.dry_run,
+                        scenario=args.scenario,
+                        check_path=args.check_path,
+                        max_median_ms=args.max_median_ms,
+                        save_stderr=args.save_stderr,
+                        stderr_dir=stderr_dir,
+                        edit_root=edit_root,
+                        verify_edit_ref=args.verify_edit_ref,
+                        cmd_timeout=args.cmd_timeout,
+                        keep_tmp=args.keep_tmp,
+                        strict_determinism=args.strict_determinism,
                     )
                 results.append(r)
                 if args.dry_run:
                     print(json.dumps(r, indent=2))
                 elif not r.get("ok"):
-                    print(f"  [FAILED] {r.get('error') or r.get('vmlinux_elf_errors') or r.get('qemu_tail')}", flush=True)
+                    print(f"  [FAILED] {r.get('error') or r.get('path_check_errors') or r.get('vmlinux_elf_errors') or r.get('qemu_tail')}", flush=True)
                 else:
-                    print(f"  [OK] {json.dumps({k: v for k, v in r.items() if k not in ('qemu_tail', 'profile')})}", flush=True)
+                    compact = {
+                        k: v for k, v in r.items()
+                        if k not in ("qemu_tail", "profile", "best_profile", "repro")
+                    }
+                    if "warm" in compact and isinstance(compact["warm"], dict):
+                        compact["warm"] = {
+                            k: v for k, v in compact["warm"].items() if k not in ("samples", "best_profile")
+                        }
+                    print(f"  [OK] {json.dumps(compact)}", flush=True)
     finally:
         if owned_sock and not args.dry_run:
             stop_daemon(client_bin, owned_sock)

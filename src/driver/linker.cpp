@@ -1,5 +1,8 @@
 #include "driver/linker.hpp"
+#include "driver/experiments_i.hpp"
+#include "driver/startup_trace.hpp"
 #include "core/dev_utils.cuh"
+#include "core/experiments.hpp"
 #include "daemon/daemon_link_cache.hpp"
 #include "host/elf/ar_reader.hpp"
 #include <algorithm>
@@ -22,9 +25,13 @@
 #include <unordered_set>
 
 #if GPUCC_HAS_GPU_LINKER
+#include "daemon/image_replay_cache.hpp"
+#include "driver/tu_elf_cache.hpp"
 #include "linker/gpu_linker.hpp"
 #include "linker/kernel/fast_bzimage.hpp"
 #include "linker/kernel/gpu_kernel_link.hpp"
+#include "linker/kernel/gpu_klink_pool.hpp"
+#include "linker/kernel/incremental_kernel_link.hpp"
 #endif
 
 namespace {
@@ -200,15 +207,24 @@ void VramLinkArena::reset(size_t num_compiled_tus) {
     for (auto& s : slabs) s.used = 0;
     host_slabs.clear();
     hybrid_owned_objs.clear();
+    pinned_tu_slabs.clear();
+    view_slabs.clear();
+    view_ready_used = 0;
+    view_pinned_host_used = 0;
+    generation++;
+    if (generation == 0u) generation = 1u;
     compiled_tu_objs.assign(num_compiled_tus, VramObjDesc{});
-    pure_gpu_tus       = 0;
-    hybrid_tus         = 0;
-    pure_gpu_d2h_bytes = 0;
-    hybrid_d2h_bytes   = 0;
-    d2d_bytes          = 0;
-    h2d_bytes          = 0;
-    vram_d2d_ms        = 0.0;
-    hybrid_reup_ms     = 0.0;
+    pure_gpu_tus          = 0;
+    hybrid_tus            = 0;
+    pure_gpu_d2h_bytes    = 0;
+    hybrid_d2h_bytes      = 0;
+    d2d_bytes             = 0;
+    h2d_bytes             = 0;
+    view_meta_d2h_bytes   = 0;
+    view_payload_bytes    = 0;
+    view_elided_elf_bytes = 0;
+    vram_d2d_ms           = 0.0;
+    hybrid_reup_ms        = 0.0;
 }
 
 void VramLinkArena::release_device_slabs() {
@@ -246,9 +262,77 @@ void VramLinkArena::release_all() {
         pinned_host_buf = nullptr;
         pinned_host_cap = 0;
     }
+    if (view_pinned_host_buf) {
+        free_vram_arena_pinned(view_pinned_host_buf);
+        view_pinned_host_buf = nullptr;
+        view_pinned_host_cap = 0;
+        view_pinned_host_used = 0;
+    }
+    for (void* ev : view_ready_events) {
+        if (ev) cudaEventDestroy(static_cast<cudaEvent_t>(ev));
+    }
+    view_ready_events.clear();
+    view_ready_used = 0;
+    view_slabs.clear();
     host_slabs.clear();
     hybrid_owned_objs.clear();
+    pinned_tu_slabs.clear();
     compiled_tu_objs.clear();
+}
+
+uint8_t* VramLinkArena::alloc_view_pinned_host(size_t bytes, size_t align) {
+    if (bytes == 0) return nullptr;
+    size_t off = align_up(view_pinned_host_used, align);
+    if (view_pinned_host_buf && off + bytes <= view_pinned_host_cap) {
+        view_pinned_host_used = off + bytes;
+        return view_pinned_host_buf + off;
+    }
+    // Never reallocate if earlier waves already hold pointers into view_pinned_host_buf!
+    if (view_pinned_host_used > 0) return nullptr;
+    if (view_pinned_host_buf) {
+        free_vram_arena_pinned(view_pinned_host_buf);
+        view_pinned_host_buf = nullptr;
+        view_pinned_host_cap = 0;
+    }
+    size_t want = std::max<size_t>(bytes * 2 + (2ULL << 20), 6ULL << 20);
+    size_t thp_sz = (want + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+    void* p = nullptr;
+    if (::posix_memalign(&p, 2ULL << 20, thp_sz) == 0 && p) {
+        ::madvise(p, thp_sz, MADV_HUGEPAGE);
+        volatile char* vp = static_cast<volatile char*>(p);
+        for (size_t off = 0; off < thp_sz; off += (2ULL << 20)) vp[off] = 0;
+        if (cudaHostRegister(p, thp_sz, cudaHostRegisterDefault) == cudaSuccess) {
+            {
+                std::lock_guard<std::mutex> lk(g_thp_pin_mu);
+                g_thp_pin_ptrs.insert(p);
+            }
+            view_pinned_host_buf  = static_cast<uint8_t*>(p);
+            view_pinned_host_cap  = thp_sz;
+            view_pinned_host_used = bytes;
+            return view_pinned_host_buf;
+        }
+        std::free(p);
+    }
+    want = (want + 4095ULL) & ~size_t(4095ULL);
+    if (cudaMallocHost(&view_pinned_host_buf, want) == cudaSuccess) {
+        view_pinned_host_cap = want;
+        view_pinned_host_used = bytes;
+        return view_pinned_host_buf;
+    }
+    return nullptr;
+}
+
+void* VramLinkArena::record_view_ready_event() {
+    cudaEvent_t ev = nullptr;
+    if (view_ready_used < view_ready_events.size()) {
+        ev = static_cast<cudaEvent_t>(view_ready_events[view_ready_used++]);
+    } else {
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return nullptr;
+        view_ready_events.push_back(ev);
+        view_ready_used = view_ready_events.size();
+    }
+    CUDA_CHECK(cudaEventRecord(ev, 0));
+    return ev;
 }
 
 uint8_t* VramLinkArena::ensure_pinned_host(size_t bytes) {
@@ -436,9 +520,7 @@ std::string infer_linux_tree_from_opts(const CliOpts& opt) {
 bool should_use_gpu_linker(const CliOpts& opt) {
     if (opt.force_host_ld || !opt.use_gpu_ld) return false;
     if (opt.ld_emulation == "elf_i386" || opt.ld_emulation == "i386") return false;
-    if (const char* env = getenv("GPUCC_FORCE_HOST_LD")) {
-        if (env[0] && strcmp(env, "0") != 0) return false;
-    }
+    if (gpucc::experiments::env_flag_enabled("GPUCC_FORCE_HOST_LD")) return false;
     return true;
 }
 
@@ -569,6 +651,10 @@ bool build_link_invocation_spec(
                 }
             }
         }
+        if (item.kind == LinkInputKind::ObjectFile || item.kind == LinkInputKind::ArchiveFile) {
+            prof.non_c_objs += !r.vram_objs.empty() ? (uint64_t)r.vram_objs.size()
+                                                    : ((item.kind == LinkInputKind::ObjectFile) ? 1ULL : 0ULL);
+        }
         out_spec.resolved_inputs.push_back(std::move(r));
     }
 
@@ -657,15 +743,43 @@ bool write_output_file_0755(const std::string& path, const uint8_t* data, size_t
 struct PinnedArenaMirror {
     uint8_t* ptr = nullptr;
     size_t   cap = 0;
-    ~PinnedArenaMirror() {
-        if (ptr) cudaFreeHost(ptr);
+    bool     is_thp = false;
+    void release() {
+        if (!ptr) return;
+        if (is_thp) {
+            cudaHostUnregister(ptr);
+            std::free(ptr);
+        } else {
+            cudaFreeHost(ptr);
+        }
+        ptr = nullptr;
+        cap = 0;
+        is_thp = false;
     }
+    ~PinnedArenaMirror() { release(); }
     uint8_t* ensure(size_t need) {
-        if (need <= cap) return ptr;
-        if (ptr) { cudaFreeHost(ptr); ptr = nullptr; cap = 0; }
+        if (need <= cap && ptr) return ptr;
+        release();
         size_t alloc_sz = (need + (4ULL << 20) - 1) & ~((4ULL << 20) - 1);
+        if (gpucc::exp_i::startup_enabled() && alloc_sz >= (2ULL << 20)) {
+            size_t thp_sz = (alloc_sz + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+            void* p = nullptr;
+            if (::posix_memalign(&p, 2ULL << 20, thp_sz) == 0 && p) {
+                ::madvise(p, thp_sz, MADV_HUGEPAGE);
+                volatile char* vp = static_cast<volatile char*>(p);
+                for (size_t off = 0; off < thp_sz; off += (2ULL << 20)) vp[off] = 0;
+                if (cudaHostRegister(p, thp_sz, cudaHostRegisterDefault) == cudaSuccess) {
+                    ptr = static_cast<uint8_t*>(p);
+                    cap = thp_sz;
+                    is_thp = true;
+                    return ptr;
+                }
+                std::free(p);
+            }
+        }
         if (cudaMallocHost(&ptr, alloc_sz) == cudaSuccess) {
             cap = alloc_sz;
+            is_thp = false;
             return ptr;
         }
         return nullptr;
@@ -938,10 +1052,20 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
     opts.max_page_size   = is_linux_vmlinux ? 0x200000ULL : 0x1000ULL;
     opts.emit_symtab     = !is_linux_vmlinux;
     detect_strip_flags(spec, opts.strip_all, opts.strip_debug);
+    if (spec.opt) {
+        if (spec.opt->strip_all) opts.strip_all = true;
+        if (spec.opt->strip_debug) opts.strip_debug = true;
+    }
     if (opts.strip_all) opts.emit_symtab = false;
     opts.reuse_pinned_out = true;
-    const bool use_gpu_bz = !spec.emit_bzimage.empty() && (getenv("GPUCC_NO_GPU_BZIMAGE") == nullptr);
+    const bool use_gpu_bz = !spec.emit_bzimage.empty() && !gpucc::experiments::env_flag_enabled("GPUCC_NO_GPU_BZIMAGE");
+    const bool want_writev = use_gpu_bz && !spec.output_path.empty() && !spec.linux_tree.empty() &&
+                             gpucc_experiment_enabled("writev");
     opts.keep_vmlinux_in_vram = use_gpu_bz;
+    opts.skip_host_vmlinux_d2h = want_writev;
+    if (!spec.emit_bzimage.empty() && !use_gpu_bz) {
+        prof.fallbacks.emplace_back("cpu_bzimage");
+    }
 
     for (const auto& z : spec.z_options) {
         if (z.rfind("max-page-size=", 0) == 0) {
@@ -951,7 +1075,16 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
     }
 
     auto tk0 = Clock::now();
-    // Bulk DMA any active VramLinkArena slabs once into persistent pinned host buffer
+    const bool tr_g = (getenv("GPUCC_TRACE_G") != nullptr);
+    const bool views_on = gpucc_exp_views_enabled();
+    const bool verify_views = gpucc_views_verify_enabled();
+    const bool exp_replay = (spec.replay_cache != nullptr) && spec.opt && gpucc::replay::is_replay_enabled();
+    const bool exp_patch  = gpucc::replay::is_patch_enabled();
+    const bool has_debug_compile = (spec.opt != nullptr) && cf_has_debug(spec.opt->compile_flags);
+    const bool direct_views_no_data = views_on && !verify_views && !exp_replay && !exp_patch && !has_debug_compile;
+    // Bulk DMA any active VramLinkArena slabs once into persistent pinned host buffer.
+    // Under GPUCC_EXPERIMENTS=views (non-verify, non-replay/patch), skip any slab whose objects all have
+    // a direct VramObjView or host pointer — eliminating ~44 MB of redundant slab D2H!
     struct SlabMap {
         uintptr_t d_base = 0;
         size_t    used   = 0;
@@ -959,14 +1092,45 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
     };
     std::vector<SlabMap> slab_maps;
     std::vector<std::vector<uint8_t>> fallback_host_slabs;
+    size_t slab_d2h_bytes = 0;
+    size_t slab_count = 0;
+    auto tslab0 = Clock::now();
     if (spec.arena && !spec.arena->slabs.empty()) {
+        std::vector<uint8_t> need_slab(spec.arena->slabs.size(), direct_views_no_data ? 0u : 1u);
+        if (direct_views_no_data) {
+            for (const auto& item : spec.resolved_inputs) {
+                for (const auto& d : item.vram_objs) {
+                    if (d.view && d.view->valid) continue;
+                    if (d.h_ptr || !d.d_ptr || d.size == 0) continue;
+                    uintptr_t p = reinterpret_cast<uintptr_t>(d.d_ptr);
+                    for (size_t si = 0; si < spec.arena->slabs.size(); ++si) {
+                        const auto& s = spec.arena->slabs[si];
+                        if (s.used == 0 || !s.d_base) continue;
+                        uintptr_t sb = reinterpret_cast<uintptr_t>(s.d_base);
+                        if (p >= sb && (p - sb) + d.size <= s.used) {
+                            need_slab[si] = 1u;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         size_t tot_used = 0;
-        for (const auto& s : spec.arena->slabs) tot_used += align_up(s.used, 16);
+        for (size_t si = 0; si < spec.arena->slabs.size(); ++si) {
+            if (need_slab[si]) tot_used += align_up(spec.arena->slabs[si].used, 16);
+        }
+        auto t_pin0 = Clock::now();
         uint8_t* pin_base = (tot_used > 0) ? s_pin_mirror.ensure(tot_used) : nullptr;
+        if (gpucc::strace::enabled() && tot_used > 0) {
+            gpucc::strace::log("klink.s_pin_mirror_ensure",
+                std::chrono::duration<double, std::milli>(Clock::now() - t_pin0).count(),
+                "mb=%.2f", tot_used / 1048576.0);
+        }
         size_t cur_off = 0;
         slab_maps.reserve(spec.arena->slabs.size());
-        for (const auto& s : spec.arena->slabs) {
-            if (s.used == 0 || !s.d_base) continue;
+        for (size_t si = 0; si < spec.arena->slabs.size(); ++si) {
+            const auto& s = spec.arena->slabs[si];
+            if (!need_slab[si] || s.used == 0 || !s.d_base) continue;
             uint8_t* h_dst = nullptr;
             if (pin_base) {
                 h_dst = pin_base + cur_off;
@@ -976,11 +1140,15 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
                 h_dst = fallback_host_slabs.back().data();
             }
             CUDA_CHECK(cudaMemcpy(h_dst, s.d_base, s.used, cudaMemcpyDeviceToHost));
+            slab_d2h_bytes += s.used;
+            slab_count++;
             slab_maps.push_back(SlabMap{reinterpret_cast<uintptr_t>(s.d_base), s.used, h_dst});
         }
     }
+    auto tslab1 = Clock::now();
 
     std::vector<std::vector<uint8_t>> extra_owned;
+    size_t extra_d2h_objs = 0, extra_d2h_bytes = 0;
     auto resolve_host_ptr = [&](const VramObjDesc& d) -> const uint8_t* {
         if (d.h_ptr) return d.h_ptr;
         if (!d.d_ptr || d.size == 0) return nullptr;
@@ -992,7 +1160,49 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         }
         extra_owned.emplace_back(d.size);
         CUDA_CHECK(cudaMemcpy(extra_owned.back().data(), d.d_ptr, d.size, cudaMemcpyDeviceToHost));
+        extra_d2h_objs++;
+        extra_d2h_bytes += d.size;
         return extra_owned.back().data();
+    };
+
+    uint64_t b2_pure_n = 0, b2_pure_b = 0, b2_hyb_n = 0, b2_hyb_b = 0, b2_ext_n = 0, b2_ext_b = 0;
+    uint64_t b2_has_dptr_n = 0, b2_has_dptr_b = 0, b2_host_only_n = 0, b2_host_only_b = 0, b2_view_n = 0;
+    auto note_b2 = [&](const VramObjDesc& d, bool used_view) {
+        if (!tr_g) return;
+        if (used_view) b2_view_n++;
+        if (d.origin == 0u) { b2_pure_n++; b2_pure_b += d.size; }
+        else if (d.origin == 1u || d.origin == 2u) { b2_hyb_n++; b2_hyb_b += d.size; }
+        else { b2_ext_n++; b2_ext_b += d.size; }
+        if (d.d_ptr || used_view) { b2_has_dptr_n++; b2_has_dptr_b += d.size; }
+        else { b2_host_only_n++; b2_host_only_b += d.size; }
+    };
+
+    const std::vector<gpucc::tucache::TuSlabRange> tu_slab_ranges =
+        views_on ? gpucc::tucache::snapshot_slab_ranges() : std::vector<gpucc::tucache::TuSlabRange>{};
+
+    auto push_vram_mem_obj = [&](const VramObjDesc& d, bool whole_ar, int grp_id) {
+        if (direct_views_no_data && d.view && d.view->valid) {
+            note_b2(d, true);
+            opts.memory_objects.push_back(MemoryObject{
+                d.name, nullptr, d.size, whole_ar, grp_id, nullptr, d.view, d.view->view_id, true
+            });
+            return;
+        }
+        const uint8_t* hp = resolve_host_ptr(d);
+        if (!hp || d.size == 0) return;
+        const VramObjView* vptr = (verify_views && d.view && d.view->valid) ? d.view : nullptr;
+        uint64_t imm_id = 0;
+        bool is_trans = false;
+        if (views_on) {
+            if (d.origin <= 2u) {
+                imm_id = gpucc::tucache::lookup_immutable_id(tu_slab_ranges, hp);
+                if (imm_id == 0u) is_trans = true;
+            }
+        }
+        note_b2(d, vptr != nullptr);
+        opts.memory_objects.push_back(MemoryObject{
+            d.name, hp, d.size, whole_ar, grp_id, d.d_ptr, vptr, imm_id, is_trans
+        });
     };
 
     int cur_group = -1;
@@ -1008,21 +1218,13 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
             case LinkInputKind::CompiledTu:
             case LinkInputKind::ObjectFile:
                 for (const auto& d : item.vram_objs) {
-                    const uint8_t* hp = resolve_host_ptr(d);
-                    if (hp && d.size > 0) {
-                        // Standalone .c/.o inputs are always unconditionally included in GNU ld
-                        opts.memory_objects.push_back(MemoryObject{d.name, hp, d.size, true, -1, d.d_ptr});
-                    }
+                    // Standalone .c/.o inputs are always unconditionally included in GNU ld
+                    push_vram_mem_obj(d, true, -1);
                 }
                 break;
             case LinkInputKind::ArchiveFile:
                 for (const auto& d : item.vram_objs) {
-                    const uint8_t* hp = resolve_host_ptr(d);
-                    if (hp && d.size > 0) {
-                        opts.memory_objects.push_back(MemoryObject{
-                            d.name, hp, d.size, item.whole_archive, item.in_group ? cur_group : -1, d.d_ptr
-                        });
-                    }
+                    push_vram_mem_obj(d, item.whole_archive, item.in_group ? cur_group : -1);
                 }
                 break;
             default:
@@ -1031,6 +1233,137 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
     }
 
     auto tk1 = Clock::now();
+    if (gpucc::strace::enabled()) {
+        gpucc::strace::log("klink.prep_done",
+            std::chrono::duration<double, std::milli>(tk1 - tk0).count(),
+            "objs=%zu", opts.memory_objects.size());
+    }
+    if (tr_g) {
+        double slab_ms = std::chrono::duration<double, std::milli>(tslab1 - tslab0).count();
+        double prep_ms = std::chrono::duration<double, std::milli>(tk1 - tk0).count();
+        fprintf(stderr,
+            "[TRACE-G-B2] slabs=%zu slab_d2h_B=%zu slab_d2h_ms=%.3f | extra_d2h=%zu(%zuB) | prep_total_ms=%.3f | objs=%zu views=%llu [pure=%llu(%lluB) hyb=%llu(%lluB) ext=%llu(%lluB)] [has_dptr=%llu(%lluB) host_only=%llu(%lluB)]\n",
+            slab_count, slab_d2h_bytes, slab_ms, extra_d2h_objs, extra_d2h_bytes, prep_ms,
+            opts.memory_objects.size(), (unsigned long long)b2_view_n,
+            (unsigned long long)b2_pure_n, (unsigned long long)b2_pure_b,
+            (unsigned long long)b2_hyb_n, (unsigned long long)b2_hyb_b,
+            (unsigned long long)b2_ext_n, (unsigned long long)b2_ext_b,
+            (unsigned long long)b2_has_dptr_n, (unsigned long long)b2_has_dptr_b,
+            (unsigned long long)b2_host_only_n, (unsigned long long)b2_host_only_b);
+        fflush(stderr);
+    }
+
+    // Compute Post-Compile Link Identity Key when `replay` is enabled
+    gpucc::replay::Digest256 post_key{};
+    bool have_post_key = false;
+    if (exp_replay) {
+        std::string rerr;
+        gpucc::replay::Sha256Hasher h;
+        h.update_str("POST-COMPILE-KLINK-V1");
+        if (spec.replay_cache->hash_common_link_identity(*spec.opt, spec.linux_tree, !spec.emit_bzimage.empty(), h, rerr)) {
+            h.update_u64(opts.max_page_size);
+            h.update_bool(opts.is_pie);
+            h.update_bool(opts.build_id_sha1);
+            h.update_bool(opts.enable_kallsyms);
+            h.update_bool(opts.enable_sorttable);
+            h.update_bool(opts.emit_symtab);
+            h.update_bool(opts.strip_debug);
+            h.update_bool(opts.strip_all);
+            const size_t nmo = opts.memory_objects.size();
+            h.update_u64((uint64_t)nmo);
+            std::vector<std::pair<uint64_t, uint64_t>> mo_hashes(nmo, {0, 0});
+            FastThreadPool::instance().parallel_for(nmo, opts.num_threads, [&](size_t b, size_t e, int) {
+                for (size_t i = b; i < e; ++i) {
+                    const auto& mo = opts.memory_objects[i];
+                    if (mo.data && mo.size > 0) {
+                        klink_hash_bytes_128(mo.data, mo.size, mo_hashes[i].first, mo_hashes[i].second);
+                    }
+                }
+            });
+            for (size_t i = 0; i < nmo; ++i) {
+                const auto& mo = opts.memory_objects[i];
+                h.update_str(mo.name);
+                h.update_bool(mo.whole_archive);
+                h.update_u32((uint32_t)(mo.whole_archive ? -1 : mo.group_id));
+                h.update_u64((uint64_t)mo.size);
+                h.update_u64(mo_hashes[i].first);
+                h.update_u64(mo_hashes[i].second);
+            }
+            post_key = h.finish();
+            have_post_key = true;
+
+            double pub_ms = 0.0;
+            uint64_t cloned = 0, copied = 0;
+            int rrc = spec.replay_cache->try_post_compile_replay(
+                post_key, spec.output_path, spec.emit_bzimage, pub_ms, cloned, copied, rerr);
+            if (rrc == 1) {
+                prof.link_mode = "replay";
+                prof.link_executions = 0;
+                if (spec.post_replay_key_out) *spec.post_replay_key_out = post_key;
+                if (spec.post_replay_stored_out) *spec.post_replay_stored_out = true;
+                if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
+                    fprintf(stderr, "[TRACE-REPLAY] POST-COMPILE HIT pub=%.2fms cloned=%lluB copied=%lluB\n",
+                            pub_ms, (unsigned long long)cloned, (unsigned long long)copied);
+                    fflush(stderr);
+                }
+                return 0;
+            }
+            if (rrc < 0) {
+                fprintf(stderr, "gpucc: link error: %s\n", rerr.c_str());
+                return 1;
+            }
+        }
+    }
+
+    // Try Persistent Incremental Kernel Linker (`GPUCC_EXPERIMENTS=manifest,patch`)
+    if (exp_patch) {
+        IncrementalPatchReport prep{};
+        std::string perr;
+        PatchOutcome pout = IncrementalLinkCache::instance().try_patch_and_publish(
+            opts, spec.output_path, spec.linux_tree, spec.emit_bzimage, prep, perr);
+        if (pout == PatchOutcome::Patched) {
+            prof.link_mode = "patch";
+            prof.link_executions = 1;
+            if (exp_replay && have_post_key) {
+                std::string serr;
+                if (spec.replay_cache->store_completed_pair(
+                        post_key, nullptr, nullptr, 0,
+                        spec.output_path, nullptr, 0,
+                        spec.emit_bzimage, nullptr, 0,
+                        spec.stat_total_tus, spec.stat_total_tokens,
+                        spec.stat_total_funcs, spec.stat_total_code_bytes, serr)) {
+                    if (spec.post_replay_key_out) *spec.post_replay_key_out = post_key;
+                    if (spec.post_replay_stored_out) *spec.post_replay_stored_out = true;
+                }
+            }
+            if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
+                fprintf(stderr, "[TRACE-PATCH] HIT dirty_objs=%u dirty_secs=%u relocs=%u patched=%lluB crc_blks=%u cloned=%lluB copied=%lluB | detect=%.2fms patch=%.2fms pub=%.2fms total=%.2fms\n",
+                        prep.dirty_objs, prep.dirty_sections, prep.relocs_applied,
+                        (unsigned long long)prep.bytes_patched, prep.crc_blocks_rebuilt,
+                        (unsigned long long)prep.bytes_cloned, (unsigned long long)prep.bytes_copied,
+                        prep.detect_ms, prep.patch_ms, prep.publish_ms, prep.total_ms);
+                fflush(stderr);
+            }
+            return 0;
+        }
+        if (pout == PatchOutcome::LinkError) {
+            fprintf(stderr, "gpucc: link error: %s\n", perr.c_str());
+            return 1;
+        }
+        if (!prep.fallback_reason.empty()) {
+            prof.fallbacks.push_back(std::string("patch:") + prep.fallback_reason);
+        }
+        if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
+            fprintf(stderr, "[TRACE-PATCH] FALLBACK reason=%s dirty_objs=%u (%.2fms)\n",
+                    prep.fallback_reason.c_str(), prep.dirty_objs, prep.total_ms);
+            fflush(stderr);
+        }
+    }
+
+    IncrementalLinkPlan captured_plan;
+    if (exp_patch) {
+        opts.capture_plan_out = &captured_plan;
+    }
     KernelLinkResult res;
     std::string err;
     if (!gpu_kernel_link(opts, res, err)) {
@@ -1038,6 +1371,13 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         return 1;
     }
     auto tk2 = Clock::now();
+    if (gpucc::strace::enabled()) {
+        gpucc::strace::log("klink.gpu_kernel_link_done",
+            std::chrono::duration<double, std::milli>(tk2 - tk1).count(),
+            "parse=%.2f layout=%.2f h2d=%.2f gpu=%.2f ks=%.2f sort=%.2f",
+            res.timings.parse_ms, res.timings.layout_ms, res.timings.stage_h2d_ms,
+            res.timings.gpu_reloc_ms, res.timings.gpu_kallsyms_ms, res.timings.gpu_sorttable_ms);
+    }
 
     std::thread vmlinux_write_thr;
     bool vmlinux_write_ok = true;
@@ -1046,28 +1386,44 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         if (spec.output_path.empty()) return;
         const uint8_t* eptr = res.elf_ptr;
         size_t esz = res.elf_size;
+        if (!eptr && esz > 0) {
+            vmlinux_write_ok = false;
+            vmlinux_write_err = "internal error: attempted host vmlinux write with unmaterialized elf_ptr";
+            return;
+        }
         std::string opath = spec.output_path;
         vmlinux_write_thr = std::thread([eptr, esz, opath, &vmlinux_write_ok, &vmlinux_write_err]() {
             vmlinux_write_ok = write_output_file_0755(opath, eptr, esz, vmlinux_write_err);
         });
     };
 
-    if (!spec.output_path.empty() && !spec.emit_bzimage.empty() && !res.d2h_async_pending) {
-        // Overlap 42 MB vmlinux disk write with in-memory bzImage build + write!
-        start_vmlinux_write_async();
-    } else if (!spec.output_path.empty() && spec.emit_bzimage.empty()) {
-        if (!write_output_file_0755(spec.output_path, res.elf_ptr, res.elf_size, err)) {
-            fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
-            return 1;
-        }
-    }
+    uint64_t bz_d2h_bytes = 0;
 
-    if (!spec.emit_bzimage.empty()) {
+    BzImagePackedLayout bz_layout;
+    bool have_bz_layout = false;
+    if (spec.emit_bzimage.empty()) {
+        if (!spec.output_path.empty()) {
+            if (res.host_elf_state != HostElfState::Ready) {
+                if (!materialize_vmlinux_to_host(res, err)) {
+                    fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+                    return 1;
+                }
+            }
+            if (!write_output_file_0755(spec.output_path, res.elf_ptr, res.elf_size, err)) {
+                fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+                return 1;
+            }
+        }
+    } else {
         if (spec.linux_tree.empty()) {
-            if (vmlinux_write_thr.joinable()) vmlinux_write_thr.join();
             fprintf(stderr, "gpucc: link error: --emit-bzimage requires --linux-tree <dir> or -T <tree>/arch/x86/kernel/vmlinux.lds\n");
             return 1;
         }
+        if (!spec.output_path.empty() && res.host_elf_state == HostElfState::Ready) {
+            // Overlap 42 MB vmlinux disk write with in-memory bzImage build + write!
+            start_vmlinux_write_async();
+        }
+
         BzImageVmlinuxInfo vo;
         auto get_sym = [&](const char* nm) -> uint64_t {
             auto it = res.symbols.find(nm);
@@ -1080,21 +1436,59 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
 
         BzImageTimings bzt{};
         bool bz_ok = false;
+        BzImagePackedLayout* bz_layout_ptr = exp_patch ? &bz_layout : nullptr;
         if (use_gpu_bz && res.d_elf_ptr != nullptr) {
-            bz_ok = build_linux_bzimage_from_vram(
-                res.d_elf_ptr, res.elf_size, vo, spec.linux_tree, spec.emit_bzimage,
-                res.d2h_async_pending,
-                res.d2h_async_pending ? std::function<void()>(start_vmlinux_write_async) : std::function<void()>(),
-                &bzt, err);
+            bool gpu_fallback_recommended = false;
+            if (res.host_elf_state == HostElfState::VramOnly) {
+                // Single-D2H stored-DEFLATE writev path: both bzImage and vmlinux written from h_bz!
+                bz_ok = build_linux_bzimage_from_vram(
+                    res.d_elf_ptr, res.elf_size, vo, spec.linux_tree, spec.emit_bzimage,
+                    false, std::function<void()>(), &bzt, err, 0,
+                    spec.output_path, &gpu_fallback_recommended, bz_layout_ptr, exp_patch);
+            } else {
+                const bool async_d2h = (res.host_elf_state == HostElfState::AsyncD2hPending);
+                bz_ok = build_linux_bzimage_from_vram(
+                    res.d_elf_ptr, res.elf_size, vo, spec.linux_tree, spec.emit_bzimage,
+                    async_d2h,
+                    async_d2h ? std::function<void()>(start_vmlinux_write_async) : std::function<void()>(),
+                    &bzt, err, 0, std::string(), &gpu_fallback_recommended, bz_layout_ptr, exp_patch);
+            }
+            if (bz_ok) {
+                bz_d2h_bytes = bzt.bz_d2h_bytes;
+            } else if (gpu_fallback_recommended) {
+                // Safe fallback to CPU bzImage: materialize d_out_img -> host synchronously first!
+                std::string mat_err;
+                if (!materialize_vmlinux_to_host(res, mat_err)) {
+                    if (vmlinux_write_thr.joinable()) vmlinux_write_thr.join();
+                    fprintf(stderr, "gpucc: bzImage fallback error: %s\n", mat_err.c_str());
+                    return 1;
+                }
+                if (!spec.output_path.empty() && !vmlinux_write_thr.joinable()) {
+                    start_vmlinux_write_async();
+                }
+                err.clear();
+                bz_ok = build_linux_bzimage(res.elf_ptr, res.elf_size, vo, spec.linux_tree,
+                                            spec.emit_bzimage, &bzt, err, 0, bz_layout_ptr, exp_patch);
+            }
         } else {
+            if (res.host_elf_state != HostElfState::Ready) {
+                if (!materialize_vmlinux_to_host(res, err)) {
+                    fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+                    return 1;
+                }
+                if (!spec.output_path.empty() && !vmlinux_write_thr.joinable()) {
+                    start_vmlinux_write_async();
+                }
+            }
             bz_ok = build_linux_bzimage(res.elf_ptr, res.elf_size, vo, spec.linux_tree,
-                                        spec.emit_bzimage, &bzt, err);
+                                        spec.emit_bzimage, &bzt, err, 0, bz_layout_ptr, exp_patch);
         }
         if (!bz_ok) {
             if (vmlinux_write_thr.joinable()) vmlinux_write_thr.join();
             fprintf(stderr, "gpucc: bzImage error: %s\n", err.c_str());
             return 1;
         }
+        have_bz_layout = exp_patch;
         prof.bzimage_ms = bzt.total_ms;
     }
 
@@ -1105,17 +1499,48 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
             return 1;
         }
     }
+
+    // Retain immutable completed artifacts / incremental link plan ONLY AFTER BOTH OUTPUTS SUCCEEDED!
+    const uint8_t* h_vml_ptr = (res.host_elf_state == HostElfState::Ready) ? res.elf_ptr : nullptr;
+    const size_t   h_vml_sz  = h_vml_ptr ? res.elf_size : 0;
+    if (exp_patch && captured_plan.valid) {
+        IncrementalLinkCache::instance().store_full_plan(
+            std::move(captured_plan), spec.output_path, h_vml_ptr, h_vml_sz,
+            spec.emit_bzimage, have_bz_layout ? &bz_layout : nullptr);
+    }
+    if (exp_replay && have_post_key) {
+        std::string serr;
+        if (spec.replay_cache->store_completed_pair(
+                post_key, nullptr, nullptr, 0,
+                spec.output_path, h_vml_ptr, h_vml_sz,
+                spec.emit_bzimage,
+                (have_bz_layout && !bz_layout.bz_bytes.empty()) ? bz_layout.bz_bytes.data() : nullptr,
+                (have_bz_layout && !bz_layout.bz_bytes.empty()) ? bz_layout.bz_bytes.size() : 0,
+                spec.stat_total_tus, spec.stat_total_tokens,
+                spec.stat_total_funcs, spec.stat_total_code_bytes, serr)) {
+            if (spec.post_replay_key_out) *spec.post_replay_key_out = post_key;
+            if (spec.post_replay_stored_out) *spec.post_replay_stored_out = true;
+        }
+    }
     auto tk3 = Clock::now();
-    if (getenv("GPUCC_TRACE")) {
+    if (gpucc::strace::enabled()) {
+        gpucc::strace::log("klink.write_and_bzimage_done",
+            std::chrono::duration<double, std::milli>(tk3 - tk2).count(),
+            "bz=%.2f", prof.bzimage_ms);
+    }
+    if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
         double prep_ms = std::chrono::duration<double, std::milli>(tk1 - tk0).count();
         double kld_ms  = std::chrono::duration<double, std::milli>(tk2 - tk1).count();
         double out_ms  = std::chrono::duration<double, std::milli>(tk3 - tk2).count();
-        fprintf(stderr, "[TRACE-KLINK] prep=%.2fms | klink=%.2fms(parse=%.2f layout=%.2f h2d=%.2f gpu=%.2f ks=%.2f sort=%.2f) | write+bz=%.2fms(bz=%.2fms)\n",
+        fprintf(stderr, "[TRACE-KLINK] prep=%.2fms | klink=%.2fms(parse=%.2f layout=%.2f h2d=%.2f gpu=%.2f ks=%.2f sort=%.2f) | write+bz=%.2fms(bz=%.2fms) | d2h(vml=%lluB bz=%lluB tot=%lluB)\n",
                 prep_ms, kld_ms,
                 res.timings.parse_ms, res.timings.layout_ms,
                 res.timings.stage_h2d_ms, res.timings.gpu_reloc_ms,
                 res.timings.gpu_kallsyms_ms, res.timings.gpu_sorttable_ms,
-                out_ms, prof.bzimage_ms);
+                out_ms, prof.bzimage_ms,
+                (unsigned long long)res.vmlinux_d2h_bytes,
+                (unsigned long long)bz_d2h_bytes,
+                (unsigned long long)(res.vmlinux_d2h_bytes + bz_d2h_bytes));
         fflush(stderr);
     }
     return 0;
@@ -1132,6 +1557,8 @@ int run_gpu_or_fallback_link(LinkInvocationSpec& spec, LinkProfile& prof) {
 #if GPUCC_HAS_GPU_LINKER
     if (want_gpu) {
         prof.used_gpu_linker = true;
+        prof.link_executions = 1;
+        prof.link_mode       = "full";
         int rc = 0;
         if (!spec.linker_script.empty() || spec.gpu_kallsyms || spec.gpu_sorttable || !spec.emit_bzimage.empty()) {
             rc = run_gpu_kernel_link_impl(spec, prof);
@@ -1156,6 +1583,9 @@ int run_gpu_or_fallback_link(LinkInvocationSpec& spec, LinkProfile& prof) {
     }
     // Materialize compiled TUs from VramLinkArena in ONE bulk D2H per slab into fast /dev/shm tmpfs.
     prof.used_gpu_linker = false;
+    prof.link_executions = 1;
+    prof.link_mode       = "host";
+    prof.fallbacks.emplace_back("host_ld");
     std::string tmp_dir;
     std::vector<std::string> mat_tu_paths;
 

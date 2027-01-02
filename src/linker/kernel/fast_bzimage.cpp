@@ -2,16 +2,22 @@
 #include "linker/kernel/gpu_kernel_link.hpp"
 #include "linker/kernel/gpu_klink_pool.hpp"
 #include "core/elf_format.hpp"
+#include "driver/output_writer.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -180,11 +186,6 @@ static const Crc32BlockMatrices& crc32_block_mats() {
     return m;
 }
 
-static bool file_exists(const std::string& p) {
-    struct stat st{};
-    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-
 static bool write_all_file(const std::string& path, const uint8_t* data, size_t len, std::string& err) {
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { err = "Failed to open output file for writing: " + path; return false; }
@@ -199,7 +200,10 @@ static bool write_all_file(const std::string& path, const uint8_t* data, size_t 
         }
         written += (size_t)n;
     }
-    ::close(fd);
+    if (::close(fd) != 0) {
+        err = "Close failed on: " + path;
+        return false;
+    }
     return true;
 }
 
@@ -319,43 +323,202 @@ static std::vector<uint8_t> build_piggy_stub_obj(size_t gz_size, size_t vmlinux_
     return buf;
 }
 
-// Persistent cache for compressed/*.o + setup.bin + compressed/vmlinux link + bzImage output buffer
+// Fast 128-bit content hash (non-cryptographic mixing with full avalanche)
+static void hash_bytes_128(const uint8_t* p, size_t sz, uint64_t& lo, uint64_t& hi) {
+    static constexpr uint64_t P0 = 0x9e3779b97f4a7c15ULL;
+    static constexpr uint64_t P1 = 0xbf58476d1ce4e5b9ULL;
+    static constexpr uint64_t P2 = 0x94d049bb133111ebULL;
+    static constexpr uint64_t P3 = 0x517cc1b727220a95ULL;
+    uint64_t a0 = 14695981039346656037ULL ^ sz;
+    uint64_t a1 = P0 ^ (sz << 1);
+    uint64_t a2 = P1 ^ (sz * P3);
+    uint64_t a3 = P2 ^ (sz >> 1);
+    size_t k = 0;
+    for (; k + 32u <= sz; k += 32u) {
+        uint64_t v0, v1, v2, v3;
+        std::memcpy(&v0, p + k, 8u);
+        std::memcpy(&v1, p + k + 8u, 8u);
+        std::memcpy(&v2, p + k + 16u, 8u);
+        std::memcpy(&v3, p + k + 24u, 8u);
+        a0 = (a0 ^ v0) * P0;
+        a1 = (a1 ^ v1) * P1;
+        a2 = (a2 ^ v2) * P2;
+        a3 = (a3 ^ v3) * P3;
+    }
+    uint64_t h0 = a0 ^ ((a2 << 13) | (a2 >> 51));
+    uint64_t h1 = a1 ^ ((a3 << 17) | (a3 >> 47));
+    for (; k < sz; k += 8u) {
+        uint64_t v = 0;
+        size_t rem = std::min<size_t>(8u, sz - k);
+        std::memcpy(&v, p + k, rem);
+        h0 = (h0 ^ v) * P0;
+        h1 = (h1 ^ (v + P3)) * P1;
+    }
+    h0 ^= (h0 >> 33); h0 *= P1; h0 ^= (h0 >> 29);
+    h1 ^= (h1 >> 33); h1 *= P2; h1 ^= (h1 >> 29);
+    lo = h0 ^ h1;
+    hi = h1 + (h0 * P3);
+}
+
+static bool read_file_vec_raw(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { err = "Failed to open: " + path; return false; }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        err = "Failed to stat regular file: " + path;
+        return false;
+    }
+    out.resize((size_t)st.st_size);
+    size_t got = 0;
+    while (got < out.size()) {
+        ssize_t r = ::read(fd, out.data() + got, out.size() - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            err = "Failed to read: " + path;
+            return false;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    ::close(fd);
+    if (got != out.size()) {
+        out.resize(got);
+    }
+    return true;
+}
+
+static std::string canonicalize_tree_dir(const std::string& tree) {
+    std::error_code ec;
+    auto c = std::filesystem::canonical(tree, ec);
+    if (!ec) return c.string();
+    auto w = std::filesystem::weakly_canonical(tree, ec);
+    if (!ec) return w.string();
+    return tree;
+}
+
+// Persistent cache for compressed/*.o + setup.bin + compressed/vmlinux link + bzImage output buffer.
+// Soundly validated on EVERY call by re-statting all boot inputs (including absence/presence of
+// optional compressed/*.o) plus racy-clean content hashing for recently modified files!
 struct BzImageCache {
+    struct BootFileTrack {
+        std::string path;
+        std::string logical_name;
+        bool required = false;
+        bool existed = false;
+        dev_t st_dev = 0;
+        ino_t st_ino = 0;
+        off_t st_size = 0;
+        time_t mtime_sec = 0;
+        long mtime_nsec = 0;
+        time_t ctime_sec = 0;
+        long ctime_nsec = 0;
+        uint64_t hash_lo = 0;
+        uint64_t hash_hi = 0;
+    };
+
+    std::mutex mu;
     std::string cached_tree;
+    BootTreeStamp cached_stamp;
+    std::vector<BootFileTrack> tracked_files;
     std::string comp_lds_text;
     std::vector<std::vector<uint8_t>> comp_obj_bufs;
     std::vector<std::string> comp_obj_names;
     std::vector<uint8_t> setup_bin;
     std::vector<uint8_t> bzimage_buf;
 
-    // Cached compressed/vmlinux link result keyed by (cached_tree, cached_vmlinux_sz)
+    // Cached compressed/vmlinux link result keyed by (cached_tree, cached_stamp, cached_vmlinux_sz)
     size_t cached_comp_vmlinux_sz = SIZE_MAX;
     KernelLinkResult cached_cres;
 
+    bool validate_tracked_unchanged() const {
+        if (cached_tree.empty() || tracked_files.empty() || setup_bin.empty() || comp_lds_text.empty()) {
+            return false;
+        }
+        struct timespec now_ts{};
+        ::clock_gettime(CLOCK_REALTIME, &now_ts);
+        std::vector<uint8_t> racy_buf;
+        std::string dummy_err;
+        for (const auto& tf : tracked_files) {
+            struct stat st{};
+            bool now_exists = (::stat(tf.path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+            if (now_exists != tf.existed) return false;
+            if (!now_exists) continue;
+            if (st.st_dev != tf.st_dev ||
+                st.st_ino != tf.st_ino ||
+                st.st_size != tf.st_size ||
+                st.st_mtim.tv_sec != tf.mtime_sec ||
+                st.st_mtim.tv_nsec != tf.mtime_nsec ||
+                st.st_ctim.tv_sec != tf.ctime_sec ||
+                st.st_ctim.tv_nsec != tf.ctime_nsec) {
+                return false;
+            }
+            // Git-style racy-clean check: if file was modified within 2s of now, verify exact bytes
+            // so same-jiffy same-size overwrites are ALWAYS detected!
+            int64_t age = (int64_t)now_ts.tv_sec - (int64_t)st.st_mtim.tv_sec;
+            if (age >= -2 && age <= 2) {
+                if (!read_file_vec_raw(tf.path, racy_buf, dummy_err)) return false;
+                uint64_t lo = 0, hi = 0;
+                hash_bytes_128(racy_buf.data(), racy_buf.size(), lo, hi);
+                if (lo != tf.hash_lo || hi != tf.hash_hi) return false;
+            }
+        }
+        return true;
+    }
+
     bool load_tree(const std::string& tree, std::string& err) {
-        if (cached_tree == tree && !setup_bin.empty() && !comp_lds_text.empty()) return true;
+        std::string ctree = canonicalize_tree_dir(tree);
+        if (cached_tree == ctree && validate_tracked_unchanged()) {
+            return true;
+        }
+
+        // Invalidate stale cache before reloading
         cached_tree.clear();
+        cached_stamp = BootTreeStamp{};
+        tracked_files.clear();
         cached_comp_vmlinux_sz = SIZE_MAX;
+        cached_cres = KernelLinkResult{};
+        comp_lds_text.clear();
         comp_obj_bufs.clear();
         comp_obj_names.clear();
         setup_bin.clear();
 
-        auto read_file_vec = [&](const std::string& path, std::vector<uint8_t>& out) -> bool {
-            std::ifstream f(path, std::ios::binary | std::ios::ate);
-            if (!f) { err = "Failed to open: " + path; return false; }
-            size_t sz = (size_t)f.tellg();
-            out.resize(sz);
-            f.seekg(0, std::ios::beg);
-            f.read(reinterpret_cast<char*>(out.data()), (std::streamsize)sz);
-            return true;
+        auto capture_stat = [](const std::string& path, BootFileTrack& tr) {
+            struct stat st{};
+            if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                tr.existed = true;
+                tr.st_dev = st.st_dev;
+                tr.st_ino = st.st_ino;
+                tr.st_size = st.st_size;
+                tr.mtime_sec = st.st_mtim.tv_sec;
+                tr.mtime_nsec = st.st_mtim.tv_nsec;
+                tr.ctime_sec = st.st_ctim.tv_sec;
+                tr.ctime_nsec = st.st_ctim.tv_nsec;
+            } else {
+                tr.existed = false;
+            }
         };
 
-        std::string comp_dir = tree + "/arch/x86/boot/compressed";
+        std::string comp_dir = ctree + "/arch/x86/boot/compressed";
+        // 1. compressed/vmlinux.lds (required)
         {
+            BootFileTrack tr;
+            tr.path = comp_dir + "/vmlinux.lds";
+            tr.logical_name = "compressed/vmlinux.lds";
+            tr.required = true;
+            capture_stat(tr.path, tr);
             std::vector<uint8_t> lds_b;
-            if (!read_file_vec(comp_dir + "/vmlinux.lds", lds_b)) return false;
+            if (!tr.existed || !read_file_vec_raw(tr.path, lds_b, err)) {
+                if (err.empty()) err = "Failed to open: " + tr.path;
+                return false;
+            }
+            hash_bytes_128(lds_b.data(), lds_b.size(), tr.hash_lo, tr.hash_hi);
             comp_lds_text.assign(reinterpret_cast<const char*>(lds_b.data()), lds_b.size());
+            tracked_files.push_back(std::move(tr));
         }
+
+        // 2. All candidate compressed/*.o (track both present and absent!)
         static const char* kCompObjs[] = {
             "kernel_info.o", "head_64.o", "misc.o", "string.o",
             "cmdline.o", "error.o", "cpuflags.o", "early_serial_console.o",
@@ -363,15 +526,54 @@ struct BzImageCache {
             "acpi.o"
         };
         for (const char* fn : kCompObjs) {
-            std::string p = comp_dir + "/" + fn;
-            if (!file_exists(p)) continue;
-            std::vector<uint8_t> b;
-            if (!read_file_vec(p, b)) return false;
-            comp_obj_bufs.push_back(std::move(b));
-            comp_obj_names.push_back(fn);
+            BootFileTrack tr;
+            tr.path = comp_dir + "/" + fn;
+            tr.logical_name = std::string("compressed/") + fn;
+            tr.required = false;
+            capture_stat(tr.path, tr);
+            if (tr.existed) {
+                std::vector<uint8_t> b;
+                if (!read_file_vec_raw(tr.path, b, err)) return false;
+                hash_bytes_128(b.data(), b.size(), tr.hash_lo, tr.hash_hi);
+                comp_obj_bufs.push_back(std::move(b));
+                comp_obj_names.push_back(fn);
+            }
+            tracked_files.push_back(std::move(tr));
         }
-        if (!read_file_vec(tree + "/arch/x86/boot/setup.bin", setup_bin)) return false;
-        cached_tree = tree;
+
+        // 3. setup.bin (required)
+        {
+            BootFileTrack tr;
+            tr.path = ctree + "/arch/x86/boot/setup.bin";
+            tr.logical_name = "setup.bin";
+            tr.required = true;
+            capture_stat(tr.path, tr);
+            if (!tr.existed || !read_file_vec_raw(tr.path, setup_bin, err)) {
+                if (err.empty()) err = "Failed to open: " + tr.path;
+                return false;
+            }
+            hash_bytes_128(setup_bin.data(), setup_bin.size(), tr.hash_lo, tr.hash_hi);
+            tracked_files.push_back(std::move(tr));
+        }
+
+        // Compute aggregate 128-bit boot tree digest over all tracked names, existence flags, sizes, and content hashes
+        std::vector<uint8_t> meta;
+        meta.reserve(tracked_files.size() * 48);
+        auto push_u64 = [&](uint64_t v) {
+            for (int i = 0; i < 8; ++i) meta.push_back((uint8_t)((v >> (i * 8)) & 0xFFu));
+        };
+        for (const auto& tr : tracked_files) {
+            meta.insert(meta.end(), tr.logical_name.begin(), tr.logical_name.end());
+            meta.push_back(0);
+            meta.push_back(tr.existed ? 1u : 0u);
+            push_u64((uint64_t)tr.st_size);
+            push_u64(tr.hash_lo);
+            push_u64(tr.hash_hi);
+        }
+        cached_stamp.canonical_tree = ctree;
+        hash_bytes_128(meta.data(), meta.size(), cached_stamp.digest_lo, cached_stamp.digest_hi);
+        cached_stamp.valid = true;
+        cached_tree = ctree;
         return true;
     }
 
@@ -382,6 +584,21 @@ struct BzImageCache {
 };
 
 } // namespace
+
+bool validate_and_stamp_boot_tree(
+    const std::string& linux_tree_dir,
+    BootTreeStamp& out_stamp,
+    std::string& err)
+{
+    auto& cache = BzImageCache::instance();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (!cache.load_tree(linux_tree_dir, err)) {
+        out_stamp = BootTreeStamp{};
+        return false;
+    }
+    out_stamp = cache.cached_stamp;
+    return true;
+}
 
 uint32_t crc32_combine_gf2(uint32_t crc1, uint32_t crc2, size_t len2) {
     if (len2 == 0) return crc1;
@@ -437,14 +654,17 @@ bool build_linux_bzimage(
     const std::string& out_bzimage_path,
     BzImageTimings* timings_out,
     std::string& err,
-    int num_threads)
+    int num_threads,
+    BzImagePackedLayout* layout_out,
+    bool capture_bz_bytes)
 {
     auto t_all = Clock::now();
     auto t0 = t_all;
     BzImageTimings tm{};
 
-    // 1. Load & cache tiny compressed/*.o (60 KB total) + setup.bin (14 KB)
+    // 1. Load & validate tiny compressed/*.o (60 KB total) + setup.bin (14 KB)
     auto& cache = BzImageCache::instance();
+    std::lock_guard<std::mutex> cache_lk(cache.mu);
     if (!cache.load_tree(linux_tree_dir, err)) return false;
 
     static constexpr size_t kBlockMax = 65535;
@@ -582,6 +802,8 @@ bool build_linux_bzimage(
     std::vector<size_t>   gz_len_part(nt, 0);
     std::vector<uint32_t> bz_crc_part(nt, 0);
     std::vector<size_t>   bz_len_part(nt, 0);
+    std::vector<GpuBzBlockCrc> captured_blk_crcs;
+    if (layout_out) captured_blk_crcs.resize(num_blocks);
 
     const auto& bmats = crc32_block_mats();
     tp.parallel_for(num_blocks, nt, [&](size_t b0, size_t b1, int t) {
@@ -606,6 +828,7 @@ bool build_linux_bzimage(
             }
             if (blen == kBlockMax) {
                 uint32_t blk_bc = gf2_matrix_times(bmats.m_65535, hdr_crc) ^ pay_crc;
+                if (layout_out) captured_blk_crcs[b] = GpuBzBlockCrc{pay_crc, blk_bc};
                 if (!started) {
                     gc_acc = pay_crc;
                     bc_acc = blk_bc;
@@ -616,6 +839,7 @@ bool build_linux_bzimage(
                 }
             } else {
                 uint32_t blk_bc = crc32_combine_gf2(hdr_crc, pay_crc, blen);
+                if (layout_out) captured_blk_crcs[b] = GpuBzBlockCrc{pay_crc, blk_bc};
                 if (!started) {
                     gc_acc = pay_crc;
                     bc_acc = blk_bc;
@@ -651,7 +875,8 @@ bool build_linux_bzimage(
     size_t body_end   = setup_padded_sz + zo_input_data + gz_size - 8;
     size_t crc_end    = total_bz_sz - 4;
 
-    uint32_t std_bz_crc = crc32_slice8(bz, body_start);
+    uint32_t prefix_crc = crc32_slice8(bz, body_start);
+    uint32_t std_bz_crc = prefix_crc;
     for (int t = 0; t < nt; ++t) {
         if (bz_len_part[t] > 0) {
             std_bz_crc = crc32_combine_gf2(std_bz_crc, bz_crc_part[t], bz_len_part[t]);
@@ -662,6 +887,26 @@ bool build_linux_bzimage(
         std_bz_crc = crc32_combine_gf2(std_bz_crc, tail_crc, crc_end - body_end);
     }
     put_le32(bz + crc_end, ~std_bz_crc);
+
+    if (layout_out) {
+        layout_out->vmlinux_sz = vmlinux_sz;
+        layout_out->total_bz_sz = total_bz_sz;
+        layout_out->setup_padded_sz = setup_padded_sz;
+        layout_out->body_start = body_start;
+        layout_out->body_end = body_end;
+        layout_out->gz_trailer_off = body_end;
+        layout_out->crc_end = crc_end;
+        layout_out->num_blocks = num_blocks;
+        layout_out->prefix_crc = prefix_crc;
+        size_t after_tr = body_end + 8;
+        layout_out->suffix_len = (crc_end > after_tr) ? (crc_end - after_tr) : 0;
+        layout_out->suffix_crc = (layout_out->suffix_len > 0) ? crc32_slice8(bz + after_tr, layout_out->suffix_len) : 0;
+        layout_out->boot_stamp = cache.cached_stamp;
+        layout_out->blk_crcs = std::move(captured_blk_crcs);
+        if (capture_bz_bytes) {
+            layout_out->bz_bytes.assign(bz, bz + total_bz_sz);
+        }
+    }
 
     tm.gzip_ms = ms_since(t0);
     t0 = Clock::now();
@@ -686,13 +931,25 @@ bool build_linux_bzimage_from_vram(
     std::function<void()> on_vmlinux_d2h_ready,
     BzImageTimings* timings_out,
     std::string& err,
-    int num_threads)
+    int num_threads,
+    const std::string& out_vmlinux_writev_path,
+    bool* gpu_fallback_recommended,
+    BzImagePackedLayout* layout_out,
+    bool capture_bz_bytes)
 {
     auto t_all = Clock::now();
     auto t0 = t_all;
     BzImageTimings tm{};
+    if (gpu_fallback_recommended) *gpu_fallback_recommended = false;
+
+    if (!out_vmlinux_writev_path.empty() && std::getenv("GPUCC_TEST_FORCE_BZ_CPU_FALLBACK") != nullptr) {
+        if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
+        err = "GPU bzImage CPU fallback forced via GPUCC_TEST_FORCE_BZ_CPU_FALLBACK";
+        return false;
+    }
 
     auto& cache = BzImageCache::instance();
+    std::lock_guard<std::mutex> cache_lk(cache.mu);
     if (!cache.load_tree(linux_tree_dir, err)) return false;
 
     static constexpr size_t kBlockMax = 65535;
@@ -766,6 +1023,10 @@ bool build_linux_bzimage_from_vram(
     size_t body_start  = setup_padded_sz + zo_input_data + 10;
     size_t body_end    = body_start + body_len;
     size_t crc_end     = total_bz_sz - 4;
+    if (body_start > body_end || body_end > total_bz_sz || body_end + 8 > total_bz_sz) {
+        err = "stored-DEFLATE body bounds exceed bzImage buffer";
+        return false;
+    }
 
     auto& pool = KernelLinkPool::instance();
     pool.ensure_streams();
@@ -775,39 +1036,134 @@ bool build_linux_bzimage_from_vram(
     uint8_t*       h_bz      = pool.h_bz_img.ensure<uint8_t>(total_bz_sz, cudaHostAllocDefault);
     GpuBzBlockCrc* h_crcs    = pool.h_bz_crcs.ensure<GpuBzBlockCrc>(num_blocks, cudaHostAllocDefault);
     if (!d_bz_body || !d_bz_crcs || !h_bz || !h_crcs) {
+        if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
         err = "Failed to allocate GPU/pinned buffers for bzImage";
         return false;
     }
 
-    // 2. Launch GPU Stored-Gzip + Parallel Warp-Shuffle CRC32 on stream_bzimage (overlaps vmlinux D2H!)
-    cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_vmlinux_ready, 0);
-    if (!gpu_launch_bzimage_gzip_crc32(d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs, pool.stream_bzimage, err)) {
-        return false;
-    }
-    cudaMemcpyAsync(h_crcs, d_bz_crcs, num_blocks * sizeof(GpuBzBlockCrc), cudaMemcpyDeviceToHost, pool.stream_bzimage);
-    cudaEventRecord(pool.ev_bz_crcs, pool.stream_bzimage);
-
-    // Stream bzImage body D2H in 4 chunks so disk write starts after the FIRST 25% arrives!
+    // 2. Launch GPU Stored-Gzip + Parallel Warp-Shuffle CRC32 + 4-chunk D2H
+    // Align chunk boundaries to stored-block stride (65,540 B) when num_blocks >= kChunks so
+    // no stored-DEFLATE block straddles a chunk boundary.
     constexpr int kChunks = KernelLinkPool::kBzD2hChunks;
+    size_t blk_off[kChunks + 1];
     size_t chunk_off[kChunks + 1];
+    blk_off[0] = 0;
     chunk_off[0] = 0;
-    for (int c = 1; c <= kChunks; ++c) {
-        chunk_off[c] = (body_len * (size_t)c) / (size_t)kChunks;
-    }
-    for (int c = 0; c < kChunks; ++c) {
-        size_t len_c = chunk_off[c + 1] - chunk_off[c];
-        if (len_c > 0) {
-            cudaMemcpyAsync(h_bz + body_start + chunk_off[c], d_bz_body + chunk_off[c],
-                            len_c, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+    if (num_blocks >= static_cast<size_t>(kChunks)) {
+        for (int c = 1; c < kChunks; ++c) {
+            blk_off[c] = (num_blocks * static_cast<size_t>(c)) / static_cast<size_t>(kChunks);
+            chunk_off[c] = blk_off[c] * (kBlockMax + 5u);
         }
-        cudaEventRecord(pool.ev_bz_chunk[c], pool.stream_bzimage);
+        blk_off[kChunks] = num_blocks;
+        chunk_off[kChunks] = body_len;
+    } else {
+        for (int c = 1; c <= kChunks; ++c) {
+            blk_off[c] = (c == kChunks) ? num_blocks : 0u;
+            chunk_off[c] = (body_len * static_cast<size_t>(c)) / static_cast<size_t>(kChunks);
+        }
     }
+
+    const size_t crc_d2h_bytes = num_blocks * sizeof(GpuBzBlockCrc);
+    // In single-D2H writev mode, stream_vmlinux is idle (no redundant vmlinux D2H!).
+    // Pipeline chunk 0 GPU compute + chunk 0 D2H on stream_bzimage while chunks 1..3 compute
+    // concurrently on stream_vmlinux so chunk 0 arrives in host RAM in ~1/4 the compute latency!
+    const bool pipelined_writev = (!out_vmlinux_writev_path.empty() && !vmlinux_d2h_async_pending &&
+                                   num_blocks >= static_cast<size_t>(kChunks));
+    if (pipelined_writev) {
+        cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_vmlinux_ready, 0);
+
+        // Give chunk 0 100% of all SMs so it finishes in ~1/4 the compute time, then immediately
+        // start chunk 0 D2H on stream_bzimage while chunks 1..3 compute on stream_vmlinux!
+        if (!gpu_launch_bzimage_gzip_crc32_range(
+                d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs,
+                static_cast<uint32_t>(blk_off[0]),
+                static_cast<uint32_t>(blk_off[1] - blk_off[0]),
+                pool.stream_bzimage, err)) {
+            if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
+            return false;
+        }
+        cudaEventRecord(pool.ev_bz_comp[0], pool.stream_bzimage);
+        size_t len_0 = chunk_off[1] - chunk_off[0];
+        if (len_0 > 0) {
+            cudaMemcpyAsync(h_bz + body_start + chunk_off[0], d_bz_body + chunk_off[0],
+                            len_0, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+        }
+        cudaEventRecord(pool.ev_bz_chunk[0], pool.stream_bzimage);
+
+        // Chunks 1..3 compute on stream_vmlinux right after chunk 0 compute completes
+        // (100% overlapped with chunk 0..2 D2H on stream_bzimage!)
+        cudaStreamWaitEvent(pool.stream_vmlinux, pool.ev_bz_comp[0], 0);
+        for (int c = 1; c < kChunks; ++c) {
+            if (!gpu_launch_bzimage_gzip_crc32_range(
+                    d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs,
+                    static_cast<uint32_t>(blk_off[c]),
+                    static_cast<uint32_t>(blk_off[c + 1] - blk_off[c]),
+                    pool.stream_vmlinux, err)) {
+                cudaStreamSynchronize(pool.stream_bzimage);
+                cudaStreamSynchronize(pool.stream_vmlinux);
+                if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
+                return false;
+            }
+            cudaEventRecord(pool.ev_bz_comp[c], pool.stream_vmlinux);
+
+            cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_bz_comp[c], 0);
+            size_t len_c = chunk_off[c + 1] - chunk_off[c];
+            if (len_c > 0) {
+                cudaMemcpyAsync(h_bz + body_start + chunk_off[c], d_bz_body + chunk_off[c],
+                                len_c, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+            }
+            cudaEventRecord(pool.ev_bz_chunk[c], pool.stream_bzimage);
+        }
+
+        // Chunk 0 already completed before chunks 1..3 started, so d_bz_crcs[0..num_blocks) is complete
+        cudaMemcpyAsync(h_crcs, d_bz_crcs, crc_d2h_bytes, cudaMemcpyDeviceToHost, pool.stream_vmlinux);
+        cudaEventRecord(pool.ev_bz_crcs, pool.stream_vmlinux);
+    } else {
+        cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_vmlinux_ready, 0);
+        if (!gpu_launch_bzimage_gzip_crc32(d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs, pool.stream_bzimage, err)) {
+            if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
+            return false;
+        }
+        cudaMemcpyAsync(h_crcs, d_bz_crcs, crc_d2h_bytes, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+        cudaEventRecord(pool.ev_bz_crcs, pool.stream_bzimage);
+        for (int c = 0; c < kChunks; ++c) {
+            size_t len_c = chunk_off[c + 1] - chunk_off[c];
+            if (len_c > 0) {
+                cudaMemcpyAsync(h_bz + body_start + chunk_off[c], d_bz_body + chunk_off[c],
+                                len_c, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+            }
+            cudaEventRecord(pool.ev_bz_chunk[c], pool.stream_bzimage);
+        }
+    }
+    tm.bz_d2h_bytes = static_cast<uint64_t>(body_len) + static_cast<uint64_t>(crc_d2h_bytes);
+
+    // RAII guard guarantees worker thread join, fd cleanup, and stream drain on ALL paths
+    // before KernelLinkPool::h_bz_img / h_bz_crcs can ever be recycled!
+    int bz_fd = -1;
+    int vml_fd = -1;
+    std::thread vml_write_thr;
+    struct PinnedIoGuard {
+        std::thread* thr = nullptr;
+        int* bz_fd = nullptr;
+        int* vml_fd = nullptr;
+        cudaStream_t stream = nullptr;
+        cudaStream_t aux_stream = nullptr;
+        bool stream_synced = false;
+        bool aux_synced = false;
+        ~PinnedIoGuard() {
+            if (thr && thr->joinable()) thr->join();
+            if (vml_fd && *vml_fd >= 0) { ::close(*vml_fd); *vml_fd = -1; }
+            if (bz_fd && *bz_fd >= 0) { ::close(*bz_fd); *bz_fd = -1; }
+            if (stream && !stream_synced) cudaStreamSynchronize(stream);
+            if (aux_stream && !aux_synced) cudaStreamSynchronize(aux_stream);
+        }
+    } io_guard{&vml_write_thr, &bz_fd, &vml_fd, pool.stream_bzimage,
+               pipelined_writev ? pool.stream_vmlinux : nullptr, false, !pipelined_writev};
 
     // 3. Concurrently on CPU: fill tiny prefix [0..body_start) (~16 KB) and suffix [body_end..total_bz_sz) (~20 KB)!
     std::memcpy(h_bz, cache.setup_bin.data(), setup_raw_sz);
     std::memset(h_bz + setup_raw_sz, 0, setup_padded_sz - setup_raw_sz);
     if (get_le16(h_bz + 510) != 0xAA55u || std::memcmp(h_bz + 0x202, "HdrS", 4) != 0) {
-        cudaStreamSynchronize(pool.stream_bzimage);
         err = "Invalid setup.bin boot signature/HdrS magic";
         return false;
     }
@@ -856,21 +1212,27 @@ bool build_linux_bzimage_from_vram(
     std::memcpy(gz, kGzHdr, 10);
 
     // Compute prefix CRC (~16 KB -> 5 us) while GPU & DMA run!
-    uint32_t std_bz_crc = crc32_slice8(h_bz, body_start);
+    uint32_t prefix_crc = crc32_slice8(h_bz, body_start);
+    uint32_t std_bz_crc = prefix_crc;
 
-    // Pre-open bzImage fd while vmlinux D2H is finishing!
-    int bz_fd = -1;
+    // Pre-open output file descriptors while GPU kernel & chunk 0 DMA are in flight!
     if (!out_bzimage_path.empty()) {
         bz_fd = ::open(out_bzimage_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (bz_fd < 0) {
-            cudaStreamSynchronize(pool.stream_bzimage);
-            err = "Failed to open output file for writing: " + out_bzimage_path;
+            err = "Failed to open output file for writing: " + out_bzimage_path + ": " + std::strerror(errno);
+            return false;
+        }
+    }
+    if (!out_vmlinux_writev_path.empty()) {
+        vml_fd = ::open(out_vmlinux_writev_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        if (vml_fd < 0) {
+            err = "cannot open output file '" + out_vmlinux_writev_path + "': " + std::strerror(errno);
             return false;
         }
     }
 
-    // Wait for vmlinux async D2H to finish, then IMMEDIATELY trigger vmlinux disk write thread
-    // while bzImage chunks are streaming over PCIe D2H!
+    // Baseline dual-D2H path: wait for vmlinux async D2H to finish, then trigger vmlinux disk write thread.
+    // (In single-D2H writev mode, vmlinux_d2h_async_pending is false and on_vmlinux_d2h_ready is empty!)
     if (vmlinux_d2h_async_pending) {
         cudaEventSynchronize(pool.ev_vmlinux_d2h);
         if (on_vmlinux_d2h_ready) on_vmlinux_d2h_ready();
@@ -878,38 +1240,129 @@ bool build_linux_bzimage_from_vram(
         on_vmlinux_d2h_ready();
     }
 
-    // 4. Wait for tiny GPU block CRCs (5 KB), combine via precomputed GF(2) matrices in ~0.015 ms!
-    cudaEventSynchronize(pool.ev_bz_crcs);
-    const auto& bmats = crc32_block_mats();
-    uint32_t total_gz_crc = 0;
-    bool gz_started = false;
-    for (size_t b = 0; b < num_blocks; ++b) {
-        size_t src_off = b * kBlockMax;
-        size_t blen = (vmlinux_sz > src_off) ? std::min(kBlockMax, vmlinux_sz - src_off) : 0;
-        uint32_t pc = h_crcs[b].pay_crc;
-        uint32_t bc = h_crcs[b].bz_crc;
-        if (blen == kBlockMax) {
-            total_gz_crc = gz_started ? (gf2_matrix_times(bmats.m_65535, total_gz_crc) ^ pc) : pc;
-            gz_started = true;
-            std_bz_crc = gf2_matrix_times(bmats.m_65540, std_bz_crc) ^ bc;
-        } else {
-            if (blen > 0) {
-                total_gz_crc = gz_started ? crc32_combine_gf2(total_gz_crc, pc, blen) : pc;
+    // 4. Helper to synchronize GPU block CRCs (~6 KB), combine via GF(2) matrices in ~0.015 ms,
+    // and patch the 8-byte gzip trailer + 4-byte wrapper CRC at the tail of h_bz.
+    // In pipelined_writev mode, this is deferred until right before writing chunk kChunks-1 so
+    // chunks 0..2 can start streaming to disk immediately without waiting for chunk 3 GPU compute!
+    bool crc_patched = false;
+    auto patch_crc_trailer = [&]() {
+        if (crc_patched) return;
+        crc_patched = true;
+        cudaEventSynchronize(pool.ev_bz_crcs);
+        if (pipelined_writev) io_guard.aux_synced = true;
+        const auto& bmats = crc32_block_mats();
+        uint32_t total_gz_crc = 0;
+        bool gz_started = false;
+        for (size_t b = 0; b < num_blocks; ++b) {
+            size_t src_off = b * kBlockMax;
+            size_t blen = (vmlinux_sz > src_off) ? std::min(kBlockMax, vmlinux_sz - src_off) : 0;
+            uint32_t pc = h_crcs[b].pay_crc;
+            uint32_t bc = h_crcs[b].bz_crc;
+            if (blen == kBlockMax) {
+                total_gz_crc = gz_started ? (gf2_matrix_times(bmats.m_65535, total_gz_crc) ^ pc) : pc;
                 gz_started = true;
+                std_bz_crc = gf2_matrix_times(bmats.m_65540, std_bz_crc) ^ bc;
+            } else {
+                if (blen > 0) {
+                    total_gz_crc = gz_started ? crc32_combine_gf2(total_gz_crc, pc, blen) : pc;
+                    gz_started = true;
+                }
+                std_bz_crc = crc32_combine_gf2(std_bz_crc, bc, blen + 5);
             }
-            std_bz_crc = crc32_combine_gf2(std_bz_crc, bc, blen + 5);
         }
+
+        put_le32(gz + gz_size - 8, total_gz_crc);
+        put_le32(gz + gz_size - 4, (uint32_t)vmlinux_sz);
+        if (crc_end > body_end) {
+            uint32_t tail_crc = crc32_slice8(h_bz + body_end, crc_end - body_end);
+            std_bz_crc = crc32_combine_gf2(std_bz_crc, tail_crc, crc_end - body_end);
+        }
+        put_le32(h_bz + crc_end, ~std_bz_crc);
+    };
+
+    if (!pipelined_writev) {
+        patch_crc_trailer();
     }
 
-    put_le32(gz + gz_size - 8, total_gz_crc);
-    put_le32(gz + gz_size - 4, (uint32_t)vmlinux_sz);
-    if (crc_end > body_end) {
-        uint32_t tail_crc = crc32_slice8(h_bz + body_end, crc_end - body_end);
-        std_bz_crc = crc32_combine_gf2(std_bz_crc, tail_crc, crc_end - body_end);
-    }
-    put_le32(h_bz + crc_end, ~std_bz_crc);
+    // Lock-free per-chunk event sync shared between bzImage writer and concurrent writev vmlinux writer
+    std::atomic<bool> chunk_synced[kChunks];
+    for (int c = 0; c < kChunks; ++c) chunk_synced[c].store(false, std::memory_order_relaxed);
+    auto wait_chunk = [&](int c) {
+        if (!chunk_synced[c].load(std::memory_order_acquire)) {
+            cudaEventSynchronize(pool.ev_bz_chunk[c]);
+            chunk_synced[c].store(true, std::memory_order_release);
+        }
+    };
 
-    // 5. Pipelined chunked D2H -> write(): write each 25% slice as soon as its DMA event completes!
+    // 5a. If single-D2H writev path is active, launch concurrent vmlinux scatter-gather writer thread!
+    bool vml_ok = true;
+    std::string vml_err;
+    double vml_write_ms = 0.0;
+    if (vml_fd >= 0) {
+        const bool wait_all = (std::getenv("GPUCC_WRITEV_WAIT_ALL") != nullptr);
+        tm.used_writev = true;
+        tm.writev_chunked = !wait_all;
+        const int vfd = vml_fd;
+        vml_fd = -1; // Ownership transferred to vml_write_thr (always closed before join!)
+
+        vml_write_thr = std::thread([&, vfd, wait_all]() {
+            bool ok = true;
+            std::string local_err;
+            Clock::time_point tv0 = Clock::now();
+            if (wait_all) {
+                wait_chunk(kChunks - 1);
+                tv0 = Clock::now();
+                std::vector<struct iovec> iovs;
+                if (!build_stored_deflate_iovecs(h_bz + body_start, body_len, vmlinux_sz, iovs, local_err, true)) {
+                    ok = false;
+                } else if (!iovs.empty() && !gpucc::writev_all_fd(vfd, iovs.data(), iovs.size(), local_err)) {
+                    ok = false;
+                }
+            } else {
+                size_t total_written = 0;
+                std::vector<struct iovec> chunk_iovs;
+                chunk_iovs.reserve((num_blocks / static_cast<size_t>(kChunks)) + 4u);
+                bool started = false;
+                for (int c = 0; c < kChunks && ok; ++c) {
+                    wait_chunk(c);
+                    if (!started) {
+                        tv0 = Clock::now();
+                        started = true;
+                    }
+                    size_t c_bytes = 0;
+                    if (!build_stored_deflate_chunk_iovecs(
+                            h_bz + body_start, body_len, vmlinux_sz,
+                            chunk_off[c], chunk_off[c + 1], chunk_iovs, c_bytes, local_err, true)) {
+                        ok = false;
+                        break;
+                    }
+                    if (!chunk_iovs.empty() && !gpucc::writev_all_fd(vfd, chunk_iovs.data(), chunk_iovs.size(), local_err)) {
+                        ok = false;
+                        break;
+                    }
+                    total_written += c_bytes;
+                }
+                if (ok && total_written != vmlinux_sz) {
+                    ok = false;
+                    local_err = "stored-DEFLATE writev byte count mismatch: got " +
+                                std::to_string(total_written) + ", expected " + std::to_string(vmlinux_sz);
+                }
+            }
+            if (::close(vfd) != 0) {
+                if (ok) {
+                    ok = false;
+                    local_err = "close failed for '" + out_vmlinux_writev_path + "': " + std::strerror(errno);
+                }
+            }
+            vml_write_ms = ms_since(tv0);
+            vml_ok = ok;
+            vml_err = std::move(local_err);
+        });
+    }
+
+    // 5b. Pipelined chunked D2H -> write(): write each 25% bzImage slice as soon as its DMA event completes!
+    bool bz_write_ok = true;
+    std::string bz_write_err;
     if (bz_fd >= 0) {
         auto write_slice = [&](const uint8_t* p, size_t len) -> bool {
             size_t done = 0;
@@ -917,6 +1370,11 @@ bool build_linux_bzimage_from_vram(
                 ssize_t n = ::write(bz_fd, p + done, len - done);
                 if (n < 0) {
                     if (errno == EINTR) continue;
+                    bz_write_err = "Write failed on '" + out_bzimage_path + "': " + std::strerror(errno);
+                    return false;
+                }
+                if (n == 0) {
+                    bz_write_err = "Write made zero progress on '" + out_bzimage_path + "'";
                     return false;
                 }
                 done += (size_t)n;
@@ -924,35 +1382,91 @@ bool build_linux_bzimage_from_vram(
             return true;
         };
 
-        cudaEventSynchronize(pool.ev_bz_chunk[0]);
+        wait_chunk(0);
         tm.gzip_ms = ms_since(t0);
         t0 = Clock::now();
 
-        bool wok = write_slice(h_bz, body_start + chunk_off[1]);
-        for (int c = 1; c < kChunks && wok; ++c) {
-            cudaEventSynchronize(pool.ev_bz_chunk[c]);
+        bz_write_ok = write_slice(h_bz, body_start + chunk_off[1]);
+        for (int c = 1; c < kChunks && bz_write_ok; ++c) {
+            if (pipelined_writev && c + 1 == kChunks) {
+                patch_crc_trailer();
+            }
+            wait_chunk(c);
             size_t s_off = body_start + chunk_off[c];
             size_t e_off = (c + 1 == kChunks) ? total_bz_sz : (body_start + chunk_off[c + 1]);
-            wok = write_slice(h_bz + s_off, e_off - s_off);
+            bz_write_ok = write_slice(h_bz + s_off, e_off - s_off);
         }
-        ::close(bz_fd);
-        if (!wok) {
-            cudaStreamSynchronize(pool.stream_bzimage);
-            err = "Write failed on: " + out_bzimage_path;
-            return false;
+        int fd_to_close = bz_fd;
+        bz_fd = -1;
+        if (::close(fd_to_close) != 0) {
+            if (bz_write_ok) {
+                bz_write_ok = false;
+                bz_write_err = "Close failed on '" + out_bzimage_path + "': " + std::strerror(errno);
+            }
         }
     } else {
-        cudaStreamSynchronize(pool.stream_bzimage);
+        wait_chunk(kChunks - 1);
         tm.gzip_ms = ms_since(t0);
         t0 = Clock::now();
     }
 
+    // Join concurrent vmlinux writev thread BEFORE returning or recycling KernelLinkPool::h_bz_img!
+    if (vml_write_thr.joinable()) {
+        vml_write_thr.join();
+    }
+    // Ensure all stream_bzimage DMA transfers are completely drained before returning
+    if (chunk_synced[kChunks - 1].load(std::memory_order_acquire)) {
+        io_guard.stream_synced = true;
+    } else {
+        cudaStreamSynchronize(pool.stream_bzimage);
+        io_guard.stream_synced = true;
+    }
+    if (!crc_patched) {
+        patch_crc_trailer();
+    }
+
+    if (layout_out && bz_write_ok && vml_ok) {
+        layout_out->vmlinux_sz = vmlinux_sz;
+        layout_out->total_bz_sz = total_bz_sz;
+        layout_out->setup_padded_sz = setup_padded_sz;
+        layout_out->body_start = body_start;
+        layout_out->body_end = body_end;
+        layout_out->gz_trailer_off = body_end;
+        layout_out->crc_end = crc_end;
+        layout_out->num_blocks = num_blocks;
+        layout_out->prefix_crc = prefix_crc;
+        size_t after_tr = body_end + 8;
+        layout_out->suffix_len = (crc_end > after_tr) ? (crc_end - after_tr) : 0;
+        layout_out->suffix_crc = (layout_out->suffix_len > 0) ? crc32_slice8(h_bz + after_tr, layout_out->suffix_len) : 0;
+        layout_out->boot_stamp = cache.cached_stamp;
+        layout_out->blk_crcs.assign(h_crcs, h_crcs + num_blocks);
+        if (capture_bz_bytes) {
+            layout_out->bz_bytes.assign(h_bz, h_bz + total_bz_sz);
+        }
+    }
+
+    tm.vmlinux_write_ms = vml_write_ms;
     tm.patch_crc_write_ms = ms_since(t0);
     tm.total_ms = ms_since(t_all);
+
+    if (!bz_write_ok) {
+        err = bz_write_err;
+        return false;
+    }
+    if (!vml_ok) {
+        err = vml_err;
+        return false;
+    }
+
     if (std::getenv("GPUCC_TRACE")) {
-        std::fprintf(stderr, "[TRACE-BZ-GPU] link_c=%.2fms gpu+crc+d2h=%.2fms write=%.2fms total=%.2fms (sz=%.2fMB)\n",
-                     tm.link_compressed_ms, tm.gzip_ms, tm.patch_crc_write_ms, tm.total_ms,
-                     (double)total_bz_sz / (1024.0 * 1024.0));
+        const char* mode_str = !tm.used_writev ? "dual-d2h"
+                             : (tm.writev_chunked ? "writev-chunked" : "writev-waitall");
+        std::fprintf(stderr,
+                     "[TRACE-BZ-GPU] link_c=%.2fms gpu+crc+d2h=%.2fms write=%.2fms vml_writev=%.2fms total=%.2fms "
+                     "(bz_sz=%.2fMB vml_sz=%.2fMB bz_d2h=%lluB mode=%s)\n",
+                     tm.link_compressed_ms, tm.gzip_ms, tm.patch_crc_write_ms, tm.vmlinux_write_ms, tm.total_ms,
+                     (double)total_bz_sz / (1024.0 * 1024.0), (double)vmlinux_sz / (1024.0 * 1024.0),
+                     (unsigned long long)tm.bz_d2h_bytes, mode_str);
         std::fflush(stderr);
     }
     if (timings_out) *timings_out = tm;

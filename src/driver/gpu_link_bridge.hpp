@@ -1,7 +1,9 @@
 #pragma once
 #include "driver/cli.hpp"
+#include "driver/vram_obj_view.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -11,6 +13,10 @@
 #endif
 
 struct DaemonLinkCache;
+namespace gpucc::replay {
+struct Digest256;
+class ImageReplayCache;
+}
 
 // Link timing & telemetry (kept outside core/types.hpp CompileProfile to avoid
 // triggering a parse_ir.cu rebuild!)
@@ -29,20 +35,25 @@ struct LinkProfile {
     uint64_t h2d_bytes          = 0;
     uint64_t cache_hits         = 0;
     uint64_t cache_misses       = 0;
+    uint64_t non_c_objs         = 0;
+    uint64_t link_executions    = 0;
     bool     used_gpu_linker    = false;
+    std::string              link_mode = "none";
+    std::vector<std::string> fallbacks;
 };
 
-// Descriptor for a single ELF64 ET_REL object residing in GPU VRAM
+// Descriptor for a single ELF64 ET_REL object (or direct VramObjView) residing in GPU VRAM
 struct VramObjDesc {
-    uint8_t*       d_ptr         = nullptr;    // Device pointer in VramLinkArena or DaemonLinkCache
-    const uint8_t* h_ptr         = nullptr;    // Optional host mirror in DaemonLinkCache
-    uint32_t       size          = 0;          // Exact ELF64 object byte size
-    uint32_t       tu_index      = UINT32_MAX; // Index into CliOpts::inputs, or UINT32_MAX if external
-    uint8_t        origin        = 0;          // 0=pure GPU TU, 1=Mini-GAS TU, 2=Full-GAS TU, 3=ext .o, 4=ext .a member
-    bool           whole_archive = false;      // Active --whole-archive modifier
-    bool           is_elf64      = true;       // True if magic is ELF64
-    std::string    name;                       // Source/object path or "archive.a(member.o)"
-    std::string    obj_basename;               // Normalized .o basename (e.g. "cmdline.o")
+    uint8_t*           d_ptr         = nullptr;    // Device pointer in VramLinkArena or DaemonLinkCache
+    const uint8_t*     h_ptr         = nullptr;    // Optional host mirror in DaemonLinkCache
+    const VramObjView* view          = nullptr;    // Optional direct VramObjView (owned by VramLinkArena::view_slabs)
+    uint32_t           size          = 0;          // Exact ELF64 object byte size
+    uint32_t           tu_index      = UINT32_MAX; // Index into CliOpts::inputs, or UINT32_MAX if external
+    uint8_t            origin        = 0;          // 0=pure GPU TU, 1=Mini-GAS TU, 2=Full-GAS TU, 3=ext .o, 4=ext .a member
+    bool               whole_archive = false;      // Active --whole-archive modifier
+    bool               is_elf64      = true;       // True if magic is ELF64
+    std::string        name;                       // Source/object path or "archive.a(member.o)"
+    std::string        obj_basename;               // Normalized .o basename (e.g. "cmdline.o")
 };
 
 struct VramSlab {
@@ -54,14 +65,22 @@ struct VramSlab {
 // Persistent / per-invocation GPU VRAM bump arena for compiled ET_REL objects.
 // Slabs are never relocated while active so every VramObjDesc::d_ptr stays stable!
 struct VramLinkArena {
-    std::vector<VramSlab>             slabs;
-    std::vector<std::vector<uint8_t>> host_slabs;        // Retains packed host mirrors for zero-copy kernel link
-    std::vector<std::vector<uint8_t>> hybrid_owned_objs; // Zero-copy moved HybridRamObj buffers in kernel link mode
-    std::vector<VramObjDesc>          compiled_tu_objs;  // Indexed by original TU index [0..num_inputs-1]
-    uint8_t* pinned_host_buf   = nullptr; // Persistent pinned host mirror owned across compile->link
-    size_t   pinned_host_cap   = 0;
-    size_t default_slab_bytes = 64ULL * 1024 * 1024;
-    bool   skip_hybrid_h2d    = false; // True when kernel linker consumes host mirrors directly
+    std::vector<VramSlab>                           slabs;
+    std::vector<std::vector<uint8_t>>               host_slabs;        // Retains packed host mirrors for zero-copy kernel link
+    std::vector<std::vector<uint8_t>>               hybrid_owned_objs; // Zero-copy moved HybridRamObj buffers in kernel link mode
+    std::vector<std::shared_ptr<void>>              pinned_tu_slabs;   // Owning leases keeping TuCache DualSlabs alive through link!
+    std::vector<std::unique_ptr<VramViewWaveSlab>>  view_slabs;        // Per-wave VramObjView host metadata slabs (stable across waves!)
+    std::vector<void*>                              view_ready_events; // Reusable cudaEvent_t pool for wave completion events
+    size_t                                          view_ready_used = 0;
+    std::vector<VramObjDesc>                        compiled_tu_objs;  // Indexed by original TU index [0..num_inputs-1]
+    uint8_t* pinned_host_buf       = nullptr; // Persistent pinned host mirror owned across compile->link
+    size_t   pinned_host_cap       = 0;
+    uint8_t* view_pinned_host_buf  = nullptr; // Reusable pinned host staging for compact VramObjView metadata D2H
+    size_t   view_pinned_host_cap  = 0;
+    size_t   view_pinned_host_used = 0;
+    uint32_t generation            = 1u;      // Bumped on every reset() to validate view lifetimes
+    size_t   default_slab_bytes    = 64ULL * 1024 * 1024;
+    bool     skip_hybrid_h2d       = false;   // True when kernel linker consumes host mirrors directly
 
     // Telemetry verified by unit tests & --profile
     uint64_t pure_gpu_tus       = 0;
@@ -70,6 +89,9 @@ struct VramLinkArena {
     uint64_t hybrid_d2h_bytes   = 0;
     uint64_t d2d_bytes          = 0;
     uint64_t h2d_bytes          = 0;
+    uint64_t view_meta_d2h_bytes = 0;
+    uint64_t view_payload_bytes  = 0;
+    uint64_t view_elided_elf_bytes = 0;
     double   vram_d2d_ms        = 0.0;
     double   hybrid_reup_ms     = 0.0;
 
@@ -82,6 +104,8 @@ struct VramLinkArena {
     void release_device_slabs();
     void release_all();
     uint8_t* ensure_pinned_host(size_t bytes);
+    uint8_t* alloc_view_pinned_host(size_t bytes, size_t align = 16);
+    void*    record_view_ready_event();
 
     // Allocate aligned device memory from slabs (never invalidating prior d_ptr)
     uint8_t* alloc_device(size_t bytes, size_t align = 16);
@@ -137,6 +161,13 @@ struct LinkInvocationSpec {
     const CliOpts*   opt        = nullptr;
     VramLinkArena*   arena      = nullptr; // Holds all compiled_tu_objs in VRAM
     DaemonLinkCache* link_cache = nullptr; // Optional persistent daemon external-object VRAM cache
+    gpucc::replay::ImageReplayCache* replay_cache = nullptr; // Optional completed-image replay cache
+    gpucc::replay::Digest256* post_replay_key_out = nullptr; // Optional out-param for post-compile replay key
+    bool*            post_replay_stored_out = nullptr;       // True if stored/hit in replay_cache
+    uint32_t         stat_total_tus = 0;
+    uint64_t         stat_total_tokens = 0;
+    uint64_t         stat_total_funcs = 0;
+    uint64_t         stat_total_code_bytes = 0;
 
     std::string output_path;         // Final output ELF path ("a.out" / "vmlinux" / -o <file>)
     std::string linker_script;       // -T <script>

@@ -1,4 +1,6 @@
 #include "frontend/lexer.hpp"
+#include "frontend/preprocess/preprocess.hpp"
+#include "frontend/struct_index.hpp"
 #include "core/dev_utils.cuh"
 #include "core/gpu_primitives.hpp"
 
@@ -1862,7 +1864,1198 @@ struct GpuLexCache {
     }
 };
 static GpuLexCache g_lex_cache;
-void lex_release_cache() { g_lex_cache.release_all(); }
+
+// ============================================================
+// Shared Pre-Lexed Chunk Token Cache + Fused Structural Indexer
+// (Enabled behind GPUCC_EXPERIMENTS=headers; 100% bit-identical to reference!)
+// ============================================================
+namespace {
+
+static constexpr uint32_t TOKC_SLOT_EMPTY     = 0xFFFFFFFFu;
+static constexpr uint32_t TOKC_SLOT_TU_END    = 0xFFFFFFFEu;
+static constexpr uint32_t TOKC_SLOT_TRANS_BIT = 0x80000000u;
+
+struct alignas(16) TokCachePayload {
+    uint32_t tok_off;     // offset in d_ctoks / d_ttoks
+    uint32_t val_off;     // offset in d_cvals / d_tvals
+    uint16_t tok_cnt;
+    uint16_t val_cnt;
+    uint16_t brace_cnt;
+    int16_t  brace_delta;
+};
+
+struct TokCacheDev {
+    uint64_t*        keys;       // [buckets * 2]: 0=empty, 1=filling, 2=uncacheable, else ((uint64_t)koff<<32)|klen (klen>=1, !=0/1/2 via shift or tag!)
+    TokCachePayload* meta;       // [buckets * 2] (16B uint4!)
+    uint64_t*        ctoks;      // [tok_cap] packed 8-byte token
+    uint64_t*        cvals;      // [val_cap] 8-byte val (for IDENT/INT/FLOAT/CHAR only)
+    uint32_t*        bumps;      // [0]=tok_bump, [1]=val_bump
+    uint32_t         bucket_mask;// buckets - 1
+    uint32_t         tok_cap;
+    uint32_t         val_cap;
+};
+
+static constexpr uint64_t TOKC_KEY_EMPTY = 0ULL;
+static constexpr uint64_t TOKC_KEY_FILL  = 1ULL;
+static constexpr uint64_t TOKC_KEY_DEAD  = 2ULL;
+
+__device__ __forceinline__ uint64_t ld_acquire_u64(const uint64_t* p) {
+    uint64_t v;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void st_release_u64(uint64_t* p, uint64_t v) {
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v));
+}
+
+// Pack valid key (klen in 1..65535) into uint64_t >= 4 (so never collides with 0/1/2!)
+__device__ __forceinline__ uint64_t tokc_pack_key64(uint32_t koff, uint32_t klen) {
+    return ((uint64_t)koff << 16) | (uint64_t)(klen & 0xFFFFu) | (1ULL << 48);
+}
+
+__device__ __forceinline__ uint32_t tokc_bucket_of(uint32_t key_off, uint32_t key_len, uint32_t mask) {
+    uint64_t k = ((uint64_t)key_off << 20) ^ ((uint64_t)key_len * 0x9e3779b97f4a7c15ULL);
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    return (uint32_t)k & mask;
+}
+
+__device__ __forceinline__ bool tokc_make_key(uint64_t stag, uint32_t len, uint32_t& out_koff, uint32_t& out_klen) {
+    if (len == 0u || len >= 65536u) return false;
+    uint32_t hi = (uint32_t)(stag >> 32);
+    uint32_t lo = (uint32_t)(stag & 0xFFFFFFFFULL);
+    if (lo >= 0x80000000u) return false;
+    if (hi == STAGE_TAG_HCACHE) {
+        out_koff = lo;
+        out_klen = len;
+        return true;
+    }
+    if (hi == STAGE_TAG_VFS) {
+        out_koff = lo | 0x80000000u;
+        out_klen = len;
+        return true;
+    }
+    return false;
+}
+
+// Single-pass exact chunk tokenizer matching tokenize_range + lex_fused_classify_store 100%!
+// Returns false on any cross-chunk hazard, diagnostic-worthy token, or capacity overflow -> safe fallback.
+template <bool EMIT>
+__device__ bool tokc_lex_chunk(
+    const char* __restrict__ s, uint32_t len,
+    uint32_t compile_flags,
+    uint64_t* __restrict__ out_toks,
+    uint64_t* __restrict__ out_vals,
+    uint32_t& out_tcnt, uint32_t& out_vcnt,
+    uint32_t& out_bcnt, int32_t& out_bdelta,
+    uint32_t* out_reason = nullptr)
+{
+    auto fail = [&](uint32_t r) -> bool { if (out_reason) *out_reason = r; return false; };
+    if (len == 0u || len >= 65536u) return fail(1u);
+    if (__ldg(&s[len - 1u]) != '\n') return fail(2u);
+
+    uint32_t tcnt = 0u, vcnt = 0u, bcnt = 0u;
+    int32_t  bdelta = 0;
+    uint32_t i = 0u;
+    const bool strict_c23_ped = (!cf_is_c23(compile_flags) && (compile_flags & CF_PEDANTIC_ERRORS));
+
+    while (i < len) {
+        unsigned char c = (unsigned char)__ldg(&s[i]);
+        if (lex_is_space(c)) {
+            i++;
+            while (i < len && lex_is_space((unsigned char)__ldg(&s[i]))) i++;
+            continue;
+        }
+        uint32_t tstart = i;
+        uint8_t  kind = TK_EOF;
+        uint16_t flags = 0u;
+        uint64_t val = 0ULL;
+        bool     has_val = false;
+
+        if (lex_is_id_s(c)) {
+            bool is_lit = false;
+            if ((c == 'L' || c == 'u' || c == 'U') && i + 1u < len) {
+                unsigned char c1 = (unsigned char)__ldg(&s[i + 1u]);
+                if (c1 == '"' || c1 == '\'') {
+                    flags = (c == 'L') ? TF_WIDE : (c == 'u') ? TF_CHAR16 : TF_CHAR32;
+                    i++; c = c1; is_lit = true;
+                } else if (c == 'u' && c1 == '8' && i + 2u < len) {
+                    unsigned char c2 = (unsigned char)__ldg(&s[i + 2u]);
+                    if (c2 == '"' || c2 == '\'') {
+                        flags = TF_UTF8; i += 2u; c = c2; is_lit = true;
+                    }
+                }
+            }
+            if (!is_lit) {
+                uint64_t h = 14695981039346656037ULL;
+                h ^= c; h *= 1099511628211ULL;
+                i++;
+                while (i < len) {
+                    unsigned char nc = (unsigned char)__ldg(&s[i]);
+                    if (!lex_is_id_c(nc)) break;
+                    h ^= nc; h *= 1099511628211ULL;
+                    i++;
+                }
+                if (h == 0ULL) h = 1ULL;
+                uint32_t tlen = i - tstart;
+                TokKind kw = classify_keyword_hash_fast(c, h, tlen, compile_flags);
+                kind = (uint8_t)kw;
+                if (kw == TK_IDENT) { has_val = true; val = h; }
+            } else {
+                kind = (c == '"') ? TK_STR : TK_CHAR;
+                uint32_t q0 = (i - tstart);
+                i++;
+                bool closed = false;
+                bool has_ucn = false;
+                while (i < len) {
+                    unsigned char cc = (unsigned char)__ldg(&s[i]);
+                    if (cc == c) { i++; closed = true; break; }
+                    if (cc == '\n' || cc == '\0') break;
+                    if (cc == '\\' && i + 1u < len) {
+                        unsigned char ec = (unsigned char)__ldg(&s[i + 1u]);
+                        if (ec == '\n' || ec == '\0') break;
+                        if (kind == TK_CHAR && (ec == 'u' || ec == 'U')) has_ucn = true;
+                        i += 2u;
+                    } else {
+                        i++;
+                    }
+                }
+                if (!closed) return fail(3u);
+                if (kind == TK_CHAR) {
+                    uint32_t tlen = i - tstart;
+                    if (tlen <= q0 + 2u || has_ucn) return fail(4u);
+                    has_val = true;
+                    if constexpr (EMIT) {
+                        val = lex_decode_char_literal_ni(s + tstart, 0u, tlen, flags, GpuDiagArena{}, nullptr, 0u);
+                    }
+                }
+            }
+        } else if (c == '(' || c == ')' || c == ',' || c == ';' || c == '{' || c == '}' ||
+                   c == '[' || c == ']' || c == ':' || c == '?' || c == '~') {
+            i++;
+            switch (c) {
+                case '(': kind = TK_LPAREN; break;
+                case ')': kind = TK_RPAREN; break;
+                case ',': kind = TK_COMMA; break;
+                case ';': kind = TK_SEMI; break;
+                case '{': kind = TK_LBRACE; bcnt++; bdelta++; break;
+                case '}': kind = TK_RBRACE; bcnt++; bdelta--; break;
+                case '[': kind = TK_LBRACK; break;
+                case ']': kind = TK_RBRACK; break;
+                case ':': kind = TK_COLON; break;
+                case '?': kind = TK_QUEST; break;
+                default:  kind = TK_TILDE; break;
+            }
+        } else if (lex_is_digit(c) || (c == '.' && i + 1u < len && lex_is_digit((unsigned char)__ldg(&s[i + 1u])))) {
+            unsigned char c1 = (i + 1u < len) ? (unsigned char)__ldg(&s[i + 1u]) : 0;
+            bool hex = (c == '0' && (c1 == 'x' || c1 == 'X'));
+            i++;
+            while (i < len) {
+                unsigned char nc = (unsigned char)__ldg(&s[i]);
+                if (nc == '\'') {
+                    i++;
+                    if (i < len && lex_is_id_c((unsigned char)__ldg(&s[i]))) i++;
+                    continue;
+                }
+                if (lex_is_id_c(nc) || nc == '.') {
+                    if ((!hex && (nc == 'e' || nc == 'E')) || (hex && (nc == 'p' || nc == 'P'))) {
+                        i++;
+                        if (i < len) {
+                            unsigned char sc = (unsigned char)__ldg(&s[i]);
+                            if (sc == '+' || sc == '-') i++;
+                        }
+                        continue;
+                    }
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            uint32_t tlen = i - tstart;
+            has_val = true;
+            if (tlen == 1u) {
+                kind = TK_INT;
+                flags = 0u;
+                val = (uint64_t)(c - (unsigned char)'0');
+            } else {
+                uint8_t nk = TK_INT;
+                uint64_t nv = 0ULL;
+                uint16_t nf = 0u;
+                bool bad_num = false, has_sep = false, bad_sep = false;
+                parse_number_token(s + tstart, tlen, nk, nv, nf, &bad_num, &has_sep, &bad_sep);
+                if (bad_num || (strict_c23_ped && (has_sep || (nf & TF_BINARY)))) return fail(5u);
+                kind = nk;
+                flags = nf;
+                val = nv;
+            }
+        } else if (c == '\0') {
+            return fail(6u);
+        } else if (c == '"' || c == '\'') {
+            kind = (c == '"') ? TK_STR : TK_CHAR;
+            i++;
+            bool closed = false;
+            bool has_ucn = false;
+            while (i < len) {
+                unsigned char cc = (unsigned char)__ldg(&s[i]);
+                if (cc == c) { i++; closed = true; break; }
+                if (cc == '\n' || cc == '\0') break;
+                if (cc == '\\' && i + 1u < len) {
+                    unsigned char ec = (unsigned char)__ldg(&s[i + 1u]);
+                    if (ec == '\n' || ec == '\0') break;
+                    if (kind == TK_CHAR && (ec == 'u' || ec == 'U')) has_ucn = true;
+                    i += 2u;
+                } else {
+                    i++;
+                }
+            }
+            if (!closed) return fail(7u);
+            if (kind == TK_CHAR) {
+                uint32_t tlen = i - tstart;
+                if (tlen <= 2u || has_ucn) return fail(8u);
+                has_val = true;
+                if constexpr (EMIT) {
+                    val = lex_decode_char_literal_ni(s + tstart, 0u, tlen, 0u, GpuDiagArena{}, nullptr, 0u);
+                }
+            }
+        } else {
+            if (c == '/' && i + 1u < len) {
+                unsigned char c1 = (unsigned char)__ldg(&s[i + 1u]);
+                if (c1 == '/') {
+                    i += 2u;
+                    while (i < len) {
+                        unsigned char cc = (unsigned char)__ldg(&s[i]);
+                        if (cc == '\0') return fail(9u);
+                        if (cc == '\n') break;
+                        i++;
+                    }
+                    continue;
+                }
+                if (c1 == '*') {
+                    i += 2u;
+                    bool closed = false;
+                    while (i + 1u < len) {
+                        unsigned char cc = (unsigned char)__ldg(&s[i]);
+                        if (cc == '\0') return fail(10u);
+                        if (cc == '*' && __ldg(&s[i + 1u]) == '/') { i += 2u; closed = true; break; }
+                        i++;
+                    }
+                    if (!closed) return fail(11u);
+                    continue;
+                }
+            }
+            if (c == '#') {
+                unsigned char prev = (i > 0u) ? (unsigned char)__ldg(&s[i - 1u]) : (unsigned char)'\n';
+                if (prev == '\n' || prev == '\0') {
+                    uint32_t j = i + 1u;
+                    while (j < len && (__ldg(&s[j]) == ' ' || __ldg(&s[j]) == '\t')) j++;
+                    bool is_pragma = (j + 6u <= len &&
+                        __ldg(&s[j]) == 'p' && __ldg(&s[j+1]) == 'r' && __ldg(&s[j+2]) == 'a' &&
+                        __ldg(&s[j+3]) == 'g' && __ldg(&s[j+4]) == 'm' && __ldg(&s[j+5]) == 'a' &&
+                        (j + 6u == len || !lex_is_id_c((unsigned char)__ldg(&s[j + 6u]))));
+                    if (!is_pragma) {
+                        while (i < len) {
+                            unsigned char cc = (unsigned char)__ldg(&s[i]);
+                            if (cc == '\0') return fail(12u);
+                            if (cc == '\n') break;
+                            i++;
+                        }
+                        continue;
+                    }
+                }
+            }
+            i++;
+            unsigned char c2 = (i < len) ? (unsigned char)__ldg(&s[i]) : 0;
+            switch (c) {
+                case '.':
+                    if (c2 == '.' && i + 1u < len && __ldg(&s[i + 1u]) == '.') { kind = TK_ELLIPSIS; i += 2u; }
+                    else kind = TK_DOT;
+                    break;
+                case '-':
+                    if (c2 == '>') { kind = TK_ARROW; i++; }
+                    else if (c2 == '-') { kind = TK_DEC; i++; }
+                    else if (c2 == '=') { kind = TK_SUB_ASSIGN; i++; }
+                    else kind = TK_MINUS;
+                    break;
+                case '+':
+                    if (c2 == '+') { kind = TK_INC; i++; }
+                    else if (c2 == '=') { kind = TK_ADD_ASSIGN; i++; }
+                    else kind = TK_PLUS;
+                    break;
+                case '*':
+                    if (c2 == '=') { kind = TK_MUL_ASSIGN; i++; }
+                    else kind = TK_STAR;
+                    break;
+                case '/':
+                    if (c2 == '=') { kind = TK_DIV_ASSIGN; i++; }
+                    else kind = TK_SLASH;
+                    break;
+                case '%':
+                    if (c2 == '=') { kind = TK_MOD_ASSIGN; i++; }
+                    else kind = TK_PERCENT;
+                    break;
+                case '&':
+                    if (c2 == '&') { kind = TK_LAND; i++; }
+                    else if (c2 == '=') { kind = TK_AND_ASSIGN; i++; }
+                    else kind = TK_AMP;
+                    break;
+                case '|':
+                    if (c2 == '|') { kind = TK_LOR; i++; }
+                    else if (c2 == '=') { kind = TK_OR_ASSIGN; i++; }
+                    else kind = TK_PIPE;
+                    break;
+                case '^':
+                    if (c2 == '=') { kind = TK_XOR_ASSIGN; i++; }
+                    else kind = TK_CARET;
+                    break;
+                case '!':
+                    if (c2 == '=') { kind = TK_NE; i++; }
+                    else kind = TK_BANG;
+                    break;
+                case '=':
+                    if (c2 == '=') { kind = TK_EQ; i++; }
+                    else kind = TK_ASSIGN;
+                    break;
+                case '<':
+                    if (c2 == '<') {
+                        if (i + 1u < len && __ldg(&s[i + 1u]) == '=') { kind = TK_SHL_ASSIGN; i += 2u; }
+                        else { kind = TK_SHL; i++; }
+                    } else if (c2 == '=') { kind = TK_LE; i++; }
+                    else kind = TK_LT;
+                    break;
+                case '>':
+                    if (c2 == '>') {
+                        if (i + 1u < len && __ldg(&s[i + 1u]) == '=') { kind = TK_SHR_ASSIGN; i += 2u; }
+                        else { kind = TK_SHR; i++; }
+                    } else if (c2 == '=') { kind = TK_GE; i++; }
+                    else kind = TK_GT;
+                    break;
+                case '#':
+                    if (c2 == '#') { kind = TK_HASHHASH; i++; }
+                    else kind = TK_HASH;
+                    break;
+                default:
+                    return fail(13u); // TK_INVALID -> fallback for exact stray diagnostic!
+            }
+        }
+
+        uint32_t tlen = i - tstart;
+        if (tlen >= 65535u || tcnt >= 65534u || (has_val && vcnt >= 65534u)) return fail(14u);
+
+        if constexpr (EMIT) {
+            uint32_t w0 = (tstart & 0xFFFFu) | ((tlen & 0xFFFFu) << 16);
+            uint32_t w1 = ((uint32_t)kind & 0xFFu) | (((uint32_t)flags & 0x7FFu) << 8) | (has_val ? (1u << 19) : 0u);
+            out_toks[tcnt] = ((uint64_t)w1 << 32) | (uint64_t)w0;
+            if (has_val) out_vals[vcnt] = val;
+        }
+        tcnt++;
+        if (has_val) vcnt++;
+    }
+
+    out_tcnt   = tcnt;
+    out_vcnt   = vcnt;
+    out_bcnt   = bcnt;
+    out_bdelta = bdelta;
+    return true;
+}
+
+__global__ void k_tokc_probe(
+    const PpChunk* __restrict__ d_chunks,
+    const uint32_t* __restrict__ d_cout_len,
+    const uint64_t* __restrict__ d_stage_off,
+    uint32_t total_chunks,
+    TokCacheDev tc,
+    uint2* __restrict__ d_chunk_src, // .x = tok_off | (is_trans<<31) | special, .y = val_off
+    uint32_t* __restrict__ d_chunk_tok_cnt,
+    uint32_t* __restrict__ d_chunk_bcnt,
+    int32_t* __restrict__ d_chunk_bdelta,
+    uint32_t* __restrict__ d_miss_cids,
+    uint32_t* __restrict__ d_num_misses,
+    uint32_t* __restrict__ d_trans_cids,
+    uint32_t* __restrict__ d_num_trans,
+    uint32_t* __restrict__ d_fallback)
+{
+    uint32_t ci = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ci >= total_chunks) return;
+
+    uint32_t cflags = d_chunks[ci].flags;
+    if (cflags & CHK_TU_END) {
+        d_chunk_src[ci]     = make_uint2(TOKC_SLOT_TU_END, 0u);
+        d_chunk_tok_cnt[ci] = 1u;
+        d_chunk_bcnt[ci]    = 0u;
+        d_chunk_bdelta[ci]  = 0;
+        return;
+    }
+    uint32_t len = d_cout_len[ci];
+    if (len == 0u) {
+        d_chunk_src[ci]     = make_uint2(TOKC_SLOT_EMPTY, 0u);
+        d_chunk_tok_cnt[ci] = 0u;
+        d_chunk_bcnt[ci]    = 0u;
+        d_chunk_bdelta[ci]  = 0;
+        return;
+    }
+    if (len >= 65536u) {
+        atomicOr(d_fallback, 1u);
+        return;
+    }
+
+    uint32_t koff = 0u, klen = 0u;
+    if (tokc_make_key(d_stage_off[ci], len, koff, klen)) {
+        uint64_t want = tokc_pack_key64(koff, klen);
+        uint32_t b0 = tokc_bucket_of(koff, klen, tc.bucket_mask);
+        for (uint32_t p = 0; p < 8u; p++) {
+            uint32_t base = ((b0 + p) & tc.bucket_mask) * 2u;
+            for (uint32_t w = 0; w < 2u; w++) {
+                uint32_t slot = base + w;
+                uint64_t kv = ld_acquire_u64(tc.keys + slot);
+                if (kv == want) {
+                    TokCachePayload m = tc.meta[slot];
+                    d_chunk_src[ci]     = make_uint2(m.tok_off, m.val_off);
+                    d_chunk_tok_cnt[ci] = m.tok_cnt;
+                    d_chunk_bcnt[ci]    = m.brace_cnt;
+                    d_chunk_bdelta[ci]  = m.brace_delta;
+                    return;
+                } else if (kv == TOKC_KEY_EMPTY) {
+                    d_miss_cids[atomicAdd(d_num_misses, 1u)] = ci;
+                    return;
+                }
+            }
+        }
+        d_trans_cids[atomicAdd(d_num_trans, 1u)] = ci;
+        return;
+    }
+    d_trans_cids[atomicAdd(d_num_trans, 1u)] = ci;
+}
+
+__global__ void k_tokc_claim_misses(
+    const uint32_t* __restrict__ d_miss_cids,
+    uint32_t num_misses,
+    const uint32_t* __restrict__ d_cout_len,
+    const uint64_t* __restrict__ d_stage_off,
+    TokCacheDev tc,
+    uint64_t* __restrict__ d_dedup_ht, // [1048576] zeroed per wave
+    uint32_t* __restrict__ d_fill_cids,
+    uint32_t* __restrict__ d_fill_slots,
+    uint32_t* __restrict__ d_num_fills,
+    uint32_t* __restrict__ d_reprobe_cids,
+    uint32_t* __restrict__ d_num_reprobe,
+    uint32_t* __restrict__ d_trans_cids,
+    uint32_t* __restrict__ d_num_trans)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_misses) return;
+    uint32_t ci = d_miss_cids[idx];
+    uint32_t len = d_cout_len[ci];
+    uint32_t koff = 0u, klen = 0u;
+    if (!tokc_make_key(d_stage_off[ci], len, koff, klen)) {
+        d_trans_cids[atomicAdd(d_num_trans, 1u)] = ci;
+        return;
+    }
+
+    uint64_t key64 = tokc_pack_key64(koff, klen);
+    uint32_t dh0 = tokc_bucket_of(koff, klen, 1048575u);
+    bool won_dedup = false;
+    for (uint32_t dp = 0u; dp < 8u; dp++) {
+        uint32_t dh = (dh0 + dp) & 1048575u;
+        uint64_t prev = atomicCAS((unsigned long long*)(d_dedup_ht + dh), 0ULL, (unsigned long long)key64);
+        if (prev == key64) {
+            d_reprobe_cids[atomicAdd(d_num_reprobe, 1u)] = ci;
+            return;
+        }
+        if (prev == 0ULL) {
+            won_dedup = true;
+            break;
+        }
+    }
+    if (!won_dedup) {
+        d_trans_cids[atomicAdd(d_num_trans, 1u)] = ci;
+        return;
+    }
+
+    uint32_t b0 = tokc_bucket_of(koff, klen, tc.bucket_mask);
+    for (uint32_t p = 0; p < 8u; p++) {
+        uint32_t base = ((b0 + p) & tc.bucket_mask) * 2u;
+        for (uint32_t w = 0; w < 2u; w++) {
+            uint32_t slot = base + w;
+            uint64_t kv = ld_acquire_u64(tc.keys + slot);
+            if (kv == TOKC_KEY_EMPTY) {
+                if (atomicCAS((unsigned long long*)(tc.keys + slot), (unsigned long long)TOKC_KEY_EMPTY, (unsigned long long)TOKC_KEY_FILL) == (unsigned long long)TOKC_KEY_EMPTY) {
+                    uint32_t fp = atomicAdd(d_num_fills, 1u);
+                    d_fill_cids[fp]  = ci;
+                    d_fill_slots[fp] = slot;
+                    return;
+                }
+            }
+        }
+    }
+    d_trans_cids[atomicAdd(d_num_trans, 1u)] = ci;
+}
+
+__global__ void k_tokc_lex_fills(
+    const char* __restrict__ d_src,
+    const uint32_t* __restrict__ d_cout_off,
+    const uint32_t* __restrict__ d_cout_len,
+    const uint64_t* __restrict__ d_stage_off,
+    const uint32_t* __restrict__ d_fill_cids,
+    const uint32_t* __restrict__ d_fill_slots,
+    uint32_t num_fills,
+    const uint32_t* __restrict__ d_trans_cids,
+    uint32_t num_trans,
+    uint32_t compile_flags,
+    TokCacheDev tc,
+    uint64_t* __restrict__ d_ttoks,
+    uint64_t* __restrict__ d_tvals,
+    uint32_t* __restrict__ d_tbumps, // [0]=ttok_bump, [1]=tval_bump
+    uint32_t ttok_cap,
+    uint32_t tval_cap,
+    uint2* __restrict__ d_chunk_src,
+    uint32_t* __restrict__ d_chunk_tok_cnt,
+    uint32_t* __restrict__ d_chunk_bcnt,
+    int32_t* __restrict__ d_chunk_bdelta,
+    uint32_t* __restrict__ d_fallback)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t tot = num_fills + num_trans;
+    if (idx >= tot) return;
+
+    bool is_fill = (idx < num_fills);
+    uint32_t ci   = is_fill ? d_fill_cids[idx] : d_trans_cids[idx - num_fills];
+    uint32_t slot = is_fill ? d_fill_slots[idx] : 0u;
+    uint32_t off  = d_cout_off[ci];
+    uint32_t len  = d_cout_len[ci];
+    const char* s = d_src + off;
+
+    uint32_t tcnt = 0u, vcnt = 0u, bcnt = 0u, reason = 0u;
+    int32_t  bdelta = 0;
+    if (!tokc_lex_chunk<false>(s, len, compile_flags, nullptr, nullptr, tcnt, vcnt, bcnt, bdelta, &reason)) {
+        if (is_fill) st_release_u64(tc.keys + slot, TOKC_KEY_DEAD);
+        atomicOr(d_fallback, 1u | (reason << 8));
+        return;
+    }
+
+    uint32_t tok_off = 0u, val_off = 0u;
+    uint64_t* dst_toks = nullptr;
+    uint64_t* dst_vals = nullptr;
+    if (is_fill) {
+        tok_off = (tcnt > 0u) ? atomicAdd(tc.bumps + 0, tcnt) : 0u;
+        val_off = (vcnt > 0u) ? atomicAdd(tc.bumps + 1, vcnt) : 0u;
+        if (tok_off + tcnt > tc.tok_cap || val_off + vcnt > tc.val_cap || tok_off >= TOKC_SLOT_TRANS_BIT) {
+            st_release_u64(tc.keys + slot, TOKC_KEY_DEAD);
+            atomicOr(d_fallback, 2u);
+            return;
+        }
+        dst_toks = tc.ctoks + tok_off;
+        dst_vals = tc.cvals + val_off;
+    } else {
+        tok_off = (tcnt > 0u) ? atomicAdd(d_tbumps + 0, tcnt) : 0u;
+        val_off = (vcnt > 0u) ? atomicAdd(d_tbumps + 1, vcnt) : 0u;
+        if (tok_off + tcnt > ttok_cap || val_off + vcnt > tval_cap || tok_off >= (TOKC_SLOT_EMPTY & ~TOKC_SLOT_TRANS_BIT)) {
+            atomicOr(d_fallback, 4u);
+            return;
+        }
+        dst_toks = d_ttoks + tok_off;
+        dst_vals = d_tvals + val_off;
+    }
+
+    uint32_t tcnt2 = 0u, vcnt2 = 0u, bcnt2 = 0u;
+    int32_t  bdelta2 = 0;
+    if (!tokc_lex_chunk<true>(s, len, compile_flags, dst_toks, dst_vals, tcnt2, vcnt2, bcnt2, bdelta2) ||
+        tcnt2 != tcnt || vcnt2 != vcnt) {
+        if (is_fill) st_release_u64(tc.keys + slot, TOKC_KEY_DEAD);
+        atomicOr(d_fallback, 1u);
+        return;
+    }
+
+    if (is_fill) {
+        uint32_t koff = 0u, klen = 0u;
+        tokc_make_key(d_stage_off[ci], len, koff, klen);
+        tc.meta[slot] = {tok_off, val_off, (uint16_t)tcnt, (uint16_t)vcnt, (uint16_t)bcnt, (int16_t)bdelta};
+        __threadfence();
+        st_release_u64(tc.keys + slot, tokc_pack_key64(koff, klen));
+        d_chunk_src[ci] = make_uint2(tok_off, val_off);
+    } else {
+        d_chunk_src[ci] = make_uint2(TOKC_SLOT_TRANS_BIT | tok_off, val_off);
+    }
+    d_chunk_tok_cnt[ci] = tcnt;
+    d_chunk_bcnt[ci]    = bcnt;
+    d_chunk_bdelta[ci]  = bdelta;
+}
+
+__global__ void k_tokc_reprobe(
+    const uint32_t* __restrict__ d_reprobe_cids,
+    uint32_t num_reprobe,
+    const uint32_t* __restrict__ d_cout_len,
+    const uint64_t* __restrict__ d_stage_off,
+    TokCacheDev tc,
+    uint2* __restrict__ d_chunk_src,
+    uint32_t* __restrict__ d_chunk_tok_cnt,
+    uint32_t* __restrict__ d_chunk_bcnt,
+    int32_t* __restrict__ d_chunk_bdelta,
+    uint32_t* __restrict__ d_fallback)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_reprobe) return;
+    uint32_t ci = d_reprobe_cids[idx];
+    uint32_t len = d_cout_len[ci];
+    uint32_t koff = 0u, klen = 0u;
+    if (!tokc_make_key(d_stage_off[ci], len, koff, klen)) {
+        atomicOr(d_fallback, 8u);
+        return;
+    }
+    uint64_t want = tokc_pack_key64(koff, klen);
+    uint32_t b0 = tokc_bucket_of(koff, klen, tc.bucket_mask);
+    for (uint32_t p = 0; p < 8u; p++) {
+        uint32_t base = ((b0 + p) & tc.bucket_mask) * 2u;
+        for (uint32_t w = 0; w < 2u; w++) {
+            uint32_t slot = base + w;
+            uint64_t kv = ld_acquire_u64(tc.keys + slot);
+            if (kv == want) {
+                TokCachePayload m = tc.meta[slot];
+                d_chunk_src[ci]     = make_uint2(m.tok_off, m.val_off);
+                d_chunk_tok_cnt[ci] = m.tok_cnt;
+                d_chunk_bcnt[ci]    = m.brace_cnt;
+                d_chunk_bdelta[ci]  = m.brace_delta;
+                return;
+            } else if (kv == TOKC_KEY_EMPTY) {
+                atomicOr(d_fallback, 8u);
+                return;
+            }
+        }
+    }
+    atomicOr(d_fallback, 8u);
+}
+
+__global__ void k_tokc_fill_tu_meta(
+    const uint32_t* __restrict__ d_tu_coff,
+    const uint32_t* __restrict__ d_tu_ccnt,
+    const uint32_t* __restrict__ d_chunk_tok_off,
+    const int32_t* __restrict__ d_chunk_bdepth,
+    uint32_t num_tus,
+    TuDesc* __restrict__ d_tus,
+    int32_t* __restrict__ d_tu_base_depth,
+    uint32_t* __restrict__ d_eof_idx)
+{
+    uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= num_tus) return;
+    uint32_t cs = d_tu_coff[t];
+    uint32_t ce = cs + d_tu_ccnt[t];
+    uint32_t ts_s = d_chunk_tok_off[cs];
+    uint32_t ts_e = d_chunk_tok_off[ce];
+    d_tus[t].tok_start = ts_s;
+    d_tus[t].tok_count = (ts_e >= ts_s) ? (ts_e - ts_s) : 0u;
+    d_tu_base_depth[t] = d_chunk_bdepth[cs];
+    d_eof_idx[t]       = (ts_e > ts_s) ? (ts_e - 1u) : ts_s;
+}
+
+static constexpr uint32_t SCAT_TILE    = 1024u;
+static constexpr uint32_t SCAT_THREADS = 256u;
+
+// 1024-token SMEM-coalesced 128-bit uint4 aligned scatter + d_depth + d_match + brace (key,val) emit!
+// Eliminates ALL unaligned 1B/2B L2 partial-sector writes, ALL random d_cmeta hash reads, and ALL small-chunk warp waste!
+template <typename KeyT>
+__global__ __launch_bounds__(SCAT_THREADS, 6) void k_tokc_scatter_aligned(
+    const PpChunk* __restrict__ d_chunks,
+    const uint32_t* __restrict__ d_cout_off,
+    const uint2* __restrict__ d_chunk_src,
+    const uint32_t* __restrict__ d_chunk_tok_off,
+    const uint32_t* __restrict__ d_chunk_boff,
+    const int32_t* __restrict__ d_chunk_bdepth,
+    const int32_t* __restrict__ d_tu_base_depth,
+    uint32_t total_chunks,
+    uint32_t total_tokens,
+    const uint64_t* __restrict__ d_ctoks,
+    const uint64_t* __restrict__ d_cvals,
+    const uint64_t* __restrict__ d_ttoks,
+    const uint64_t* __restrict__ d_tvals,
+    uint8_t* __restrict__ d_kind,
+    uint32_t* __restrict__ d_off,
+    uint32_t* __restrict__ d_len,
+    uint64_t* __restrict__ d_val,
+    uint16_t* __restrict__ d_flags,
+    int32_t* __restrict__ d_depth,
+    uint32_t* __restrict__ d_match,
+    KeyT* __restrict__ d_keys_in,
+    uint32_t* __restrict__ d_vals_in)
+{
+    __shared__ alignas(16) uint8_t  s_kind[SCAT_TILE];
+    __shared__ alignas(16) uint16_t s_flags[SCAT_TILE];
+    __shared__ alignas(16) uint32_t s_off[SCAT_TILE];
+    __shared__ alignas(16) uint32_t s_len[SCAT_TILE];
+    __shared__ alignas(16) int32_t  s_depth[SCAT_TILE];
+    __shared__ uint32_t s_ci0, s_ci1;
+
+    uint32_t bid = blockIdx.x;
+    uint32_t block_base = bid * SCAT_TILE;
+    if (block_base >= total_tokens) return;
+    uint32_t block_end = block_base + SCAT_TILE;
+    if (block_end > total_tokens) block_end = total_tokens;
+    uint32_t block_len = block_end - block_base;
+
+    if (threadIdx.x == 0u) {
+        uint32_t lo = 0u, hi = total_chunks;
+        while (lo < hi) {
+            uint32_t mid = (lo + hi) >> 1;
+            if (d_chunk_tok_off[mid + 1u] <= block_base) lo = mid + 1u;
+            else hi = mid;
+        }
+        s_ci0 = lo;
+        uint32_t lo2 = lo, hi2 = total_chunks;
+        while (lo2 < hi2) {
+            uint32_t mid = (lo2 + hi2) >> 1;
+            if (d_chunk_tok_off[mid] < block_end) lo2 = mid + 1u;
+            else hi2 = mid;
+        }
+        s_ci1 = lo2;
+    }
+    __syncthreads();
+
+    uint32_t ci0 = s_ci0;
+    uint32_t ci1 = s_ci1;
+    uint32_t warp_id = threadIdx.x >> 5;
+    uint32_t lane    = threadIdx.x & 31u;
+    uint32_t lt_m    = (1u << lane) - 1u;
+    constexpr uint32_t WARPS_PER_BLK = SCAT_THREADS >> 5;
+
+    for (uint32_t ci = ci0 + warp_id; ci < ci1; ci += WARPS_PER_BLK) {
+        uint32_t t0 = d_chunk_tok_off[ci];
+        uint32_t t1 = d_chunk_tok_off[ci + 1u];
+        uint32_t tc = t1 - t0;
+        if (tc == 0u) continue;
+
+        uint2    src_info = d_chunk_src[ci];
+        uint32_t boff     = d_cout_off[ci];
+        uint32_t tu       = d_chunks[ci].tu_id;
+        int32_t  cur_d    = d_chunk_bdepth[ci] - d_tu_base_depth[tu];
+
+        if (src_info.x == TOKC_SLOT_TU_END) {
+            if (lane == 0u && t0 >= block_base && t0 < block_end) {
+                uint32_t l = t0 - block_base;
+                s_kind[l]  = TK_EOF;
+                s_off[l]   = boff;
+                s_len[l]   = 1u;
+                s_flags[l] = 0u;
+                s_depth[l] = cur_d;
+            }
+            continue;
+        }
+
+        bool is_trans = ((src_info.x & TOKC_SLOT_TRANS_BIT) != 0u);
+        uint32_t tok_off = src_info.x & ~TOKC_SLOT_TRANS_BIT;
+        uint32_t val_off = src_info.y;
+        const uint64_t* src_toks = (is_trans ? d_ttoks : d_ctoks) + tok_off;
+        const uint64_t* src_vals = (is_trans ? d_tvals : d_cvals) + val_off;
+
+        uint32_t bpos = d_chunk_boff[ci];
+        bool has_braces = (d_chunk_boff[ci + 1u] != bpos);
+        uint32_t j_end = (t1 > block_end) ? (block_end - t0) : tc;
+        uint32_t vpos = 0u;
+
+        if (!has_braces) {
+            for (uint32_t base = 0u; base < j_end; base += 32u) {
+                uint32_t j = base + lane;
+                bool active = (j < j_end);
+                bool has_v  = false;
+                uint32_t g  = t0 + j;
+                bool in_blk = active && (g >= block_base);
+                if (active) {
+                    uint64_t ct = __ldg(src_toks + j);
+                    uint32_t w0 = (uint32_t)(ct & 0xFFFFFFFFULL);
+                    uint32_t w1 = (uint32_t)(ct >> 32);
+                    has_v = ((w1 & (1u << 19)) != 0u);
+                    if (in_blk) {
+                        uint32_t l = g - block_base;
+                        s_kind[l]  = (uint8_t)(w1 & 0xFFu);
+                        s_off[l]   = boff + (w0 & 0xFFFFu);
+                        s_len[l]   = (w0 >> 16);
+                        s_flags[l] = (uint16_t)((w1 >> 8) & 0x7FFu);
+                        s_depth[l] = cur_d;
+                    }
+                }
+                uint32_t vm = __ballot_sync(0xFFFFFFFFu, has_v);
+                if (in_blk && has_v) {
+                    d_val[g] = __ldg(src_vals + vpos + (uint32_t)__popc(vm & lt_m));
+                }
+                vpos += (uint32_t)__popc(vm);
+            }
+        } else {
+            for (uint32_t base = 0u; base < j_end; base += 32u) {
+                uint32_t j = base + lane;
+                bool active = (j < j_end);
+                bool has_v  = false;
+                uint8_t kind = 0u;
+                uint32_t g = t0 + j;
+                bool in_blk = active && (g >= block_base);
+                if (active) {
+                    uint64_t ct = __ldg(src_toks + j);
+                    uint32_t w0 = (uint32_t)(ct & 0xFFFFFFFFULL);
+                    uint32_t w1 = (uint32_t)(ct >> 32);
+                    kind  = (uint8_t)(w1 & 0xFFu);
+                    has_v = ((w1 & (1u << 19)) != 0u);
+                    if (in_blk) {
+                        uint32_t l = g - block_base;
+                        s_kind[l]  = kind;
+                        s_off[l]   = boff + (w0 & 0xFFFFu);
+                        s_len[l]   = (w0 >> 16);
+                        s_flags[l] = (uint16_t)((w1 >> 8) & 0x7FFu);
+                    }
+                }
+                uint32_t vm   = __ballot_sync(0xFFFFFFFFu, has_v);
+                uint32_t lb_m = __ballot_sync(0xFFFFFFFFu, active && kind == TK_LBRACE);
+                uint32_t rb_m = __ballot_sync(0xFFFFFFFFu, active && kind == TK_RBRACE);
+                if (in_blk) {
+                    if (has_v) {
+                        d_val[g] = __ldg(src_vals + vpos + (uint32_t)__popc(vm & lt_m));
+                    }
+                    int32_t d_here = cur_d + (int32_t)__popc(lb_m & lt_m) - (int32_t)__popc(rb_m & lt_m);
+                    s_depth[g - block_base] = d_here;
+                    if (kind == TK_LBRACE || kind == TK_RBRACE) {
+                        uint32_t b_here = bpos + (uint32_t)__popc((lb_m | rb_m) & lt_m);
+                        int32_t kd = (kind == TK_RBRACE) ? (d_here - 1) : d_here;
+                        if (kd < 0) kd = 0;
+                        if constexpr (sizeof(KeyT) == 4) {
+                            d_keys_in[b_here] = ((uint32_t)tu << 16) | ((uint32_t)kd & 0xFFFFu);
+                        } else {
+                            d_keys_in[b_here] = ((uint64_t)tu << 24) | (uint64_t)(uint32_t)kd;
+                        }
+                        d_vals_in[b_here] = g;
+                    }
+                }
+                vpos  += (uint32_t)__popc(vm);
+                cur_d += (int32_t)__popc(lb_m) - (int32_t)__popc(rb_m);
+                bpos  += (uint32_t)__popc(lb_m | rb_m);
+            }
+        }
+    }
+    __syncthreads();
+
+    // 100% 16-byte-aligned vectorized 128-bit streaming writes to ALL 6 dense token arrays!
+    uint32_t tid = threadIdx.x;
+    uint4 ff4 = make_uint4(UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX);
+    if (block_len == SCAT_TILE) {
+        if (tid < (SCAT_TILE >> 4)) {
+            ((uint4*)(d_kind + block_base))[tid] = ((const uint4*)s_kind)[tid];
+        }
+        if (tid < (SCAT_TILE >> 3)) {
+            ((uint4*)(d_flags + block_base))[tid] = ((const uint4*)s_flags)[tid];
+        }
+        ((uint4*)(d_off   + block_base))[tid] = ((const uint4*)s_off)[tid];
+        ((uint4*)(d_len   + block_base))[tid] = ((const uint4*)s_len)[tid];
+        ((int4*) (d_depth + block_base))[tid] = ((const int4*) s_depth)[tid];
+        ((uint4*)(d_match + block_base))[tid] = ff4;
+    } else {
+        for (uint32_t l = tid; l < block_len; l += SCAT_THREADS) {
+            uint32_t g = block_base + l;
+            d_kind[g]  = s_kind[l];
+            d_flags[g] = s_flags[l];
+            d_off[g]   = s_off[l];
+            d_len[g]   = s_len[l];
+            d_depth[g] = s_depth[l];
+            d_match[g] = UINT32_MAX;
+        }
+    }
+}
+
+struct GpuTokCache {
+    // Cache validity signature
+    const char* sig_vfs_data   = nullptr;
+    const char* sig_hcache_buf = nullptr;
+    uint32_t    sig_hcache_gen = 0;
+    int32_t     sig_hc_bias    = 0;
+    uint32_t    sig_hc_skip0   = 0;
+    uint32_t    sig_lex_flags  = 0;
+    bool        inited         = false;
+
+    uint32_t buckets = 0;
+    uint32_t tok_cap = 0;
+    uint32_t val_cap = 0;
+
+    // Persistent across waves/requests
+    DevBuf keys, meta, ctoks, cvals, bumps;
+
+    // Per-wave transient buffers
+    DevBuf chunk_src, chunk_tok_cnt, chunk_tok_off, chunk_bcnt, chunk_boff, chunk_bdelta, chunk_bdepth;
+    DevBuf miss_cids, trans_cids, fill_cids, fill_slots, reprobe_cids, dedup_ht;
+    DevBuf ttoks, tvals, tbumps, wave_cnts;
+    DevBuf tu_base_depth, eof_idx, keys_in, vals_in, cub_tmp;
+
+    cudaEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr, e3 = nullptr;
+    void init_events() {
+        if (!e0) CUDA_CHECK(cudaEventCreate(&e0));
+        if (!e1) CUDA_CHECK(cudaEventCreate(&e1));
+        if (!e2) CUDA_CHECK(cudaEventCreate(&e2));
+        if (!e3) CUDA_CHECK(cudaEventCreate(&e3));
+    }
+    void release_all() {
+        inited = false;
+        buckets = tok_cap = val_cap = 0;
+        sig_vfs_data = sig_hcache_buf = nullptr;
+        keys.release(); meta.release(); ctoks.release(); cvals.release(); bumps.release();
+        chunk_src.release(); chunk_tok_cnt.release(); chunk_tok_off.release();
+        chunk_bcnt.release(); chunk_boff.release(); chunk_bdelta.release(); chunk_bdepth.release();
+        miss_cids.release(); trans_cids.release(); fill_cids.release(); fill_slots.release();
+        reprobe_cids.release(); dedup_ht.release();
+        ttoks.release(); tvals.release(); tbumps.release(); wave_cnts.release();
+        tu_base_depth.release(); eof_idx.release(); keys_in.release(); vals_in.release(); cub_tmp.release();
+        if (e0) { cudaEventDestroy(e0); e0 = nullptr; }
+        if (e1) { cudaEventDestroy(e1); e1 = nullptr; }
+        if (e2) { cudaEventDestroy(e2); e2 = nullptr; }
+        if (e3) { cudaEventDestroy(e3); e3 = nullptr; }
+    }
+};
+
+static GpuTokCache g_tok_cache;
+
+} // namespace
+
+void lex_release_cache() {
+    g_lex_cache.release_all();
+    g_tok_cache.release_all();
+}
+
+bool run_gpu_cached_lex_and_idx(
+    const PpChunkLexInput& inp,
+    TokenStreamSoA& ts,
+    TuDesc* d_tus, uint32_t num_tus,
+    double& out_dfa_ms, double& out_tok_ms, double& out_idx_ms,
+    const GpuDiagArena* diag,
+    uint32_t compile_flags)
+{
+    out_dfa_ms = 0.0; out_tok_ms = 0.0; out_idx_ms = 0.0;
+    uint32_t nc = inp.total_chunks;
+    if (nc == 0u || num_tus == 0u || !ts.d_src) return false;
+
+    GpuTokCache& T = g_tok_cache;
+    T.init_events();
+
+    static constexpr uint32_t LEX_FLAG_MASK = CF_STD_MASK | CF_STRICT_C99 | CF_PEDANTIC_ERRORS;
+    uint32_t lex_fl = compile_flags & LEX_FLAG_MASK;
+
+    bool need_reset = (!T.inited ||
+                       T.sig_vfs_data   != inp.vfs_data ||
+                       T.sig_hcache_buf != inp.hcache_buf ||
+                       T.sig_hcache_gen != inp.hcache_gen ||
+                       T.sig_hc_bias    != inp.hc_hdr_off_bias ||
+                       T.sig_hc_skip0   != inp.hc_skip_fid0 ||
+                       T.sig_lex_flags  != lex_fl);
+    if (need_reset) {
+        size_t vfree = 0, vtot = 0;
+        cudaMemGetInfo(&vfree, &vtot);
+        uint32_t want_buckets = inp.heavy_hdrs ? 524288u : 32768u;
+        uint32_t want_tcap    = inp.heavy_hdrs
+            ? ((vfree >= (2000ULL << 20)) ? 26000000u : ((vfree >= (1000ULL << 20)) ? 20000000u : 12000000u))
+            : 2000000u;
+        uint32_t want_vcap    = want_tcap / 3u;
+        if (T.buckets < want_buckets || T.tok_cap < want_tcap) {
+            T.buckets = want_buckets;
+            T.tok_cap = want_tcap;
+            T.val_cap = want_vcap;
+            T.keys.ensure<uint64_t>((size_t)T.buckets * 2u);
+            T.meta.ensure<TokCachePayload>((size_t)T.buckets * 2u);
+            T.ctoks.ensure<uint64_t>(T.tok_cap);
+            T.cvals.ensure<uint64_t>(T.val_cap);
+            T.bumps.ensure<uint32_t>(4u);
+        }
+        CUDA_CHECK(cudaMemsetAsync(T.keys.ptr,  0, sizeof(uint64_t) * (size_t)T.buckets * 2u, 0));
+        CUDA_CHECK(cudaMemsetAsync(T.bumps.ptr, 0, sizeof(uint32_t) * 4u, 0));
+        T.sig_vfs_data   = inp.vfs_data;
+        T.sig_hcache_buf = inp.hcache_buf;
+        T.sig_hcache_gen = inp.hcache_gen;
+        T.sig_hc_bias    = inp.hc_hdr_off_bias;
+        T.sig_hc_skip0   = inp.hc_skip_fid0;
+        T.sig_lex_flags  = lex_fl;
+        T.inited         = true;
+    }
+
+    TokCacheDev tc{
+        (uint64_t*)T.keys.ptr,
+        (TokCachePayload*)T.meta.ptr,
+        (uint64_t*)T.ctoks.ptr,
+        (uint64_t*)T.cvals.ptr,
+        (uint32_t*)T.bumps.ptr,
+        T.buckets - 1u,
+        T.tok_cap,
+        T.val_cap
+    };
+
+    uint2*    d_csrc    = T.chunk_src.ensure<uint2>(nc);
+    uint32_t* d_ctcnt   = T.chunk_tok_cnt.ensure<uint32_t>(nc + 1u);
+    uint32_t* d_ctoff   = T.chunk_tok_off.ensure<uint32_t>(nc + 1u);
+    uint32_t* d_cbcnt   = T.chunk_bcnt.ensure<uint32_t>(nc + 1u);
+    uint32_t* d_cboff   = T.chunk_boff.ensure<uint32_t>(nc + 1u);
+    int32_t*  d_cbdelta = T.chunk_bdelta.ensure<int32_t>(nc + 1u);
+    int32_t*  d_cbdepth = T.chunk_bdepth.ensure<int32_t>(nc + 1u);
+    uint32_t* d_mcids   = T.miss_cids.ensure<uint32_t>(nc);
+    uint32_t* d_tcids   = T.trans_cids.ensure<uint32_t>(nc);
+    uint32_t* d_wcnts   = T.wave_cnts.ensure<uint32_t>(8u);
+
+    CUDA_CHECK(cudaEventRecord(T.e0));
+    CUDA_CHECK(cudaMemsetAsync(d_wcnts, 0, sizeof(uint32_t) * 8u, 0));
+    CUDA_CHECK(cudaMemsetAsync(d_ctcnt + nc, 0, sizeof(uint32_t), 0));
+    CUDA_CHECK(cudaMemsetAsync(d_cbcnt + nc, 0, sizeof(uint32_t), 0));
+    CUDA_CHECK(cudaMemsetAsync(d_cbdelta + nc, 0, sizeof(int32_t), 0));
+
+    uint32_t cgrid = (nc + 255u) / 256u;
+    k_tokc_probe<<<cgrid, 256>>>(
+        inp.d_flat_chunks, inp.d_cout_len, inp.d_stage_off, nc, tc,
+        d_csrc, d_ctcnt, d_cbcnt, d_cbdelta,
+        d_mcids, d_wcnts + 0, d_tcids, d_wcnts + 1, d_wcnts + 4);
+
+    uint32_t h_wcnt[5] = {};
+    CUDA_CHECK(cudaMemcpy(h_wcnt, d_wcnts, sizeof(uint32_t) * 5u, cudaMemcpyDeviceToHost));
+    uint32_t num_misses = h_wcnt[0];
+    uint32_t num_trans  = h_wcnt[1];
+    uint32_t fb_flag    = h_wcnt[4];
+    if (fb_flag != 0u) return false;
+
+    uint32_t num_fills = 0u, num_reprobe = 0u;
+    uint32_t* d_fcids  = nullptr;
+    uint32_t* d_fslots = nullptr;
+    uint32_t* d_rcids  = nullptr;
+    if (num_misses > 0u) {
+        d_fcids  = T.fill_cids.ensure<uint32_t>(num_misses);
+        d_fslots = T.fill_slots.ensure<uint32_t>(num_misses);
+        d_rcids  = T.reprobe_cids.ensure<uint32_t>(num_misses);
+        uint64_t* d_dht = T.dedup_ht.ensure<uint64_t>(1048576u);
+        CUDA_CHECK(cudaMemsetAsync(d_dht, 0, sizeof(uint64_t) * 1048576u, 0));
+
+        k_tokc_claim_misses<<<(num_misses + 255u) / 256u, 256>>>(
+            d_mcids, num_misses, inp.d_cout_len, inp.d_stage_off, tc, d_dht,
+            d_fcids, d_fslots, d_wcnts + 2, d_rcids, d_wcnts + 3, d_tcids, d_wcnts + 1);
+
+        CUDA_CHECK(cudaMemcpy(h_wcnt, d_wcnts, sizeof(uint32_t) * 5u, cudaMemcpyDeviceToHost));
+        num_trans   = h_wcnt[1];
+        num_fills   = h_wcnt[2];
+        num_reprobe = h_wcnt[3];
+    }
+
+    uint64_t* d_ttoks = nullptr;
+    uint64_t* d_tvals = nullptr;
+    if (num_fills > 0u || num_trans > 0u) {
+        uint32_t ttok_cap = 0u, tval_cap = 0u;
+        uint32_t* d_tbumps = T.tbumps.ensure<uint32_t>(2u);
+        if (num_trans > 0u) {
+            ttok_cap = (num_trans * 256u < 262144u) ? 262144u : (num_trans * 256u);
+            if (ttok_cap > 8000000u) ttok_cap = 8000000u;
+            tval_cap = ttok_cap / 2u;
+            d_ttoks = T.ttoks.ensure<uint64_t>(ttok_cap);
+            d_tvals = T.tvals.ensure<uint64_t>(tval_cap);
+            CUDA_CHECK(cudaMemsetAsync(d_tbumps, 0, sizeof(uint32_t) * 2u, 0));
+        }
+        uint32_t tot_lex = num_fills + num_trans;
+        k_tokc_lex_fills<<<(tot_lex + 255u) / 256u, 256>>>(
+            ts.d_src, inp.d_cout_off, inp.d_cout_len, inp.d_stage_off,
+            d_fcids, d_fslots, num_fills, d_tcids, num_trans, compile_flags,
+            tc, d_ttoks, d_tvals, d_tbumps, ttok_cap, tval_cap,
+            d_csrc, d_ctcnt, d_cbcnt, d_cbdelta, d_wcnts + 4);
+        if (num_reprobe > 0u) {
+            k_tokc_reprobe<<<(num_reprobe + 255u) / 256u, 256>>>(
+                d_rcids, num_reprobe, inp.d_cout_len, inp.d_stage_off, tc,
+                d_csrc, d_ctcnt, d_cbcnt, d_cbdelta, d_wcnts + 4);
+        }
+        CUDA_CHECK(cudaMemcpy(&fb_flag, d_wcnts + 4, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (fb_flag != 0u) {
+            if (getenv("GPUCC_TRACE") || getenv("GPUCC_OBS_FRONTEND")) {
+                fprintf(stderr, "[TRACE-TOKC-FB] fallback_flag=%u (chunks=%u misses=%u fills=%u trans=%u reprobe=%u)\n",
+                        fb_flag, nc, num_misses, num_fills, num_trans, num_reprobe);
+                fflush(stderr);
+            }
+            return false;
+        }
+    }
+    CUDA_CHECK(cudaEventRecord(T.e1));
+
+    // Exclusive prefix sums over chunks (1M chunks -> ~0.12ms!)
+    size_t tb1 = 0, tb2 = 0, tb3 = 0;
+    gpu_prim::exclusive_sum_u32(nullptr, tb1, d_ctcnt, d_ctoff, nc + 1u);
+    gpu_prim::exclusive_sum_u32(nullptr, tb2, d_cbcnt, d_cboff, nc + 1u);
+    gpu_prim::exclusive_sum_i32(nullptr, tb3, d_cbdelta, d_cbdepth, nc + 1u);
+    size_t tb = tb1;
+    if (tb2 > tb) tb = tb2;
+    if (tb3 > tb) tb = tb3;
+    void* d_tmp = T.cub_tmp.ensure<uint8_t>(tb + 16u);
+    gpu_prim::exclusive_sum_u32(d_tmp, tb1, d_ctcnt, d_ctoff, nc + 1u);
+    gpu_prim::exclusive_sum_u32(d_tmp, tb2, d_cbcnt, d_cboff, nc + 1u);
+    gpu_prim::exclusive_sum_i32(d_tmp, tb3, d_cbdelta, d_cbdepth, nc + 1u);
+
+    uint32_t total_tokens = 0u, num_braces = 0u;
+    CUDA_CHECK(cudaMemcpy(&total_tokens, d_ctoff + nc, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&num_braces,   d_cboff + nc, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    ts.total_tokens = total_tokens;
+
+    if (total_tokens > ts.cap_tokens) {
+        if (ts.d_kind)  cudaFree(ts.d_kind);
+        if (ts.d_off)   cudaFree(ts.d_off);
+        if (ts.d_len)   cudaFree(ts.d_len);
+        if (ts.d_val)   cudaFree(ts.d_val);
+        if (ts.d_flags) cudaFree(ts.d_flags);
+        if (ts.d_match) cudaFree(ts.d_match);
+        if (ts.d_depth) cudaFree(ts.d_depth);
+        if (ts.d_line)  cudaFree(ts.d_line);
+        ts.cap_tokens = total_tokens + (total_tokens >> 3) + 65536u;
+        CUDA_CHECK(cudaMalloc(&ts.d_kind,  sizeof(uint8_t)  * ts.cap_tokens));
+        CUDA_CHECK(cudaMalloc(&ts.d_off,   sizeof(uint32_t) * ts.cap_tokens));
+        CUDA_CHECK(cudaMalloc(&ts.d_len,   sizeof(uint32_t) * ts.cap_tokens));
+        CUDA_CHECK(cudaMalloc(&ts.d_val,   sizeof(uint64_t) * ts.cap_tokens));
+        CUDA_CHECK(cudaMalloc(&ts.d_flags, sizeof(uint16_t) * ts.cap_tokens));
+        CUDA_CHECK(cudaMalloc(&ts.d_match, sizeof(uint32_t) * ts.cap_tokens));
+        CUDA_CHECK(cudaMalloc(&ts.d_depth, sizeof(int32_t)  * ts.cap_tokens));
+        ts.d_line = nullptr;
+    }
+
+    int32_t*  d_tu_bdepth = T.tu_base_depth.ensure<int32_t>(num_tus + 1u);
+    uint32_t* d_eof_idx   = T.eof_idx.ensure<uint32_t>(num_tus + 1u);
+    k_tokc_fill_tu_meta<<<(num_tus + 63u) / 64u, 64u>>>(
+        inp.d_tu_coff, inp.d_tu_ccnt, d_ctoff, d_cbdepth, num_tus, d_tus, d_tu_bdepth, d_eof_idx);
+
+    bool use_u32_keys = (num_tus < 65536u);
+    uint32_t* d_vals_in = T.vals_in.ensure<uint32_t>(num_braces ? num_braces : 1u);
+    void*     d_keys_in = use_u32_keys
+        ? (void*)T.keys_in.ensure<uint32_t>(num_braces ? num_braces : 1u)
+        : (void*)T.keys_in.ensure<uint64_t>(num_braces ? num_braces : 1u);
+
+    uint32_t scat_blocks = (total_tokens + SCAT_TILE - 1u) / SCAT_TILE;
+
+    CUDA_CHECK(cudaEventRecord(T.e2));
+    if (total_tokens > 0u) {
+        if (use_u32_keys) {
+            k_tokc_scatter_aligned<uint32_t><<<scat_blocks, SCAT_THREADS>>>(
+                inp.d_flat_chunks, inp.d_cout_off, d_csrc, d_ctoff, d_cboff, d_cbdepth, d_tu_bdepth,
+                nc, total_tokens, tc.ctoks, tc.cvals, d_ttoks, d_tvals,
+                ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, ts.d_depth, ts.d_match,
+                (uint32_t*)d_keys_in, d_vals_in);
+        } else {
+            k_tokc_scatter_aligned<uint64_t><<<scat_blocks, SCAT_THREADS>>>(
+                inp.d_flat_chunks, inp.d_cout_off, d_csrc, d_ctoff, d_cboff, d_cbdepth, d_tu_bdepth,
+                nc, total_tokens, tc.ctoks, tc.cvals, d_ttoks, d_tvals,
+                ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, ts.d_depth, ts.d_match,
+                (uint64_t*)d_keys_in, d_vals_in);
+        }
+    }
+    CUDA_CHECK(cudaEventRecord(T.e3));
+    CUDA_CHECK(cudaEventSynchronize(T.e3));
+
+    float ms_probe = 0.0f, ms_scan = 0.0f, ms_scat = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms_probe, T.e0, T.e1));
+    CUDA_CHECK(cudaEventElapsedTime(&ms_scan,  T.e1, T.e2));
+    CUDA_CHECK(cudaEventElapsedTime(&ms_scat,  T.e2, T.e3));
+    out_dfa_ms = ms_probe;
+    out_tok_ms = ms_scan + ms_scat;
+
+    run_gpu_structural_indexer_from_braces(
+        ts, d_tus, num_tus, d_eof_idx, d_keys_in, d_vals_in, num_braces, use_u32_keys, out_idx_ms, diag);
+
+    if (getenv("GPUCC_TRACE") || getenv("GPUCC_OBS_FRONTEND")) {
+        uint32_t hb[2] = {};
+        CUDA_CHECK(cudaMemcpy(hb, T.bumps.ptr, sizeof(hb), cudaMemcpyDeviceToHost));
+        fprintf(stderr, "[TRACE-TOKC] chunks=%u toks=%u braces=%u | misses=%u fills=%u trans=%u reprobe=%u | probe+fill=%.2fms scan=%.2fms scatter=%.2fms bsort+link=%.2fms (tot=%.2fms) | pool_toks=%.2fM/%.2fM pool_vals=%.2fM/%.2fM\n",
+                nc, total_tokens, num_braces, num_misses, num_fills, num_trans, num_reprobe,
+                ms_probe, ms_scan, ms_scat, out_idx_ms, ms_probe + ms_scan + ms_scat + out_idx_ms,
+                hb[0] / 1e6, T.tok_cap / 1e6, hb[1] / 1e6, T.val_cap / 1e6);
+        fflush(stderr);
+    }
+    return true;
+}
 
 // Host wrapper for Data-Parallel GPU Lexer (returns timing in ms)
 void run_gpu_data_parallel_lexer(
@@ -1895,14 +3088,20 @@ void run_gpu_data_parallel_lexer(
     uint32_t grid  = (num_chunks + 255) / 256;
     uint32_t bgrid = (num_chunks + LEX_BLOCK - 1) / LEX_BLOCK;
 
+    bool obs_lex = (getenv("GPUCC_OBS_FRONTEND") != nullptr);
+    cudaEvent_t ol_r = nullptr, ol_s = nullptr;
+    if (obs_lex) { cudaEventCreate(&ol_r); cudaEventCreate(&ol_s); }
+
     CUDA_CHECK(cudaEventRecord(L.e0));
     // Stage 2a: Bank-conflict-free 4B-unpack 32B DFA Monoid Prefix Scan -> 48-warp safe-starts!
     k_dfa_chunk_reduce<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_trans, num_chunks);
+    if (obs_lex) cudaEventRecord(ol_r);
     gpu_prim::dfa_exclusive_scan(d_temp, temp_bytes_dfa, d_chunk_trans, d_chunk_prefix, num_chunks);
+    if (obs_lex) cudaEventRecord(ol_s);
     k_lex_find_starts<<<grid, 256>>>(ts.d_src, n, d_chunk_prefix, d_chunk_starts, num_chunks);
     CUDA_CHECK(cudaEventRecord(L.e1));
 
-    bool tr_lex = (getenv("GPUCC_TRACE") != nullptr);
+    bool tr_lex = (getenv("GPUCC_TRACE") != nullptr) || obs_lex;
     cudaEvent_t el_c = nullptr, el_s = nullptr, el_e = nullptr;
     if (tr_lex) { cudaEventCreate(&el_c); cudaEventCreate(&el_s); cudaEventCreate(&el_e); }
 
@@ -1957,8 +3156,18 @@ void run_gpu_data_parallel_lexer(
         cudaEventElapsedTime(&ms, el_c, el_s);
         cudaEventElapsedTime(&me, el_s, el_e);
         cudaEventElapsedTime(&mcl, el_e, L.e2);
-        fprintf(stderr, "[TRACE-LEX] dfa=%.2fms | cnt=%.2fms | scan=%.2fms | emit+cls=%.2fms (chunks=%u toks=%u)\n",
-                ms1, mc, ms, me + mcl, num_chunks, total_tokens);
+        if (obs_lex) {
+            float mdr = 0, mds = 0, mfs = 0;
+            cudaEventElapsedTime(&mdr, L.e0, ol_r);
+            cudaEventElapsedTime(&mds, ol_r, ol_s);
+            cudaEventElapsedTime(&mfs, ol_s, L.e1);
+            fprintf(stderr, "[OBS-LEX] src=%.2fMB chunks=%u toks=%u | dfa_red=%.2fms dfa_scan=%.2fms find_st=%.2fms | cnt=%.2fms cnt_scan=%.2fms emit+cls=%.2fms | tot=%.2fms\n",
+                    n / 1048576.0, num_chunks, total_tokens, mdr, mds, mfs, mc, ms, me + mcl, ms1 + ms2);
+            cudaEventDestroy(ol_r); cudaEventDestroy(ol_s);
+        } else {
+            fprintf(stderr, "[TRACE-LEX] dfa=%.2fms | cnt=%.2fms | scan=%.2fms | emit+cls=%.2fms (chunks=%u toks=%u)\n",
+                    ms1, mc, ms, me + mcl, num_chunks, total_tokens);
+        }
         fflush(stderr);
         cudaEventDestroy(el_c); cudaEventDestroy(el_s); cudaEventDestroy(el_e);
     }

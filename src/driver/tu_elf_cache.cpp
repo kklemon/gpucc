@@ -1,6 +1,8 @@
 #include "driver/tu_elf_cache.hpp"
+#include "driver/vram_obj_view.hpp"
 #include "core/c_types.hpp"
 #include "core/dev_utils.cuh"
+#include "core/experiments.hpp"
 #include "host/vfs/persistent_cache.hpp"
 #include <algorithm>
 #include <atomic>
@@ -9,8 +11,10 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <memory>
 #include <mutex>
 #include <sys/stat.h>
@@ -24,7 +28,7 @@ namespace tucache {
 namespace {
 
 static constexpr uint32_t TUPACK_MAGIC   = 0x50555447u; // "GTUP"
-static constexpr uint32_t TUPACK_VERSION = 1u;
+static constexpr uint32_t TUPACK_VERSION = 2u;
 static constexpr size_t   MAX_VRAM_CACHE_BYTES = 384ULL * 1024ULL * 1024ULL; // 384 MiB cap
 static constexpr size_t   DEFAULT_SLAB_BYTES   = 64ULL  * 1024ULL * 1024ULL; // 64 MiB chunk
 
@@ -53,10 +57,11 @@ struct TuPackRec {
 };
 
 struct DualSlab {
-    uint8_t*                   d_base = nullptr;
+    uint8_t*                   d_base  = nullptr;
     std::unique_ptr<uint8_t[]> h_base;
-    size_t                     cap    = 0;
-    size_t                     used   = 0;
+    size_t                     cap     = 0;
+    size_t                     used    = 0;
+    uint64_t                   slab_id = 0;
 
     ~DualSlab() {
         if (d_base) {
@@ -66,22 +71,63 @@ struct DualSlab {
     }
 };
 
+static std::atomic<uint64_t> g_next_tu_slab_id{1u};
+
 struct CompilerSaltBase {
+    uint64_t exe_dev = 0;
+    uint64_t exe_ino = 0;
     uint64_t exe_size = 0;
     uint64_t exe_mtime_sec = 0;
     uint64_t exe_mtime_nsec = 0;
     uint64_t abi_hash = 0;
+    std::vector<uint8_t> build_id;
 };
+
+static std::vector<uint8_t> read_self_elf_build_id() {
+    std::vector<uint8_t> out;
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+            if (!info || !info->dlpi_name || info->dlpi_name[0] != '\0') return 0; // Main executable only
+            auto* dst = static_cast<std::vector<uint8_t>*>(data);
+            for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+                const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+                if (ph.p_type != PT_NOTE || ph.p_memsz < sizeof(ElfW(Nhdr))) continue;
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(info->dlpi_addr + ph.p_vaddr);
+                size_t off = 0;
+                while (off + sizeof(ElfW(Nhdr)) <= ph.p_memsz) {
+                    ElfW(Nhdr) nh{};
+                    std::memcpy(&nh, p + off, sizeof(nh));
+                    off += sizeof(nh);
+                    size_t name_aligned = (nh.n_namesz + 3u) & ~size_t(3u);
+                    size_t desc_aligned = (nh.n_descsz + 3u) & ~size_t(3u);
+                    if (off + name_aligned + desc_aligned > ph.p_memsz) break;
+                    if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4u &&
+                        std::memcmp(p + off, "GNU", 4) == 0 && nh.n_descsz > 0u && nh.n_descsz <= 64u) {
+                        const uint8_t* desc = p + off + name_aligned;
+                        dst->assign(desc, desc + nh.n_descsz);
+                        return 1;
+                    }
+                    off += name_aligned + desc_aligned;
+                }
+            }
+            return 1;
+        },
+        &out);
+    return out;
+}
 
 const CompilerSaltBase& get_salt_base() {
     static CompilerSaltBase sb = []() {
         CompilerSaltBase s{};
+        s.build_id = read_self_elf_build_id();
         char exe[4096];
         ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
         if (n > 0) {
             exe[n] = '\0';
             struct stat st{};
             if (::stat(exe, &st) == 0) {
+                s.exe_dev        = (uint64_t)st.st_dev;
+                s.exe_ino        = (uint64_t)st.st_ino;
                 s.exe_size       = (uint64_t)st.st_size;
                 s.exe_mtime_sec  = (uint64_t)st.st_mtim.tv_sec;
                 s.exe_mtime_nsec = (uint64_t)st.st_mtim.tv_nsec;
@@ -104,17 +150,54 @@ const CompilerSaltBase& get_salt_base() {
     return sb;
 }
 
-void compute_env_salt(uint32_t compile_flags, uint64_t out_salt[4]) {
+void compute_env_salt(uint32_t compile_flags, uint64_t extra_wave_salt, uint64_t out_salt[4]) {
     const auto& sb = get_salt_base();
     gpucc::cache::Sha256 ctx;
     ctx.init();
-    static const char kDom[] = "GPUCC_TU_ELF_MERKLE_V1";
+    static const char kDom[] = "GPUCC_TU_ELF_MERKLE_V2";
     ctx.update(kDom, sizeof(kDom) - 1);
+    ctx.update_u32(TUPACK_VERSION);
+    // Cryptographic compiler binary identity (ELF NT_GNU_BUILD_ID + stat metadata)
+    ctx.update_u32((uint32_t)sb.build_id.size());
+    if (!sb.build_id.empty()) {
+        ctx.update(sb.build_id.data(), sb.build_id.size());
+    }
+    ctx.update_u64(sb.exe_dev);
+    ctx.update_u64(sb.exe_ino);
     ctx.update_u64(sb.exe_size);
     ctx.update_u64(sb.exe_mtime_sec);
     ctx.update_u64(sb.exe_mtime_nsec);
     ctx.update_u64(sb.abi_hash);
     ctx.update_u32(compile_flags);
+    if (cf_has_debug(compile_flags)) {
+        // DWARF v4 .debug_info embeds DW_AT_comp_dir (cwd); isolate .gtup cache by build directory!
+        char cwdbuf[4096];
+        const char* cwd = ::getcwd(cwdbuf, sizeof(cwdbuf));
+        if (cwd) {
+            static const char kDbgCwdDom[] = "DBG_CWD";
+            ctx.update(kDbgCwdDom, sizeof(kDbgCwdDom) - 1);
+            size_t clen = std::strlen(cwd);
+            ctx.update_u32((uint32_t)clen);
+            ctx.update(cwd, clen);
+        }
+    }
+    // Isolate cache namespace by codegen-affecting flags & active experiments
+    uint32_t cg_flags = 0u;
+    if (gpucc::experiments::env_flag_enabled("GPUCC_NO_LEAN"))      cg_flags |= (1u << 0);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_DUAL_LEAN"))    cg_flags |= (1u << 1);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_ENABLE_LEAN"))  cg_flags |= (1u << 2);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_NO_ICF"))       cg_flags |= (1u << 3);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_NO_PAR_SPLIT")) cg_flags |= (1u << 4);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_NO_O3_FAST"))   cg_flags |= (1u << 5);
+    ctx.update_u32(cg_flags);
+    const std::string exp_str = gpucc::experiments::current_config().to_canonical_string();
+    ctx.update_u32((uint32_t)exp_str.size());
+    ctx.update(exp_str.data(), exp_str.size());
+    if (extra_wave_salt != 0ULL) {
+        static const char kWaveDom[] = "WAVE_OPT_SALT";
+        ctx.update(kWaveDom, sizeof(kWaveDom) - 1);
+        ctx.update_u64(extra_wave_salt);
+    }
     auto dig = ctx.final();
     for (int i = 0; i < 4; i++) {
         uint64_t v = 0;
@@ -135,24 +218,38 @@ std::string make_pack_hex_key(const std::vector<TuDigest256>& digests) {
     return gpucc::cache::to_hex(ctx.final());
 }
 
+struct TuCacheRecord {
+    TuCacheEntry              entry{};
+    std::shared_ptr<DualSlab> owner;
+};
+
 struct TuElfCacheState {
-    std::mutex                                                       mtx;
-    std::vector<std::unique_ptr<DualSlab>>                           slabs;
-    std::unordered_map<TuDigest256, std::unique_ptr<TuCacheEntry>, TuDigestHash> map;
-    std::unordered_set<std::string>                                  loaded_pack_files;
-    size_t                                                           total_slab_bytes = 0;
-    TuDigest256*                                                     d_digest_buf = nullptr;
-    size_t                                                           d_digest_cap = 0;
+    std::mutex                                                                       mtx;
+    uint64_t                                                                         generation = 1ULL;
+    std::vector<std::shared_ptr<DualSlab>>                                           slabs;
+    std::unordered_map<TuDigest256, std::unique_ptr<TuCacheRecord>, TuDigestHash>    map;
+    std::unordered_set<std::string>                                                  loaded_pack_files;
+    size_t                                                                           total_slab_bytes = 0;
+    TuDigest256*                                                                     d_digest_buf = nullptr;
+    size_t                                                                           d_digest_cap = 0;
+    uint64_t*                                                                        d_pch_sigs_buf = nullptr;
+    size_t                                                                           d_pch_sigs_cap = 0;
 
     void clear_unlocked() {
         map.clear();
         slabs.clear();
         loaded_pack_files.clear();
         total_slab_bytes = 0;
+        generation++;
         if (d_digest_buf) {
             cudaFree(d_digest_buf);
             d_digest_buf = nullptr;
             d_digest_cap = 0;
+        }
+        if (d_pch_sigs_buf) {
+            cudaFree(d_pch_sigs_buf);
+            d_pch_sigs_buf = nullptr;
+            d_pch_sigs_cap = 0;
         }
     }
 
@@ -166,30 +263,44 @@ struct TuElfCacheState {
         return d_digest_buf;
     }
 
-    DualSlab* alloc_slab_unlocked(size_t min_bytes) {
+    uint64_t* ensure_pch_sigs_buf_unlocked(size_t n_u64) {
+        if (n_u64 > d_pch_sigs_cap) {
+            if (d_pch_sigs_buf) cudaFree(d_pch_sigs_buf);
+            size_t cap = std::max<size_t>(n_u64 + 32u, 256u);
+            CUDA_CHECK(cudaMalloc(&d_pch_sigs_buf, sizeof(uint64_t) * cap));
+            d_pch_sigs_cap = cap;
+        }
+        return d_pch_sigs_buf;
+    }
+
+    std::shared_ptr<DualSlab> alloc_slab_unlocked(size_t min_bytes) {
         size_t need = align16(min_bytes);
         if (!slabs.empty() && slabs.back()->used + need <= slabs.back()->cap) {
-            return slabs.back().get();
+            return slabs.back();
         }
         size_t cap = std::max<size_t>(DEFAULT_SLAB_BYTES, need + (4ULL << 20));
         cap = (cap + 4095ULL) & ~size_t(4095ULL);
         if (total_slab_bytes + cap > MAX_VRAM_CACHE_BYTES) {
-            // Reset cleanly when exceeding 384 MiB VRAM cache budget
+            // Reset cleanly when exceeding 384 MiB VRAM cache budget.
+            // Any active TuCacheLease still holds shared_ptr<DualSlab> until its consumer finishes!
             map.clear();
             slabs.clear();
             loaded_pack_files.clear();
             total_slab_bytes = 0;
+            generation++;
         }
-        auto sl = std::make_unique<DualSlab>();
+        auto sl = std::make_shared<DualSlab>();
         if (cudaMalloc(&sl->d_base, cap) != cudaSuccess) {
             return nullptr;
         }
-        sl->h_base = std::make_unique<uint8_t[]>(cap);
-        sl->cap    = cap;
-        sl->used   = 0;
+        // Default-initialize (no 64 MiB zero-fill page-fault storm on first hit/store!)
+        sl->h_base.reset(new uint8_t[cap]);
+        sl->cap     = cap;
+        sl->used    = 0;
+        sl->slab_id = g_next_tu_slab_id.fetch_add(1u, std::memory_order_relaxed);
         total_slab_bytes += cap;
-        slabs.push_back(std::move(sl));
-        return slabs.back().get();
+        slabs.push_back(sl);
+        return sl;
     }
 
     bool load_pack_fd_unlocked(
@@ -241,7 +352,7 @@ struct TuElfCacheState {
             return false;
         }
 
-        DualSlab* sl = alloc_slab_unlocked((size_t)hdr.data_bytes);
+        std::shared_ptr<DualSlab> sl = alloc_slab_unlocked((size_t)hdr.data_bytes);
         if (!sl) return false;
         size_t base_off = align16(sl->used);
         uint8_t* h_dst  = sl->h_base.get() + base_off;
@@ -258,16 +369,17 @@ struct TuElfCacheState {
 
         for (const auto& r : recs) {
             if (map.find(r.digest) != map.end()) continue;
-            auto ent = std::make_unique<TuCacheEntry>();
-            ent->digest     = r.digest;
-            ent->d_ptr      = (r.elf_size > 0u) ? (d_dst + r.slab_off) : nullptr;
-            ent->h_ptr      = (r.elf_size > 0u) ? (h_dst + r.slab_off) : nullptr;
-            ent->elf_size   = r.elf_size;
-            ent->text_size  = r.text_size;
-            ent->tok_count  = r.tok_count;
-            ent->func_count = r.func_count;
-            ent->origin     = r.origin;
-            map.emplace(r.digest, std::move(ent));
+            auto rec = std::make_unique<TuCacheRecord>();
+            rec->entry.digest     = r.digest;
+            rec->entry.d_ptr      = (r.elf_size > 0u) ? (d_dst + r.slab_off) : nullptr;
+            rec->entry.h_ptr      = (r.elf_size > 0u) ? (h_dst + r.slab_off) : nullptr;
+            rec->entry.elf_size   = r.elf_size;
+            rec->entry.text_size  = r.text_size;
+            rec->entry.tok_count  = r.tok_count;
+            rec->entry.func_count = r.func_count;
+            rec->entry.origin     = r.origin;
+            rec->owner            = sl;
+            map.emplace(r.digest, std::move(rec));
         }
         loaded_pack_files.insert(fname);
         if (from_l2) {
@@ -419,34 +531,61 @@ void compute_wave_tu_digests(
     uint32_t compile_flags,
     uint64_t pch_sig_lo,
     uint64_t pch_sig_hi,
-    std::vector<TuDigest256>& out_digests)
+    std::vector<TuDigest256>& out_digests,
+    const std::pair<uint64_t, uint64_t>* per_pch_sigs,
+    uint32_t num_pch_sigs,
+    uint64_t extra_wave_salt)
 {
     out_digests.resize(num_tus);
     if (num_tus == 0u) return;
 
     uint64_t salt[4] = {};
-    compute_env_salt(compile_flags, salt);
+    compute_env_salt(compile_flags, extra_wave_salt, salt);
 
     TuElfCacheState& st = global_tu_cache();
     TuDigest256* d_out = nullptr;
+    uint64_t* d_pch_sigs = nullptr;
     {
         std::lock_guard<std::mutex> lk(st.mtx);
         d_out = st.ensure_digest_buf_unlocked(num_tus);
+        if (per_pch_sigs != nullptr && num_pch_sigs > 0u) {
+            d_pch_sigs = st.ensure_pch_sigs_buf_unlocked((size_t)num_pch_sigs * 2u);
+        }
+    }
+
+    if (d_pch_sigs != nullptr && num_pch_sigs > 0u) {
+        std::vector<uint64_t> h_sigs((size_t)num_pch_sigs * 2u);
+        for (uint32_t k = 0; k < num_pch_sigs; k++) {
+            h_sigs[(size_t)k * 2u + 0u] = per_pch_sigs[k].first;
+            h_sigs[(size_t)k * 2u + 1u] = per_pch_sigs[k].second;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_pch_sigs, h_sigs.data(), sizeof(uint64_t) * h_sigs.size(),
+                                   cudaMemcpyHostToDevice, 0));
     }
 
     launch_merkle_sha256_pp_tus(
         d_src, d_tus, d_tu_pch_id, num_tus,
         salt[0], salt[1], salt[2], salt[3],
-        pch_sig_lo, pch_sig_hi, d_out);
+        pch_sig_lo, pch_sig_hi, d_out,
+        d_pch_sigs, d_pch_sigs ? num_pch_sigs : 0u);
     CUDA_CHECK(cudaMemcpy(out_digests.data(), d_out, sizeof(TuDigest256) * num_tus, cudaMemcpyDeviceToHost));
 }
 
-uint32_t lookup_wave_tu_cache(
+uint64_t current_tu_cache_generation() {
+    TuElfCacheState& st = global_tu_cache();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    return st.generation;
+}
+
+uint32_t acquire_tu_cache_lease(
     const std::vector<TuDigest256>& digests,
-    std::vector<const TuCacheEntry*>& out_hits)
+    bool allow_persistent_load,
+    TuCacheLease& out_lease,
+    std::vector<uint8_t>* out_hit_mask)
 {
+    out_lease.reset();
     const size_t n = digests.size();
-    out_hits.assign(n, nullptr);
+    if (out_hit_mask) out_hit_mask->assign(n, 0u);
     if (n == 0u) return 0u;
 
     TuElfCacheState& st = global_tu_cache();
@@ -454,24 +593,69 @@ uint32_t lookup_wave_tu_cache(
 
     uint32_t hits = 0u;
     for (size_t i = 0; i < n; i++) {
-        auto it = st.map.find(digests[i]);
-        if (it != st.map.end()) {
-            out_hits[i] = it->second.get();
-            hits++;
-        }
+        if (st.map.find(digests[i]) != st.map.end()) hits++;
     }
-    if (hits == n) return hits;
+    if (hits < n && allow_persistent_load) {
+        st.try_load_persistent_packs_unlocked(digests);
+    }
 
-    // On any miss, attempt loading matching persistent two-tier pack(s) into VRAM + Host RAM
-    st.try_load_persistent_packs_unlocked(digests);
+    out_lease.generation = st.generation;
+    out_lease.entries.resize(n);
+    std::unordered_set<const DualSlab*> seen_slabs;
+    seen_slabs.reserve(8u);
 
     hits = 0u;
     for (size_t i = 0; i < n; i++) {
         auto it = st.map.find(digests[i]);
         if (it != st.map.end()) {
-            out_hits[i] = it->second.get();
+            const TuCacheRecord& rec = *it->second;
+            out_lease.entries[i] = rec.entry;
+            if (rec.owner && seen_slabs.insert(rec.owner.get()).second) {
+                out_lease.pinned_slabs.push_back(rec.owner);
+            }
+            if (out_hit_mask) (*out_hit_mask)[i] = 1u;
             hits++;
         }
+    }
+    return hits;
+}
+
+uint32_t lookup_wave_tu_cache(
+    const std::vector<TuDigest256>& digests,
+    std::vector<const TuCacheEntry*>& out_hits,
+    uint32_t* out_restored_disk)
+{
+    if (out_restored_disk) *out_restored_disk = 0u;
+    const size_t n = digests.size();
+    out_hits.assign(n, nullptr);
+    if (n == 0u) return 0u;
+
+    TuElfCacheState& st = global_tu_cache();
+    std::lock_guard<std::mutex> lk(st.mtx);
+
+    uint32_t mem_hits = 0u;
+    for (size_t i = 0; i < n; i++) {
+        auto it = st.map.find(digests[i]);
+        if (it != st.map.end()) {
+            out_hits[i] = &it->second->entry;
+            mem_hits++;
+        }
+    }
+    if (mem_hits == n) return mem_hits;
+
+    // On any miss, attempt loading matching persistent two-tier pack(s) into VRAM + Host RAM
+    st.try_load_persistent_packs_unlocked(digests);
+
+    uint32_t hits = 0u;
+    for (size_t i = 0; i < n; i++) {
+        auto it = st.map.find(digests[i]);
+        if (it != st.map.end()) {
+            out_hits[i] = &it->second->entry;
+            hits++;
+        }
+    }
+    if (out_restored_disk && hits > mem_hits) {
+        *out_restored_disk = hits - mem_hits;
     }
     return hits;
 }
@@ -484,6 +668,8 @@ bool store_wave_tu_cache(
     const size_t n = inputs.size();
     out_entries.assign(n, nullptr);
     if (n == 0u) return true;
+    const bool tr_g = (std::getenv("GPUCC_TRACE_G") != nullptr);
+    auto tc_t0 = std::chrono::high_resolution_clock::now();
 
     size_t total_packed = 0;
     for (const auto& in : inputs) {
@@ -494,7 +680,7 @@ bool store_wave_tu_cache(
     TuElfCacheState& st = global_tu_cache();
     std::lock_guard<std::mutex> lk(st.mtx);
 
-    DualSlab* sl = st.alloc_slab_unlocked(total_packed);
+    std::shared_ptr<DualSlab> sl = st.alloc_slab_unlocked(total_packed);
     if (!sl) return false;
 
     const size_t slab_base_off = align16(sl->used);
@@ -505,8 +691,19 @@ bool store_wave_tu_cache(
     std::vector<TuDigest256> digests(n);
     size_t cur_rel = 0;
     bool need_h2d = false;
+    size_t h_cnt = 0, h_bytes = 0, d_only_cnt = 0, d_only_bytes = 0;
+    double d2h_ms_acc = 0.0;
+    const bool batch_d2h = gpucc_exp_views_enabled();
 
-    // Check if all missing-h_ptr inputs lie in a single contiguous device span for 1 bulk D2H!
+    struct DevCopyItem {
+        size_t         idx;
+        const uint8_t* d_ptr;
+        uint32_t       size;
+        size_t         rel_off;
+    };
+    std::vector<DevCopyItem> dev_items;
+    if (batch_d2h) dev_items.reserve(n);
+
     for (size_t i = 0; i < n; i++) {
         const auto& in = inputs[i];
         digests[i] = in.digest;
@@ -516,12 +713,22 @@ bool store_wave_tu_cache(
             if (in.h_ptr) {
                 std::memcpy(h_dst, in.h_ptr, in.elf_size);
                 need_h2d = true;
+                h_cnt++; h_bytes += in.elf_size;
             } else if (in.d_ptr) {
-                if (cudaMemcpy(h_dst, in.d_ptr, in.elf_size, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    return false;
-                }
-                if (cudaMemcpyAsync(d_dst, in.d_ptr, in.elf_size, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
-                    return false;
+                d_only_cnt++; d_only_bytes += in.elf_size;
+                if (batch_d2h) {
+                    dev_items.push_back({i, in.d_ptr, in.elf_size, cur_rel});
+                } else {
+                    auto td0 = tr_g ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+                    if (cudaMemcpy(h_dst, in.d_ptr, in.elf_size, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        return false;
+                    }
+                    if (tr_g) {
+                        d2h_ms_acc += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+                    }
+                    if (cudaMemcpyAsync(d_dst, in.d_ptr, in.elf_size, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
+                        return false;
+                    }
                 }
             } else {
                 return false;
@@ -543,6 +750,79 @@ bool store_wave_tu_cache(
         cur_rel += align16(in.elf_size);
     }
 
+    if (batch_d2h && !dev_items.empty()) {
+        // Group device-only entries into contiguous VRAM spans and perform 1 bulk pinned D2H per span!
+        struct PinnedStage {
+            uint8_t* ptr = nullptr;
+            size_t   cap = 0;
+            ~PinnedStage() { if (ptr) cudaFreeHost(ptr); }
+            uint8_t* ensure(size_t need) {
+                if (need <= cap) return ptr;
+                if (ptr) { cudaFreeHost(ptr); ptr = nullptr; cap = 0; }
+                size_t alloc_sz = (need + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+                if (cudaMallocHost(&ptr, alloc_sz) == cudaSuccess) { cap = alloc_sz; return ptr; }
+                return nullptr;
+            }
+        };
+        static PinnedStage s_batch_pin;
+
+        std::sort(dev_items.begin(), dev_items.end(), [](const DevCopyItem& a, const DevCopyItem& b) {
+            return reinterpret_cast<uintptr_t>(a.d_ptr) < reinterpret_cast<uintptr_t>(b.d_ptr);
+        });
+        auto td0 = tr_g ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+        size_t pos = 0;
+        while (pos < dev_items.size()) {
+            uintptr_t span_lo = reinterpret_cast<uintptr_t>(dev_items[pos].d_ptr);
+            uintptr_t span_hi = span_lo + dev_items[pos].size;
+            size_t end = pos + 1;
+            while (end < dev_items.size()) {
+                uintptr_t nxt_lo = reinterpret_cast<uintptr_t>(dev_items[end].d_ptr);
+                uintptr_t nxt_hi = nxt_lo + dev_items[end].size;
+                if (nxt_lo >= span_hi && (nxt_lo - span_hi) <= (64ULL << 10) &&
+                    (nxt_hi - span_lo) <= (32ULL << 20)) {
+                    if (nxt_hi > span_hi) span_hi = nxt_hi;
+                    end++;
+                } else {
+                    break;
+                }
+            }
+            size_t span_bytes = (size_t)(span_hi - span_lo);
+            uint8_t* pin = s_batch_pin.ensure(span_bytes);
+            if (pin) {
+                if (cudaMemcpy(pin, reinterpret_cast<const uint8_t*>(span_lo), span_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return false;
+                }
+                for (size_t k = pos; k < end; k++) {
+                    const auto& it = dev_items[k];
+                    size_t off = (size_t)(reinterpret_cast<uintptr_t>(it.d_ptr) - span_lo);
+                    std::memcpy(h_pack + it.rel_off, pin + off, it.size);
+                    if (!need_h2d) {
+                        if (cudaMemcpyAsync(d_pack + it.rel_off, it.d_ptr, it.size, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                for (size_t k = pos; k < end; k++) {
+                    const auto& it = dev_items[k];
+                    if (cudaMemcpy(h_pack + it.rel_off, it.d_ptr, it.size, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        return false;
+                    }
+                    if (!need_h2d) {
+                        if (cudaMemcpyAsync(d_pack + it.rel_off, it.d_ptr, it.size, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            pos = end;
+        }
+        if (tr_g) {
+            d2h_ms_acc += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+        }
+    }
+
+    auto tc_h2d0 = std::chrono::high_resolution_clock::now();
     if (need_h2d) {
         if (!gpucc::cache::mem_to_vram_parallel(h_pack, d_pack, cur_rel)) {
             return false;
@@ -550,6 +830,7 @@ bool store_wave_tu_cache(
     } else {
         CUDA_CHECK(cudaStreamSynchronize(0));
     }
+    auto tc_h2d1 = std::chrono::high_resolution_clock::now();
 
     sl->used = slab_base_off + cur_rel;
 
@@ -557,26 +838,39 @@ bool store_wave_tu_cache(
         const auto& r = recs[i];
         auto it = st.map.find(r.digest);
         if (it == st.map.end()) {
-            auto ent = std::make_unique<TuCacheEntry>();
-            ent->digest     = r.digest;
-            ent->d_ptr      = (r.elf_size > 0u) ? (d_pack + r.slab_off) : nullptr;
-            ent->h_ptr      = (r.elf_size > 0u) ? (h_pack + r.slab_off) : nullptr;
-            ent->elf_size   = r.elf_size;
-            ent->text_size  = r.text_size;
-            ent->tok_count  = r.tok_count;
-            ent->func_count = r.func_count;
-            ent->origin     = r.origin;
-            auto ins = st.map.emplace(r.digest, std::move(ent));
-            out_entries[i] = ins.first->second.get();
+            auto rec = std::make_unique<TuCacheRecord>();
+            rec->entry.digest     = r.digest;
+            rec->entry.d_ptr      = (r.elf_size > 0u) ? (d_pack + r.slab_off) : nullptr;
+            rec->entry.h_ptr      = (r.elf_size > 0u) ? (h_pack + r.slab_off) : nullptr;
+            rec->entry.elf_size   = r.elf_size;
+            rec->entry.text_size  = r.text_size;
+            rec->entry.tok_count  = r.tok_count;
+            rec->entry.func_count = r.func_count;
+            rec->entry.origin     = r.origin;
+            rec->owner            = sl;
+            auto ins = st.map.emplace(r.digest, std::move(rec));
+            out_entries[i] = &ins.first->second->entry;
         } else {
-            out_entries[i] = it->second.get();
+            out_entries[i] = &it->second->entry;
         }
     }
 
-    if (persist_to_disk && (n >= 8u || cur_rel >= (256ULL << 10))) {
+    auto tc_p0 = std::chrono::high_resolution_clock::now();
+    const bool allow_small_persist = !gpucc::experiments::env_flag_enabled("GPUCC_NO_O3_FAST");
+    if (persist_to_disk && (allow_small_persist || n >= 8u || cur_rel >= (256ULL << 10))) {
         std::string fname = "tupack_" + make_pack_hex_key(digests) + ".gtup";
         st.loaded_pack_files.insert(fname);
         save_persistent_pack(digests, recs, h_pack, cur_rel);
+    }
+    if (tr_g) {
+        auto tc_p1 = std::chrono::high_resolution_clock::now();
+        double h2d_ms = std::chrono::duration<double, std::milli>(tc_h2d1 - tc_h2d0).count();
+        double persist_ms = std::chrono::duration<double, std::milli>(tc_p1 - tc_p0).count();
+        double tot_ms = std::chrono::duration<double, std::milli>(tc_p1 - tc_t0).count();
+        fprintf(stderr,
+            "[TRACE-G-B3] store_n=%zu packed_B=%zu | h_ptr=%zu(%zuB) d_only=%zu(%zuB,sync_d2h_ms=%.3f) | h2d_ms=%.3f persist_ms=%.3f total_ms=%.3f\n",
+            n, cur_rel, h_cnt, h_bytes, d_only_cnt, d_only_bytes, d2h_ms_acc, h2d_ms, persist_ms, tot_ms);
+        fflush(stderr);
     }
     return true;
 }
@@ -609,6 +903,37 @@ void release_tu_elf_cache() {
     TuElfCacheState& st = global_tu_cache();
     std::lock_guard<std::mutex> lk(st.mtx);
     st.clear_unlocked();
+}
+
+uint64_t immutable_id_for_hptr(const uint8_t* h_ptr) {
+    if (!h_ptr) return 0u;
+    TuElfCacheState& st = global_tu_cache();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    uintptr_t p = reinterpret_cast<uintptr_t>(h_ptr);
+    for (const auto& sl : st.slabs) {
+        if (!sl || !sl->h_base || sl->used == 0) continue;
+        uintptr_t base = reinterpret_cast<uintptr_t>(sl->h_base.get());
+        if (p >= base && (p - base) < sl->used) {
+            return (sl->slab_id << 32) | (uint64_t)(uint32_t)(p - base);
+        }
+    }
+    return 0u;
+}
+
+std::vector<TuSlabRange> snapshot_slab_ranges() {
+    std::vector<TuSlabRange> out;
+    TuElfCacheState& st = global_tu_cache();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    out.reserve(st.slabs.size());
+    for (const auto& sl : st.slabs) {
+        if (!sl || !sl->h_base || sl->used == 0) continue;
+        out.push_back(TuSlabRange{
+            reinterpret_cast<uintptr_t>(sl->h_base.get()),
+            sl->used,
+            sl->slab_id
+        });
+    }
+    return out;
 }
 
 } // namespace tucache

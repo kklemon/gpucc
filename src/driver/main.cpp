@@ -1,5 +1,6 @@
 #include "daemon/daemon_ipc.hpp"
 #include "driver/cli.hpp"
+#include "driver/startup_trace.hpp"
 #include "driver/wave_runner.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +40,7 @@ int acquire_standalone_gpu_slot() {
 } // namespace
 
 int main(int argc, char** argv) {
+    gpucc::strace::proc_t0() = gpucc::strace::Clock::now();
     // Check daemon / client / stop mode BEFORE any CUDA initialization (client takes <0.5ms)
     bool is_daemon = false, is_client = false, is_stop = false;
     std::string sock_path = default_daemon_sock();

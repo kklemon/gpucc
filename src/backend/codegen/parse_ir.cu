@@ -1715,6 +1715,60 @@ __global__ void k_par_local_static_init(
     }
 }
 
+__device__ __noinline__ void record_parse_trace(
+    ParseTraceRec* d_trace,
+    uint32_t jid, uint32_t tu_id, uint32_t sym_id,
+    uint32_t tok_len, uint32_t ir_len, uint32_t kclk,
+    uint8_t phase_tag, const FuncProf& lp)
+{
+    if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
+        d_trace->tu_id = tu_id;
+        d_trace->tok_len = tok_len;
+        d_trace->ir_len = ir_len;
+        d_trace->sym_id = sym_id;
+        d_trace->prof = lp;
+    }
+    atomicAdd((unsigned long long*)&d_trace->sum_kclk_all, (unsigned long long)kclk);
+    if (phase_tag == 2u) atomicAdd(&d_trace->total_chunks_parsed, 1u);
+    else atomicAdd(&d_trace->total_jobs_parsed, 1u);
+    uint32_t pt = (phase_tag < 6u) ? (uint32_t)phase_tag : 5u;
+    atomicAdd((unsigned long long*)&d_trace->sum_kclk_phase[pt], (unsigned long long)kclk);
+    atomicAdd(&d_trace->cnt_phase[pt], 1u);
+
+    uint32_t sb = (tok_len < 32u) ? 0u : (tok_len < 128u) ? 1u : (tok_len < 320u) ? 2u :
+                  (tok_len < 640u) ? 3u : (tok_len < 1024u) ? 4u : (tok_len < 2048u) ? 5u :
+                  (tok_len < 4096u) ? 6u : 7u;
+    atomicAdd(&d_trace->sz_cnt[sb], 1u);
+    atomicAdd((unsigned long long*)&d_trace->sz_toks[sb], (unsigned long long)tok_len);
+    atomicAdd((unsigned long long*)&d_trace->sz_kclk[sb], (unsigned long long)kclk);
+    atomicMax(&d_trace->sz_max_kclk[sb], kclk);
+
+    uint8_t rc = (d_trace->d_lean_rej && jid != UINT32_MAX) ? d_trace->d_lean_rej[jid] : 0u;
+    if (rc >= PARSE_REJ_BUCKETS) rc = PARSE_REJ_BUCKETS - 1u;
+    atomicAdd(&d_trace->rej_cnt[rc], 1u);
+    atomicAdd((unsigned long long*)&d_trace->rej_toks[rc], (unsigned long long)tok_len);
+    atomicAdd((unsigned long long*)&d_trace->rej_kclk[rc], (unsigned long long)kclk);
+    atomicMax(&d_trace->rej_max_kclk[rc], kclk);
+
+    if (lp.clk_const)      { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_const, (unsigned long long)lp.clk_const); atomicAdd(&d_trace->sum_prof.cnt_const, lp.cnt_const); }
+    if (lp.clk_inval)      { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_inval, (unsigned long long)lp.clk_inval); atomicAdd(&d_trace->sum_prof.cnt_inval, lp.cnt_inval); atomicAdd(&d_trace->sum_prof.toks_inval, lp.toks_inval); }
+    if (lp.clk_inline)     { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_inline, (unsigned long long)lp.clk_inline); atomicAdd(&d_trace->sum_prof.cnt_inl1, lp.cnt_inl1); atomicAdd(&d_trace->sum_prof.cnt_inl4, lp.cnt_inl4); atomicAdd(&d_trace->sum_prof.toks_inl, lp.toks_inl); }
+    if (lp.clk_asm)        { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_asm, (unsigned long long)lp.clk_asm); atomicAdd(&d_trace->sum_prof.cnt_asm, lp.cnt_asm); }
+    if (lp.clk_assign_rw)  { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_assign_rw, (unsigned long long)lp.clk_assign_rw); atomicAdd(&d_trace->sum_prof.cnt_assign_rw, lp.cnt_assign_rw); }
+    if (lp.clk_sym)        { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_sym, (unsigned long long)lp.clk_sym); atomicAdd(&d_trace->sum_prof.cnt_sym, lp.cnt_sym); }
+    if (lp.clk_type_probe) { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_type_probe, (unsigned long long)lp.clk_type_probe); atomicAdd(&d_trace->sum_prof.cnt_type_probe, lp.cnt_type_probe); }
+    if (lp.clk_sassert)    { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_sassert, (unsigned long long)lp.clk_sassert); atomicAdd(&d_trace->sum_prof.cnt_sassert, lp.cnt_sassert); }
+    if (lp.clk_generic)    { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_generic, (unsigned long long)lp.clk_generic); atomicAdd(&d_trace->sum_prof.cnt_generic, lp.cnt_generic); }
+    if (lp.clk_typeof)     { atomicAdd((unsigned long long*)&d_trace->sum_prof.clk_typeof, (unsigned long long)lp.clk_typeof); atomicAdd(&d_trace->sum_prof.cnt_typeof, lp.cnt_typeof); }
+
+    if (kclk >= 4000u) {
+        uint32_t si = atomicAdd(&d_trace->slow_cnt, 1u);
+        if (si < PARSE_SLOW_CAP) {
+            d_trace->slow_jobs[si] = {kclk, tu_id, sym_id, tok_len, ir_len, phase_tag, rc, 0u};
+        }
+    }
+}
+
 template <bool ENABLE_ASM, bool KERNEL_MODEL>
 __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     TokenStreamSoA ts,
@@ -1754,7 +1808,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     DbgFuncMetaGPU* __restrict__ d_dbg_func_meta = nullptr,
     DbgLocalVar* __restrict__ d_dbg_vars = nullptr,
     uint32_t* __restrict__ d_dbg_var_bump = nullptr,
-    uint32_t dbg_var_cap = 0u)
+    uint32_t dbg_var_cap = 0u,
+    uint32_t exp_flags = 0u)
 {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t w_in_blk = threadIdx.x >> 5;
@@ -1830,6 +1885,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.func_type_id = fj.type_id;
         fc.tu_id        = fj.tu_id;
         fc.prof         = d_trace ? &local_prof : nullptr;
+        fc.d_trace_ptr  = d_trace;
+        fc.exp_flags    = (uint8_t)exp_flags;
         fc.par_desc     = pdesc;
         fc.d_def_static     = d_def_static;
         fc.d_def_static_cnt = d_def_static_cnt;
@@ -1855,13 +1912,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         }
         if (d_trace) {
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
-            if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
-                d_trace->tu_id = fj.tu_id;
-                d_trace->tok_len = fj.tok_len;
-                d_trace->ir_len = actual_ir;
-                d_trace->sym_id = fj.sym_id;
-                d_trace->prof = local_prof;
-            }
+            uint8_t ptag = pdesc ? 1u : (par_phase == 2u ? 3u : (par_phase == 3u ? 4u : 0u));
+            record_parse_trace(d_trace, jid, fj.tu_id, fj.sym_id, fj.tok_len, actual_ir, kclk, ptag, local_prof);
         }
     };
 
@@ -1910,6 +1962,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.func_type_id = fj.type_id;
         fc.tu_id        = fj.tu_id;
         fc.prof         = d_trace ? &local_prof : nullptr;
+        fc.d_trace_ptr  = d_trace;
+        fc.exp_flags    = (uint8_t)exp_flags;
         fc.d_def_static     = d_def_static;
         fc.d_def_static_cnt = d_def_static_cnt;
 
@@ -1917,13 +1971,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
 
         if (d_trace) {
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
-            if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
-                d_trace->tu_id = fj.tu_id;
-                d_trace->tok_len = c_tlen;
-                d_trace->ir_len = cr.ir_len;
-                d_trace->sym_id = fj.sym_id;
-                d_trace->prof = local_prof;
-            }
+            record_parse_trace(d_trace, pd.jid, fj.tu_id, fj.sym_id, c_tlen, cr.ir_len, kclk, 2u, local_prof);
         }
     };
 
@@ -2467,7 +2515,8 @@ void launch_parse_to_ir(
     DbgFuncMetaGPU* d_dbg_func_meta,
     DbgLocalVar* d_dbg_vars,
     uint32_t* d_dbg_var_bump,
-    uint32_t dbg_var_cap)
+    uint32_t dbg_var_cap,
+    uint32_t exp_flags)
 {
     if (grid_n == 0u) return;
     if (kern_model) {
@@ -2477,7 +2526,7 @@ void launch_parse_to_ir(
             d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks, d_job_par_id, d_solo_ids,
             n_solo_total, n_solo_cap, solo_drain_lim, d_fallback_jids, n_fallback, d_par_sched,
             d_def_static, d_def_static_cnt, lpw, use_cas_claim, d_trace,
-            d_ir_loc, d_dbg_func_meta, d_dbg_vars, d_dbg_var_bump, dbg_var_cap);
+            d_ir_loc, d_dbg_func_meta, d_dbg_vars, d_dbg_var_bump, dbg_var_cap, exp_flags);
     } else {
         k_arch_d_parse_to_ir<false, false><<<grid_n, bdim>>>(
             ts, pch_ts, d_envs, d_jobs, d_sorted_job_idx, num_jobs, d_next_job, d_scratches,
@@ -2485,7 +2534,7 @@ void launch_parse_to_ir(
             d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks, d_job_par_id, d_solo_ids,
             n_solo_total, n_solo_cap, solo_drain_lim, d_fallback_jids, n_fallback, d_par_sched,
             d_def_static, d_def_static_cnt, lpw, use_cas_claim, d_trace,
-            d_ir_loc, d_dbg_func_meta, d_dbg_vars, d_dbg_var_bump, dbg_var_cap);
+            d_ir_loc, d_dbg_func_meta, d_dbg_vars, d_dbg_var_bump, dbg_var_cap, exp_flags);
     }
 }
 

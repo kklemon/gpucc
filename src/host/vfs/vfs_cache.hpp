@@ -13,6 +13,34 @@
 // NEVER returns true for user source/header directories, /tmp, /dev/shm, or project trees.
 bool is_immutable_sys_path(const std::string& p, const std::string& builtin_inc_dir);
 
+struct PchClosureSig {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    bool operator==(const PchClosureSig& o) const { return lo == o.lo && hi == o.hi; }
+    bool operator!=(const PchClosureSig& o) const { return !(*this == o); }
+};
+
+struct TuDepInfo {
+    uint64_t hash_lo = 0;
+    uint64_t hash_hi = 0;
+    bool     has_volatile_builtin = false;
+    bool     has_dynamic_include  = false;
+    bool operator==(const TuDepInfo& o) const {
+        return hash_lo == o.hash_lo && hash_hi == o.hash_hi &&
+               has_volatile_builtin == o.has_volatile_builtin &&
+               has_dynamic_include == o.has_dynamic_include;
+    }
+    bool operator!=(const TuDepInfo& o) const { return !(*this == o); }
+};
+
+struct VfsValidationReport {
+    bool unchanged = false;
+    bool uncertain_coverage = false;
+    std::vector<uint32_t> changed_file_indices;
+    std::vector<uint32_t> changed_dir_indices;
+    std::vector<std::string> inotify_touched_paths;
+};
+
 // 64-Way Sharded mtime+size+ino Validated File, Missing-Probe & Dir Cache (--daemon)
 struct DaemonCachedFile {
     dev_t    st_dev = 0;
@@ -20,6 +48,9 @@ struct DaemonCachedFile {
     off_t    st_size = 0;
     time_t   mtime_sec = 0;
     long     mtime_nsec = 0;
+    uint64_t content_hash = 0;
+    bool     has_volatile_builtin = false;
+    bool     has_dynamic_include = false;
     RawByteVec data; // len = rd + 2 (ends with '\n', '\0')
     uint32_t rd_len = 0;
     uint64_t g_hash = 0;
@@ -60,6 +91,7 @@ struct DaemonVfsCache {
     // Persistent PINNED pre-faulted host staging buffer for zero-page-fault assembly + 24 GB/s H2D
     char*  pinned_upload_ptr = nullptr;
     size_t pinned_upload_cap = 0;
+    bool   pinned_upload_thp = false;
 
     ~DaemonVfsCache();
 
@@ -68,6 +100,7 @@ struct DaemonVfsCache {
 
     std::shared_ptr<DaemonCachedFile> find_file(const std::string& np);
     void put_file(const std::string& np, std::shared_ptr<DaemonCachedFile> cf);
+    void erase_file(const std::string& np);
 
     bool find_missing(const std::string& np, DaemonMissingEntry& out);
     void put_missing(const std::string& np, const DaemonMissingEntry& e);
@@ -88,12 +121,15 @@ struct PersistentVfsSlab {
 struct VfsTrackedFile {
     std::string path;
     std::string basename;
-    int32_t dir_idx = -1;
-    dev_t   st_dev = 0;
-    ino_t   st_ino = 0;
-    off_t   st_size = 0;
-    time_t  mtime_sec = 0;
-    long    mtime_nsec = 0;
+    int32_t  dir_idx = -1;
+    dev_t    st_dev = 0;
+    ino_t    st_ino = 0;
+    off_t    st_size = 0;
+    time_t   mtime_sec = 0;
+    long     mtime_nsec = 0;
+    uint64_t content_hash = 0;
+    bool     has_volatile_builtin = false;
+    bool     has_dynamic_include = false;
 };
 
 struct VfsTrackedDir {
@@ -116,6 +152,7 @@ struct DaemonVfsSnapshot {
     bool valid = false;
     uint64_t req_key_hash = 0;
     uint64_t vfs_stat_hash = 0;
+    uint64_t vfs_generation = 0;
     uint64_t last_used = 0;
     std::string req_key;
     std::vector<VfsTrackedFile> tracked_files;
@@ -126,13 +163,16 @@ struct DaemonVfsSnapshot {
     GpuVfs cached_vfs{};
     std::vector<int32_t> cached_tu_fids;
     std::vector<uint64_t> cached_tu_weights;
+    std::vector<TuDepInfo> cached_tu_deps;
     MultiPchPlan cached_pch_plan;
+    std::vector<PchClosureSig> pch_closure_sigs;
     uint64_t pch_sig_lo = 0;
     uint64_t pch_sig_hi = 0;
 
     // Zero-syscall Linux inotify watcher over tracked dirs (1 us check, instant fallback to parallel stat!)
     mutable int  inotify_fd    = -1;
     mutable bool inotify_armed = false;
+    mutable std::unordered_map<int, std::string> inotify_wd_to_dir;
 
     DaemonVfsSnapshot() = default;
     ~DaemonVfsSnapshot();
@@ -144,6 +184,7 @@ struct DaemonVfsSnapshot {
     void build_validation_plan();
     void invalidate(bool release_slab = false);
     bool validate_disk_unchanged() const;
+    bool validate_disk_detailed(VfsValidationReport& out_report) const;
 };
 
 // Standalone helper: validate tracked files/dirs without needing cached_vfs.d_data

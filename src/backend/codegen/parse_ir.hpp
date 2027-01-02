@@ -59,7 +59,8 @@ void launch_parse_to_ir(
     DbgFuncMetaGPU* d_dbg_func_meta = nullptr,
     DbgLocalVar* d_dbg_vars = nullptr,
     uint32_t* d_dbg_var_bump = nullptr,
-    uint32_t dbg_var_cap = 0u);
+    uint32_t dbg_var_cap = 0u,
+    uint32_t exp_flags = 0u);
 
 void launch_par_stitch(
     const char* d_src, const TuEnv* d_envs, FuncJob* d_jobs,

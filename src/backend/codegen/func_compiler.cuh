@@ -71,6 +71,7 @@ struct FuncCompilerT {
     uint32_t     cache_epoch;         // epoch for field_cache & sym_cache (zero per-func clears!)
     int32_t      err_code;
     FuncProf*    prof;
+    ParseTraceRec* d_trace_ptr;
     ParFuncDesc*             par_desc;
     ParChunkResult*          par_chunk_res;
     DeferredLocalStaticInit* d_def_static;
@@ -87,6 +88,7 @@ struct FuncCompilerT {
     uint8_t                  lv_addr_depth;
     bool                     func_has_volatile;
     uint32_t                 dbg_decl_loc;
+    uint8_t                  exp_flags;
 
 
     __device__ __forceinline__ bool is_kernel_model() const;

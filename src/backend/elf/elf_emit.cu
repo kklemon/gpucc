@@ -706,10 +706,12 @@ static __global__ void k_elf_emit_tus(
     uint8_t* __restrict__ d_elf_buf,
     uint32_t* __restrict__ d_sym_to_elf_all,
     uint32_t max_syms_per_tu,
-    uint32_t emit_text_inline = 1u)
+    uint32_t emit_text_inline = 1u,
+    const uint8_t* __restrict__ d_skip_tu = nullptr)
 {
     uint32_t tu = blockIdx.x;
     if (tu >= num_tus) return;
+    if (d_skip_tu && d_skip_tu[tu]) return;
     uint32_t tid = threadIdx.x;
 
     const TuDesc& td = d_tus[tu];
@@ -1239,7 +1241,8 @@ static __global__ void k_elf_emit_funcs(
     const ElfOutputDesc* __restrict__ d_out,
     uint8_t* __restrict__ d_elf_buf,
     const uint32_t* __restrict__ d_sym_to_elf_all,
-    uint32_t max_syms_per_tu)
+    uint32_t max_syms_per_tu,
+    const uint8_t* __restrict__ d_skip_tu = nullptr)
 {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t w_stride = gridDim.x * 4u;
@@ -1247,6 +1250,7 @@ static __global__ void k_elf_emit_funcs(
         const FuncJob fj = d_jobs[j];
         if (fj.func_flags & (16u | 64u)) continue;
         uint32_t tu = fj.tu_id;
+        if (d_skip_tu && d_skip_tu[tu]) continue;
         const ElfOutputDesc eo = d_out[tu];
         if (eo.out_size == 0u) continue;
         const TuEnv& env = d_envs[tu];
@@ -1270,6 +1274,505 @@ static __global__ void k_elf_emit_funcs(
                 elf_resolve_reloc(rr, sym_map, esym, add);
                 elf_write_rela_64(rdst, k, (uint64_t)(fj.text_sec_off + rr.offset),
                                   ((uint64_t)esym << 32) | (uint64_t)rr.type, add);
+            }
+        }
+    }
+}
+
+// ============================================================
+// Direct VramObjView Emission Kernels (Task G)
+// Emits compact host-bound structured metadata (VramViewSecDesc, VramViewSymDesc,
+// VramViewRelaDesc, shstrtab, strtab) and packs raw section payloads directly
+// into VramLinkArena VRAM slabs (0 bytes payload D2H, 0 ELF64 header overhead!).
+// ============================================================
+static __global__ void k_view_layout_tus(
+    uint32_t num_tus,
+    const TuEnv* __restrict__ d_envs,
+    const ElfOutputDesc* __restrict__ d_out,
+    const uint8_t* __restrict__ d_tu_is_view,
+    arch_d::GpuViewTuLayout* __restrict__ d_vlayouts)
+{
+    uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tu >= num_tus) return;
+
+    arch_d::GpuViewTuLayout vl{};
+    if (d_tu_is_view && !d_tu_is_view[tu]) {
+        d_vlayouts[tu] = vl;
+        return;
+    }
+    const ElfOutputDesc eo = d_out[tu];
+    if (eo.out_size == 0u) {
+        d_vlayouts[tu] = vl;
+        return;
+    }
+    const TuEnv& env = d_envs[tu];
+    uint32_t nc = (env.custom_secs && env.num_custom_secs <= env.max_custom_secs)
+                  ? env.num_custom_secs : (env.custom_secs ? env.max_custom_secs : 0u);
+    if (nc > MAX_CUSTOM_SECS_TU) nc = MAX_CUSTOM_SECS_TU;
+
+    uint32_t ro_al = (eo.pad != 0u) ? (1u << (eo.pad & 0xFu)) : 16u;
+    uint32_t da_al = (eo.pad != 0u) ? (1u << ((eo.pad >> 4) & 0xFu)) : 16u;
+
+    uint32_t shstr_sz = 26u; // "\0.text\0.rodata\0.data\0.bss\0"
+    uint32_t tot_relas = eo.text_reloc_count + eo.data_reloc_count;
+    uint32_t cur = eo.text_size;
+    cur = ((cur + ro_al - 1u) & ~(ro_al - 1u)) + env.rodata_size;
+    cur = ((cur + da_al - 1u) & ~(da_al - 1u)) + env.data_size;
+    for (uint32_t c = 0u; c < nc; c++) {
+        const CustomSecRec& cs = env.custom_secs[c];
+        shstr_sz += cs.name_len + 1u;
+        tot_relas += cs.reloc_cnt;
+        if (!cs.is_nobits) {
+            uint32_t al = cs.align;
+            if (al < 16u) al = 16u;
+            if (al > 4096u) al = 4096u;
+            cur = ((cur + al - 1u) & ~(al - 1u)) + cs.size;
+        }
+    }
+    cur = (cur + 15u) & ~15u;
+
+    vl.num_secs         = 5u + nc;
+    vl.num_syms         = eo.sym_total_cnt;
+    vl.sym_local_cnt    = eo.sym_local_cnt;
+    vl.num_relas        = tot_relas;
+    vl.shstr_size       = shstr_sz;
+    vl.strtab_size      = eo.strtab_size;
+    vl.payload_size     = cur;
+    vl.text_payload_off = 0u;
+    vl.active           = 1u;
+    d_vlayouts[tu]      = vl;
+}
+
+static __global__ void k_view_emit_tus(
+    uint32_t num_tus,
+    const TuDesc* __restrict__ d_tus,
+    const TuEnv* __restrict__ d_envs,
+    const FuncJob* __restrict__ d_jobs,
+    const uint8_t* __restrict__ d_code_arena,
+    const RelocRec* __restrict__ d_reloc_arena,
+    const char* __restrict__ d_src,
+    const ElfOutputDesc* __restrict__ d_out,
+    const arch_d::GpuViewTuLayout* __restrict__ d_vlayouts,
+    uint8_t* __restrict__ d_payload_buf,
+    VramViewSecDesc* __restrict__ d_secs,
+    VramViewSymDesc* __restrict__ d_syms,
+    VramViewRelaDesc* __restrict__ d_relas,
+    char* __restrict__ d_shstrtab,
+    char* __restrict__ d_strtab,
+    uint32_t* __restrict__ d_sym_to_elf_all,
+    uint32_t max_syms_per_tu,
+    uint32_t allow_compact_kept)
+{
+    uint32_t tu = blockIdx.x;
+    if (tu >= num_tus) return;
+    const arch_d::GpuViewTuLayout vl = d_vlayouts[tu];
+    if (!vl.active) return;
+
+    uint32_t tid = threadIdx.x;
+    const TuDesc& td = d_tus[tu];
+    const TuEnv& env = d_envs[tu];
+    const ElfOutputDesc eo = d_out[tu];
+
+    uint8_t* p_out = (d_payload_buf && vl.payload_size > 0u) ? (d_payload_buf + vl.payload_base) : nullptr;
+    VramViewSecDesc*  vsecs  = d_secs + vl.sec_base;
+    VramViewSymDesc*  vsyms  = d_syms + vl.sym_base;
+    VramViewRelaDesc* vrelas = d_relas + vl.rela_base;
+    char* shstr  = d_shstrtab + vl.shstr_base;
+    char* strtab = d_strtab + vl.str_base;
+    uint32_t* sym_map = d_sym_to_elf_all + (size_t)tu * max_syms_per_tu;
+
+    uint32_t nc = (env.custom_secs && env.num_custom_secs <= env.max_custom_secs)
+                  ? env.num_custom_secs : (env.custom_secs ? env.max_custom_secs : 0u);
+    if (nc > MAX_CUSTOM_SECS_TU) nc = MAX_CUSTOM_SECS_TU;
+
+    __shared__ uint32_t s_warp[8];
+    __shared__ uint32_t s_rodata_off, s_data_off;
+    __shared__ uint32_t s_csec_off[MAX_CUSTOM_SECS_TU];
+    __shared__ uint32_t s_crela_idx[MAX_CUSTOM_SECS_TU];
+    __shared__ uint32_t s_crpos[MAX_CUSTOM_SECS_TU];
+    __shared__ uint32_t s_relad_idx;
+    __shared__ uint8_t  s_dr_cidx[256];
+    __shared__ uint32_t s_dr_pos[256];
+    __shared__ uint32_t s_kept[ELF_KEPT_SMEM_CAP];
+
+    uint32_t s_ro_al2 = (eo.pad != 0u) ? (1u << (eo.pad & 0xFu)) : 16u;
+    uint32_t s_da_al2 = (eo.pad != 0u) ? (1u << ((eo.pad >> 4) & 0xFu)) : 16u;
+    uint32_t s_bs_al2 = (eo.pad != 0u) ? (1u << ((eo.pad >> 8) & 0xFu)) : 16u;
+    uint32_t n_kept   = (eo.pad != 0u) ? ((eo.pad >> 12) & 0xFFFFu) : 0xFFFFu;
+    bool use_compact_kept = (allow_compact_kept != 0u) && (n_kept != 0xFFFFu) && (n_kept <= ELF_KEPT_SMEM_CAP);
+    if (use_compact_kept) {
+        for (uint32_t k = tid; k < n_kept; k += 256u) {
+            s_kept[k] = sym_map[k];
+        }
+    }
+    __syncthreads();
+
+    // 1. Thread 0 emits section descriptors, shstrtab, and section symbols 0 .. 4+nc
+    if (tid == 0u) {
+        auto align_n = [](uint32_t v, uint32_t a) -> uint32_t { return (v + a - 1u) & ~(a - 1u); };
+        uint32_t cur = eo.text_size;
+        s_rodata_off = align_n(cur, s_ro_al2); cur = s_rodata_off + env.rodata_size;
+        s_data_off   = align_n(cur, s_da_al2); cur = s_data_off + env.data_size;
+        s_relad_idx  = eo.text_reloc_count;
+        uint32_t rcur = eo.text_reloc_count + eo.data_reloc_count;
+
+        const char base_shstr[] = "\0.text\0.rodata\0.data\0.bss";
+        for (uint32_t k = 0u; k < 26u; k++) shstr[k] = base_shstr[k];
+        uint32_t shpos = 26u;
+
+        vsecs[0] = {0u, 0u, 0u, 0u, 0ULL, 0ULL, 0ULL, 0ULL, nullptr};
+        vsecs[1] = {1u,  5u, 1u, 0u, 6ULL, eo.text_size,    16ULL,    0ULL,
+                    (p_out && eo.text_size > 0u) ? p_out : nullptr};
+        vsecs[2] = {7u,  7u, 1u, 0u, 2ULL, env.rodata_size, s_ro_al2, s_rodata_off,
+                    (p_out && env.rodata_size > 0u) ? (p_out + s_rodata_off) : nullptr};
+        vsecs[3] = {15u, 5u, 1u, 0u, 3ULL, env.data_size,   s_da_al2, s_data_off,
+                    (p_out && env.data_size > 0u) ? (p_out + s_data_off) : nullptr};
+        vsecs[4] = {21u, 4u, 8u, 0u, 3ULL, env.bss_size,    s_bs_al2, 0ULL, nullptr};
+
+        for (uint32_t c = 0u; c < nc; c++) {
+            const CustomSecRec& cs = env.custom_secs[c];
+            const char* cnm = tu_str_ptr(env, d_src, cs.name_off);
+            uint32_t noff = shpos;
+            for (uint32_t k = 0u; k < cs.name_len; k++) shstr[shpos++] = cnm[k];
+            shstr[shpos++] = '\0';
+
+            uint32_t shtype = cs.is_nobits ? 8u : 1u;
+            if (!cs.is_nobits && cs.name_len >= 11u) {
+                if (dev_streq(cnm, 11u, ".init_array", 11u) && (cs.name_len == 11u || cnm[11] == '.')) {
+                    shtype = 14u;
+                } else if (dev_streq(cnm, 11u, ".fini_array", 11u) && (cs.name_len == 11u || cnm[11] == '.')) {
+                    shtype = 15u;
+                }
+            }
+            uint64_t shflags = cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL);
+            if (cs.is_tls) shflags |= elf64::SHF_TLS;
+            uint64_t shalign = cs.align ? (uint64_t)cs.align : 1ULL;
+
+            uint32_t coff = 0u;
+            const uint8_t* cdptr = nullptr;
+            if (!cs.is_nobits) {
+                uint32_t al = cs.align;
+                if (al < 16u) al = 16u;
+                if (al > 4096u) al = 4096u;
+                cur = align_n(cur, al);
+                coff = cur;
+                cur += cs.size;
+                if (p_out && cs.size > 0u) cdptr = p_out + coff;
+            }
+            s_csec_off[c] = coff;
+            s_crela_idx[c] = rcur;
+            s_crpos[c] = 0u;
+            rcur += cs.reloc_cnt;
+
+            vsecs[5u + c] = {noff, cs.name_len, shtype, 0u, shflags, cs.size, shalign, coff, cdptr};
+        }
+
+        vsyms[0] = {0u, 0u, 0u, 0u, 0u, 0u, {0, 0, 0}, 0ULL, 0ULL};
+        for (uint16_t sec = 1u; sec < (uint16_t)(5u + nc); sec++) {
+            vsyms[sec] = {0u, 0u, sec, elf64::STB_LOCAL, elf64::STT_SECTION, 0u, {0, 0, 0}, 0ULL, 0ULL};
+        }
+    }
+    __syncthreads();
+
+    // 2. 256-Thread Parallel VramViewSymDesc + strtab + sym_map
+    uint32_t nsyms = env.num_syms;
+    uint32_t loc_cur = 5u + nc;
+    uint32_t glb_cur = eo.sym_local_cnt;
+    uint32_t str_cur = 1u;
+
+    auto emit_one_sym = [&](uint32_t i, uint32_t eidx, uint32_t name_idx,
+                            uint32_t name_off_sel, uint32_t nlen, uint8_t kind, bool is_local) {
+        const SymRec& s = env.syms[i];
+        sym_map[i] = eidx;
+
+        const char* nm = tu_str_ptr(env, d_src, name_off_sel);
+        char* dst_s = strtab + name_idx;
+        for (uint32_t k = 0u; k < nlen; k++) dst_s[k] = __ldg(nm + k);
+        dst_s[nlen] = '\0';
+
+        uint8_t is_def  = __ldg(&s.is_defined);
+        uint8_t is_weak = __ldg(&s.is_weak);
+        uint8_t sec     = __ldg(&s.section);
+        uint8_t sym_fl  = __ldg(&s.sym_flags);
+        uint8_t bind = is_local ? elf64::STB_LOCAL : (is_weak ? elf64::STB_WEAK : elf64::STB_GLOBAL);
+        uint8_t stt  = (sym_fl & SYMF_TLS)
+                       ? elf64::STT_TLS
+                       : (is_def ? ((kind == SYM_FUNC) ? elf64::STT_FUNC : elf64::STT_OBJECT) : elf64::STT_NOTYPE);
+        uint16_t shndx = ELF_SHN_UNDEF;
+        if (is_def) {
+            if (sec >= 1u && sec <= 4u) shndx = sec;
+            else if (sec == SEC_COMMON) shndx = 0xfff2u; // SHN_COMMON
+            else if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < nc) shndx = sec;
+        }
+        uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
+        uint64_t st_sz  = 0ULL;
+        if (is_def && kind == SYM_VAR && s.type_id < env.num_types) {
+            uint32_t tsz = __ldg(&env.types[s.type_id].size);
+            if (tsz == 0u && __ldg(&env.types[s.type_id].kind) == TY_ARRAY) {
+                uint32_t btid = __ldg(&env.types[s.type_id].base);
+                if (btid < env.num_types) tsz = __ldg(&env.types[btid].size);
+            }
+            st_sz = (uint64_t)tsz;
+        }
+        uint8_t st_other = is_local ? 0u : sym_vis_effective_stv(s, env.compile_flags);
+
+        vsyms[eidx] = {name_idx, nlen, shndx, bind, stt, st_other, {0, 0, 0}, st_val, st_sz};
+    };
+
+    if (use_compact_kept) {
+        for (uint32_t base = 0u; base < n_kept; base += 256u) {
+            uint32_t k_idx = base + tid;
+            bool keep = (k_idx < n_kept);
+            bool is_local = false;
+            uint32_t i = 0u, nlen = 0u, name_off_sel = 0u;
+            uint8_t kind = 0u;
+            if (keep) {
+                i = s_kept[k_idx];
+                const SymRec& s = env.syms[i];
+                kind = __ldg(&s.kind);
+                is_local = (__ldg(&s.linkage) == LINK_STATIC);
+                uint32_t alen = __ldg(&s.asm_name_len);
+                if (alen > 0u) { name_off_sel = __ldg(&s.asm_name_off); nlen = alen; }
+                else           { name_off_sel = __ldg(&s.name_off);     nlen = __ldg(&s.name_len); }
+            }
+            uint32_t packed_in = keep ? (is_local ? (1u << 16) : 1u) : 0u;
+            uint32_t slen_in   = keep ? (nlen + 1u) : 0u;
+            uint32_t packed_tot = 0u, str_tot = 0u;
+            uint32_t packed_ex = elf_block_exc_sum_256(packed_in, s_warp, packed_tot);
+            __syncthreads();
+            uint32_t str_ex = elf_block_exc_sum_256(slen_in, s_warp, str_tot);
+            __syncthreads();
+            if (keep) {
+                uint32_t eidx = is_local ? (loc_cur + (packed_ex >> 16)) : (glb_cur + (packed_ex & 0xFFFFu));
+                emit_one_sym(i, eidx, str_cur + str_ex, name_off_sel, nlen, kind, is_local);
+            }
+            loc_cur += (packed_tot >> 16);
+            glb_cur += (packed_tot & 0xFFFFu);
+            str_cur += str_tot;
+        }
+    } else {
+        for (uint32_t base = 0u; base < nsyms; base += 256u) {
+            uint32_t i = base + tid;
+            bool keep = false, is_local = false;
+            uint32_t nlen = 0u, name_off_sel = 0u;
+            uint8_t kind = 0u;
+            if (i < nsyms) {
+                const SymRec& s = env.syms[i];
+                kind = __ldg(&s.kind);
+                if (elf_should_keep_sym(s)) {
+                    keep = true;
+                    is_local = (__ldg(&s.linkage) == LINK_STATIC);
+                    uint32_t alen = __ldg(&s.asm_name_len);
+                    if (alen > 0u) { name_off_sel = __ldg(&s.asm_name_off); nlen = alen; }
+                    else           { name_off_sel = __ldg(&s.name_off);     nlen = __ldg(&s.name_len); }
+                }
+            }
+            uint32_t packed_in = keep ? (is_local ? (1u << 16) : 1u) : 0u;
+            uint32_t slen_in   = keep ? (nlen + 1u) : 0u;
+            uint32_t packed_tot = 0u, str_tot = 0u;
+            uint32_t packed_ex = elf_block_exc_sum_256(packed_in, s_warp, packed_tot);
+            __syncthreads();
+            uint32_t str_ex = elf_block_exc_sum_256(slen_in, s_warp, str_tot);
+            __syncthreads();
+            if (i < nsyms) {
+                if (!keep) {
+                    sym_map[i] = 0u;
+                } else {
+                    uint32_t eidx = is_local ? (loc_cur + (packed_ex >> 16)) : (glb_cur + (packed_ex & 0xFFFFu));
+                    emit_one_sym(i, eidx, str_cur + str_ex, name_off_sel, nlen, kind, is_local);
+                }
+            }
+            loc_cur += (packed_tot >> 16);
+            glb_cur += (packed_tot & 0xFFFFu);
+            str_cur += str_tot;
+        }
+    }
+    __syncthreads();
+
+    // 3. Emit custom-exec functions (payload + VramViewRelaDesc)
+    if (eo.has_cust_exec) {
+        uint32_t fc = td.func_count;
+        uint32_t fs_base = td.func_start;
+        for (uint32_t base = 0u; base < fc; base += 256u) {
+            uint32_t j = base + tid;
+            bool match = false;
+            if (j < fc) {
+                const FuncJob& fj = d_jobs[fs_base + j];
+                if (!(fj.func_flags & (16u | 64u))) {
+                    uint8_t fsec = __ldg(&env.syms[fj.sym_id].section);
+                    if (fsec >= SEC_FIRST_CUSTOM && (uint32_t)(fsec - SEC_FIRST_CUSTOM) < nc) {
+                        match = true;
+                    }
+                }
+            }
+            if (!__syncthreads_or(match ? 1 : 0)) continue;
+            uint32_t m_tot = 0u;
+            uint32_t m_ex = elf_block_exc_sum_256(match ? 1u : 0u, s_warp, m_tot);
+            if (match) s_dr_pos[m_ex] = j;
+            __syncthreads();
+            for (uint32_t mi = 0u; mi < m_tot; mi++) {
+                const FuncJob& fj = d_jobs[fs_base + s_dr_pos[mi]];
+                uint8_t fsec = __ldg(&env.syms[fj.sym_id].section);
+                uint32_t cidx = fsec - SEC_FIRST_CUSTOM;
+                if (p_out && fj.code_len > 0u) {
+                    elf_copy_block(p_out + s_csec_off[cidx] + fj.text_sec_off, d_code_arena + fj.code_off, fj.code_len);
+                }
+                uint32_t rcnt = fj.reloc_count;
+                if (rcnt > 0u) {
+                    uint32_t rsec_off = (uint32_t)fj.error_code;
+                    VramViewRelaDesc* rdst = vrelas + s_crela_idx[cidx] + rsec_off;
+                    for (uint32_t k = tid; k < rcnt; k += 256u) {
+                        const RelocRec rr = d_reloc_arena[fj.reloc_off + k];
+                        uint32_t esym = 0u; int64_t add = 0;
+                        elf_resolve_reloc(rr, sym_map, esym, add);
+                        rdst[k] = {(uint32_t)fsec, esym, rr.type, 0u, (uint64_t)(fj.text_sec_off + rr.offset), add};
+                    }
+                    if (tid == 0u) {
+                        uint32_t end_p = rsec_off + rcnt;
+                        if (end_p > s_crpos[cidx]) s_crpos[cidx] = end_p;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 4. 256-Thread Parallel .rela.data & Custom Data Relocations
+    uint32_t ndr = env.num_data_relocs;
+    VramViewRelaDesc* rdata = vrelas + s_relad_idx;
+    if (nc == 0u) {
+        for (uint32_t k = tid; k < ndr; k += 256u) {
+            const RelocRec rr = env.data_relocs[k];
+            uint32_t esym = 0u; int64_t add = 0;
+            elf_resolve_reloc(rr, sym_map, esym, add);
+            rdata[k] = {ELF_SEC_DATA, esym, rr.type, 0u, (uint64_t)rr.offset, add};
+        }
+    } else if (ndr > 0u) {
+        uint32_t rdpos = 0u;
+        for (uint32_t base = 0u; base < ndr; base += 256u) {
+            uint32_t k = base + tid;
+            uint8_t cidx = 0xFFu;
+            bool is_std = false;
+            RelocRec rr{};
+            if (k < ndr) {
+                rr = env.data_relocs[k];
+                if (rr.src_sec >= SEC_FIRST_CUSTOM && (uint32_t)(rr.src_sec - SEC_FIRST_CUSTOM) < nc) {
+                    cidx = rr.src_sec - SEC_FIRST_CUSTOM;
+                } else {
+                    is_std = true;
+                }
+            }
+            int any_cust = __syncthreads_or(cidx != 0xFFu);
+            uint32_t std_tot = 0u;
+            uint32_t std_ex = elf_block_exc_sum_256(is_std ? 1u : 0u, s_warp, std_tot);
+            __syncthreads();
+            if (any_cust) {
+                s_dr_cidx[tid] = cidx;
+                __syncthreads();
+                if (tid == 0u) {
+                    uint32_t cn = (ndr - base < 256u) ? (ndr - base) : 256u;
+                    for (uint32_t m = 0u; m < cn; m++) {
+                        uint8_t ci = s_dr_cidx[m];
+                        if (ci != 0xFFu) s_dr_pos[m] = s_crpos[ci]++;
+                    }
+                }
+                __syncthreads();
+            }
+            if (k < ndr) {
+                uint32_t esym = 0u; int64_t add = 0;
+                elf_resolve_reloc(rr, sym_map, esym, add);
+                if (is_std) {
+                    rdata[rdpos + std_ex] = {ELF_SEC_DATA, esym, rr.type, 0u, (uint64_t)rr.offset, add};
+                } else {
+                    VramViewRelaDesc* rcd = vrelas + s_crela_idx[cidx];
+                    rcd[s_dr_pos[tid]] = {5u + (uint32_t)cidx, esym, rr.type, 0u, (uint64_t)rr.offset, add};
+                }
+            }
+            rdpos += std_tot;
+            __syncthreads();
+        }
+    }
+
+    // 5. Vectorized Payload Copy of .rodata, .data, and Custom Data Items directly into VRAM payload slab!
+    if (p_out) {
+        elf_copy_block(p_out + s_rodata_off, env.rodata, env.rodata_size);
+        elf_copy_block(p_out + s_data_off,   env.data,   env.data_size);
+        uint32_t ncd = (env.cdata_items && env.num_cdata_items <= env.max_cdata_items)
+                       ? env.num_cdata_items : (env.cdata_items ? env.max_cdata_items : 0u);
+        if (ncd > 0u) {
+            for (uint32_t base = 0u; base < ncd; base += 256u) {
+                uint32_t m = base + tid;
+                bool is_big = false;
+                if (m < ncd) {
+                    const CustomDataItem it = env.cdata_items[m];
+                    if (it.sec_idx < nc && it.data_off != UINT32_MAX && !env.custom_secs[it.sec_idx].is_nobits) {
+                        if (it.size <= 64u) {
+                            uint8_t* dst_p = p_out + s_csec_off[it.sec_idx] + it.sec_off;
+                            const uint8_t* src_p = env.data + it.data_off;
+                            if (it.size == 8u && ((((uintptr_t)dst_p | (uintptr_t)src_p) & 7u) == 0u)) {
+                                *reinterpret_cast<uint64_t*>(dst_p) = *reinterpret_cast<const uint64_t*>(src_p);
+                            } else {
+                                for (uint32_t b = 0u; b < it.size; b++) dst_p[b] = src_p[b];
+                            }
+                        } else {
+                            is_big = true;
+                        }
+                    }
+                }
+                if (__syncthreads_or(is_big ? 1 : 0)) {
+                    uint32_t b_tot = 0u;
+                    uint32_t b_ex = elf_block_exc_sum_256(is_big ? 1u : 0u, s_warp, b_tot);
+                    if (is_big) s_dr_pos[b_ex] = m;
+                    __syncthreads();
+                    for (uint32_t bi = 0u; bi < b_tot; bi++) {
+                        const CustomDataItem& it = env.cdata_items[s_dr_pos[bi]];
+                        elf_copy_block(p_out + s_csec_off[it.sec_idx] + it.sec_off, env.data + it.data_off, it.size);
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+}
+
+static __global__ void k_view_emit_funcs(
+    const TuEnv* __restrict__ d_envs,
+    const FuncJob* __restrict__ d_jobs,
+    uint32_t num_jobs,
+    const uint8_t* __restrict__ d_code_arena,
+    const RelocRec* __restrict__ d_reloc_arena,
+    const arch_d::GpuViewTuLayout* __restrict__ d_vlayouts,
+    uint8_t* __restrict__ d_payload_buf,
+    VramViewRelaDesc* __restrict__ d_relas,
+    const uint32_t* __restrict__ d_sym_to_elf_all,
+    uint32_t max_syms_per_tu)
+{
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t w_stride = gridDim.x * 4u;
+    for (uint32_t j = blockIdx.x * 4u + (threadIdx.x >> 5); j < num_jobs; j += w_stride) {
+        const FuncJob fj = d_jobs[j];
+        if (fj.func_flags & (16u | 64u)) continue;
+        uint32_t tu = fj.tu_id;
+        const arch_d::GpuViewTuLayout vl = d_vlayouts[tu];
+        if (!vl.active) continue;
+        const TuEnv& env = d_envs[tu];
+        if (__ldg(&env.syms[fj.sym_id].section) != SEC_TEXT) continue;
+
+        if (d_payload_buf && fj.code_len > 0u) {
+            elf_copy_warp(d_payload_buf + vl.payload_base + vl.text_payload_off + fj.text_sec_off,
+                          d_code_arena + fj.code_off, fj.code_len, lane);
+        }
+
+        uint32_t rcnt = fj.reloc_count;
+        if (rcnt > 0u) {
+            uint32_t rsec_off = (uint32_t)fj.error_code;
+            VramViewRelaDesc* rdst = d_relas + vl.rela_base + rsec_off;
+            const uint32_t* sym_map = d_sym_to_elf_all + (size_t)tu * max_syms_per_tu;
+            for (uint32_t k = lane; k < rcnt; k += 32u) {
+                const RelocRec rr = d_reloc_arena[fj.reloc_off + k];
+                uint32_t esym = 0u; int64_t add = 0;
+                elf_resolve_reloc(rr, sym_map, esym, add);
+                rdst[k] = {ELF_SEC_TEXT, esym, rr.type, 0u, (uint64_t)(fj.text_sec_off + rr.offset), add};
             }
         }
     }
@@ -1308,7 +1811,8 @@ void launch_elf_emit_tus(
     uint8_t* d_elf_buf,
     uint32_t* d_sym_to_elf_all,
     uint32_t max_syms_per_tu,
-    uint32_t emit_text_inline)
+    uint32_t emit_text_inline,
+    const uint8_t* d_skip_tu)
 {
     static std::once_flag s_emit_once;
     std::call_once(s_emit_once, []() {
@@ -1318,7 +1822,7 @@ void launch_elf_emit_tus(
     });
     k_elf_emit_tus<<<num_tus, 256>>>(
         d_tus, num_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena,
-        d_src, d_out, d_tu_elf_offs, d_elf_buf, d_sym_to_elf_all, max_syms_per_tu, emit_text_inline);
+        d_src, d_out, d_tu_elf_offs, d_elf_buf, d_sym_to_elf_all, max_syms_per_tu, emit_text_inline, d_skip_tu);
 }
 
 void launch_elf_emit_funcs(
@@ -1330,14 +1834,80 @@ void launch_elf_emit_funcs(
     const ElfOutputDesc* d_out,
     uint8_t* d_elf_buf,
     const uint32_t* d_sym_to_elf_all,
-    uint32_t max_syms_per_tu)
+    uint32_t max_syms_per_tu,
+    const uint8_t* d_skip_tu)
 {
     if (num_jobs == 0u) return;
     uint32_t fg = (num_jobs + 3u) / 4u;
     if (fg > 65535u) fg = 65535u;
     k_elf_emit_funcs<<<fg, 128>>>(
         d_envs, d_jobs, num_jobs, d_code_arena, d_reloc_arena,
-        d_out, d_elf_buf, d_sym_to_elf_all, max_syms_per_tu);
+        d_out, d_elf_buf, d_sym_to_elf_all, max_syms_per_tu, d_skip_tu);
+}
+
+void launch_view_layout_tus(
+    uint32_t num_tus,
+    const TuEnv* d_envs,
+    const ElfOutputDesc* d_out,
+    const uint8_t* d_tu_is_view,
+    GpuViewTuLayout* d_vlayouts)
+{
+    if (num_tus == 0u) return;
+    uint32_t grd = (num_tus + 63u) / 64u;
+    k_view_layout_tus<<<grd, 64>>>(num_tus, d_envs, d_out, d_tu_is_view, d_vlayouts);
+}
+
+void launch_view_emit_tus(
+    uint32_t num_tus,
+    const TuDesc* d_tus,
+    const TuEnv* d_envs,
+    const FuncJob* d_jobs,
+    const uint8_t* d_code_arena,
+    const RelocRec* d_reloc_arena,
+    const char* d_src,
+    const ElfOutputDesc* d_out,
+    const GpuViewTuLayout* d_vlayouts,
+    uint8_t* d_payload_buf,
+    VramViewSecDesc* d_secs,
+    VramViewSymDesc* d_syms,
+    VramViewRelaDesc* d_relas,
+    char* d_shstrtab,
+    char* d_strtab,
+    uint32_t* d_sym_to_elf_all,
+    uint32_t max_syms_per_tu,
+    uint32_t allow_compact_kept)
+{
+    if (num_tus == 0u) return;
+    static std::once_flag s_vemit_once;
+    std::call_once(s_vemit_once, []() {
+        if (gpu_dev_info().cc_major >= 7) {
+            cudaFuncSetAttribute(k_view_emit_tus, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        }
+    });
+    k_view_emit_tus<<<num_tus, 256>>>(
+        num_tus, d_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena, d_src, d_out, d_vlayouts,
+        d_payload_buf, d_secs, d_syms, d_relas, d_shstrtab, d_strtab,
+        d_sym_to_elf_all, max_syms_per_tu, allow_compact_kept);
+}
+
+void launch_view_emit_funcs(
+    uint32_t num_jobs,
+    const TuEnv* d_envs,
+    const FuncJob* d_jobs,
+    const uint8_t* d_code_arena,
+    const RelocRec* d_reloc_arena,
+    const GpuViewTuLayout* d_vlayouts,
+    uint8_t* d_payload_buf,
+    VramViewRelaDesc* d_relas,
+    const uint32_t* d_sym_to_elf_all,
+    uint32_t max_syms_per_tu)
+{
+    if (num_jobs == 0u) return;
+    uint32_t fg = (num_jobs + 3u) / 4u;
+    if (fg > 65535u) fg = 65535u;
+    k_view_emit_funcs<<<fg, 128>>>(
+        d_envs, d_jobs, num_jobs, d_code_arena, d_reloc_arena, d_vlayouts,
+        d_payload_buf, d_relas, d_sym_to_elf_all, max_syms_per_tu);
 }
 
 } // namespace arch_d

@@ -290,6 +290,7 @@ struct KernelLinkPool {
     cudaEvent_t  ev_bz_crcs       = nullptr;
     static constexpr int kBzD2hChunks = 4;
     cudaEvent_t  ev_bz_chunk[kBzD2hChunks] = {nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t  ev_bz_comp[kBzD2hChunks]  = {nullptr, nullptr, nullptr, nullptr};
 
     void ensure_streams() {
         if (!stream_vmlinux)   cudaStreamCreateWithFlags(&stream_vmlinux, cudaStreamNonBlocking);
@@ -299,12 +300,14 @@ struct KernelLinkPool {
         if (!ev_bz_crcs)       cudaEventCreateWithFlags(&ev_bz_crcs,       cudaEventDisableTiming);
         for (int i = 0; i < kBzD2hChunks; ++i) {
             if (!ev_bz_chunk[i]) cudaEventCreateWithFlags(&ev_bz_chunk[i], cudaEventDisableTiming);
+            if (!ev_bz_comp[i])  cudaEventCreateWithFlags(&ev_bz_comp[i],  cudaEventDisableTiming);
         }
     }
 
     ~KernelLinkPool() {
         for (int i = 0; i < kBzD2hChunks; ++i) {
             if (ev_bz_chunk[i]) cudaEventDestroy(ev_bz_chunk[i]);
+            if (ev_bz_comp[i])  cudaEventDestroy(ev_bz_comp[i]);
         }
         if (ev_vmlinux_ready) cudaEventDestroy(ev_vmlinux_ready);
         if (ev_vmlinux_d2h)   cudaEventDestroy(ev_vmlinux_d2h);

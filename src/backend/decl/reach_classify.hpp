@@ -31,10 +31,11 @@ void launch_reach_expand_block(
     uint32_t* d_def_claimed, uint32_t* d_live_def_idx,
     uint32_t* d_live_def_cnt, uint32_t max_deferred);
 
-void launch_reach_expand_coop(
+bool launch_reach_expand_coop(
     TokenStreamSoA ts, TokenStreamSoA pch_ts,
     FuncJob* d_flat_raw, TuEnv* d_envs,
     const uint32_t* d_sym_to_job, uint32_t max_syms_tu,
+    uint32_t raw_total, uint32_t init_q_head, uint32_t max_iters,
     uint32_t* d_job_alive, uint32_t* d_bfs_queue, uint32_t* d_q_tail,
     uint32_t* d_def_claimed, uint32_t* d_live_def_idx,
     uint32_t* d_live_def_cnt, uint32_t max_deferred,

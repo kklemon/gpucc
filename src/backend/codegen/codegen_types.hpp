@@ -375,12 +375,54 @@ struct ParFuncDesc {
     GotoPatch         skel_gotos[FC_MAX_GOTOS];
 };
 
+struct ParseSlowJob {
+    uint32_t kclk;
+    uint32_t tu_id;
+    uint32_t sym_id;
+    uint32_t tok_len;
+    uint32_t ir_len;
+    uint8_t  phase;    // 0=bulk/main, 1=skel, 2=chunk, 3=fb, 4=heavy
+    uint8_t  rej_code; // d_lean_rej[jid]
+    uint16_t pad;
+};
+
+struct ParseInlHot {
+    uint64_t name_hash;
+    uint32_t tu_id;
+    uint32_t sym_id;
+    uint32_t calls;
+    uint32_t toks;
+    uint64_t kclk;
+};
+
+static constexpr uint32_t PARSE_REJ_BUCKETS = 24u;
+static constexpr uint32_t PARSE_SZ_BUCKETS  = 8u;
+static constexpr uint32_t PARSE_SLOW_CAP    = 256u;
+static constexpr uint32_t PARSE_INL_HT_CAP  = 256u;
+
 struct ParseTraceRec {
     uint32_t max_kclk;
     uint32_t tu_id;
     uint32_t sym_id;
     uint32_t tok_len;
     uint32_t ir_len;
-    uint32_t pad;
+    uint32_t slow_cnt;
+    uint8_t* d_lean_rej;
+    uint64_t sum_kclk_all;
+    uint32_t total_jobs_parsed;
+    uint32_t total_chunks_parsed;
+    uint64_t sum_kclk_phase[6];
+    uint32_t cnt_phase[6];
     FuncProf prof;
+    FuncProf sum_prof;
+    uint32_t sz_cnt[PARSE_SZ_BUCKETS];
+    uint64_t sz_toks[PARSE_SZ_BUCKETS];
+    uint64_t sz_kclk[PARSE_SZ_BUCKETS];
+    uint32_t sz_max_kclk[PARSE_SZ_BUCKETS];
+    uint32_t rej_cnt[PARSE_REJ_BUCKETS];
+    uint64_t rej_toks[PARSE_REJ_BUCKETS];
+    uint64_t rej_kclk[PARSE_REJ_BUCKETS];
+    uint32_t rej_max_kclk[PARSE_REJ_BUCKETS];
+    ParseSlowJob slow_jobs[PARSE_SLOW_CAP];
+    ParseInlHot  inl_ht[PARSE_INL_HT_CAP];
 };

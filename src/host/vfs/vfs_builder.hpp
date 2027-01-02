@@ -36,12 +36,15 @@ struct HostVfsBuilder {
         const char* ptr = nullptr;
         size_t len = 0;
         const std::vector<VfsIncReq>* incs_ptr = nullptr;
-        dev_t  st_dev = 0;
-        ino_t  st_ino = 0;
-        off_t  st_size = 0;
-        time_t mtime_sec = 0;
-        long   mtime_nsec = 0;
-        bool   has_stat = false;
+        dev_t    st_dev = 0;
+        ino_t    st_ino = 0;
+        off_t    st_size = 0;
+        time_t   mtime_sec = 0;
+        long     mtime_nsec = 0;
+        uint64_t content_hash = 0;
+        bool     has_volatile_builtin = false;
+        bool     has_dynamic_include = false;
+        bool     has_stat = false;
     };
     std::vector<FilePayload> payloads;
     uint32_t cur_data_off = 0;
@@ -98,6 +101,9 @@ struct HostVfsBuilder {
         off_t       st_size = 0;
         time_t      mtime_sec = 0;
         long        mtime_nsec = 0;
+        uint64_t    content_hash = 0;
+        bool        has_volatile_builtin = false;
+        bool        has_dynamic_include = false;
         bool        has_stat = false;
 
         const char* bytes() const { return cached ? cached->data.data() : data.data(); }
@@ -116,7 +122,9 @@ struct HostVfsBuilder {
     static std::string dirname_of(const std::string& p);
     std::string make_abs(const std::string& p) const;
 
-    static void scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector<VfsIncReq>& reqs);
+    static void scan_cr_and_includes_avx2(
+        char* buf, size_t rd, std::vector<VfsIncReq>& reqs,
+        bool* out_has_dynamic_include = nullptr);
     static void detect_include_guard(const char* s, size_t len, uint64_t& out_hash, std::string& out_name);
     static bool scan_dir_headers_posix(const std::string& root, std::vector<std::string>& found, size_t limit);
 
@@ -182,7 +190,10 @@ struct HostVfsBuilder {
         std::vector<VfsTrackedFile>& out_files,
         std::vector<VfsTrackedDir>& out_dirs,
         uint64_t& out_pch_sig_lo,
-        uint64_t& out_pch_sig_hi);
+        uint64_t& out_pch_sig_hi,
+        std::vector<PchClosureSig>* out_pch_closure_sigs = nullptr,
+        const std::vector<int32_t>* tu_fids = nullptr,
+        std::vector<TuDepInfo>* out_tu_deps = nullptr);
 
 private:
     static std::string build_predefs_string(

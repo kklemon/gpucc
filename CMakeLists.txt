@@ -67,7 +67,9 @@ add_library(gpucc_host OBJECT
     src/backend/arch_d/multi_pch.cpp
     src/backend/arch_d/arch_d_driver.cpp
     src/backend/dwarf/dwarf_builder.cpp
+    src/daemon/compile_manifest.cpp
     src/daemon/daemon_link_cache.cpp
+    src/daemon/image_replay_cache.cpp
     src/daemon/daemon_state.cpp
     src/daemon/daemon_ipc.cpp
     src/driver/cli.cpp
@@ -153,6 +155,7 @@ set_source_files_properties(src/linker/gpu_ld_main.cpp PROPERTIES
 add_library(gpucc_kernel_linker STATIC
     src/linker/kernel/lds_parser.cpp
     src/linker/kernel/fast_bzimage.cpp
+    src/linker/kernel/incremental_kernel_link.cpp
     src/linker/kernel/gpu_kallsyms.cu
     src/linker/kernel/gpu_sorttable.cu
     src/linker/kernel/gpu_kernel_link.cu
@@ -163,6 +166,7 @@ set_target_properties(gpucc_kernel_linker PROPERTIES CUDA_SEPARABLE_COMPILATION 
 set_source_files_properties(
     src/linker/kernel/lds_parser.cpp
     src/linker/kernel/fast_bzimage.cpp
+    src/linker/kernel/incremental_kernel_link.cpp
     src/linker/kernel/gpu_kernel_ld_main.cpp
     PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-Wall;-Wextra;-Wno-unused-parameter"
 )
@@ -230,6 +234,47 @@ target_include_directories(test_link_driver PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(test_link_driver PRIVATE CUDA::cudart Threads::Threads)
 target_compile_options(test_link_driver PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
+# Direct Compiler-to-Linker VramObjView parity & kernel-link equivalence unit test suite
+add_executable(test_vram_views
+    tests/test_vram_views.cpp
+    src/core/gpu_primitives.cu
+)
+target_include_directories(test_vram_views PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_vram_views PRIVATE gpucc_kernel_linker CUDA::cudart Threads::Threads)
+set_source_files_properties(tests/test_vram_views.cpp PROPERTIES
+    COMPILE_OPTIONS "-O2;-Wall;-Wextra;-Wno-unused-parameter"
+)
+
+# GPU Compile Manifest + TU Cache Lease + VFS Detailed Validation unit test suite
+add_executable(test_compile_manifest_unit
+    tests/test_compile_manifest_unit.cpp
+    src/daemon/compile_manifest.cpp
+    src/driver/cli.cpp
+    src/driver/tu_elf_cache.cpp
+    src/driver/tu_elf_cache_gpu.cu
+    src/host/vfs/vfs_cache.cpp
+    src/host/vfs/persistent_cache.cpp
+)
+target_include_directories(test_compile_manifest_unit PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_compile_manifest_unit PRIVATE CUDA::cudart Threads::Threads)
+set_target_properties(test_compile_manifest_unit PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+target_compile_options(test_compile_manifest_unit PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2;-Wall;-Wextra;-Wno-unused-parameter>
+)
+
+# Completed-Image Replay Cache + BzImageCache Validation + Incremental Kernel Linker test suite
+add_executable(test_replay_patch
+    tests/test_replay_patch.cpp
+    src/host/elf/ar_reader.cpp
+    src/daemon/daemon_link_cache.cpp
+    src/daemon/image_replay_cache.cpp
+    src/driver/cli.cpp
+    src/core/gpu_primitives.cu
+)
+target_include_directories(test_replay_patch PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_replay_patch PRIVATE gpucc_kernel_linker CUDA::cudart Threads::Threads)
+target_compile_options(test_replay_patch PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2;-Wall;-Wextra;-Wno-unused-parameter>)
+
 # CTest integration (Fast PR Tier + Custom Thorough/Fuzz Targets)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 enable_testing()
@@ -237,8 +282,64 @@ enable_testing()
 add_test(NAME host_modules COMMAND $<TARGET_FILE:test_host_modules>)
 set_tests_properties(host_modules PROPERTIES LABELS "cpu;fast" TIMEOUT 30)
 
+add_test(NAME bench_harness
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_bench_harness.py
+)
+set_tests_properties(bench_harness PROPERTIES LABELS "cpu;fast" TIMEOUT 60)
+
+add_test(NAME daemon_env_toggle
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_daemon_env_toggle.py
+        --gpucc $<TARGET_FILE:gpucc>
+        --gpucc-client $<TARGET_FILE:gpucc-client>
+)
+set_tests_properties(daemon_env_toggle PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
+
 add_test(NAME link_driver COMMAND $<TARGET_FILE:test_link_driver>)
 set_tests_properties(link_driver PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
+
+add_test(NAME vram_views COMMAND $<TARGET_FILE:test_vram_views>)
+set_tests_properties(vram_views PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
+
+add_test(NAME compile_manifest_unit COMMAND $<TARGET_FILE:test_compile_manifest_unit>)
+set_tests_properties(compile_manifest_unit PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
+
+add_test(NAME compile_manifest
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_compile_manifest.py
+        --gpucc $<TARGET_FILE:gpucc>
+        --gpucc-client $<TARGET_FILE:gpucc-client>
+)
+set_tests_properties(compile_manifest PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
+add_test(NAME o3e_multi_manifest_lean
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_o3e_multi_manifest_lean.py
+        --gpucc-bin $<TARGET_FILE:gpucc>
+        --gpucc-client-bin $<TARGET_FILE:gpucc-client>
+)
+set_tests_properties(o3e_multi_manifest_lean PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
+add_test(NAME replay_patch COMMAND $<TARGET_FILE:test_replay_patch> $<TARGET_FILE:gpucc> $<TARGET_FILE:gpucc-client>)
+set_tests_properties(replay_patch PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
+add_test(NAME headers_sharing
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_headers_sharing.py
+        --gpucc-bin $<TARGET_FILE:gpucc>
+        --client-bin $<TARGET_FILE:gpucc-client>
+)
+set_tests_properties(headers_sharing PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
+add_test(NAME decl_bfs_torture
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_decl_bfs_torture.py
+        --gpucc-bin $<TARGET_FILE:gpucc>
+)
+set_tests_properties(decl_bfs_torture PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
+add_test(NAME startup_pipeline
+    COMMAND ${CMAKE_COMMAND} -E env
+        GPUCC_BIN=$<TARGET_FILE:gpucc>
+        GPUCC_CLIENT_BIN=$<TARGET_FILE:gpucc-client>
+        ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_startup_pipeline.py
+)
+set_tests_properties(startup_pipeline PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
 
 add_test(NAME c99_torture
     COMMAND sh -c "$<TARGET_FILE:gpucc> --verify ${CMAKE_SOURCE_DIR}/tests/c99_torture.c -lm -o ${CMAKE_BINARY_DIR}/test_c99_torture && ${CMAKE_BINARY_DIR}/test_c99_torture"

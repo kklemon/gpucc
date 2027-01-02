@@ -554,6 +554,7 @@ __global__ __launch_bounds__(32, 16) void k_pp_expand_misses(
             final_src = d_stage_buf + soff;
         }
 
+        uint64_t out_stag = soff;
         if (claim_fill) {
             uint32_t ok_u = 0u, h_off = 0u, d_off = 0u, dcnt = 0u;
             if (lane == 0u) {
@@ -592,6 +593,7 @@ __global__ __launch_bounds__(32, 16) void k_pp_expand_misses(
                     hc.meta[fill_slot] = {h_off, out_len, hc_off, hc_len, c.line_start, d_off, (uint16_t)dcnt, 0u};
                     __threadfence();
                     st_release_u32(hc.state + fill_slot, 2u);
+                    out_stag = ((uint64_t)STAGE_TAG_HCACHE << 32) | (uint64_t)h_off;
                     if (d_hc_stats) atomicAdd(d_hc_stats + 1, 1u);
                 }
             }
@@ -599,7 +601,7 @@ __global__ __launch_bounds__(32, 16) void k_pp_expand_misses(
 
         if (lane == 0u) {
             d_chunk_out_len[cid]   = out_len;
-            d_chunk_stage_off[cid] = soff;
+            d_chunk_stage_off[cid] = out_stag;
             if (d_hc_stats) {
                 uint32_t dt_kclk = (uint32_t)((clock64() - t_clk0) >> 10);
                 uint32_t old_mx = atomicMax(d_hc_stats + 8, dt_kclk);

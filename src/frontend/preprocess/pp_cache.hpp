@@ -44,6 +44,9 @@ struct GpuPpCache {
     uint32_t hcache_buckets  = 0;
     uint32_t hcache_deps_cap = 0;
     uint32_t hcache_buf_cap  = 0;
+    bool     pphc_loaded_from_disk  = false;
+    uint32_t pphc_loaded_hc_buf     = 0;
+    uint32_t pphc_loaded_p1_acts    = 0;
 
     // Incremental Header-Suffix Pass-0 + p1_hdr + hcache Snapshot (keeps fid=1..N-1 across different fid=0 TUs!)
     bool     hdr_snap_valid      = false;
@@ -86,6 +89,9 @@ struct GpuPpCache {
     // Last non-PCH wave metadata for cold-path diagnostic source-map resolution
     uint32_t last_num_tus = 0;
     uint32_t last_total_chunks = 0;
+    uint32_t hcache_gen = 0;
+    bool     last_heavy_hdrs = false;
+    bool     stage_off_deferred_release = false;
 
     cudaEvent_t e0 = nullptr, e1 = nullptr;
 

@@ -22,6 +22,8 @@
 
 static const char *const GPUCC_DAEMON_ENV_KEYS[] = {
     "GPUCC_TRACE",
+    "GPUCC_EXPERIMENTS",
+    "GPUCC_NO_TU_CACHE",
     "GPUCC_NO_PCH",
     "GPUCC_MAX_PCHS",
     "GPUCC_NO_COMP_PCH",
@@ -31,17 +33,32 @@ static const char *const GPUCC_DAEMON_ENV_KEYS[] = {
     "GPUCC_DISK_THREADS",
     "GPUCC_VERIFY",
     "GPUCC_ENABLE_LEAN",
+    "GPUCC_NO_LEAN",
+    "GPUCC_LEAN_LPW",
+    "GPUCC_LEAN_WPS",
     "GPUCC_DUAL_LEAN",
+    "GPUCC_DUAL_LEAN_TOKS",
     "GPUCC_NO_PAR_SPLIT",
     "GPUCC_NO_ICF",
     "GPUCC_FORCE_HOST_LD",
     "GPUCC_FORCE_GPU_USER_LD",
     "GPUCC_STRICT_GPU_LD",
+    "GPUCC_NO_GPU_BZIMAGE",
     "GPUCC_NO_CACHE",
-    "GPUCC_NO_TU_CACHE",
     "GPUCC_COLD_CACHE",
     "GPUCC_CACHE_DIR",
+    "GPUCC_ENABLE_L2_CACHE",
+    "GPUCC_MINIGAS_CACHE_DIR",
+    "GPUCC_NO_MINIGAS_CACHE",
+    "GPUCC_NO_KLINK_PARSE_CACHE",
+    "GPUCC_NO_ELASTIC_BATCH",
     "GPUCC_NO_MICROBATCH",
+    "GPUCC_MANIFEST_SHADOW",
+    "GPUCC_MANIFEST_FORCE_UNCERTAIN",
+    "GPUCC_FORCE_NO_REFLINK",
+    "GPUCC_TRACE_STARTUP",
+    "GPUCC_TRACE_SYNC",
+    "GPUCC_NO_O3_FAST",
 };
 
 #define GPUCC_DAEMON_ENV_KEY_COUNT \
@@ -158,12 +175,30 @@ static inline int gpucc_connect_or_spawn_daemon(const char *sock_path, const cha
         _exit(127);
     }
     if (pid > 0) {
-        for (int tries = 0; tries < 2000; tries++) {
-            usleep(5000);
-            fd = gpucc_connect_daemon_sock(sock_path);
-            if (fd >= 0) break;
-            int status = 0;
-            if (waitpid(pid, &status, WNOHANG) == pid) break;
+        const char *exp_env = getenv("GPUCC_EXPERIMENTS");
+        int fast_poll = (exp_env && strstr(exp_env, "startup") != NULL && strcmp(exp_env, "none") != 0);
+        if (fast_poll) {
+            /* Fast exponential backoff (~200us -> 500us -> 1ms -> 5ms) eliminates 5ms sleep step on spawn */
+            int total_us = 0;
+            int tries = 0;
+            while (total_us < 10000000) {
+                int slp = (tries < 25) ? 200 : ((tries < 65) ? 500 : ((tries < 165) ? 1000 : 5000));
+                usleep((useconds_t)slp);
+                total_us += slp;
+                tries++;
+                fd = gpucc_connect_daemon_sock(sock_path);
+                if (fd >= 0) break;
+                int status = 0;
+                if (waitpid(pid, &status, WNOHANG) == pid) break;
+            }
+        } else {
+            for (int tries = 0; tries < 2000; tries++) {
+                usleep(5000);
+                fd = gpucc_connect_daemon_sock(sock_path);
+                if (fd >= 0) break;
+                int status = 0;
+                if (waitpid(pid, &status, WNOHANG) == pid) break;
+            }
         }
     }
 

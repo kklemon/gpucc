@@ -1515,7 +1515,27 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             pop_scope(false, !inl_is_agg);
             cur = saved_caller;
             a.cur_loc = saved_dbg_loc;
-            if (prof && inline_depth == 0) prof->clk_inline += (clock64() - pt_inl0);
+            if (prof && inline_depth == 0) {
+                uint64_t dt_inl = clock64() - pt_inl0;
+                prof->clk_inline += dt_inl;
+                if (d_trace_ptr) {
+                    uint64_t hnh = hs.name_hash;
+                    if (hnh == 0ULL) hnh = 1ULL;
+                    uint32_t slot = (uint32_t)(hnh & (PARSE_INL_HT_CAP - 1u));
+                    for (uint32_t pr = 0u; pr < 16u; pr++) {
+                        ParseInlHot& e = d_trace_ptr->inl_ht[(slot + pr) & (PARSE_INL_HT_CAP - 1u)];
+                        unsigned long long cur_h = (unsigned long long)e.name_hash;
+                        if (cur_h == (unsigned long long)hnh ||
+                            (cur_h == 0ULL && atomicCAS((unsigned long long*)&e.name_hash, 0ULL, (unsigned long long)hnh) == 0ULL)) {
+                            if (cur_h == 0ULL) { e.tu_id = tu_id; e.sym_id = (uint32_t)direct_sym; }
+                            atomicAdd(&e.calls, 1u);
+                            atomicAdd(&e.toks, callee_toks);
+                            atomicAdd((unsigned long long*)&e.kclk, (unsigned long long)(dt_inl >> 10));
+                            break;
+                        }
+                    }
+                }
+            }
             out_val = {hft.base, false, 0, 0};
             return true;
         }

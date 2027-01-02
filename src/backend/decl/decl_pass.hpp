@@ -30,7 +30,9 @@ void launch_decl_prescan_giant(
     TokenStreamSoA ts, const TuDesc* d_tus,
     const uint32_t* d_giant_tus, uint32_t max_giant,
     const uint32_t* d_n_giant,
-    PreDeclItem* d_pre_items, uint32_t* d_pre_cnts);
+    PreDeclItem* d_pre_items, uint32_t* d_pre_cnts,
+    uint32_t pre_stride = MAX_PRE_PER_CHUNK,
+    uint32_t decl_exp_flags = 0u);
 
 void launch_decl_pass(
     uint32_t workers,
@@ -43,7 +45,10 @@ void launch_decl_pass(
     uint32_t* d_trace = nullptr,
     DeferredGlobalInit* d_def_inits = nullptr, uint32_t* d_def_init_cnt = nullptr, uint32_t max_def_inits = 0,
     const int32_t* d_tu_giant_idx = nullptr, const PreDeclItem* d_pre_items = nullptr,
-    const uint32_t* d_pre_cnts = nullptr);
+    const uint32_t* d_pre_cnts = nullptr,
+    uint32_t* d_tu_prof = nullptr,
+    uint32_t pre_stride = MAX_PRE_PER_CHUNK,
+    uint32_t decl_exp_flags = 0u);
 
 void launch_decl_deferred_structs_fast(
     uint32_t blocks,
@@ -85,12 +90,22 @@ void launch_layout_deferred_structs_pass0_compact(
     uint32_t orig_n, const uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
     TuEnv* d_envs, uint32_t* d_pend_out, uint32_t* d_pend_cnt);
 
-void launch_layout_deferred_structs_list(
+void launch_layout_deferred_structs_pass0_fast(
+    DeferredStructDef* d_def_structs,
+    const uint32_t* d_pend_in, uint32_t n_in,
+    uint32_t orig_n, const uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
+    TuEnv* d_envs, uint32_t* d_pend_out, uint32_t* d_pend_cnt);
+
+void launch_layout_deferred_structs_list_fast(
     uint32_t blocks,
     DeferredStructDef* d_def_structs,
     const uint32_t* d_pend_in, uint32_t n_in, uint32_t max_def_structs,
     TuEnv* d_envs, uint32_t pass_tag, uint32_t force_complete,
     uint32_t* d_pend_out, uint32_t* d_pend_cnt);
+
+void launch_finalize_deferred_var_allocs(
+    TokenStreamSoA ts, DeferredGlobalInit* d_inits,
+    uint32_t n_inits, TuEnv* d_envs);
 
 void launch_decl_deferred_funcs(
     uint32_t blocks,
@@ -105,6 +120,11 @@ void launch_decl_deferred_funcs_lazy(
     TuEnv* d_envs, FuncJob* d_flat_raw, const uint32_t* d_foff);
 
 void launch_check_func_redecls(
+    uint32_t blocks,
+    TokenStreamSoA ts, DeferredFuncDecl* d_deferred,
+    uint32_t n_def, TuEnv* d_envs);
+
+void launch_check_func_redecls_fast(
     uint32_t blocks,
     TokenStreamSoA ts, DeferredFuncDecl* d_deferred,
     uint32_t n_def, TuEnv* d_envs);

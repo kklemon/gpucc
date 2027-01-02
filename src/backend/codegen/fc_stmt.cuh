@@ -1950,6 +1950,18 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     block_dead = false;
                 }
             }
+            if ((exp_flags & 1u) && cur.kind() == TK_ATTRIBUTE) {
+                uint32_t save_ap = cur.pos;
+                while (cur.kind() == TK_ATTRIBUTE) {
+                    cur.pos++;
+                    if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                }
+                if (cur.kind() == TK_SEMI) {
+                    cur.pos++;
+                    continue;
+                }
+                cur.pos = save_ap;
+            }
             if (is_local_or_global_type_start()) {
                 par_chunk_abort = true;
                 break;
