@@ -47,11 +47,13 @@ static constexpr uint32_t SHT_GROUP         = 17;
 static constexpr uint32_t SHT_SYMTAB_SHNDX  = 18;
 static constexpr uint32_t SHT_GNU_HASH      = 0x6ffffff6u;
 static constexpr uint32_t SHT_GNU_VERSYM    = 0x6fffffffu;
+static constexpr uint32_t SHT_X86_64_UNWIND = 0x70000001u;
 
 // Section flags (extending elf64::SHF_*)
-static constexpr uint64_t SHF_MERGE   = 0x10;
-static constexpr uint64_t SHF_STRINGS = 0x20;
-static constexpr uint64_t SHF_GROUP   = 0x200;
+static constexpr uint64_t SHF_MERGE      = 0x10;
+static constexpr uint64_t SHF_STRINGS    = 0x20;
+static constexpr uint64_t SHF_GROUP      = 0x200;
+static constexpr uint64_t SHF_COMPRESSED = 0x800;
 
 // Special section indices
 static constexpr uint16_t SHN_ABS    = 0xfff1;
@@ -200,6 +202,8 @@ struct GpuLinkRequest {
     bool                         relocatable    = false;
     bool                         relax_got      = true;
     bool                         emit_symtab    = true;
+    bool                         strip_debug    = false;
+    bool                         strip_all      = false;
     bool                         verbose        = false;
 };
 
@@ -295,6 +299,7 @@ enum GpuSegKind : uint32_t {
     SEG_RW_TLS  = 3, // .tdata, .tbss
     SEG_RW_DATA = 4, // .preinit_array, .init_array, .fini_array, .dynamic, .got, .got.plt, .data, custom RW PROGBITS
     SEG_RW_BSS  = 5, // .dynbss, .bss, custom RW NOBITS
+    SEG_NON_ALLOC = 6, // Non-SHF_ALLOC sections (.debug_*, etc.) placed outside PT_LOAD with vaddr = 0
 };
 
 struct GpuMergedSec {

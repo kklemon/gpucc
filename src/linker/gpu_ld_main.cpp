@@ -29,6 +29,8 @@ void print_usage() {
         "  -rpath <dir>           Set DT_RUNPATH\n"
         "  -dynamic-linker <path> Set PT_INTERP dynamic linker path\n"
         "  -u <sym>               Force undefined reference to symbol\n"
+        "  -s / --strip-all       Strip all symbol table and debug sections\n"
+        "  -S / --strip-debug     Strip .debug_* sections while keeping .symtab\n"
         "  --no-relax             Disable R_X86_64_GOTPCRELX mov->lea relaxation\n"
         "  --stats                Print GPU linker timing & statistics\n"
         "  -v / --verbose         Verbose output\n");
@@ -126,6 +128,11 @@ int main(int argc, char** argv) {
             req.dynamic_linker = a.substr(17);
         } else if (a == "-u" && i + 1 < tokens.size()) {
             req.undef_syms.push_back(tokens[++i]);
+        } else if (a == "-s" || a == "--strip-all") {
+            req.strip_all   = true;
+            req.emit_symtab = false;
+        } else if (a == "-S" || a == "--strip-debug") {
+            req.strip_debug = true;
         } else if (a == "--no-relax") {
             req.relax_got = false;
         } else if (a == "--stats") {
@@ -135,7 +142,7 @@ int main(int argc, char** argv) {
             show_stats  = true;
         } else if (a == "-no-pie" || a == "-nopie" || a == "-rdynamic" ||
                    a == "--gc-sections" || a == "--no-gc-sections" ||
-                   a == "--eh-frame-hdr" || a == "-s" || a == "-S" ||
+                   a == "--eh-frame-hdr" ||
                    a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" ||
                    a == "-g" || a == "-Wall" || a == "-Wextra") {
             // Accepted / ignored compatibility flags

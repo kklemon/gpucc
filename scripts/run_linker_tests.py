@@ -525,6 +525,371 @@ def run_single_test(
             shutil.rmtree(tmp_root, ignore_errors=True)
 
 
+def run_dwarf_linker_tests(
+    compiler: str,
+    compiler_bin: str,
+    linker_flags: List[str],
+    verify_elf: bool,
+    timeout_s: float,
+    daemon_sock: Optional[str],
+    keep_tmp: bool,
+) -> List[TestResult]:
+    """
+    End-to-end DWARF debug section concatenation, GPU & host_fast relocation,
+    .symtab/.strtab emission, -S/-s stripping, and kernel -T linker script tests
+    verified with readelf, addr2line, nm, and gdb.
+    """
+    results: List[TestResult] = []
+    gcc_bin = shutil.which("gcc")
+    if not gcc_bin:
+        return results
+
+    have_gdb = shutil.which("gdb") is not None
+    have_a2l = shutil.which("addr2line") is not None
+    have_nm = shutil.which("nm") is not None
+
+    # Resolve direct gpucc binary for GPUCC_FORCE_GPU_USER_LD=1 (which must be set
+    # in the linker process environment, not just the thin daemon client).
+    direct_gpucc_bin = compiler_bin
+    if compiler == "gpucc-client":
+        cand = Path(compiler_bin).parent / "gpucc"
+        if cand.exists():
+            direct_gpucc_bin = str(cand)
+
+    def make_link_cmd(use_direct_gpu_env: bool = False) -> Tuple[List[str], Dict[str, str]]:
+        if use_direct_gpu_env and compiler in ("gpucc", "gpucc-client"):
+            env = os.environ.copy()
+            env["GPUCC_FORCE_GPU_USER_LD"] = "1"
+            cmd = [direct_gpucc_bin] + list(linker_flags)
+            if "--gpu-ld" not in cmd:
+                cmd.append("--gpu-ld")
+            return cmd, env
+        cmd, env = build_compiler_prefix(compiler, compiler_bin, daemon_sock, timeout_s)
+        cmd += list(linker_flags)
+        if compiler in ("gpucc", "gpucc-client") and "--gpu-ld" not in cmd and "--host-ld" not in cmd:
+            cmd.append("--gpu-ld")
+        return cmd, env
+
+    def _run_userspace_dwarf_case(
+        test_name: str,
+        gcc_cflags: List[str],
+        force_gpu_82sm: bool,
+        run_gdb_check: bool,
+    ) -> TestResult:
+        t0 = time.perf_counter()
+        tmp_root = Path(tempfile.mkdtemp(prefix=f"gpucc_ltest_dwarf_{test_name.split('/')[-1]}_"))
+        try:
+            (tmp_root / "shared.h").write_text(
+                "struct Point { int x; int y; };\n"
+                "extern int g_counter;\n"
+                "extern int unused_extern_symbol_never_defined;\n"
+                "int tu2_func(int a, struct Point p);\n",
+                encoding="utf-8",
+            )
+            (tmp_root / "tu1.c").write_text(
+                '#include "shared.h"\n'
+                "#include <stdio.h>\n"
+                "int g_counter = 100;\n"
+                "static int tu1_helper(int v) {\n"
+                "    int local_h = v + 7;\n"
+                "    return local_h;\n"
+                "}\n"
+                "int main(void) {\n"
+                "    struct Point pt = { 10, 20 };\n"
+                "    int r = tu2_func(5, pt);\n"
+                "    int h = tu1_helper(r);\n"
+                '    printf("res=%d\\n", h);\n'
+                "    return (h == 142) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (tmp_root / "tu2.c").write_text(
+                '#include "shared.h"\n'
+                "static int tu2_static_mul(int k) {\n"
+                "    return k * 2;\n"
+                "}\n"
+                "int tu2_func(int a, struct Point p) {\n"
+                "    int sum = a + p.x + p.y;\n"
+                "    int m = tu2_static_mul(a);\n"
+                "    return g_counter + sum - m + 10;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            o1 = tmp_root / "tu1.o"
+            o2 = tmp_root / "tu2.o"
+            for src, obj in [("tu1.c", o1), ("tu2.c", o2)]:
+                rc, out, err, to, _ = run_cmd(
+                    [gcc_bin] + gcc_cflags + ["-c", str(tmp_root / src), "-o", str(obj)],
+                    str(tmp_root),
+                    timeout_s,
+                )
+                if to or rc != 0:
+                    return TestResult(test_name, "dwarf", "positive", False, "STEP_FAIL",
+                                      time.perf_counter() - t0, f"gcc -c {src} failed: {(err or out)[-300:]}")
+
+            exe = tmp_root / "app"
+            cmd, env = make_link_cmd(use_direct_gpu_env=force_gpu_82sm)
+            cmd += [str(o1), str(o2), "-o", str(exe)]
+            rc, out, err, to, _ = run_cmd(cmd, str(tmp_root), timeout_s, env=env)
+            combined = out + "\n" + err
+            if to:
+                return TestResult(test_name, "dwarf", "positive", False, "LINK_TIMEOUT", time.perf_counter() - t0)
+            crash = has_crash(rc, combined)
+            if crash:
+                return TestResult(test_name, "dwarf", "positive", False, "CRASH",
+                                  time.perf_counter() - t0, f"{crash}: {combined[-400:]}")
+            if rc != 0 or not exe.is_file():
+                return TestResult(test_name, "dwarf", "positive", False, "LINK_FAIL",
+                                  time.perf_counter() - t0, combined.strip()[-400:])
+
+            if verify_elf:
+                ok_elf, elf_errs = verify_elf_binary(
+                    exe, {"section_present": [".debug_info", ".debug_abbrev", ".debug_line", ".symtab", ".strtab"]}
+                )
+                if not ok_elf:
+                    return TestResult(test_name, "dwarf", "positive", False, "ELF_VERIFY_FAIL",
+                                      time.perf_counter() - t0, "; ".join(elf_errs))
+
+            # Execute linked binary
+            r_rc, r_out, r_err, r_to, _ = run_cmd([str(exe)], str(tmp_root), timeout_s)
+            if r_to or r_rc != 0 or r_out.strip() != "res=142":
+                return TestResult(test_name, "dwarf", "positive", False, "RUN_FAIL",
+                                  time.perf_counter() - t0,
+                                  f"rc={r_rc} stdout={r_out!r} stderr={r_err!r}")
+
+            # Verify readelf --debug-dump=info,abbrev,decodedline (0 warnings/errors across both CUs)
+            re_rc, re_out, re_err, _, _ = run_cmd(
+                ["readelf", "--debug-dump=info,abbrev,decodedline", str(exe)],
+                str(tmp_root),
+                timeout_s,
+            )
+            if re_rc != 0 or "Warning" in re_err or "Error" in re_err:
+                return TestResult(test_name, "dwarf", "positive", False, "DWARF_VERIFY_FAIL",
+                                  time.perf_counter() - t0, f"readelf rc={re_rc} stderr={re_err[-400:]}")
+            if "tu1.c" not in re_out or "tu2.c" not in re_out:
+                return TestResult(test_name, "dwarf", "positive", False, "DWARF_VERIFY_FAIL",
+                                  time.perf_counter() - t0, "readelf debug dump missing tu1.c or tu2.c CU")
+
+            # Verify nm + addr2line
+            if have_nm and have_a2l:
+                nm_rc, nm_out, _, _, _ = run_cmd(["nm", str(exe)], str(tmp_root), timeout_s)
+                m = re.search(r"([0-9a-f]+)\s+T\s+tu2_func\b", nm_out)
+                if nm_rc != 0 or not m:
+                    return TestResult(test_name, "dwarf", "positive", False, "SYMTAB_FAIL",
+                                      time.perf_counter() - t0, f"nm missing tu2_func: {nm_out[-300:]}")
+                addr = "0x" + m.group(1)
+                a_rc, a_out, a_err, _, _ = run_cmd(
+                    ["addr2line", "-f", "-e", str(exe), addr], str(tmp_root), timeout_s
+                )
+                if a_rc != 0 or "tu2_func" not in a_out or "tu2.c:" not in a_out:
+                    return TestResult(test_name, "dwarf", "positive", False, "ADDR2LINE_FAIL",
+                                      time.perf_counter() - t0, f"addr2line({addr})={a_out!r} err={a_err!r}")
+
+            # Verify gdb breakpoint, 2-TU backtrace, args, and locals
+            if run_gdb_check and have_gdb:
+                g_rc, g_out, g_err, g_to, _ = run_cmd(
+                    [
+                        "gdb", "-batch", "-nx",
+                        "-ex", "break tu2_func",
+                        "-ex", "run",
+                        "-ex", "bt",
+                        "-ex", "info args",
+                        "-ex", "next",
+                        "-ex", "next",
+                        "-ex", "info locals",
+                        str(exe),
+                    ],
+                    str(tmp_root),
+                    timeout_s,
+                )
+                if g_to or g_rc != 0:
+                    return TestResult(test_name, "dwarf", "positive", False, "GDB_FAIL",
+                                      time.perf_counter() - t0, f"gdb rc={g_rc}: {(g_out + g_err)[-400:]}")
+                for needle in ("tu2_func", "tu2.c:", "main", "tu1.c:", "a = 5", "x = 10", "y = 20", "sum = 35"):
+                    if needle not in g_out:
+                        return TestResult(test_name, "dwarf", "positive", False, "GDB_VERIFY_FAIL",
+                                          time.perf_counter() - t0,
+                                          f"gdb output missing {needle!r}:\n{g_out[-600:]}")
+
+            return TestResult(test_name, "dwarf", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def _run_strip_flags_case() -> TestResult:
+        test_name = "dwarf/05_strip_debug_and_strip_all"
+        t0 = time.perf_counter()
+        tmp_root = Path(tempfile.mkdtemp(prefix="gpucc_ltest_dwarf_strip_"))
+        try:
+            (tmp_root / "s.c").write_text(
+                "static int helper(int x) { return x + 1; }\n"
+                "int main(void) { return helper(41) - 42; }\n",
+                encoding="utf-8",
+            )
+            obj = tmp_root / "s.o"
+            rc, out, err, to, _ = run_cmd([gcc_bin, "-gdwarf-4", "-O0", "-c", "s.c", "-o", str(obj)], str(tmp_root), timeout_s)
+            if to or rc != 0:
+                return TestResult(test_name, "dwarf", "positive", False, "STEP_FAIL", time.perf_counter() - t0, err or out)
+
+            for flag_arg, expect_absent, expect_present in [
+                ("-Wl,-S", [".debug_info", ".debug_line"], [".symtab", ".strtab"]),
+                ("-Wl,-s", [".debug_info", ".debug_line", ".symtab"], []),
+            ]:
+                exe = tmp_root / f"exe_{flag_arg.replace('-', '_')}"
+                cmd, env = make_link_cmd(use_direct_gpu_env=False)
+                cmd += [flag_arg, str(obj), "-o", str(exe)]
+                rc, out, err, to, _ = run_cmd(cmd, str(tmp_root), timeout_s, env=env)
+                if to or rc != 0 or not exe.is_file():
+                    return TestResult(test_name, "dwarf", "positive", False, "LINK_FAIL",
+                                      time.perf_counter() - t0, f"{flag_arg} failed: {(out + err)[-400:]}")
+                ok_elf, elf_errs = verify_elf_binary(
+                    exe, {"section_absent": expect_absent, "section_present": expect_present}
+                )
+                if not ok_elf:
+                    return TestResult(test_name, "dwarf", "positive", False, "ELF_VERIFY_FAIL",
+                                      time.perf_counter() - t0, f"{flag_arg}: " + "; ".join(elf_errs))
+                r_rc, _, _, r_to, _ = run_cmd([str(exe)], str(tmp_root), timeout_s)
+                if r_to or r_rc != 0:
+                    return TestResult(test_name, "dwarf", "positive", False, "RUN_FAIL",
+                                      time.perf_counter() - t0, f"{flag_arg} run rc={r_rc}")
+
+            return TestResult(test_name, "dwarf", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def _run_kernel_script_dwarf_case() -> TestResult:
+        test_name = "dwarf/06_kernel_script_keep_and_discard"
+        t0 = time.perf_counter()
+        tmp_root = Path(tempfile.mkdtemp(prefix="gpucc_ltest_dwarf_klink_"))
+        try:
+            (tmp_root / "k1.c").write_text(
+                "extern int k2_add(int a, int b);\n"
+                "int k_global = 7;\n"
+                "void _start(void) {\n"
+                "    volatile int r = k2_add(k_global, 35);\n"
+                "    (void)r;\n"
+                "    for (;;) {}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (tmp_root / "k2.c").write_text(
+                "static int k2_bump(int x) { return x + 1; }\n"
+                "int k2_add(int a, int b) {\n"
+                "    return k2_bump(a) + b;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (tmp_root / "keep.lds").write_text(
+                "ENTRY(_start)\n"
+                "SECTIONS {\n"
+                "    . = 0xffffffff81000000;\n"
+                "    .text : { *(.text .text.*) }\n"
+                "    .rodata : { *(.rodata .rodata.*) }\n"
+                "    .data : { *(.data .data.*) }\n"
+                "    .bss : { *(.bss .bss.*) }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (tmp_root / "discard.lds").write_text(
+                "ENTRY(_start)\n"
+                "SECTIONS {\n"
+                "    . = 0xffffffff81000000;\n"
+                "    .text : { *(.text .text.*) }\n"
+                "    .rodata : { *(.rodata .rodata.*) }\n"
+                "    .data : { *(.data .data.*) }\n"
+                "    .bss : { *(.bss .bss.*) }\n"
+                "    /DISCARD/ : { *(.debug*) *(.eh_frame) *(.comment) }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for src, obj in [("k1.c", "k1.o"), ("k2.c", "k2.o")]:
+                rc, out, err, to, _ = run_cmd(
+                    [gcc_bin, "-gdwarf-4", "-O0", "-ffreestanding", "-fno-pic", "-mcmodel=kernel", "-c", src, "-o", obj],
+                    str(tmp_root),
+                    timeout_s,
+                )
+                if to or rc != 0:
+                    return TestResult(test_name, "dwarf", "positive", False, "STEP_FAIL",
+                                      time.perf_counter() - t0, f"gcc -c {src} failed: {(err or out)[-300:]}")
+
+            # Case A: keep .debug_* (orphans placed outside PT_LOAD)
+            vml_keep = tmp_root / "vmlinux_keep"
+            cmd, env = make_link_cmd(use_direct_gpu_env=False)
+            cmd += ["-nostdlib", "-no-pie", "-T", str(tmp_root / "keep.lds"), str(tmp_root / "k1.o"), str(tmp_root / "k2.o"), "-o", str(vml_keep)]
+            rc, out, err, to, _ = run_cmd(cmd, str(tmp_root), timeout_s, env=env)
+            if to or rc != 0 or not vml_keep.is_file():
+                return TestResult(test_name, "dwarf", "positive", False, "LINK_FAIL",
+                                  time.perf_counter() - t0, f"keep link failed: {(out + err)[-400:]}")
+
+            ok_elf, elf_errs = verify_elf_binary(
+                vml_keep, {"require_no_interp": True, "section_present": [".debug_info", ".debug_line"]}
+            )
+            if not ok_elf:
+                return TestResult(test_name, "dwarf", "positive", False, "ELF_VERIFY_FAIL",
+                                  time.perf_counter() - t0, "; ".join(elf_errs))
+
+            # Ensure PT_LOAD does not include .debug_*
+            _, ph_out, _, _, _ = run_cmd(["readelf", "-l", "-W", str(vml_keep)], str(tmp_root), timeout_s)
+            if ".debug_info" in ph_out or ".debug_line" in ph_out:
+                return TestResult(test_name, "dwarf", "positive", False, "ELF_VERIFY_FAIL",
+                                  time.perf_counter() - t0, ".debug_* leaked into PT_LOAD segment mapping")
+
+            re_rc, re_out, re_err, _, _ = run_cmd(
+                ["readelf", "--debug-dump=info,abbrev,decodedline", str(vml_keep)],
+                str(tmp_root),
+                timeout_s,
+            )
+            if re_rc != 0 or "Warning" in re_err or "Error" in re_err:
+                return TestResult(test_name, "dwarf", "positive", False, "DWARF_VERIFY_FAIL",
+                                  time.perf_counter() - t0, f"kernel readelf rc={re_rc} err={re_err[-400:]}")
+
+            if have_nm and have_a2l:
+                nm_rc, nm_out, _, _, _ = run_cmd(["nm", str(vml_keep)], str(tmp_root), timeout_s)
+                mk = re.search(r"([0-9a-f]+)\s+T\s+k2_add\b", nm_out)
+                if nm_rc != 0 or not mk:
+                    return TestResult(test_name, "dwarf", "positive", False, "SYMTAB_FAIL",
+                                      time.perf_counter() - t0, f"kernel nm missing k2_add: {nm_out[-300:]}")
+                a_rc, a_out, a_err, _, _ = run_cmd(
+                    ["addr2line", "-f", "-e", str(vml_keep), "0x" + mk.group(1)],
+                    str(tmp_root),
+                    timeout_s,
+                )
+                if a_rc != 0 or "k2_add" not in a_out or "k2.c:" not in a_out:
+                    return TestResult(test_name, "dwarf", "positive", False, "ADDR2LINE_FAIL",
+                                      time.perf_counter() - t0, f"kernel addr2line={a_out!r} err={a_err!r}")
+
+            # Case B: /DISCARD/ : { *(.debug*) }
+            vml_disc = tmp_root / "vmlinux_disc"
+            cmd2, env2 = make_link_cmd(use_direct_gpu_env=False)
+            cmd2 += ["-nostdlib", "-no-pie", "-T", str(tmp_root / "discard.lds"), str(tmp_root / "k1.o"), str(tmp_root / "k2.o"), "-o", str(vml_disc)]
+            rc, out, err, to, _ = run_cmd(cmd2, str(tmp_root), timeout_s, env=env2)
+            if to or rc != 0 or not vml_disc.is_file():
+                return TestResult(test_name, "dwarf", "positive", False, "LINK_FAIL",
+                                  time.perf_counter() - t0, f"discard link failed: {(out + err)[-400:]}")
+            ok_elf, elf_errs = verify_elf_binary(
+                vml_disc, {"require_no_interp": True, "section_absent": [".debug_info", ".debug_line"]}
+            )
+            if not ok_elf:
+                return TestResult(test_name, "dwarf", "positive", False, "ELF_VERIFY_FAIL",
+                                  time.perf_counter() - t0, "; ".join(elf_errs))
+
+            return TestResult(test_name, "dwarf", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp_root, ignore_errors=True)
+
+    results.append(_run_userspace_dwarf_case("dwarf/01_dwarf4_O0_host_fast", ["-gdwarf-4", "-O0"], False, True))
+    results.append(_run_userspace_dwarf_case("dwarf/02_dwarf5_O2_host_fast", ["-g", "-O2"], False, False))
+    if compiler in ("gpucc", "gpucc-client"):
+        results.append(_run_userspace_dwarf_case("dwarf/03_dwarf4_O0_gpu_82sm", ["-gdwarf-4", "-O0"], True, True))
+        results.append(_run_userspace_dwarf_case("dwarf/04_dwarf5_O2_gpu_82sm", ["-g", "-O2"], True, False))
+    results.append(_run_strip_flags_case())
+    results.append(_run_kernel_script_dwarf_case())
+    return results
+
+
 def discover_tests(
     tests_dir: Path,
     categories: Optional[List[str]] = None,
@@ -574,6 +939,8 @@ def main() -> int:
     args = ap.parse_args()
 
     compiler_bin = args.compiler_bin or default_compiler_bin(args.compiler)
+    if args.compiler_bin and (os.sep in compiler_bin or os.path.exists(compiler_bin)):
+        compiler_bin = str(Path(compiler_bin).resolve())
     if args.compiler in ("gpucc", "gpucc-client") and not os.path.exists(compiler_bin):
         print(f"ERROR: compiler binary not found: {compiler_bin}", file=sys.stderr)
         return 2
@@ -583,7 +950,8 @@ def main() -> int:
         cats.extend(x.strip() for x in c.split(",") if x.strip())
 
     test_dirs = discover_tests(Path(args.tests_dir), cats or None, args.filter)
-    if not test_dirs:
+    include_dwarf = (not cats or "dwarf" in cats) and (not args.filter or "dwarf" in args.filter)
+    if not test_dirs and not include_dwarf:
         print("ERROR: no linker tests matched filters", file=sys.stderr)
         return 2
 
@@ -604,24 +972,39 @@ def main() -> int:
                 wc.write_text("int _warm(void){return 0;}\n", encoding="utf-8")
                 run_cmd([compiler_bin, "--daemon-sock", daemon_sock, "-c", str(wc), "-o", str(wo)], wd, args.timeout)
 
-        max_workers = max(1, min(args.jobs, len(test_dirs)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-            futs = [
-                ex.submit(
-                    run_single_test,
-                    td,
-                    args.compiler,
-                    compiler_bin,
-                    args.linker_flag,
-                    args.verify_elf,
-                    args.timeout,
-                    daemon_sock,
-                    args.keep_tmp,
-                )
-                for td in test_dirs
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                results.append(fut.result())
+        if test_dirs:
+            max_workers = max(1, min(args.jobs, len(test_dirs)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                futs = [
+                    ex.submit(
+                        run_single_test,
+                        td,
+                        args.compiler,
+                        compiler_bin,
+                        args.linker_flag,
+                        args.verify_elf,
+                        args.timeout,
+                        daemon_sock,
+                        args.keep_tmp,
+                    )
+                    for td in test_dirs
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    results.append(fut.result())
+
+        if include_dwarf:
+            dwarf_res = run_dwarf_linker_tests(
+                args.compiler,
+                compiler_bin,
+                args.linker_flag,
+                args.verify_elf,
+                args.timeout,
+                daemon_sock,
+                args.keep_tmp,
+            )
+            if args.filter:
+                dwarf_res = [r for r in dwarf_res if args.filter in r.name]
+            results.extend(dwarf_res)
     finally:
         if owned_sock:
             stop_daemon(compiler_bin, owned_sock)

@@ -248,11 +248,21 @@ struct ParsedObj {
     std::vector<ObjDefSym> global_defs;
     std::vector<ObjKsymCand> ksym_cands;
     std::vector<ObjRela> relas;
+    std::vector<ObjRela> debug_relas;
     std::vector<uint32_t> ref_global_sym_indices;
     std::vector<int32_t> sec_to_insec;
+    bool has_debug_secs = false;
 };
 
-static bool parse_elf_object(ParsedObj& o, bool collect_ksym, std::string& err) {
+static inline bool is_debug_progbits(const ParsedObj& o, uint32_t si) {
+    const auto& sh = o.shdrs[si];
+    if (sh.sh_flags & (elf64::SHF_ALLOC | 0x800ULL /*SHF_COMPRESSED*/)) return false;
+    if (sh.sh_type != elf64::SHT_PROGBITS && sh.sh_type != 0x70000001u /*SHT_X86_64_UNWIND*/) return false;
+    if (!o.shstrtab || (uint64_t)sh.sh_name + 7 > o.shstrtab_sz) return false;
+    return std::memcmp(o.shstrtab + sh.sh_name, ".debug_", 7) == 0;
+}
+
+static bool parse_elf_object(ParsedObj& o, bool collect_ksym, bool collect_debug, std::string& err) {
     if (o.size < sizeof(elf64::Ehdr)) { err = "Truncated ELF: " + o.name; return false; }
     const auto* eh = reinterpret_cast<const elf64::Ehdr*>(o.data);
     if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' || eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F') {
@@ -327,11 +337,19 @@ static bool parse_elf_object(ParsedObj& o, bool collect_ksym, std::string& err) 
     }
 
     size_t total_r = 0;
+    size_t total_dbg_r = 0;
     for (uint32_t i = 0; i < o.shnum; ++i) {
         if (o.shdrs[i].sh_type == elf64::SHT_RELA) {
             uint32_t tsec = o.shdrs[i].sh_info;
-            if (tsec < o.shnum && (o.shdrs[tsec].sh_flags & elf64::SHF_ALLOC))
-                total_r += o.shdrs[i].sh_size / sizeof(elf64::Rela);
+            if (tsec < o.shnum) {
+                if (o.shdrs[tsec].sh_flags & elf64::SHF_ALLOC) {
+                    total_r += o.shdrs[i].sh_size / sizeof(elf64::Rela);
+                } else if (collect_debug && is_debug_progbits(o, tsec)) {
+                    total_dbg_r += o.shdrs[i].sh_size / sizeof(elf64::Rela);
+                }
+            }
+        } else if (collect_debug && !o.has_debug_secs && is_debug_progbits(o, i)) {
+            o.has_debug_secs = true;
         }
     }
     if (total_r > 0) {
@@ -356,6 +374,23 @@ static bool parse_elf_object(ParsedObj& o, bool collect_ksym, std::string& err) 
             std::sort(ref_g.begin(), ref_g.end());
             ref_g.erase(std::unique(ref_g.begin(), ref_g.end()), ref_g.end());
             o.ref_global_sym_indices = std::move(ref_g);
+        }
+    }
+    if (total_dbg_r > 0) {
+        o.has_debug_secs = true;
+        o.debug_relas.reserve(total_dbg_r);
+        for (uint32_t i = 0; i < o.shnum; ++i) {
+            if (o.shdrs[i].sh_type != elf64::SHT_RELA) continue;
+            uint32_t tsec = o.shdrs[i].sh_info;
+            if (tsec >= o.shnum || !is_debug_progbits(o, tsec)) continue;
+            uint32_t nr = (uint32_t)(o.shdrs[i].sh_size / sizeof(elf64::Rela));
+            const auto* ra = reinterpret_cast<const elf64::Rela*>(o.data + o.shdrs[i].sh_offset);
+            for (uint32_t k = 0; k < nr; ++k) {
+                uint32_t rsym = (uint32_t)(ra[k].r_info >> 32);
+                uint32_t rtype = (uint32_t)(ra[k].r_info & 0xffffffffu);
+                if (rtype == R_X86_64_NONE_V) continue;
+                o.debug_relas.push_back({tsec, rsym, rtype, ra[k].r_offset, ra[k].r_addend});
+            }
         }
     }
     return true;
@@ -496,6 +531,7 @@ struct OutSec {
     bool has_nobits = false;
     bool has_note = false;
     bool has_any_insec = false;
+    bool is_non_alloc_progbits = false;
     bool skipped_payload = false;
     std::vector<std::string> phdrs;
     uint32_t elf_shndx = 0;
@@ -1248,6 +1284,8 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         uintptr_t data_addr = 0;
         size_t    size = 0;
         bool      collect_ksym = false;
+        bool      collect_debug = false;
+        bool      has_debug_secs = false;
         uint64_t  sig_lo = 0;
         uint64_t  sig_hi = 0;
         const elf64::Shdr* shdrs = nullptr;
@@ -1262,6 +1300,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         std::vector<ObjDefSym> global_defs;
         std::vector<ObjKsymCand> ksym_cands;
         std::vector<ObjRela> relas;
+        std::vector<ObjRela> debug_relas;
         std::vector<uint32_t> ref_global_sym_indices;
     };
     struct ParsedMetaShard {
@@ -1306,6 +1345,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         hi = h1 + (h0 * P3);
     };
 
+    const bool collect_debug = !opts.strip_debug && !opts.strip_all && opts.compact_skip_section.empty();
     const bool use_parse_cache = (std::getenv("GPUCC_NO_KLINK_PARSE_CACHE") == nullptr);
     parallel_for(tasks.size(), opts.num_threads, [&](size_t b, size_t e, int) {
         for (size_t i = b; i < e; ++i) {
@@ -1317,7 +1357,8 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             if (can_cache) {
                 full_hash_elf_128(o.data, o.size, slo, shi);
                 uintptr_t addr = reinterpret_cast<uintptr_t>(o.data);
-                key = slo ^ (uint64_t)addr ^ (opts.enable_kallsyms ? 0xA5A5A5A5ULL : 0ULL);
+                key = slo ^ (uint64_t)addr ^ (opts.enable_kallsyms ? 0xA5A5A5A5ULL : 0ULL) ^
+                      (collect_debug ? 0x5A5A5A5AULL : 0ULL);
                 shard_idx = (size_t)((key >> 4) & 31u);
                 std::shared_ptr<const CachedParsedMeta> hit;
                 {
@@ -1327,6 +1368,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                         it->second->data_addr == addr &&
                         it->second->size == o.size &&
                         it->second->collect_ksym == opts.enable_kallsyms &&
+                        it->second->collect_debug == collect_debug &&
                         it->second->sig_lo == slo &&
                         it->second->sig_hi == shi) {
                         hit = it->second;
@@ -1345,12 +1387,14 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                     o.global_defs            = hit->global_defs;
                     o.ksym_cands             = hit->ksym_cands;
                     o.relas                  = hit->relas;
+                    o.debug_relas            = hit->debug_relas;
                     o.ref_global_sym_indices = hit->ref_global_sym_indices;
+                    o.has_debug_secs         = hit->has_debug_secs;
                     continue;
                 }
             }
             std::string lerr;
-            if (!parse_elf_object(o, opts.enable_kallsyms, lerr)) {
+            if (!parse_elf_object(o, opts.enable_kallsyms, collect_debug, lerr)) {
                 if (!parse_failed.exchange(true)) parse_err = lerr;
                 return;
             }
@@ -1359,6 +1403,8 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                 cm->data_addr              = reinterpret_cast<uintptr_t>(o.data);
                 cm->size                   = o.size;
                 cm->collect_ksym           = opts.enable_kallsyms;
+                cm->collect_debug          = collect_debug;
+                cm->has_debug_secs         = o.has_debug_secs;
                 cm->sig_lo                 = slo;
                 cm->sig_hi                 = shi;
                 cm->shdrs                  = o.shdrs;
@@ -1373,6 +1419,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                 cm->global_defs            = o.global_defs;
                 cm->ksym_cands             = o.ksym_cands;
                 cm->relas                  = o.relas;
+                cm->debug_relas            = o.debug_relas;
                 cm->ref_global_sym_indices = o.ref_global_sym_indices;
                 std::lock_guard<std::mutex> lk(s_parse_shards[shard_idx].mtx);
                 if (s_parse_shards[shard_idx].map.size() >= 512u) {
@@ -1516,13 +1563,17 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         in_secs.push_back(bs);
     }
 
+    bool any_debug_insec = false;
     for (int32_t oi = 0; oi < (int32_t)objs.size(); ++oi) {
         if (!objs[oi].included) continue;
         auto& o = objs[oi];
         o.sec_to_insec.assign(o.shnum, -1);
         for (uint32_t si = 1; si < o.shnum; ++si) {
             const auto& sh = o.shdrs[si];
-            if (!(sh.sh_flags & elf64::SHF_ALLOC)) continue;
+            bool is_alloc = (sh.sh_flags & elf64::SHF_ALLOC) != 0;
+            if (!is_alloc) {
+                if (!collect_debug || !o.has_debug_secs || !is_debug_progbits(o, si)) continue;
+            }
             const char* sn = (o.shstrtab && sh.sh_name < o.shstrtab_sz) ? (o.shstrtab + sh.sh_name) : "";
             int32_t idx = (int32_t)in_secs.size();
             o.sec_to_insec[si] = idx;
@@ -1530,10 +1581,15 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             is.obj_idx = oi;
             is.sec_idx = si;
             is.name = std::string_view(sn);
-            is.sh_type = sh.sh_type;
-            is.sh_flags = sh.sh_flags;
+            is.sh_type = is_alloc ? sh.sh_type : elf64::SHT_PROGBITS;
+            is.sh_flags = is_alloc ? sh.sh_flags : 0ULL;
             is.size = sh.sh_size;
-            is.align = sh.sh_addralign ? sh.sh_addralign : 1;
+            if (is_alloc) {
+                is.align = sh.sh_addralign ? sh.sh_addralign : 1;
+            } else {
+                is.align = (std::strcmp(sn, ".debug_frame") == 0 && sh.sh_addralign > 0) ? sh.sh_addralign : 1ULL;
+                any_debug_insec = true;
+            }
             is.src_data = (sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.data + sh.sh_offset) : nullptr;
             is.dev_src_data = (o.dev_data && sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.dev_data + sh.sh_offset) : nullptr;
             in_secs.push_back(is);
@@ -1897,13 +1953,51 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             if (av.ok && av.val > 1) subalign = av.val;
         }
         bool has_any_insec = false;
+        bool has_alloc_insec = false;
         for (size_t ci = 0; ci < lsec.cmds.size(); ++ci) {
             if (lsec.cmds[ci].kind != OutSecCmdKind::InputSpec) continue;
             size_t slot_id = slot_lookup[((uint64_t)si << 32) | (uint64_t)ci];
             for (int32_t ii : slots[slot_id].matched_insecs) {
                 has_any_insec = true;
+                if (in_secs[ii].sh_flags & elf64::SHF_ALLOC) has_alloc_insec = true;
                 if (in_secs[ii].align > sec_align) sec_align = in_secs[ii].align;
             }
+        }
+
+        // Non-SHF_ALLOC (.debug_*) output section: place at VMA 0 without disturbing env.dot or PT_LOAD
+        if (has_any_insec && !has_alloc_insec) {
+            int32_t oidx = (int32_t)out_secs.size();
+            OutSec os;
+            os.name = lsec.name;
+            os.sh_type = elf64::SHT_PROGBITS;
+            os.sh_flags = 0;
+            os.vma = 0;
+            os.lma = 0;
+            os.align = sec_align;
+            os.is_info = lsec.is_info;
+            os.is_noload = lsec.is_noload;
+            os.has_progbits = true;
+            os.has_any_insec = true;
+            os.is_non_alloc_progbits = !lsec.is_info;
+
+            uint64_t local_dot = 0;
+            for (size_t ci = 0; ci < lsec.cmds.size(); ++ci) {
+                const auto& cmd = lsec.cmds[ci];
+                if (cmd.kind != OutSecCmdKind::InputSpec) continue;
+                size_t slot_id = slot_lookup[((uint64_t)si << 32) | (uint64_t)ci];
+                for (int32_t ii : slots[slot_id].matched_insecs) {
+                    InputSec& is = in_secs[ii];
+                    uint64_t a = std::max(is.align, subalign);
+                    local_dot = align_up(local_dot, a);
+                    is.out_sec_idx = oidx;
+                    is.out_vma = local_dot;
+                    local_dot += is.size;
+                }
+            }
+            os.size = local_dot;
+            out_secs.push_back(std::move(os));
+            outsec_by_name[lsec.name] = oidx;
+            continue;
         }
 
         int32_t oidx = (int32_t)out_secs.size();
@@ -1985,14 +2079,22 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         if ((cur.sh_flags & elf64::SHF_ALLOC) && !cur.is_info && cur.size > 0) cur.phdrs = active_phdrs;
     }
 
-    // Place orphan SHF_ALLOC sections if any
+    // Place orphan SHF_ALLOC and non-alloc (.debug_*) sections if any
     if (!orphan_insecs.empty()) {
         std::unordered_map<std::string_view, std::vector<int32_t>> orphan_groups;
         std::vector<std::string_view> orphan_order;
+        std::unordered_map<std::string_view, std::vector<int32_t>> dbg_orphan_groups;
+        std::vector<std::string_view> dbg_orphan_order;
         for (int32_t ii : orphan_insecs) {
-            if (orphan_groups.find(in_secs[ii].name) == orphan_groups.end())
-                orphan_order.push_back(in_secs[ii].name);
-            orphan_groups[in_secs[ii].name].push_back(ii);
+            if ((in_secs[ii].sh_flags & elf64::SHF_ALLOC) == 0) {
+                if (dbg_orphan_groups.find(in_secs[ii].name) == dbg_orphan_groups.end())
+                    dbg_orphan_order.push_back(in_secs[ii].name);
+                dbg_orphan_groups[in_secs[ii].name].push_back(ii);
+            } else {
+                if (orphan_groups.find(in_secs[ii].name) == orphan_groups.end())
+                    orphan_order.push_back(in_secs[ii].name);
+                orphan_groups[in_secs[ii].name].push_back(ii);
+            }
         }
         for (std::string_view oname : orphan_order) {
             auto& vec = orphan_groups[oname];
@@ -2016,6 +2118,32 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             os.size = env.dot - os.vma;
             os.sh_type = (!os.has_progbits && os.has_nobits) ? elf64::SHT_NOBITS : elf64::SHT_PROGBITS;
             os.phdrs = active_phdrs;
+            out_secs.push_back(std::move(os));
+            outsec_by_name[std::string(oname)] = oidx;
+        }
+        for (std::string_view oname : dbg_orphan_order) {
+            auto& vec = dbg_orphan_groups[oname];
+            uint64_t al = 1;
+            for (int32_t ii : vec) al = std::max(al, in_secs[ii].align);
+            int32_t oidx = (int32_t)out_secs.size();
+            OutSec os;
+            os.name = std::string(oname);
+            os.sh_type = elf64::SHT_PROGBITS;
+            os.sh_flags = 0;
+            os.vma = 0;
+            os.lma = 0;
+            os.align = al;
+            os.has_progbits = true;
+            os.has_any_insec = true;
+            os.is_non_alloc_progbits = true;
+            uint64_t local_dot = 0;
+            for (int32_t ii : vec) {
+                local_dot = align_up(local_dot, in_secs[ii].align);
+                in_secs[ii].out_sec_idx = oidx;
+                in_secs[ii].out_vma = local_dot;
+                local_dot += in_secs[ii].size;
+            }
+            os.size = local_dot;
             out_secs.push_back(std::move(os));
             outsec_by_name[std::string(oname)] = oidx;
         }
@@ -2143,6 +2271,16 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         for (const auto& ph : phdrs) if (ph.p_type == 1) load_img_end = std::max(load_img_end, ph.p_offset + ph.p_filesz);
     }
 
+    uint64_t img_file_end = load_img_end;
+    if (any_debug_insec && opts.compact_skip_section.empty()) {
+        for (auto& os : out_secs) {
+            if (!os.is_non_alloc_progbits || os.size == 0) continue;
+            img_file_end = align_up(img_file_end, os.align);
+            os.file_off = img_file_end;
+            img_file_end += os.size;
+        }
+    }
+
     for (auto& is : in_secs) {
         if (is.discarded || is.out_sec_idx < 0) continue;
         const OutSec& os = out_secs[is.out_sec_idx];
@@ -2260,11 +2398,11 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
 
     // Reserve d_out_img & d_stage immediately and kick off d_out_img zero + d_stage H2D + GPU fill/scatter
     // BEFORE CPU builds h_relas, so PCIe H2D + GPU section scatter overlap 100% with CPU relocation prep!
-    size_t out_reserve = load_img_end ? (load_img_end + (opts.keep_vmlinux_in_vram ? 131072ull : 0ull)) : 64ull;
+    size_t out_reserve = img_file_end ? (img_file_end + (opts.keep_vmlinux_in_vram ? 131072ull : 0ull)) : 64ull;
     PooledDevBuf& out_dev_buf = opts.compact_skip_section.empty() ? pool.d_out_img : pool.d_comp_out_img;
     uint8_t* d_out_img = out_dev_buf.ensure<uint8_t>(out_reserve);
     uint8_t* d_stage = pool.d_stage.ensure<uint8_t>(total_stage_bytes ? total_stage_bytes : 64);
-    cudaMemsetAsync(d_out_img, 0, load_img_end);
+    cudaMemsetAsync(d_out_img, 0, img_file_end);
 
     uint8_t* h_stage = nullptr;
     if (total_stage_bytes > 0) {
@@ -2329,7 +2467,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     parallel_for(objs.size(), opts.num_threads, [&](size_t b, size_t e, int) {
         for (size_t oi = b; oi < e; ++oi) {
             const auto& o = objs[oi];
-            if (!o.included || o.relas.empty()) continue;
+            if (!o.included || (o.relas.empty() && (!any_debug_insec || o.debug_relas.empty()))) continue;
             uint32_t kept = 0;
             for (const auto& r : o.relas) {
                 int32_t t_insec = o.sec_to_insec[r.target_sec];
@@ -2337,6 +2475,15 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                 const OutSec& os = out_secs[in_secs[t_insec].out_sec_idx];
                 if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
                 ++kept;
+            }
+            if (any_debug_insec && !o.debug_relas.empty()) {
+                for (const auto& r : o.debug_relas) {
+                    int32_t t_insec = o.sec_to_insec[r.target_sec];
+                    if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) continue;
+                    const OutSec& os = out_secs[in_secs[t_insec].out_sec_idx];
+                    if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
+                    ++kept;
+                }
             }
             obj_kept_off[oi + 1] = kept;
         }
@@ -2411,6 +2558,61 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                 }
                 h_relas[dst++] = {tis.out_file_off + r.r_offset, tis.out_vma + r.r_offset,
                                   (uint64_t)((int64_t)S + r.r_addend), r.r_type, 0u};
+            }
+            if (any_debug_insec && !o.debug_relas.empty()) {
+                for (const auto& r : o.debug_relas) {
+                    int32_t t_insec = o.sec_to_insec[r.target_sec];
+                    if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) continue;
+                    const InputSec& tis = in_secs[t_insec];
+                    const OutSec& tos = out_secs[tis.out_sec_idx];
+                    if (tos.sh_type == elf64::SHT_NOBITS || tos.skipped_payload) continue;
+
+                    uint64_t S = 0;
+                    bool dead_or_undef = false;
+                    if (r.sym_idx < o.sym_sh_info) {
+                        const auto& sym = o.syms[r.sym_idx];
+                        if (sym.st_shndx == SHN_ABS_VAL) {
+                            S = sym.st_value;
+                        } else if (sym.st_shndx < o.sec_to_insec.size() && o.sec_to_insec[sym.st_shndx] >= 0) {
+                            int32_t sii = o.sec_to_insec[sym.st_shndx];
+                            if (!in_secs[sii].discarded && in_secs[sii].out_sec_idx >= 0)
+                                S = in_secs[sii].out_vma + sym.st_value;
+                            else
+                                dead_or_undef = true;
+                        } else {
+                            dead_or_undef = true;
+                        }
+                    } else if (r.sym_idx < o.nsyms) {
+                        const auto& sym = o.syms[r.sym_idx];
+                        uint32_t soff = sym.st_name;
+                        if (soff < o.strtab_sz && o.strtab[soff] != '\0') {
+                            const char* nm = o.strtab + soff;
+                            uint32_t gid = sym_map.find(std::string_view(nm, std::strlen(nm)));
+                            if (gid != FlatSymMap::kEmpty) {
+                                S = gsyms[gid].final_vma;
+                            } else if (sym.st_shndx != 0 && sym.st_shndx < o.sec_to_insec.size() && o.sec_to_insec[sym.st_shndx] >= 0) {
+                                int32_t sii = o.sec_to_insec[sym.st_shndx];
+                                if (!in_secs[sii].discarded && in_secs[sii].out_sec_idx >= 0)
+                                    S = in_secs[sii].out_vma + sym.st_value;
+                                else
+                                    dead_or_undef = true;
+                            } else {
+                                dead_or_undef = true;
+                            }
+                        } else {
+                            dead_or_undef = true;
+                        }
+                    } else {
+                        dead_or_undef = true;
+                    }
+
+                    if (dead_or_undef) {
+                        h_relas[dst++] = {tis.out_file_off + r.r_offset, 0ULL, 0ULL, r.r_type, 0u};
+                    } else {
+                        h_relas[dst++] = {tis.out_file_off + r.r_offset, tis.out_vma + r.r_offset,
+                                          (uint64_t)((int64_t)S + r.r_addend), r.r_type, 0u};
+                    }
+                }
             }
         }
     });
@@ -2615,7 +2817,9 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         };
 
         for (auto& os : out_secs) {
-            if (!(os.sh_flags & elf64::SHF_ALLOC) || os.size == 0 || os.is_info) continue;
+            bool keep_alloc = (os.sh_flags & elf64::SHF_ALLOC) && !os.is_info;
+            bool keep_dbg   = os.is_non_alloc_progbits;
+            if ((!keep_alloc && !keep_dbg) || os.size == 0) continue;
             os.elf_shndx = (uint32_t)shdrs.size();
             elf64::Shdr sh{};
             sh.sh_name = add_shstr(os.name);
@@ -2631,9 +2835,10 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         std::vector<elf64::Sym> out_symtab;
         std::string out_strtab(1, '\0');
         uint64_t symtab_off = 0, strtab_off = 0;
-        uint64_t tail_off = load_img_end;
+        uint64_t tail_off = img_file_end;
+        const bool do_emit_symtab = opts.emit_symtab && !opts.strip_all;
 
-        if (opts.emit_symtab) {
+        if (do_emit_symtab) {
             out_symtab.push_back({});
             out_symtab.reserve(gsyms.size() + 1);
             for (const auto& g : gsyms) {
@@ -2718,22 +2923,22 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             if (!phdrs.empty()) std::memcpy(h_pin + sizeof(eh), phdrs.data(), phdrs.size() * sizeof(Elf64Phdr));
             cudaMemcpyAsync(d_out_img, h_pin, hdr_bytes, cudaMemcpyHostToDevice, 0);
 
-            if (total_elf_size > load_img_end) {
-                size_t tail_bytes = (size_t)(total_elf_size - load_img_end);
-                std::memset(h_pin + load_img_end, 0, tail_bytes);
-                if (opts.emit_symtab) {
+            if (total_elf_size > img_file_end) {
+                size_t tail_bytes = (size_t)(total_elf_size - img_file_end);
+                std::memset(h_pin + img_file_end, 0, tail_bytes);
+                if (do_emit_symtab) {
                     std::memcpy(h_pin + symtab_off, out_symtab.data(), out_symtab.size() * sizeof(elf64::Sym));
                     std::memcpy(h_pin + strtab_off, out_strtab.data(), out_strtab.size());
                 }
                 std::memcpy(h_pin + shstrtab_off, shstrtab.data(), shstrtab.size());
                 std::memcpy(h_pin + shoff, shdrs.data(), shdrs.size() * sizeof(elf64::Shdr));
-                cudaMemcpyAsync(d_out_img + load_img_end, h_pin + load_img_end, tail_bytes, cudaMemcpyHostToDevice, 0);
+                cudaMemcpyAsync(d_out_img + img_file_end, h_pin + img_file_end, tail_bytes, cudaMemcpyHostToDevice, 0);
             }
             cudaEventRecord(pool.ev_vmlinux_ready, 0);
             cudaStreamWaitEvent(pool.stream_vmlinux, pool.ev_vmlinux_ready, 0);
-            // Only need to D2H [hdr_bytes .. load_img_end) since h_pin already has [0..hdr_bytes) and [load_img_end..total)!
-            if (load_img_end > hdr_bytes) {
-                cudaMemcpyAsync(h_pin + hdr_bytes, d_out_img + hdr_bytes, load_img_end - hdr_bytes,
+            // Only need to D2H [hdr_bytes .. img_file_end) since h_pin already has [0..hdr_bytes) and [img_file_end..total)!
+            if (img_file_end > hdr_bytes) {
+                cudaMemcpyAsync(h_pin + hdr_bytes, d_out_img + hdr_bytes, img_file_end - hdr_bytes,
                                 cudaMemcpyDeviceToHost, pool.stream_vmlinux);
             }
             cudaEventRecord(pool.ev_vmlinux_d2h, pool.stream_vmlinux);
@@ -2743,16 +2948,16 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             res.d2h_async_pending = true;
         } else {
             // Pinned DMA D2H (~2.0 ms for 40 MB at 20 GB/s!)
-            if (load_img_end > 0) {
-                cudaMemcpy(h_pin, d_out_img, load_img_end, cudaMemcpyDeviceToHost);
+            if (img_file_end > 0) {
+                cudaMemcpy(h_pin, d_out_img, img_file_end, cudaMemcpyDeviceToHost);
             }
-            if (total_elf_size > load_img_end) {
-                std::memset(h_pin + load_img_end, 0, total_elf_size - load_img_end);
+            if (total_elf_size > img_file_end) {
+                std::memset(h_pin + img_file_end, 0, total_elf_size - img_file_end);
             }
 
             std::memcpy(h_pin, &eh, sizeof(eh));
             if (!phdrs.empty()) std::memcpy(h_pin + sizeof(eh), phdrs.data(), phdrs.size() * sizeof(Elf64Phdr));
-            if (opts.emit_symtab) {
+            if (do_emit_symtab) {
                 std::memcpy(h_pin + symtab_off, out_symtab.data(), out_symtab.size() * sizeof(elf64::Sym));
                 std::memcpy(h_pin + strtab_off, out_strtab.data(), out_strtab.size());
             }
