@@ -34,6 +34,8 @@ void launch_parse_lean(
     uint32_t dual_mode = 0u,
     const uint32_t* d_front_cursor = nullptr,
     uint32_t* d_lean_bail = nullptr,
-    uint32_t* d_lean_bail_cnt = nullptr);
+    uint32_t* d_lean_bail_cnt = nullptr,
+    uint8_t* d_lean_rej = nullptr,
+    uint32_t ext_flags = 0u);
 
 } // namespace arch_d

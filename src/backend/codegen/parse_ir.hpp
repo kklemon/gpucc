@@ -53,7 +53,7 @@ void launch_parse_to_ir(
     const uint32_t* d_fallback_jids, uint32_t n_fallback,
     uint32_t* d_par_sched, DeferredLocalStaticInit* d_def_static,
     uint32_t* d_def_static_cnt, uint32_t lpw = 1u, uint32_t use_cas_claim = 0u,
-    ParseTraceRec* d_trace = nullptr);
+    ParseTraceRec* d_trace = nullptr, uint32_t exp_flags = 0u);
 
 void launch_par_stitch(
     const char* d_src, const TuEnv* d_envs, FuncJob* d_jobs,

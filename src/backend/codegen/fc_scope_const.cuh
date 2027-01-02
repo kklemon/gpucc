@@ -616,6 +616,7 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
     uint64_t pt_to0 = prof ? clock64() : 0ULL;
     uint8_t cm = 0u;
     uint32_t res_tid = TID_I32;
+    bool unqual_scalar_only = false;
     if (c.kind() != TK_LPAREN) {
         if (out_cm) *out_cm = 0u;
         return res_tid;
@@ -634,6 +635,65 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
         }
         bool parsed_ty = false;
         uint8_t pk0 = (ps < pe) ? __ldg(c.kinds + ps) : TK_EOF;
+        // O(1) Fast-path 0 (`GPUCC_EXPERIMENTS=parse`): Linux 6.12 `__unqual_scalar_typeof(x)`
+        // Exact verification of the 103-token `_Generic((x), char:(char)0, ..., signed long long:(signed long long)0, default:(x))`
+        // pattern unwraps straight to `(x)` so Fast-paths 1..5 run in O(1) instead of 11 type-parses + 55 compat checks!
+        if ((exp_flags & 1u) && pk0 == TK_GENERIC && ps + 107u < pe &&
+            __ldg(c.kinds + ps + 1u) == TK_LPAREN && dm && __ldg(dm + ps + 1u) == pe - 1u) {
+            uint32_t c1 = UINT32_MAX;
+            for (uint32_t q = ps + 2u; q < pe - 1u; q++) {
+                uint8_t qk = __ldg(c.kinds + q);
+                if (qk == TK_LPAREN || qk == TK_LBRACE || qk == TK_LBRACK) {
+                    uint32_t m = __ldg(dm + q);
+                    if (m != UINT32_MAX && m < pe - 1u) { q = m; continue; }
+                    break;
+                }
+                if (qk == TK_COMMA) { c1 = q; break; }
+            }
+            if (c1 != UINT32_MAX && c1 > ps + 2u) {
+                uint32_t elen = c1 - (ps + 2u);
+                uint32_t def_s = c1 + 1u + 103u;
+                if (def_s + elen == pe - 1u) {
+                    static constexpr uint8_t kUnqualPat[103] = {
+                        TK_CHAR_KW, TK_COLON, TK_LPAREN, TK_CHAR_KW, TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_UNSIGNED, TK_CHAR_KW, TK_COLON, TK_LPAREN, TK_UNSIGNED, TK_CHAR_KW, TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_SIGNED,   TK_CHAR_KW, TK_COLON, TK_LPAREN, TK_SIGNED,   TK_CHAR_KW, TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_UNSIGNED, TK_SHORT,   TK_COLON, TK_LPAREN, TK_UNSIGNED, TK_SHORT,   TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_SIGNED,   TK_SHORT,   TK_COLON, TK_LPAREN, TK_SIGNED,   TK_SHORT,   TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_UNSIGNED, TK_INT_KW,  TK_COLON, TK_LPAREN, TK_UNSIGNED, TK_INT_KW,  TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_SIGNED,   TK_INT_KW,  TK_COLON, TK_LPAREN, TK_SIGNED,   TK_INT_KW,  TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_UNSIGNED, TK_LONG,    TK_COLON, TK_LPAREN, TK_UNSIGNED, TK_LONG,    TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_SIGNED,   TK_LONG,    TK_COLON, TK_LPAREN, TK_SIGNED,   TK_LONG,    TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_UNSIGNED, TK_LONG, TK_LONG, TK_COLON, TK_LPAREN, TK_UNSIGNED, TK_LONG, TK_LONG, TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_SIGNED,   TK_LONG, TK_LONG, TK_COLON, TK_LPAREN, TK_SIGNED,   TK_LONG, TK_LONG, TK_RPAREN, TK_INT, TK_COMMA,
+                        TK_DEFAULT, TK_COLON
+                    };
+                    bool match_ust = true;
+                    for (uint32_t i = 0u; i < 103u; i++) {
+                        if (__ldg(c.kinds + c1 + 1u + i) != kUnqualPat[i]) { match_ust = false; break; }
+                    }
+                    if (match_ust) {
+                        for (uint32_t i = 0u; i < elen; i++) {
+                            if (__ldg(c.kinds + ps + 2u + i) != __ldg(c.kinds + def_s + i) ||
+                                __ldg(c.vals  + ps + 2u + i) != __ldg(c.vals  + def_s + i) ||
+                                __ldg(c.lens  + ps + 2u + i) != __ldg(c.lens  + def_s + i)) {
+                                match_ust = false; break;
+                            }
+                        }
+                    }
+                    if (match_ust) {
+                        unqual_scalar_only = true;
+                        in_s = ps + 2u; in_e = c1;
+                        ps = in_s; pe = in_e;
+                        while (ps + 1u < pe && __ldg(c.kinds + ps) == TK_LPAREN && __ldg(c.kinds + pe - 1u) == TK_RPAREN) {
+                            if (__ldg(dm + ps) == pe - 1u) { ps++; pe--; }
+                            else break;
+                        }
+                        pk0 = (ps < pe) ? __ldg(c.kinds + ps) : TK_EOF;
+                    }
+                }
+            }
+        }
         // O(1) Fast-path 1: `typeof(ident)` (local or global variable/func/enum)
         if (ps + 1u == pe && pk0 == TK_IDENT) {
             uint64_t h = __ldg(c.vals + ps);
@@ -847,6 +907,16 @@ __device__ __noinline__ uint32_t FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_M
     if (strip_quals) {
         res_tid = tu_strip_atomic(*env, res_tid);
         cm &= ~1u;
+    } else if (unqual_scalar_only && res_tid < env->max_types) {
+        uint32_t base_tid = tu_strip_atomic(*env, res_tid);
+        uint8_t rtk = env->types[base_tid].kind;
+        if (rtk >= TY_I8 && rtk <= TY_U64) {
+            res_tid = base_tid;
+            cm &= ~1u;
+        } else if (rtk == TY_ENUM) {
+            res_tid = env->types[base_tid].is_unsigned ? TID_U32 : TID_I32;
+            cm &= ~1u;
+        }
     }
     if (out_cm) *out_cm = cm;
     if (prof) { prof->clk_typeof += (clock64() - pt_to0); prof->cnt_typeof++; }
@@ -1991,7 +2061,9 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         int pd = 0, bd = 0, sd = 0;
         while (true) {
             int64_t sv = 0;
-            if (!is_range_pure_const(seg_s, p, sv, pdep + 1)) return memo_store(false, 0, 0);
+            bool ok_seg = ((exp_flags & 1u) && try_eval_fast_const(seg_s, p, sv) == 1)
+                          || is_range_pure_const(seg_s, p, sv, pdep + 1);
+            if (!ok_seg) return memo_store(false, 0, 0);
             if (sv != 0) { out_val = 1; return memo_store(true, 1, 1); }
             if (p >= e) { out_val = 0; return memo_store(true, 0, 1); }
             seg_s = p + 1;
@@ -2016,7 +2088,9 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         int pd = 0, bd = 0, sd = 0;
         while (true) {
             int64_t sv = 0;
-            if (!is_range_pure_const(seg_s, p, sv, pdep + 1)) return memo_store(false, 0, 0);
+            bool ok_seg = ((exp_flags & 1u) && try_eval_fast_const(seg_s, p, sv) == 1)
+                          || is_range_pure_const(seg_s, p, sv, pdep + 1);
+            if (!ok_seg) return memo_store(false, 0, 0);
             if (sv == 0) { out_val = 0; return memo_store(true, 0, 1); }
             if (p >= e) { out_val = 1; return memo_store(true, 1, 1); }
             seg_s = p + 1;
@@ -2394,7 +2468,15 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         while (true) {
             int64_t sv = 0; bool sse = false;
             bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
-            if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
+            bool seg_ok = false;
+            if (try_seg) {
+                if ((exp_flags & 1u) && try_eval_fast_const(seg_s, p, sv) == 1) {
+                    seg_ok = true;
+                } else {
+                    seg_ok = is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr);
+                }
+            }
+            if (seg_ok) {
                 if (sse) any_se = true;
                 if (sv != 0) {
                     if (all_const || out_has_se || !any_se) {
@@ -2440,7 +2522,15 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         while (true) {
             int64_t sv = 0; bool sse = false;
             bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
-            if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
+            bool seg_ok = false;
+            if (try_seg) {
+                if ((exp_flags & 1u) && try_eval_fast_const(seg_s, p, sv) == 1) {
+                    seg_ok = true;
+                } else {
+                    seg_ok = is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr);
+                }
+            }
+            if (seg_ok) {
                 if (sse) any_se = true;
                 if (sv == 0) {
                     if (all_const || out_has_se || !any_se) {
