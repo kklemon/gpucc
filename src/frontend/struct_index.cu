@@ -380,6 +380,10 @@ void run_gpu_structural_indexer(
     if (tb3 > tb) tb = tb3;
     void* d_temp = I.cub_tmp.ensure<uint8_t>(tb + 16u);
 
+    bool obs_idx = (getenv("GPUCC_OBS_FRONTEND") != nullptr);
+    cudaEvent_t oi[6]{};
+    if (obs_idx) { for (int i = 0; i < 6; i++) CUDA_CHECK(cudaEventCreate(&oi[i])); }
+
     CUDA_CHECK(cudaEventRecord(I.e0));
     CUDA_CHECK(cudaMemsetAsync(d_num_eofs, 0, sizeof(uint32_t), 0));
     CUDA_CHECK(cudaMemsetAsync(d_blk_delta + num_blocks, 0, sizeof(int32_t), 0));
@@ -387,6 +391,7 @@ void run_gpu_structural_indexer(
 
     k_idx_block_reduce<<<num_blocks, IDX_THREADS>>>(
         ts.d_kind, N, d_blk_delta, d_blk_bcnt, d_eof_raw, d_num_eofs, eof_cap);
+    if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[0]));
 
     gpu_prim::exclusive_sum_i32(d_temp, tb1, d_blk_delta, d_blk_delta_pre, num_blocks + 1u);
     gpu_prim::exclusive_sum_u32(d_temp, tb2, d_blk_bcnt,  d_blk_bcnt_pre,  num_blocks + 1u);
@@ -409,9 +414,11 @@ void run_gpu_structural_indexer(
     } else {
         CUDA_CHECK(cudaMemset(d_eof_sorted, 0, sizeof(uint32_t) * (num_tus + 1u)));
     }
+    if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[1]));
 
     k_idx_fill_tu_and_base_depth<<<(num_tus + 63u) / 64u, 64u>>>(
         d_eofs_final, num_tus, N, ts.d_kind, d_blk_delta_pre, d_tus, d_tu_base_depth);
+    if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[2]));
 
     bool use_u32_keys = (num_tus < 65536u && total_eofs < 65536u);
     uint32_t* d_vals_in  = I.vals_in.ensure<uint32_t>(num_braces ? num_braces : 1u);
@@ -424,6 +431,7 @@ void run_gpu_structural_indexer(
             ts.d_kind, N, d_eofs_final, total_eofs, num_tus,
             d_blk_delta_pre, d_blk_bcnt_pre, d_tu_base_depth,
             ts.d_depth, ts.d_match, d_keys_in, d_vals_in);
+        if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[3]));
         if (num_braces >= 2u) {
             int tu_bits = 1;
             uint32_t max_tu = (total_eofs > num_tus) ? total_eofs : num_tus;
@@ -433,8 +441,11 @@ void run_gpu_structural_indexer(
             gpu_prim::sort_pairs_u32(nullptr, tb_sort, d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces, end_bit);
             void* d_sort_tmp = I.sort_tmp.ensure<uint8_t>(tb_sort + 16u);
             gpu_prim::sort_pairs_u32(d_sort_tmp, tb_sort, d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces, end_bit);
+            if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[4]));
             k_link_matched_braces<uint32_t><<<(num_braces + 255u) / 256u, 256u>>>(
                 d_keys_out, d_vals_out, num_braces, ts.d_kind, ts.d_match);
+        } else {
+            if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[4]));
         }
     } else {
         uint64_t* d_keys_in  = I.keys_in.ensure<uint64_t>(num_braces ? num_braces : 1u);
@@ -443,15 +454,20 @@ void run_gpu_structural_indexer(
             ts.d_kind, N, d_eofs_final, total_eofs, num_tus,
             d_blk_delta_pre, d_blk_bcnt_pre, d_tu_base_depth,
             ts.d_depth, ts.d_match, d_keys_in, d_vals_in);
+        if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[3]));
         if (num_braces >= 2u) {
             size_t tb_sort = 0;
             gpu_prim::sort_pairs_u64(nullptr, tb_sort, d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces);
             void* d_sort_tmp = I.sort_tmp.ensure<uint8_t>(tb_sort + 16u);
             gpu_prim::sort_pairs_u64(d_sort_tmp, tb_sort, d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces);
+            if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[4]));
             k_link_matched_braces<uint64_t><<<(num_braces + 255u) / 256u, 256u>>>(
                 d_keys_out, d_vals_out, num_braces, ts.d_kind, ts.d_match);
+        } else {
+            if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[4]));
         }
     }
+    if (obs_idx) CUDA_CHECK(cudaEventRecord(oi[5]));
 
     if (diag && diag->d_recs && num_braces > 0u && num_tus > 0u) {
         uint32_t* d_tu_bad = I.tu_bad_brace.ensure<uint32_t>(num_tus * 2u);
@@ -466,5 +482,101 @@ void run_gpu_structural_indexer(
     CUDA_CHECK(cudaEventSynchronize(I.e1));
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, I.e0, I.e1));
+    if (obs_idx) {
+        float t_red=0, t_sc=0, t_ft=0, t_em=0, t_bs=0, t_lk=0, t_dg=0;
+        cudaEventElapsedTime(&t_red, I.e0, oi[0]);
+        cudaEventElapsedTime(&t_sc,  oi[0], oi[1]);
+        cudaEventElapsedTime(&t_ft,  oi[1], oi[2]);
+        cudaEventElapsedTime(&t_em,  oi[2], oi[3]);
+        cudaEventElapsedTime(&t_bs,  oi[3], oi[4]);
+        cudaEventElapsedTime(&t_lk,  oi[4], oi[5]);
+        cudaEventElapsedTime(&t_dg,  oi[5], I.e1);
+        fprintf(stderr, "[OBS-IDX] toks=%u braces=%u eofs=%u | red=%.2fms scan+eof=%.2fms fill_tu=%.2fms emit=%.2fms bsort=%.2fms link=%.2fms diag=%.2fms | tot=%.2fms\n",
+                N, num_braces, total_eofs, t_red, t_sc, t_ft, t_em, t_bs, t_lk, t_dg, ms);
+        fflush(stderr);
+        for (int i = 0; i < 6; i++) cudaEventDestroy(oi[i]);
+    }
+    out_ms = ms;
+}
+
+void run_gpu_structural_indexer_from_braces(
+    TokenStreamSoA& ts,
+    TuDesc* d_tus, uint32_t num_tus,
+    const uint32_t* d_eof_idx,
+    const void* d_keys_in,
+    const uint32_t* d_vals_in,
+    uint32_t num_braces,
+    bool use_u32_keys,
+    double& out_ms,
+    const GpuDiagArena* diag)
+{
+    uint32_t N = ts.total_tokens;
+    if (N == 0 || num_braces == 0u) { out_ms = 0.0; return; }
+
+    GpuIdxCache& I = g_idx_cache;
+    I.init_events();
+
+    bool obs_idx = (getenv("GPUCC_OBS_FRONTEND") != nullptr);
+    cudaEvent_t oi_bs = nullptr, oi_lk = nullptr;
+    if (obs_idx) { CUDA_CHECK(cudaEventCreate(&oi_bs)); CUDA_CHECK(cudaEventCreate(&oi_lk)); }
+
+    CUDA_CHECK(cudaEventRecord(I.e0));
+    uint32_t* d_vals_out = I.vals_out.ensure<uint32_t>(num_braces);
+
+    if (use_u32_keys) {
+        if (num_braces >= 2u) {
+            uint32_t* d_keys_out = I.keys_out.ensure<uint32_t>(num_braces);
+            int tu_bits = 1;
+            while ((1u << tu_bits) <= num_tus && tu_bits < 16) tu_bits++;
+            int end_bit = 16 + tu_bits;
+            size_t tb_sort = 0;
+            gpu_prim::sort_pairs_u32(nullptr, tb_sort, (const uint32_t*)d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces, end_bit);
+            void* d_sort_tmp = I.sort_tmp.ensure<uint8_t>(tb_sort + 16u);
+            gpu_prim::sort_pairs_u32(d_sort_tmp, tb_sort, (const uint32_t*)d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces, end_bit);
+            if (obs_idx) CUDA_CHECK(cudaEventRecord(oi_bs));
+            k_link_matched_braces<uint32_t><<<(num_braces + 255u) / 256u, 256u>>>(
+                d_keys_out, d_vals_out, num_braces, ts.d_kind, ts.d_match);
+        } else if (obs_idx) {
+            CUDA_CHECK(cudaEventRecord(oi_bs));
+        }
+    } else {
+        if (num_braces >= 2u) {
+            uint64_t* d_keys_out = I.keys_out.ensure<uint64_t>(num_braces);
+            size_t tb_sort = 0;
+            gpu_prim::sort_pairs_u64(nullptr, tb_sort, (const uint64_t*)d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces);
+            void* d_sort_tmp = I.sort_tmp.ensure<uint8_t>(tb_sort + 16u);
+            gpu_prim::sort_pairs_u64(d_sort_tmp, tb_sort, (const uint64_t*)d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces);
+            if (obs_idx) CUDA_CHECK(cudaEventRecord(oi_bs));
+            k_link_matched_braces<uint64_t><<<(num_braces + 255u) / 256u, 256u>>>(
+                d_keys_out, d_vals_out, num_braces, ts.d_kind, ts.d_match);
+        } else if (obs_idx) {
+            CUDA_CHECK(cudaEventRecord(oi_bs));
+        }
+    }
+    if (obs_idx) CUDA_CHECK(cudaEventRecord(oi_lk));
+
+    if (diag && diag->d_recs && num_braces > 0u && num_tus > 0u) {
+        uint32_t* d_tu_bad = I.tu_bad_brace.ensure<uint32_t>(num_tus * 2u);
+        CUDA_CHECK(cudaMemsetAsync(d_tu_bad, 0xFF, sizeof(uint32_t) * num_tus * 2u));
+        k_idx_check_unmatched_braces<<<(num_braces + 255u) / 256u, 256u>>>(
+            d_vals_in, num_braces, ts.d_kind, ts.d_match, d_eof_idx, num_tus, num_tus, d_tu_bad);
+        k_idx_emit_brace_diags<<<(num_tus + 63u) / 64u, 64u>>>(
+            d_tu_bad, num_tus, d_tus, ts.d_off, N, *diag);
+    }
+
+    CUDA_CHECK(cudaEventRecord(I.e1));
+    CUDA_CHECK(cudaEventSynchronize(I.e1));
+    float ms = 0;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, I.e0, I.e1));
+    if (obs_idx) {
+        float tbs=0, tlk=0, tdg=0;
+        cudaEventElapsedTime(&tbs, I.e0, oi_bs);
+        cudaEventElapsedTime(&tlk, oi_bs, oi_lk);
+        cudaEventElapsedTime(&tdg, oi_lk, I.e1);
+        fprintf(stderr, "[OBS-IDX-FUSED] toks=%u braces=%u | bsort=%.2fms link=%.2fms diag=%.2fms | tot=%.2fms\n",
+                N, num_braces, tbs, tlk, tdg, ms);
+        fflush(stderr);
+        cudaEventDestroy(oi_bs); cudaEventDestroy(oi_lk);
+    }
     out_ms = ms;
 }

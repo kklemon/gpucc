@@ -3,7 +3,43 @@
 #include "core/diag.hpp"
 #include "frontend/preprocess/pp_types.cuh"
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
+
+inline bool gpucc_exp_headers_enabled() {
+    const char* e = getenv("GPUCC_EXPERIMENTS");
+    if (!e || !e[0]) return false;
+    if (strcmp(e, "none") == 0) return false;
+    const char* p = e;
+    bool found = false;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char* s = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - s);
+        if (len == 4 && memcmp(s, "none", 4) == 0) return false;
+        if (len == 7 && memcmp(s, "headers", 7) == 0) found = true;
+    }
+    return found;
+}
+
+struct PpChunkLexInput {
+    const char*     vfs_data       = nullptr;
+    const char*     hcache_buf     = nullptr;
+    uint32_t        hcache_gen     = 0;
+    int32_t         hc_hdr_off_bias = 0;
+    uint32_t        hc_skip_fid0   = 0;
+    uint32_t        num_tus        = 0;
+    uint32_t        total_chunks   = 0;
+    bool            heavy_hdrs     = false;
+    const PpChunk*  d_flat_chunks  = nullptr;
+    const uint32_t* d_cout_off     = nullptr;
+    const uint32_t* d_cout_len     = nullptr;
+    const uint64_t* d_stage_off    = nullptr;
+    const uint32_t* d_tu_coff      = nullptr;
+    const uint32_t* d_tu_ccnt      = nullptr;
+};
 
 struct PpSourceMapSnapshot {
     uint32_t num_tus = 0;
@@ -17,6 +53,9 @@ struct PpSourceMapSnapshot {
 };
 
 bool pp_fetch_source_map_snapshot(PpSourceMapSnapshot& out);
+bool pp_obs_get_last_stage_off(std::vector<uint64_t>& out);
+bool pp_get_chunk_lex_input(PpChunkLexInput& out);
+void pp_release_transient_after_lex();
 
 void pp_invalidate_cache();
 void pp_release_cache();

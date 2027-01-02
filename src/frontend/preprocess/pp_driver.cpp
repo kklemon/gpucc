@@ -47,6 +47,7 @@ static void pp_release_pooled(DevBuf& b) {
 
 GpuPpCache g_pp_cache;
 uint32_t   g_pp_max_seen_tus = 0;
+std::vector<uint64_t> g_pp_obs_stage_off;
 
 // Helper to build the device PpVfsShared descriptor from GpuPpCache
 PpVfsShared make_vfs_shared(const GpuPpCache& C, const GpuDiagArena* diag = nullptr, uint32_t compile_flags = 0) {
@@ -549,6 +550,7 @@ void init_pass0_caches(GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs) {
     CUDA_CHECK(cudaMemsetAsync(d_iffbs, 0, sizeof(uint32_t) * iffb_slots, 0));
     CUDA_CHECK(cudaMemsetAsync(d_iffbb, 0, sizeof(uint32_t) * 4, 0));
 
+    C.hcache_gen++;
     C.vfiles.ensure<PpVFileEntry>(4096u);
     C.vfile_text.ensure<char>(65536u);
     uint32_t* d_vfb = C.vfile_bumps.ensure<uint32_t>(2u);
@@ -845,13 +847,55 @@ void pp_invalidate_cache() {
     g_pp_cache.cached_num_files = 0;
     g_pp_cache.cached_predefs_len = 0;
     g_pp_cache.num_pch_states = 0;
+    g_pp_cache.hcache_gen++;
 }
 
 void pp_release_cache() {
     g_pp_cache.last_num_tus = 0;
     g_pp_cache.last_total_chunks = 0;
+    g_pp_cache.stage_off_deferred_release = false;
+    g_pp_cache.hcache_gen++;
     g_pp_max_seen_tus = 0;
     g_pp_cache.release_all();
+}
+
+bool pp_get_chunk_lex_input(PpChunkLexInput& out) {
+    const GpuPpCache& C = g_pp_cache;
+    out = PpChunkLexInput{};
+    if (C.last_num_tus == 0 || C.last_total_chunks == 0 ||
+        !C.flat_chunks.ptr || !C.cout_off.ptr || !C.cout_len.ptr ||
+        !C.stage_off.ptr || !C.tu_coff_final.ptr || !C.tu_ccnt_final.ptr) {
+        return false;
+    }
+    out.vfs_data        = C.cached_vfs_data;
+    out.hcache_buf      = (const char*)C.hcache_buf.ptr;
+    out.hcache_gen      = C.hcache_gen;
+    out.hc_hdr_off_bias = C.hc_hdr_off_bias;
+    out.hc_skip_fid0    = C.hc_skip_fid0;
+    out.num_tus         = C.last_num_tus;
+    out.total_chunks    = C.last_total_chunks;
+    out.heavy_hdrs      = C.last_heavy_hdrs;
+    out.d_flat_chunks   = (const PpChunk*)C.flat_chunks.ptr;
+    out.d_cout_off      = (const uint32_t*)C.cout_off.ptr;
+    out.d_cout_len      = (const uint32_t*)C.cout_len.ptr;
+    out.d_stage_off     = (const uint64_t*)C.stage_off.ptr;
+    out.d_tu_coff       = (const uint32_t*)C.tu_coff_final.ptr;
+    out.d_tu_ccnt       = (const uint32_t*)C.tu_ccnt_final.ptr;
+    return true;
+}
+
+void pp_release_transient_after_lex() {
+    GpuPpCache& C = g_pp_cache;
+    if (C.stage_off_deferred_release) {
+        pp_release_pooled(C.stage_off);
+        C.stage_off_deferred_release = false;
+    }
+}
+
+bool pp_obs_get_last_stage_off(std::vector<uint64_t>& out) {
+    if (g_pp_obs_stage_off.empty()) return false;
+    out = g_pp_obs_stage_off;
+    return true;
 }
 
 bool pp_fetch_source_map_snapshot(PpSourceMapSnapshot& out) {
@@ -912,8 +956,14 @@ void run_gpu_preprocessor(
     CUDA_CHECK(cudaEventRecord(C.e0));
 
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
+    bool obs = (!save_as_pchs && getenv("GPUCC_OBS_FRONTEND") != nullptr);
     cudaEvent_t et0{}, et1{}, et2{}, et3{};
+    cudaEvent_t eo_cl{}, eo_fast{}, eo_fb{}, eo_bt{}, eo_sc{}, eo_gath{};
     if (tr) { cudaEventCreate(&et0); cudaEventCreate(&et1); cudaEventCreate(&et2); cudaEventCreate(&et3); }
+    if (obs) {
+        cudaEventCreate(&eo_cl); cudaEventCreate(&eo_fast); cudaEventCreate(&eo_fb);
+        cudaEventCreate(&eo_bt); cudaEventCreate(&eo_sc); cudaEventCreate(&eo_gath);
+    }
 
     pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs, compile_flags);
     if (tr) cudaEventRecord(et0);
@@ -946,6 +996,7 @@ void run_gpu_preprocessor(
     pp::launch_pp_clone_template(
         num_tus, (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
         d_states, once_words);
+    if (obs) cudaEventRecord(eo_cl);
 
     PpVfsShared  sh   = make_vfs_shared(C, save_as_pchs ? nullptr : diag, compile_flags);
     PpP1HdrCache p1h  = make_p1_hdr_cache(C);
@@ -969,6 +1020,7 @@ void run_gpu_preprocessor(
         (const uint8_t*)C.file_pure_guard.ptr,
         d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
         d_p1_prof, p1h, iffb, once_words, d_fb_tus, d_cnts + 16, d_fb_diag);
+    if (obs) cudaEventRecord(eo_fast);
     if (tr) {
         uint32_t h_num_fb = 0;
         CUDA_CHECK(cudaMemcpy(&h_num_fb, d_cnts + 16, sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -1020,6 +1072,7 @@ void run_gpu_preprocessor(
     if (save_as_pchs && num_tus > 0) {
         save_pch_tu_states(C, d_states, num_tus, hash_cap_per_tu, max_macros_per_tu, once_words);
     }
+    if (obs) cudaEventRecord(eo_fb);
     if (tr) cudaEventRecord(et1);
 
     // Pass 1.5: Compact raw chunks & O(1) lookup pre-split VfsSubChunks
@@ -1062,6 +1115,7 @@ void run_gpu_preprocessor(
     if (!save_as_pchs) {
         C.last_num_tus = num_tus;
         C.last_total_chunks = total_chunks;
+        C.last_heavy_hdrs = heavy_hdrs;
     }
 
     PpChunk*  d_flat_chunks = C.flat_chunks.ensure<PpChunk>(total_chunks + 1);
@@ -1079,6 +1133,7 @@ void run_gpu_preprocessor(
     if (total_chunks > 0) {
         pp::launch_pp_build_tiles(num_tus, d_tu_coff, d_tu_ccnt, d_tiles, d_cnts + 18);
     }
+    if (obs) cudaEventRecord(eo_bt);
 
     // Pass 2: Fast Resolve + Dedup + Expand Misses + Gather
     uint32_t max_wb  = sm_cnt * 6u;
@@ -1219,6 +1274,7 @@ void run_gpu_preprocessor(
     if (tr) cudaEventRecord(et2);
 
     gpu_prim::exclusive_sum(C.cub_tmp, d_cout_len, d_cout_off, total_chunks + 1);
+    if (obs) cudaEventRecord(eo_sc);
     uint32_t total_pp_bytes = 0;
     CUDA_CHECK(cudaMemcpy(&total_pp_bytes, d_cout_off + total_chunks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
 
@@ -1234,20 +1290,60 @@ void run_gpu_preprocessor(
             sm_cnt * 4u, vfs.d_data, sh.tmpl_pp_buf, hc.buf, d_stage_buf,
             d_flat_chunks, d_cout_len, d_cout_off, d_stage_off, total_chunks, ts.d_src);
     }
+    if (obs) cudaEventRecord(eo_gath);
     pp::launch_pp_fill_tu_offsets(num_tus, d_tu_coff, d_tu_ccnt, d_cout_off, d_tus);
 
     CUDA_CHECK(cudaEventRecord(C.e1));
     CUDA_CHECK(cudaEventSynchronize(C.e1));
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, C.e0, C.e1));
+    if (obs) {
+        g_pp_obs_stage_off.resize(total_chunks);
+        if (total_chunks > 0) {
+            CUDA_CHECK(cudaMemcpy(g_pp_obs_stage_off.data(), d_stage_off,
+                                  sizeof(uint64_t) * total_chunks, cudaMemcpyDeviceToHost));
+        }
+        uint32_t h_num_fb_obs = 0;
+        CUDA_CHECK(cudaMemcpy(&h_num_fb_obs, d_cnts + 16, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        float o_cl=0, o_fa=0, o_fb=0, o_p15=0, o_bt=0, o_p2=0, o_sc=0, o_ga=0, o_ft=0;
+        cudaEventElapsedTime(&o_cl, C.e0, eo_cl);
+        cudaEventElapsedTime(&o_fa, eo_cl, eo_fast);
+        cudaEventElapsedTime(&o_fb, eo_fast, eo_fb);
+        if (tr) {
+            cudaEventElapsedTime(&o_p15, eo_fb, et3);
+            cudaEventElapsedTime(&o_bt, et3, eo_bt);
+            cudaEventElapsedTime(&o_p2, eo_bt, et2);
+            cudaEventElapsedTime(&o_sc, et2, eo_sc);
+        } else {
+            cudaEventElapsedTime(&o_bt, eo_fb, eo_bt);
+            cudaEventElapsedTime(&o_sc, eo_bt, eo_sc);
+        }
+        cudaEventElapsedTime(&o_ga, eo_sc, eo_gath);
+        cudaEventElapsedTime(&o_ft, eo_gath, C.e1);
+        uint32_t h_hcb2[2] = {};
+        CUDA_CHECK(cudaMemcpy(h_hcb2, d_hcb, sizeof(h_hcb2), cudaMemcpyDeviceToHost));
+        fprintf(stderr, "[OBS-PP] tus=%u raw_chunks=%u flat_chunks=%u pp_bytes=%u (%.2fMB) num_fb=%u num_misses=%u hcache_buf=%.2fMB hcache_deps=%u | clone=%.2fms fast=%.2fms fb=%.2fms p1.5=%.2fms tiles=%.2fms p2=%.2fms cscan=%.2fms gather=%.2fms fill_tu=%.2fms tot=%.2fms\n",
+                num_tus, raw_total, total_chunks, total_pp_bytes, total_pp_bytes / 1048576.0,
+                h_num_fb_obs, num_misses, h_hcb2[0] / 1048576.0, h_hcb2[1],
+                o_cl, o_fa, o_fb, o_p15, o_bt, o_p2, o_sc, o_ga, o_ft, ms);
+        fflush(stderr);
+        cudaEventDestroy(eo_cl); cudaEventDestroy(eo_fast); cudaEventDestroy(eo_fb);
+        cudaEventDestroy(eo_bt); cudaEventDestroy(eo_sc); cudaEventDestroy(eo_gath);
+    }
     // Reclaim large PP-only transient scratch buffers asynchronously via CUDA mempool (zero OS page teardown!)
     if (!save_as_pchs && num_tus >= 256u) {
+        const bool keep_stage_off = gpucc_exp_headers_enabled();
         pp_release_pooled(C.all_macros);
         pp_release_pooled(C.all_hash);
         pp_release_pooled(C.raw_chunks);
         pp_release_pooled(C.raw_flat_chunks);
         pp_release_pooled(C.stage_buf);
-        pp_release_pooled(C.stage_off);
+        if (!keep_stage_off) {
+            pp_release_pooled(C.stage_off);
+            C.stage_off_deferred_release = false;
+        } else {
+            C.stage_off_deferred_release = true;
+        }
         pp_release_pooled(C.exp_scr);
         pp_release_pooled(C.worker_out);
         pp_release_pooled(C.exp_ccache);

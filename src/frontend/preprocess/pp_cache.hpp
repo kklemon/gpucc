@@ -86,6 +86,9 @@ struct GpuPpCache {
     // Last non-PCH wave metadata for cold-path diagnostic source-map resolution
     uint32_t last_num_tus = 0;
     uint32_t last_total_chunks = 0;
+    uint32_t hcache_gen = 0;
+    bool     last_heavy_hdrs = false;
+    bool     stage_off_deferred_release = false;
 
     cudaEvent_t e0 = nullptr, e1 = nullptr;
 
