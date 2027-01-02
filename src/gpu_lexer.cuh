@@ -1,6 +1,6 @@
 #pragma once
 #include "common.cuh"
-#include <cub/cub.cuh>
+#include "gpu_cub.cuh"
 
 // ============================================================
 // Data-Parallel 9-State Lexical DFA Monoid Prefix Scan

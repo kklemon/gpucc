@@ -9,7 +9,7 @@
 #include "gpu_elf.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
-#include <cub/cub.cuh>
+#include "gpu_cub.cuh"
 #include <chrono>
 #include <memory>
 #include <unordered_set>
@@ -4283,8 +4283,12 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
 
     // Phase 1: FUSED Skeletons + Solo-SM Heavy Funcs + Dynamic Chunks + Bulk across ALL 82 SMs AT t=0!
     // Eliminates the entire serial `skel` barrier (~7-10ms/wave)!
+#if GPUCC_HIP
+    uint32_t smid = __smid(); // compute unit and shader engine, packed
+#else
     uint32_t smid = 0u;
     asm("mov.u32 %0, %%smid;" : "=r"(smid));
+#endif
     smid &= 127u;
 
     uint32_t* d_sm_owner = d_sm_heavy ? (d_sm_heavy + 132) : nullptr;

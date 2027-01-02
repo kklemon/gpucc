@@ -4,7 +4,7 @@
 #include "gpu_decl_pass.cuh"
 #include "gpu_func_codegen.cuh"
 #include "gpu_elf.cuh"
-#include <cub/cub.cuh>
+#include "gpu_cub.cuh"
 #include <chrono>
 
 __global__ void k_compact_func_jobs_c(

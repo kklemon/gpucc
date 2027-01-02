@@ -1,6 +1,6 @@
 #pragma once
 #include "common.cuh"
-#include <cub/cub.cuh>
+#include "gpu_cub.cuh"
 
 // ============================================================
 // Vectorized 2-Pass Data-Parallel GPU Structural Indexer
