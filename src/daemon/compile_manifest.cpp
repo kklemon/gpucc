@@ -1,10 +1,15 @@
 #include "daemon/compile_manifest.hpp"
 #include "core/c_types.hpp"
 #include "core/experiments.hpp"
+#include "host/vfs/persistent_cache.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -104,6 +109,7 @@ const char* manifest_fallback_name(ManifestFallbackReason r) {
 
 void CompileManifest::invalidate() {
     valid                = false;
+    last_used            = 0;
     env_key.clear();
     full_req_key.clear();
     full_req_hash        = 0;
@@ -178,6 +184,7 @@ std::string build_manifest_env_key(
         "GPUCC_NO_INPROC_ASM",
         "GPUCC_NO_MINIGAS_CACHE",
         "GPUCC_NO_TAIL_SCHED",
+        "GPUCC_NO_O3_FAST",
     };
     for (const char* ek : kRelevantEnvs) {
         if (const char* ev = std::getenv(ek)) {
@@ -268,14 +275,40 @@ ManifestPlan plan_compile_manifest(
     }
 
     // =========================================================================
-    // Fast Path 1: Validated Exact Repeat (Tier-1 VFS unchanged!)
+    // Fast Path 1: Validated Exact Repeat (Tier-1 VFS unchanged, or VFS LRU miss
+    // with identical full stat hash + identical per-TU & per-PCH content closures!)
     // =========================================================================
-    if (vfs_tier1_hit &&
-        !vfs_report.uncertain_coverage &&
+    bool exact_vfs_unchanged = false;
+    if (!vfs_report.uncertain_coverage &&
         prev.vfs_stat_hash != 0ULL &&
-        prev.vfs_stat_hash == vfs_stat_hash &&
-        prev.vfs_generation != 0ULL &&
-        prev.vfs_generation == vfs_generation)
+        prev.vfs_stat_hash == vfs_stat_hash)
+    {
+        if (vfs_tier1_hit &&
+            prev.vfs_generation != 0ULL &&
+            prev.vfs_generation == vfs_generation)
+        {
+            exact_vfs_unchanged = true;
+        } else if (!vfs_tier1_hit &&
+                   vfs_report.changed_file_indices.empty() &&
+                   vfs_report.inotify_touched_paths.empty() &&
+                   prev.pch_closure_sigs == cur_pch_closure_sigs &&
+                   cur_tu_deps.size() == n &&
+                   !env_truthy("GPUCC_NO_O3_FAST"))
+        {
+            bool all_deps_eq = true;
+            for (uint32_t i = 0; i < n; i++) {
+                if (cur_tu_deps[i].hash_lo == 0ULL || cur_tu_deps[i] != prev.tus[i].dep) {
+                    all_deps_eq = false;
+                    break;
+                }
+            }
+            if (all_deps_eq) {
+                exact_vfs_unchanged = true;
+            }
+        }
+    }
+
+    if (exact_vfs_unchanged)
     {
         if (prev.any_volatile_builtin) {
             return mark_all_dirty(ManifestFallbackReason::VolatileBuiltin);
@@ -469,6 +502,287 @@ void publish_compile_manifest(
     out_validated.owned_obj_lease.reset();
     if (optional_lease != nullptr) {
         out_validated.owned_obj_lease = *optional_lease;
+    }
+}
+
+namespace {
+
+static constexpr uint32_t PMF_MAGIC   = 0x464D5047u; // "GPMF"
+static constexpr uint32_t PMF_VERSION = 1u;
+
+struct PmfHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t num_tus;
+    uint32_t num_files;
+    uint32_t num_dirs;
+    uint32_t req_key_len;
+    uint64_t total_file_size;
+};
+
+struct PmfFileMeta {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    int64_t  st_size;
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    uint64_t content_hash;
+    uint32_t path_len;
+    uint32_t pad;
+};
+
+struct PmfDirMeta {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    uint32_t path_len;
+    uint8_t  exists;
+    uint8_t  pad[3];
+};
+
+inline uint64_t pmf_content_hash64(const char* data, size_t len) {
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t)len;
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, data + i, 8);
+        h ^= w;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= (h >> 31);
+    }
+    for (; i < len; i++) {
+        h ^= (uint8_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+std::string make_pmf_filename(const std::string& full_req_key) {
+    gpucc::cache::Sha256 ctx;
+    ctx.init();
+    static const char kDom[] = "GPUCC_PERSIST_MANIFEST_V1";
+    ctx.update(kDom, sizeof(kDom) - 1);
+    ctx.update_u64((uint64_t)full_req_key.size());
+    ctx.update(full_req_key.data(), full_req_key.size());
+    return "mf_" + gpucc::cache::to_hex(ctx.final()) + ".gmf";
+}
+
+bool pmf_write_all(int fd, const void* src, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = ::write(fd, p + done, len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += (size_t)w;
+    }
+    return true;
+}
+
+} // namespace
+
+bool try_validate_persistent_manifest(
+    const std::string& full_req_key,
+    uint32_t expected_tus,
+    std::vector<gpucc::tucache::TuDigest256>& out_digests)
+{
+    out_digests.clear();
+    if (full_req_key.empty() || expected_tus == 0u) return false;
+    if (!gpucc::cache::is_cache_enabled() || gpucc::cache::is_cold_cache()) return false;
+    if (env_truthy("GPUCC_NO_TU_CACHE") || env_truthy("GPUCC_NO_O3_FAST") ||
+        env_truthy("GPUCC_MANIFEST_FORCE_UNCERTAIN")) {
+        return false;
+    }
+    if (gpucc::experiments::current_config().explicit_none) return false;
+
+    std::string l1_dir = gpucc::cache::get_l1_cache_dir();
+    if (l1_dir.empty()) return false;
+    std::string fpath = l1_dir + "/" + make_pmf_filename(full_req_key);
+
+    int fd = ::open(fpath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat fst{};
+    if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+        (uint64_t)fst.st_size < sizeof(PmfHeader) ||
+        (uint64_t)fst.st_size > (16ULL << 20)) {
+        ::close(fd);
+        return false;
+    }
+    std::vector<uint8_t> buf((size_t)fst.st_size);
+    bool rd_ok = gpucc::cache::pread_exact(fd, buf.data(), buf.size(), 0);
+    ::close(fd);
+    if (!rd_ok) return false;
+
+    size_t pos = 0;
+    auto read_pod = [&](auto& dst) -> bool {
+        if (pos + sizeof(dst) > buf.size()) return false;
+        std::memcpy(&dst, buf.data() + pos, sizeof(dst));
+        pos += sizeof(dst);
+        return true;
+    };
+
+    PmfHeader hdr{};
+    if (!read_pod(hdr) ||
+        hdr.magic != PMF_MAGIC ||
+        hdr.version != PMF_VERSION ||
+        hdr.num_tus != expected_tus ||
+        hdr.req_key_len != full_req_key.size() ||
+        hdr.total_file_size != (uint64_t)buf.size() ||
+        hdr.num_files > 65536u || hdr.num_dirs > 16384u) {
+        return false;
+    }
+
+    if (pos + hdr.req_key_len > buf.size() ||
+        std::memcmp(buf.data() + pos, full_req_key.data(), hdr.req_key_len) != 0) {
+        return false;
+    }
+    pos += hdr.req_key_len;
+
+    size_t dig_bytes = (size_t)hdr.num_tus * sizeof(gpucc::tucache::TuDigest256);
+    if (pos + dig_bytes > buf.size()) return false;
+    out_digests.resize(hdr.num_tus);
+    std::memcpy(out_digests.data(), buf.data() + pos, dig_bytes);
+    pos += dig_bytes;
+
+    // Validate all watched directories (detects newly created/removed shadowing headers)
+    std::string tmp_path;
+    tmp_path.reserve(512);
+    for (uint32_t i = 0; i < hdr.num_dirs; i++) {
+        PmfDirMeta dm{};
+        if (!read_pod(dm) || dm.path_len == 0u || pos + dm.path_len > buf.size()) return false;
+        tmp_path.assign(reinterpret_cast<const char*>(buf.data() + pos), dm.path_len);
+        pos += dm.path_len;
+        struct stat st{};
+        bool ex = (::stat(tmp_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+        if (ex != (dm.exists != 0u)) return false;
+        if (ex) {
+            if ((uint64_t)st.st_dev != dm.st_dev ||
+                (uint64_t)st.st_ino != dm.st_ino ||
+                (int64_t)st.st_mtim.tv_sec != dm.mtime_sec ||
+                (int64_t)st.st_mtim.tv_nsec != dm.mtime_nsec) {
+                return false;
+            }
+        }
+    }
+
+    // Validate all tracked files (dev/ino/size/mtime + content_hash for recently-modified files!)
+    const int64_t now_sec = (int64_t)::time(nullptr);
+    std::vector<char> cbuf;
+    for (uint32_t i = 0; i < hdr.num_files; i++) {
+        PmfFileMeta fm{};
+        if (!read_pod(fm) || fm.path_len == 0u || pos + fm.path_len > buf.size()) return false;
+        tmp_path.assign(reinterpret_cast<const char*>(buf.data() + pos), fm.path_len);
+        pos += fm.path_len;
+        struct stat st{};
+        if (::stat(tmp_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        if ((uint64_t)st.st_dev != fm.st_dev ||
+            (uint64_t)st.st_ino != fm.st_ino ||
+            (int64_t)st.st_size != fm.st_size ||
+            (int64_t)st.st_mtim.tv_sec != fm.mtime_sec ||
+            (int64_t)st.st_mtim.tv_nsec != fm.mtime_nsec) {
+            return false;
+        }
+        // Immunity against sub-tick same-size in-place edits when no inotify watcher was active!
+        if (fm.mtime_sec >= now_sec - 2 && fm.mtime_sec <= now_sec + 2) {
+            if (fm.content_hash == 0ULL || fm.st_size < 0 || fm.st_size > (16LL << 20)) return false;
+            int cfd = ::open(tmp_path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (cfd < 0) return false;
+            cbuf.resize((size_t)fm.st_size);
+            bool cok = (fm.st_size == 0) || gpucc::cache::pread_exact(cfd, cbuf.data(), (size_t)fm.st_size, 0);
+            ::close(cfd);
+            if (!cok) return false;
+            if (pmf_content_hash64(cbuf.data(), cbuf.size()) != fm.content_hash) return false;
+        }
+    }
+
+    return (pos == buf.size());
+}
+
+void save_persistent_manifest(
+    const std::string& full_req_key,
+    const std::vector<VfsTrackedFile>& tracked_files,
+    const std::vector<VfsTrackedDir>& tracked_dirs,
+    const std::vector<gpucc::tucache::TuDigest256>& ordered_digests,
+    bool any_volatile_builtin)
+{
+    if (any_volatile_builtin || full_req_key.empty() || ordered_digests.empty() || tracked_files.empty()) return;
+    if (!gpucc::cache::is_cache_enabled() || env_truthy("GPUCC_NO_TU_CACHE") || env_truthy("GPUCC_NO_O3_FAST")) return;
+    if (gpucc::experiments::current_config().explicit_none) return;
+    // Reject only volatile time builtins (__DATE__/__TIME__/__TIMESTAMP__); macro-computed
+    // #include directives are 100% deterministic on exact-repeat when all files, dirs & -D flags match!
+    for (const auto& f : tracked_files) {
+        if (f.has_volatile_builtin) return;
+    }
+
+    std::string l1_dir = gpucc::cache::get_l1_cache_dir();
+    if (l1_dir.empty() || !gpucc::cache::ensure_dir_exists(l1_dir)) return;
+
+    std::vector<uint8_t> out;
+    out.reserve(sizeof(PmfHeader) + full_req_key.size() +
+                ordered_digests.size() * sizeof(gpucc::tucache::TuDigest256) +
+                tracked_files.size() * 96u + tracked_dirs.size() * 64u);
+    auto append_raw = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        out.insert(out.end(), b, b + n);
+    };
+
+    PmfHeader hdr{};
+    hdr.magic       = PMF_MAGIC;
+    hdr.version     = PMF_VERSION;
+    hdr.num_tus     = (uint32_t)ordered_digests.size();
+    hdr.num_files   = (uint32_t)tracked_files.size();
+    hdr.num_dirs    = (uint32_t)tracked_dirs.size();
+    hdr.req_key_len = (uint32_t)full_req_key.size();
+    append_raw(&hdr, sizeof(hdr));
+    append_raw(full_req_key.data(), full_req_key.size());
+    append_raw(ordered_digests.data(), ordered_digests.size() * sizeof(gpucc::tucache::TuDigest256));
+
+    for (const auto& d : tracked_dirs) {
+        PmfDirMeta dm{};
+        dm.st_dev     = (uint64_t)d.st_dev;
+        dm.st_ino     = (uint64_t)d.st_ino;
+        dm.mtime_sec  = (int64_t)d.mtime_sec;
+        dm.mtime_nsec = (int64_t)d.mtime_nsec;
+        dm.path_len   = (uint32_t)d.path.size();
+        dm.exists     = d.exists ? 1u : 0u;
+        append_raw(&dm, sizeof(dm));
+        append_raw(d.path.data(), d.path.size());
+    }
+    for (const auto& f : tracked_files) {
+        PmfFileMeta fm{};
+        fm.st_dev       = (uint64_t)f.st_dev;
+        fm.st_ino       = (uint64_t)f.st_ino;
+        fm.st_size      = (int64_t)f.st_size;
+        fm.mtime_sec    = (int64_t)f.mtime_sec;
+        fm.mtime_nsec   = (int64_t)f.mtime_nsec;
+        fm.content_hash = f.content_hash;
+        fm.path_len     = (uint32_t)f.path.size();
+        append_raw(&fm, sizeof(fm));
+        append_raw(f.path.data(), f.path.size());
+    }
+
+    hdr.total_file_size = (uint64_t)out.size();
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+
+    std::string fname   = make_pmf_filename(full_req_key);
+    std::string final_p = l1_dir + "/" + fname;
+    static std::atomic<uint64_t> s_pmf_seq{0};
+    uint64_t seq = s_pmf_seq.fetch_add(1, std::memory_order_relaxed);
+    std::string tmp_p = l1_dir + "/.tmp." + fname + "." +
+                        std::to_string((long long)::getpid()) + "." +
+                        std::to_string((unsigned long long)seq);
+    int fd = ::open(tmp_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    bool ok = pmf_write_all(fd, out.data(), out.size());
+    if (::close(fd) != 0) ok = false;
+    if (ok) {
+        if (::rename(tmp_p.c_str(), final_p.c_str()) != 0) ::unlink(tmp_p.c_str());
+    } else {
+        ::unlink(tmp_p.c_str());
     }
 }
 

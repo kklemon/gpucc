@@ -31,14 +31,16 @@ struct DaemonPchSlot {
 
 // Persistent GPU + Host State for Resident Daemon Mode
 struct DaemonState {
-    static constexpr size_t VFS_LRU_SLOTS = 4;
-    static constexpr size_t PCH_LRU_SLOTS = 4;
+    static constexpr size_t VFS_LRU_SLOTS      = 24;
+    static constexpr size_t PCH_LRU_SLOTS      = 4;
+    static constexpr size_t MANIFEST_LRU_SLOTS = 64;
 
     DaemonVfsCache    vfs_cache;
     DaemonVfsSnapshot vfs_snaps[VFS_LRU_SLOTS];
     DaemonPchSlot     pch_slots[PCH_LRU_SLOTS];
     uint64_t          lru_clock = 0;
     uint64_t          vfs_gen_clock = 0;
+    uint64_t          manifest_gen_clock = 0;
 
     // Tracks which VFS + Multi-PCH states currently reside inside global g_pp_cache
     const char*       active_pp_vfs_data  = nullptr;
@@ -67,13 +69,14 @@ struct DaemonState {
     VramLinkArena     link_arena;
     DaemonLinkCache   link_cache;
 
-    // Pre-PP Compile Manifest & Validated Request Generation (consumed by incremental link / replay)
-    gpucc::manifest::CompileManifest        compile_manifest;
+    // Pre-PP Compile Manifest LRU Table & Validated Request Generation (consumed by incremental link / replay)
+    gpucc::manifest::CompileManifest        compile_manifests[MANIFEST_LRU_SLOTS];
+    gpucc::manifest::CompileManifest*       last_manifest_slot = nullptr;
     gpucc::manifest::ValidatedCompileResult last_validated_compile;
 
     // Persistent Completed-Image Replay Cache (GPUCC_EXPERIMENTS=manifest,replay) + VFS slot generations
     gpucc::replay::ImageReplayCache image_replay_cache;
-    uint64_t          vfs_slot_gen[VFS_LRU_SLOTS] = {0, 0, 0, 0};
+    uint64_t          vfs_slot_gen[VFS_LRU_SLOTS] = {};
 
     size_t vfs_slot_index(const DaemonVfsSnapshot* s) const {
         if (!s || s < &vfs_snaps[0] || s >= &vfs_snaps[VFS_LRU_SLOTS]) return VFS_LRU_SLOTS;
@@ -101,6 +104,9 @@ struct DaemonState {
 
     DaemonPchSlot* find_pch_slot(uint32_t npchs, uint32_t cflags, uint64_t lo, uint64_t hi);
     DaemonPchSlot* pick_pch_victim();
+
+    gpucc::manifest::CompileManifest* find_manifest_slot(uint64_t full_req_hash, const std::string& full_req_key);
+    gpucc::manifest::CompileManifest* pick_manifest_slot(uint64_t full_req_hash, const std::string& full_req_key);
 
     void invalidate_vram_caches();
     void init_once();

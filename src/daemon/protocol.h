@@ -56,6 +56,7 @@ static const char *const GPUCC_DAEMON_ENV_KEYS[] = {
     "GPUCC_FORCE_NO_REFLINK",
     "GPUCC_TRACE_STARTUP",
     "GPUCC_TRACE_SYNC",
+    "GPUCC_NO_O3_FAST",
 };
 
 #define GPUCC_DAEMON_ENV_KEY_COUNT \

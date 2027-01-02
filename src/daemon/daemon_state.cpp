@@ -81,6 +81,32 @@ DaemonPchSlot* DaemonState::pick_pch_victim() {
     return &pch_slots[best];
 }
 
+gpucc::manifest::CompileManifest* DaemonState::find_manifest_slot(
+    uint64_t full_req_hash, const std::string& full_req_key)
+{
+    for (size_t i = 0; i < MANIFEST_LRU_SLOTS; i++) {
+        auto& m = compile_manifests[i];
+        if (m.valid && m.full_req_hash == full_req_hash && m.full_req_key == full_req_key) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+gpucc::manifest::CompileManifest* DaemonState::pick_manifest_slot(
+    uint64_t full_req_hash, const std::string& full_req_key)
+{
+    if (auto* hit = find_manifest_slot(full_req_hash, full_req_key)) return hit;
+    for (size_t i = 0; i < MANIFEST_LRU_SLOTS; i++) {
+        if (!compile_manifests[i].valid) return &compile_manifests[i];
+    }
+    size_t best = 0;
+    for (size_t i = 1; i < MANIFEST_LRU_SLOTS; i++) {
+        if (compile_manifests[i].last_used < compile_manifests[best].last_used) best = i;
+    }
+    return &compile_manifests[best];
+}
+
 void DaemonState::invalidate_vram_caches() {
     for (size_t i = 0; i < VFS_LRU_SLOTS; i++) {
         vfs_snaps[i].invalidate(true);
@@ -90,7 +116,10 @@ void DaemonState::invalidate_vram_caches() {
         pch_slots[i].release();
     }
     clear_active_pp();
-    compile_manifest.invalidate();
+    for (size_t i = 0; i < MANIFEST_LRU_SLOTS; i++) {
+        compile_manifests[i].invalidate();
+    }
+    last_manifest_slot = nullptr;
     last_validated_compile.invalidate();
     link_arena.release_all();
     link_cache.release_all();
@@ -286,8 +315,20 @@ void DaemonState::release_big_gpu_pools_if_low_vram(size_t num_tus, uint64_t req
         return;
     }
 
-    // Small target (< 256 TUs) running after a giant target: preserve giant VFS & PCH LRU slots
-    // unless free VRAM is critically low (< 1.5 GiB)!
+    // Small target (< 256 TUs) running after a giant target or many accumulated VFS slots:
+    // preserve giant VFS & PCH LRU slots unless free VRAM is tight!
+    if (free_b < (3ULL << 30)) {
+        // Evict oldest non-matching VFS slots first when wider 24-slot LRU accumulates large trees
+        for (size_t i = 0; i < VFS_LRU_SLOTS; i++) {
+            if (vfs_snaps[i].valid && vfs_snaps[i].req_key_hash != req_key_hash &&
+                vfs_snaps[i].slab.cap >= (16ULL << 20)) {
+                if (active_pp_vfs_data == vfs_snaps[i].cached_vfs.d_data) clear_active_pp();
+                gpu_frontend_invalidate_pp_cache();
+                vfs_snaps[i].invalidate(true);
+            }
+        }
+        cudaMemGetInfo(&free_b, &total_b);
+    }
     if (free_b < (1536ULL << 20)) {
         if (ts.d_src) cudaFree(ts.d_src);
         if (ts.d_kind) {
