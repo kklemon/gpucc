@@ -227,6 +227,17 @@ target_include_directories(test_link_driver PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(test_link_driver PRIVATE CUDA::cudart Threads::Threads)
 target_compile_options(test_link_driver PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
+# Direct Compiler-to-Linker VramObjView parity & kernel-link equivalence unit test suite
+add_executable(test_vram_views
+    tests/test_vram_views.cpp
+    src/core/gpu_primitives.cu
+)
+target_include_directories(test_vram_views PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_vram_views PRIVATE gpucc_kernel_linker CUDA::cudart Threads::Threads)
+set_source_files_properties(tests/test_vram_views.cpp PROPERTIES
+    COMPILE_OPTIONS "-O2;-Wall;-Wextra;-Wno-unused-parameter"
+)
+
 # CTest integration (Fast PR Tier + Custom Thorough/Fuzz Targets)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 enable_testing()
@@ -248,6 +259,9 @@ set_tests_properties(daemon_env_toggle PROPERTIES LABELS "gpu;fast" RESOURCE_LOC
 
 add_test(NAME link_driver COMMAND $<TARGET_FILE:test_link_driver>)
 set_tests_properties(link_driver PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
+
+add_test(NAME vram_views COMMAND $<TARGET_FILE:test_vram_views>)
+set_tests_properties(vram_views PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
 
 add_test(NAME c99_torture
     COMMAND sh -c "$<TARGET_FILE:gpucc> --verify ${CMAKE_SOURCE_DIR}/tests/c99_torture.c -lm -o ${CMAKE_BINARY_DIR}/test_c99_torture && ${CMAKE_BINARY_DIR}/test_c99_torture"

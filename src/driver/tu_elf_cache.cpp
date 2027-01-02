@@ -1,4 +1,5 @@
 #include "driver/tu_elf_cache.hpp"
+#include "driver/vram_obj_view.hpp"
 #include "core/c_types.hpp"
 #include "core/dev_utils.cuh"
 #include "core/experiments.hpp"
@@ -56,10 +57,11 @@ struct TuPackRec {
 };
 
 struct DualSlab {
-    uint8_t*                   d_base = nullptr;
+    uint8_t*                   d_base  = nullptr;
     std::unique_ptr<uint8_t[]> h_base;
-    size_t                     cap    = 0;
-    size_t                     used   = 0;
+    size_t                     cap     = 0;
+    size_t                     used    = 0;
+    uint64_t                   slab_id = 0;
 
     ~DualSlab() {
         if (d_base) {
@@ -68,6 +70,8 @@ struct DualSlab {
         }
     }
 };
+
+static std::atomic<uint64_t> g_next_tu_slab_id{1u};
 
 struct CompilerSaltBase {
     uint64_t exe_dev = 0;
@@ -245,9 +249,10 @@ struct TuElfCacheState {
         if (cudaMalloc(&sl->d_base, cap) != cudaSuccess) {
             return nullptr;
         }
-        sl->h_base = std::make_unique<uint8_t[]>(cap);
-        sl->cap    = cap;
-        sl->used   = 0;
+        sl->h_base  = std::make_unique<uint8_t[]>(cap);
+        sl->cap     = cap;
+        sl->used    = 0;
+        sl->slab_id = g_next_tu_slab_id.fetch_add(1u, std::memory_order_relaxed);
         total_slab_bytes += cap;
         slabs.push_back(std::move(sl));
         return slabs.back().get();
@@ -550,6 +555,8 @@ bool store_wave_tu_cache(
     const size_t n = inputs.size();
     out_entries.assign(n, nullptr);
     if (n == 0u) return true;
+    const bool tr_g = (std::getenv("GPUCC_TRACE_G") != nullptr);
+    auto tc_t0 = std::chrono::high_resolution_clock::now();
 
     size_t total_packed = 0;
     for (const auto& in : inputs) {
@@ -571,8 +578,19 @@ bool store_wave_tu_cache(
     std::vector<TuDigest256> digests(n);
     size_t cur_rel = 0;
     bool need_h2d = false;
+    size_t h_cnt = 0, h_bytes = 0, d_only_cnt = 0, d_only_bytes = 0;
+    double d2h_ms_acc = 0.0;
+    const bool batch_d2h = gpucc_exp_views_enabled();
 
-    // Check if all missing-h_ptr inputs lie in a single contiguous device span for 1 bulk D2H!
+    struct DevCopyItem {
+        size_t         idx;
+        const uint8_t* d_ptr;
+        uint32_t       size;
+        size_t         rel_off;
+    };
+    std::vector<DevCopyItem> dev_items;
+    if (batch_d2h) dev_items.reserve(n);
+
     for (size_t i = 0; i < n; i++) {
         const auto& in = inputs[i];
         digests[i] = in.digest;
@@ -582,12 +600,22 @@ bool store_wave_tu_cache(
             if (in.h_ptr) {
                 std::memcpy(h_dst, in.h_ptr, in.elf_size);
                 need_h2d = true;
+                h_cnt++; h_bytes += in.elf_size;
             } else if (in.d_ptr) {
-                if (cudaMemcpy(h_dst, in.d_ptr, in.elf_size, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    return false;
-                }
-                if (cudaMemcpyAsync(d_dst, in.d_ptr, in.elf_size, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
-                    return false;
+                d_only_cnt++; d_only_bytes += in.elf_size;
+                if (batch_d2h) {
+                    dev_items.push_back({i, in.d_ptr, in.elf_size, cur_rel});
+                } else {
+                    auto td0 = tr_g ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+                    if (cudaMemcpy(h_dst, in.d_ptr, in.elf_size, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        return false;
+                    }
+                    if (tr_g) {
+                        d2h_ms_acc += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+                    }
+                    if (cudaMemcpyAsync(d_dst, in.d_ptr, in.elf_size, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
+                        return false;
+                    }
                 }
             } else {
                 return false;
@@ -609,6 +637,79 @@ bool store_wave_tu_cache(
         cur_rel += align16(in.elf_size);
     }
 
+    if (batch_d2h && !dev_items.empty()) {
+        // Group device-only entries into contiguous VRAM spans and perform 1 bulk pinned D2H per span!
+        struct PinnedStage {
+            uint8_t* ptr = nullptr;
+            size_t   cap = 0;
+            ~PinnedStage() { if (ptr) cudaFreeHost(ptr); }
+            uint8_t* ensure(size_t need) {
+                if (need <= cap) return ptr;
+                if (ptr) { cudaFreeHost(ptr); ptr = nullptr; cap = 0; }
+                size_t alloc_sz = (need + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+                if (cudaMallocHost(&ptr, alloc_sz) == cudaSuccess) { cap = alloc_sz; return ptr; }
+                return nullptr;
+            }
+        };
+        static PinnedStage s_batch_pin;
+
+        std::sort(dev_items.begin(), dev_items.end(), [](const DevCopyItem& a, const DevCopyItem& b) {
+            return reinterpret_cast<uintptr_t>(a.d_ptr) < reinterpret_cast<uintptr_t>(b.d_ptr);
+        });
+        auto td0 = tr_g ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+        size_t pos = 0;
+        while (pos < dev_items.size()) {
+            uintptr_t span_lo = reinterpret_cast<uintptr_t>(dev_items[pos].d_ptr);
+            uintptr_t span_hi = span_lo + dev_items[pos].size;
+            size_t end = pos + 1;
+            while (end < dev_items.size()) {
+                uintptr_t nxt_lo = reinterpret_cast<uintptr_t>(dev_items[end].d_ptr);
+                uintptr_t nxt_hi = nxt_lo + dev_items[end].size;
+                if (nxt_lo >= span_hi && (nxt_lo - span_hi) <= (64ULL << 10) &&
+                    (nxt_hi - span_lo) <= (32ULL << 20)) {
+                    if (nxt_hi > span_hi) span_hi = nxt_hi;
+                    end++;
+                } else {
+                    break;
+                }
+            }
+            size_t span_bytes = (size_t)(span_hi - span_lo);
+            uint8_t* pin = s_batch_pin.ensure(span_bytes);
+            if (pin) {
+                if (cudaMemcpy(pin, reinterpret_cast<const uint8_t*>(span_lo), span_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return false;
+                }
+                for (size_t k = pos; k < end; k++) {
+                    const auto& it = dev_items[k];
+                    size_t off = (size_t)(reinterpret_cast<uintptr_t>(it.d_ptr) - span_lo);
+                    std::memcpy(h_pack + it.rel_off, pin + off, it.size);
+                    if (!need_h2d) {
+                        if (cudaMemcpyAsync(d_pack + it.rel_off, it.d_ptr, it.size, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                for (size_t k = pos; k < end; k++) {
+                    const auto& it = dev_items[k];
+                    if (cudaMemcpy(h_pack + it.rel_off, it.d_ptr, it.size, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        return false;
+                    }
+                    if (!need_h2d) {
+                        if (cudaMemcpyAsync(d_pack + it.rel_off, it.d_ptr, it.size, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            pos = end;
+        }
+        if (tr_g) {
+            d2h_ms_acc += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+        }
+    }
+
+    auto tc_h2d0 = std::chrono::high_resolution_clock::now();
     if (need_h2d) {
         if (!gpucc::cache::mem_to_vram_parallel(h_pack, d_pack, cur_rel)) {
             return false;
@@ -616,6 +717,7 @@ bool store_wave_tu_cache(
     } else {
         CUDA_CHECK(cudaStreamSynchronize(0));
     }
+    auto tc_h2d1 = std::chrono::high_resolution_clock::now();
 
     sl->used = slab_base_off + cur_rel;
 
@@ -639,10 +741,21 @@ bool store_wave_tu_cache(
         }
     }
 
+    auto tc_p0 = std::chrono::high_resolution_clock::now();
     if (persist_to_disk && (n >= 8u || cur_rel >= (256ULL << 10))) {
         std::string fname = "tupack_" + make_pack_hex_key(digests) + ".gtup";
         st.loaded_pack_files.insert(fname);
         save_persistent_pack(digests, recs, h_pack, cur_rel);
+    }
+    if (tr_g) {
+        auto tc_p1 = std::chrono::high_resolution_clock::now();
+        double h2d_ms = std::chrono::duration<double, std::milli>(tc_h2d1 - tc_h2d0).count();
+        double persist_ms = std::chrono::duration<double, std::milli>(tc_p1 - tc_p0).count();
+        double tot_ms = std::chrono::duration<double, std::milli>(tc_p1 - tc_t0).count();
+        fprintf(stderr,
+            "[TRACE-G-B3] store_n=%zu packed_B=%zu | h_ptr=%zu(%zuB) d_only=%zu(%zuB,sync_d2h_ms=%.3f) | h2d_ms=%.3f persist_ms=%.3f total_ms=%.3f\n",
+            n, cur_rel, h_cnt, h_bytes, d_only_cnt, d_only_bytes, d2h_ms_acc, h2d_ms, persist_ms, tot_ms);
+        fflush(stderr);
     }
     return true;
 }
@@ -675,6 +788,21 @@ void release_tu_elf_cache() {
     TuElfCacheState& st = global_tu_cache();
     std::lock_guard<std::mutex> lk(st.mtx);
     st.clear_unlocked();
+}
+
+uint64_t immutable_id_for_hptr(const uint8_t* h_ptr) {
+    if (!h_ptr) return 0u;
+    TuElfCacheState& st = global_tu_cache();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    uintptr_t p = reinterpret_cast<uintptr_t>(h_ptr);
+    for (const auto& sl : st.slabs) {
+        if (!sl || !sl->h_base || sl->used == 0) continue;
+        uintptr_t base = reinterpret_cast<uintptr_t>(sl->h_base.get());
+        if (p >= base && (p - base) < sl->used) {
+            return (sl->slab_id << 32) | (uint64_t)(uint32_t)(p - base);
+        }
+    }
+    return 0u;
 }
 
 } // namespace tucache

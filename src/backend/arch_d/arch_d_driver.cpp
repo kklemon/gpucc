@@ -18,12 +18,15 @@
 #include "backend/ir/ir_passes.hpp"
 #include "backend/elf/elf_emit.hpp"
 #include "host/verify/ir_elf_verify.hpp"
+#include "host/vfs/persistent_cache.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <sys/mman.h>
 #include <vector>
 
 namespace arch_d {
@@ -31,9 +34,58 @@ ArchDPool g_arch_d_pool;
 } // namespace arch_d
 
 namespace {
-static uint8_t* s_wide_pinned[2]     = {nullptr, nullptr};
-static size_t   s_wide_pinned_cap[2] = {0, 0};
-static uint32_t s_wide_pinned_slot   = 0;
+static uint8_t* s_wide_pinned[2]      = {nullptr, nullptr};
+static size_t   s_wide_pinned_cap[2]  = {0, 0};
+static uint32_t s_wide_pinned_slot    = 0;
+static uint8_t* s_view_mini_pin[2]    = {nullptr, nullptr};
+static size_t   s_view_mini_cap[2]    = {0, 0};
+static bool     s_view_mini_thp[2]    = {false, false};
+static uint32_t s_view_mini_slot      = 0;
+static DevBuf   s_view_is_pure_buf;
+static DevBuf   s_view_layouts_buf;
+static DevBuf   s_view_meta_buf;
+static std::atomic<uint64_t> s_next_vram_view_id{1u};
+
+static uint8_t* ad_ensure_view_mini_pinned(uint32_t sl_idx, size_t need_bytes) {
+    if (need_bytes == 0) return nullptr;
+    if (s_view_mini_pin[sl_idx] && need_bytes <= s_view_mini_cap[sl_idx]) {
+        return s_view_mini_pin[sl_idx];
+    }
+    if (s_view_mini_pin[sl_idx]) {
+        if (s_view_mini_thp[sl_idx]) {
+            cudaHostUnregister(s_view_mini_pin[sl_idx]);
+            std::free(s_view_mini_pin[sl_idx]);
+        } else {
+            cudaFreeHost(s_view_mini_pin[sl_idx]);
+        }
+        s_view_mini_pin[sl_idx] = nullptr;
+        s_view_mini_cap[sl_idx] = 0;
+        s_view_mini_thp[sl_idx] = false;
+    }
+    size_t want = (need_bytes + (8ULL << 20)) & ~(size_t(4095));
+    if (want >= (2ULL << 20)) {
+        size_t thp_sz = (want + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+        void* p = nullptr;
+        if (::posix_memalign(&p, 2ULL << 20, thp_sz) == 0 && p) {
+            ::madvise(p, thp_sz, MADV_HUGEPAGE);
+            volatile char* vp = static_cast<volatile char*>(p);
+            for (size_t off = 0; off < thp_sz; off += (2ULL << 20)) vp[off] = 0;
+            if (cudaHostRegister(p, thp_sz, cudaHostRegisterDefault) == cudaSuccess) {
+                s_view_mini_pin[sl_idx] = static_cast<uint8_t*>(p);
+                s_view_mini_cap[sl_idx] = thp_sz;
+                s_view_mini_thp[sl_idx] = true;
+                return s_view_mini_pin[sl_idx];
+            }
+            std::free(p);
+        }
+    }
+    if (cudaMallocHost(&s_view_mini_pin[sl_idx], want) == cudaSuccess) {
+        s_view_mini_cap[sl_idx] = want;
+        s_view_mini_thp[sl_idx] = false;
+        return s_view_mini_pin[sl_idx];
+    }
+    return nullptr;
+}
 static std::shared_ptr<std::vector<char>> s_cached_pch_src;
 static const char*                        s_cached_pch_dptr = nullptr;
 static uint32_t                           s_cached_pch_sz   = 0;
@@ -2108,6 +2160,11 @@ static void run_d4_emit_elf_and_d2h(
     cudaEvent_t ev_mini_d2h_pending = nullptr,
     bool* keep_elf_buf_in_vram = nullptr)
 {
+    const bool views_on     = gpucc_exp_views_enabled();
+    const bool verify_views = gpucc_views_verify_enabled();
+    const bool is_klink_vram = (bopt && bopt->vram_link_arena && bopt->vram_link_arena->skip_hybrid_h2d);
+    const bool use_views_d4 = is_klink_vram && (views_on || verify_views);
+
     ElfOutputDesc* d_elf_out  = S.P.elf_out.ensure<ElfOutputDesc>(S.num_tus);
     uint32_t*      d_elf_szs  = S.P.elf_szs.ensure<uint32_t>(S.num_tus + 1);
     uint32_t*      d_elf_offs = S.P.elf_offs.ensure<uint32_t>(S.num_tus + 1);
@@ -2121,16 +2178,369 @@ static void run_d4_emit_elf_and_d2h(
     CUDA_CHECK(cudaEventRecord(S.P.ev0));
     if (S.tr) CUDA_CHECK(cudaEventRecord(ee_0));
     arch_d::launch_elf_layout_tus(S.num_tus, S.d_tus, S.d_envs, S.d_jobs, S.total_funcs, S.d_reloc_arena, S.ts.d_src, d_elf_out, d_elf_szs, S.d_sym_map, S.max_syms_tu);
-    if (S.tr) CUDA_CHECK(cudaEventRecord(ee_1));
-    gpu_prim::exclusive_sum(S.P.cub_tmp, d_elf_szs, d_elf_offs, S.num_tus + 1);
+    arch_d::GpuViewTuLayout* d_vlayouts_pre = nullptr;
+    if (use_views_d4) {
+        // Compute view layouts for all TUs in ~0.015ms immediately after elf_layout_tus
+        // (overlapped with ev_mini_d2h_pending; skips unused exclusive_sum & 2nd GPU sync!).
+        d_vlayouts_pre = s_view_layouts_buf.ensure<arch_d::GpuViewTuLayout>(S.num_tus);
+        arch_d::launch_view_layout_tus(S.num_tus, S.d_envs, d_elf_out, nullptr, d_vlayouts_pre);
+    } else {
+        if (S.tr) CUDA_CHECK(cudaEventRecord(ee_1));
+        gpu_prim::exclusive_sum(S.P.cub_tmp, d_elf_szs, d_elf_offs, S.num_tus + 1);
+    }
+    if (use_views_d4 && S.tr) CUDA_CHECK(cudaEventRecord(ee_1));
 
-    // While stream 0 executes elf_layout_tus + exclusive_sum (~4.8 ms), finish async MiniPack D2H
+    // While stream 0 executes elf_layout_tus + exclusive_sum/view_layout (~1-4 ms), finish async MiniPack D2H
     // and launch CPU Mini-GAS cache lookup / pre-assembly concurrently!
     if (ev_mini_d2h_pending) {
         CUDA_CHECK(cudaEventSynchronize(ev_mini_d2h_pending));
         if (!mini_pack.tus.empty()) {
             pre_asm = arch_d::start_preassemble_mini_pack(std::move(mini_pack));
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Task G: Direct Compiler-to-Linker VramObjView Path (GPUCC_EXPERIMENTS=views
+    // or GPUCC_VIEWS_VERIFY=1 on integrated --gpu-ld kernel links)
+    // -------------------------------------------------------------------------
+    const bool poison_views = gpucc_views_poison_scratch_enabled();
+    const bool tr_g         = (getenv("GPUCC_TRACE_G") != nullptr);
+    if (use_views_d4) {
+        VramLinkArena* arena = bopt->vram_link_arena;
+        const auto& mp_ref = pre_asm ? arch_d::get_preassembled_mini_pack(*pre_asm) : mini_pack;
+        std::vector<uint8_t> tu_mode(S.num_tus, 0u);
+        for (const auto& sl : mp_ref.tus) tu_mode[sl.tu_id] = 1u;
+        for (const auto& fi : full_asm_inputs) tu_mode[fi.tu_id] = 2u;
+
+        const bool tu_cache_active =
+            gpucc::cache::is_cache_enabled() && !gpucc::cache::is_cold_cache() &&
+            (getenv("GPUCC_NO_TU_CACHE") == nullptr);
+        const bool elide_pure_elf = views_on && !verify_views && !bopt->verify_elf && !tu_cache_active;
+        const bool emit_views_now = elide_pure_elf || verify_views;
+
+        std::vector<ElfOutputDesc> h_elf_out(S.num_tus);
+        std::vector<arch_d::GpuViewTuLayout> h_vlayouts;
+        CUDA_CHECK(cudaMemcpyAsync(h_elf_out.data(), d_elf_out, sizeof(ElfOutputDesc) * S.num_tus, cudaMemcpyDeviceToHost));
+        if (emit_views_now) {
+            h_vlayouts.resize(S.num_tus);
+            CUDA_CHECK(cudaMemcpyAsync(h_vlayouts.data(), d_vlayouts_pre, sizeof(arch_d::GpuViewTuLayout) * S.num_tus, cudaMemcpyDeviceToHost));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(0));
+
+        std::vector<uint8_t> h_is_pure(S.num_tus, 0u);
+        uint32_t n_pure = 0u;
+        uint64_t pure_elf_bytes = 0u;
+        uint64_t mini_elf_bytes = 0u;
+        uint64_t code_sum = 0u;
+        for (uint32_t i = 0; i < S.num_tus; i++) {
+            code_sum += h_elf_out[i].text_size;
+            if (tu_mode[i] == 0u && h_elf_out[i].out_size > 0u) {
+                h_is_pure[i] = 1u;
+                n_pure++;
+                pure_elf_bytes += h_elf_out[i].out_size;
+            } else if (tu_mode[i] == 1u) {
+                mini_elf_bytes += h_elf_out[i].out_size;
+            }
+        }
+        prof.total_code_bytes = code_sum;
+
+        // Pack offsets contiguously:
+        // - elide_pure_elf: d_elf_buf holds ONLY Mini-GAS TUs contiguously [0 .. mini_elf_bytes)!
+        // - dual mode: d_elf_buf holds pure-GPU TUs contiguously [0 .. pure_elf_bytes)
+        //              followed by Mini-GAS TUs contiguously [pure_elf_bytes .. pure+mini)!
+        std::vector<uint32_t> h_packed_offs(S.num_tus + 1, 0u);
+        std::vector<uint32_t> h_mini_local_offs(S.num_tus, 0u);
+        uint32_t cur_off = 0u;
+        if (!elide_pure_elf) {
+            for (uint32_t i = 0; i < S.num_tus; i++) {
+                if (tu_mode[i] == 0u && h_elf_out[i].out_size > 0u) {
+                    h_packed_offs[i] = cur_off;
+                    cur_off += h_elf_out[i].out_size;
+                }
+            }
+        }
+        uint32_t mini_base_in_elf = cur_off;
+        for (uint32_t i = 0; i < S.num_tus; i++) {
+            if (tu_mode[i] == 1u && h_elf_out[i].out_size > 0u) {
+                h_packed_offs[i] = cur_off;
+                h_mini_local_offs[i] = cur_off - mini_base_in_elf;
+                cur_off += h_elf_out[i].out_size;
+            }
+        }
+        uint32_t total_elf_bytes = cur_off;
+        h_packed_offs[S.num_tus] = total_elf_bytes;
+        if (total_elf_bytes > 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(d_elf_offs, h_packed_offs.data(), sizeof(uint32_t) * (S.num_tus + 1), cudaMemcpyHostToDevice));
+        }
+
+        uint8_t* d_is_pure = nullptr;
+        arch_d::GpuViewTuLayout* d_vlayouts = d_vlayouts_pre;
+        uint32_t tot_secs = 0u, tot_syms = 0u, tot_relas = 0u, tot_shstr = 0u, tot_str = 0u, tot_payload = 0u;
+        size_t off_secs = 0, off_syms = 0, off_relas = 0, off_shstr = 0, off_str = 0, tot_meta_bytes = 0;
+        uint8_t* d_pure_payload = nullptr;
+        uint8_t* d_view_meta = nullptr;
+
+        if (emit_views_now && n_pure > 0u) {
+            d_is_pure = s_view_is_pure_buf.ensure<uint8_t>(S.num_tus);
+            CUDA_CHECK(cudaMemcpyAsync(d_is_pure, h_is_pure.data(), S.num_tus, cudaMemcpyHostToDevice));
+
+            auto a16 = [](size_t v) -> size_t { return (v + 15ULL) & ~size_t(15ULL); };
+            for (uint32_t i = 0; i < S.num_tus; i++) {
+                auto& vl = h_vlayouts[i];
+                if (!h_is_pure[i] || !vl.active) {
+                    vl.active = 0u;
+                    continue;
+                }
+                vl.sec_base     = tot_secs;    tot_secs    += vl.num_secs;
+                vl.sym_base     = tot_syms;    tot_syms    += vl.num_syms;
+                vl.rela_base    = tot_relas;   tot_relas   += vl.num_relas;
+                vl.shstr_base   = tot_shstr;   tot_shstr   += vl.shstr_size;
+                vl.str_base     = tot_str;     tot_str     += vl.strtab_size;
+                vl.payload_base = tot_payload; tot_payload += vl.payload_size;
+            }
+            off_secs       = 0;
+            off_syms       = a16(off_secs  + (size_t)tot_secs  * sizeof(VramViewSecDesc));
+            off_relas      = a16(off_syms  + (size_t)tot_syms  * sizeof(VramViewSymDesc));
+            off_shstr      = a16(off_relas + (size_t)tot_relas * sizeof(VramViewRelaDesc));
+            off_str        = a16(off_shstr + (size_t)tot_shstr);
+            tot_meta_bytes = a16(off_str   + (size_t)tot_str);
+
+            CUDA_CHECK(cudaMemcpyAsync(d_vlayouts, h_vlayouts.data(), sizeof(arch_d::GpuViewTuLayout) * S.num_tus, cudaMemcpyHostToDevice));
+            if (tot_payload > 0u) {
+                d_pure_payload = arena->alloc_device(tot_payload, 16);
+                CUDA_CHECK(cudaMemsetAsync(d_pure_payload, 0, tot_payload));
+            }
+            if (tot_meta_bytes > 0u) {
+                d_view_meta = s_view_meta_buf.ensure<uint8_t>(tot_meta_bytes);
+                CUDA_CHECK(cudaMemsetAsync(d_view_meta, 0, tot_meta_bytes));
+            }
+        }
+
+        uint8_t* d_elf_buf = nullptr;
+        if (total_elf_bytes > 0u) {
+            d_elf_buf = ad_ensure_pooled<uint8_t>(S.P.elf_buf, total_elf_bytes + 64);
+            CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
+        }
+
+        if (S.tr) CUDA_CHECK(cudaEventRecord(ee_2));
+        if (total_elf_bytes > 0u) {
+            const uint8_t* skip_ptr = elide_pure_elf ? d_is_pure : nullptr;
+            arch_d::launch_elf_emit_tus(S.num_tus, S.d_tus, S.d_envs, S.d_jobs, S.d_code_arena, S.d_reloc_arena,
+                                        S.ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, S.d_sym_map, S.max_syms_tu, 0u, skip_ptr);
+        }
+        if (emit_views_now && n_pure > 0u && d_view_meta) {
+            arch_d::launch_view_emit_tus(
+                S.num_tus, S.d_tus, S.d_envs, S.d_jobs, S.d_code_arena, S.d_reloc_arena,
+                S.ts.d_src, d_elf_out, d_vlayouts, d_pure_payload,
+                reinterpret_cast<VramViewSecDesc*>(d_view_meta + off_secs),
+                reinterpret_cast<VramViewSymDesc*>(d_view_meta + off_syms),
+                reinterpret_cast<VramViewRelaDesc*>(d_view_meta + off_relas),
+                reinterpret_cast<char*>(d_view_meta + off_shstr),
+                reinterpret_cast<char*>(d_view_meta + off_str),
+                S.d_sym_map, S.max_syms_tu,
+                elide_pure_elf ? 1u : 0u);
+        }
+        if (S.tr) CUDA_CHECK(cudaEventRecord(ee_3));
+        if (total_elf_bytes > 0u) {
+            const uint8_t* skip_ptr = elide_pure_elf ? d_is_pure : nullptr;
+            arch_d::launch_elf_emit_funcs(S.total_funcs, S.d_envs, S.d_jobs, S.d_code_arena, S.d_reloc_arena,
+                                          d_elf_out, d_elf_buf, S.d_sym_map, S.max_syms_tu, skip_ptr);
+        }
+        if (emit_views_now && n_pure > 0u && d_view_meta) {
+            arch_d::launch_view_emit_funcs(
+                S.total_funcs, S.d_envs, S.d_jobs, S.d_code_arena, S.d_reloc_arena,
+                d_vlayouts, d_pure_payload,
+                reinterpret_cast<VramViewRelaDesc*>(d_view_meta + off_relas),
+                S.d_sym_map, S.max_syms_tu);
+        }
+        void* ready_ev = (emit_views_now && n_pure > 0u) ? arena->record_view_ready_event() : nullptr;
+        if (S.tr) CUDA_CHECK(cudaEventRecord(ee_4));
+        CUDA_CHECK(cudaEventRecord(S.P.ev1));
+        CUDA_CHECK(cudaEventSynchronize(S.P.ev1));
+        float fms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&fms, S.P.ev0, S.P.ev1));
+        prof.gpu_elf_build_ms = fms;
+        if (s_ev_opt_pending) {
+            float oms = 0;
+            CUDA_CHECK(cudaEventElapsedTime(&oms, s_ev_opt0, s_ev_opt1));
+            prof.gpu_ir_opt_regalloc_ms = oms;
+            s_ev_opt_pending = false;
+        }
+        if (S.tr) {
+            float e1=0, e2=0, e3=0, e4=0;
+            cudaEventElapsedTime(&e1, ee_0, ee_1);
+            cudaEventElapsedTime(&e2, ee_1, ee_2);
+            cudaEventElapsedTime(&e3, ee_2, ee_3);
+            cudaEventElapsedTime(&e4, ee_3, ee_4);
+            fprintf(stderr, "[TRACE] ELF/Views done (%.2fms [layout=%.2f scan+zero=%.2f emitMeta=%.2f emitFuncs=%.2f] elf_bytes=%.2fMB view_meta=%.2fMB view_pay=%.2fMB)\n",
+                    fms, e1, e2, e3, e4, total_elf_bytes / (1024.0 * 1024.0),
+                    tot_meta_bytes / (1024.0 * 1024.0), tot_payload / (1024.0 * 1024.0));
+            fflush(stderr);
+            cudaEventDestroy(ee_0); cudaEventDestroy(ee_1); cudaEventDestroy(ee_2);
+            cudaEventDestroy(ee_3); cudaEventDestroy(ee_4);
+        }
+
+        auto td0 = std::chrono::high_resolution_clock::now();
+        out.tu_off.resize(S.num_tus);
+        out.tu_size.resize(S.num_tus);
+        out.tu_text_size.resize(S.num_tus);
+        out.total_bytes = total_elf_bytes;
+        for (uint32_t i = 0; i < S.num_tus; i++) {
+            out.tu_off[i]       = h_packed_offs[i];
+            out.tu_size[i]      = h_elf_out[i].out_size;
+            out.tu_text_size[i] = h_elf_out[i].text_size;
+        }
+
+        // 1) Pure-GPU TUs: compact single-DMA view metadata transfer (and D2D pure ELF only in dual mode!)
+        double view_d2h_ms = 0.0;
+        double pure_d2d_ms = 0.0;
+        uint8_t* d_pure_elf_dst = nullptr;
+        if (!elide_pure_elf && n_pure > 0u && pure_elf_bytes > 0u && d_elf_buf) {
+            auto td2d0 = std::chrono::high_resolution_clock::now();
+            d_pure_elf_dst = arena->append_d2d(d_elf_buf, (size_t)pure_elf_bytes, 16);
+            auto td2d1 = std::chrono::high_resolution_clock::now();
+            pure_d2d_ms = std::chrono::duration<double, std::milli>(td2d1 - td2d0).count();
+            arena->vram_d2d_ms += pure_d2d_ms;
+            arena->d2d_bytes += pure_elf_bytes;
+        }
+
+        VramViewWaveSlab* wslab_ptr = nullptr;
+        if (emit_views_now && n_pure > 0u && tot_meta_bytes > 0u && d_view_meta) {
+            auto tvd0 = std::chrono::high_resolution_clock::now();
+            auto wslab = std::make_unique<VramViewWaveSlab>();
+            uint8_t* h_meta = arena->alloc_view_pinned_host(tot_meta_bytes, 16);
+            if (h_meta) {
+                wslab->pinned_meta = h_meta;
+                wslab->pinned_meta_sz = tot_meta_bytes;
+            } else {
+                wslab->meta_blob.resize(tot_meta_bytes);
+                h_meta = wslab->meta_blob.data();
+            }
+            CUDA_CHECK(cudaMemcpy(h_meta, d_view_meta, tot_meta_bytes, cudaMemcpyDeviceToHost));
+            auto tvd1 = std::chrono::high_resolution_clock::now();
+            view_d2h_ms = std::chrono::duration<double, std::milli>(tvd1 - tvd0).count();
+
+            wslab->d2h_meta_bytes     = tot_meta_bytes;
+            wslab->vram_payload_bytes = tot_payload;
+            wslab->elided_elf_bytes   = elide_pure_elf ? pure_elf_bytes : 0u;
+            wslab->views.reserve(n_pure);
+
+            const auto* base_secs  = reinterpret_cast<const VramViewSecDesc*>(h_meta + off_secs);
+            const auto* base_syms  = reinterpret_cast<const VramViewSymDesc*>(h_meta + off_syms);
+            const auto* base_relas = reinterpret_cast<const VramViewRelaDesc*>(h_meta + off_relas);
+            const char* base_shstr = reinterpret_cast<const char*>(h_meta + off_shstr);
+            const char* base_str   = reinterpret_cast<const char*>(h_meta + off_str);
+
+            for (uint32_t i = 0; i < S.num_tus; i++) {
+                if (!h_vlayouts[i].active) continue;
+                const auto& vl = h_vlayouts[i];
+                uint32_t orig_idx = bopt->wave_orig_indices ? bopt->wave_orig_indices[i] : i;
+                VramObjView v{};
+                v.version         = VRAM_OBJ_VIEW_VERSION;
+                v.tu_index        = orig_idx;
+                v.view_id         = s_next_vram_view_id.fetch_add(1u, std::memory_order_relaxed);
+                v.slab_generation = arena->generation;
+                v.num_secs        = vl.num_secs;
+                v.num_syms        = vl.num_syms;
+                v.sym_local_cnt   = vl.sym_local_cnt;
+                v.num_relas       = vl.num_relas;
+                v.shstrtab_sz     = vl.shstr_size;
+                v.strtab_sz       = vl.strtab_size;
+                v.elf_size        = h_elf_out[i].out_size;
+                v.secs            = base_secs  + vl.sec_base;
+                v.syms            = base_syms  + vl.sym_base;
+                v.relas           = base_relas + vl.rela_base;
+                v.shstrtab        = base_shstr + vl.shstr_base;
+                v.strtab          = base_str   + vl.str_base;
+                v.d_elf_base      = (!elide_pure_elf && d_pure_elf_dst) ? (d_pure_elf_dst + h_packed_offs[i]) : nullptr;
+                v.ready_event     = ready_ev;
+                v.valid           = true;
+                wslab->views.push_back(v);
+            }
+            arena->view_meta_d2h_bytes   += tot_meta_bytes;
+            arena->view_payload_bytes    += tot_payload;
+            arena->view_elided_elf_bytes += wslab->elided_elf_bytes;
+            arena->view_slabs.push_back(std::move(wslab));
+            wslab_ptr = arena->view_slabs.back().get();
+        }
+
+        arena->pure_gpu_tus += n_pure;
+        size_t view_cursor = 0;
+        for (uint32_t i = 0; i < S.num_tus; i++) {
+            if (tu_mode[i] != 0u) continue;
+            uint32_t orig_idx = bopt->wave_orig_indices ? bopt->wave_orig_indices[i] : i;
+            if (orig_idx >= arena->compiled_tu_objs.size()) {
+                arena->compiled_tu_objs.resize(orig_idx + 1);
+            }
+            VramObjDesc& desc = arena->compiled_tu_objs[orig_idx];
+            desc.tu_index = orig_idx;
+            desc.origin   = 0u;
+            desc.size     = h_elf_out[i].out_size;
+            desc.h_ptr    = nullptr;
+            desc.d_ptr    = (!elide_pure_elf && desc.size > 0u && d_pure_elf_dst)
+                                ? (d_pure_elf_dst + h_packed_offs[i])
+                                : nullptr;
+            desc.view     = (wslab_ptr && h_is_pure[i] && view_cursor < wslab_ptr->views.size())
+                                ? &wslab_ptr->views[view_cursor++]
+                                : nullptr;
+            if (bopt->input_names && orig_idx < bopt->input_names->size()) {
+                desc.name = (*bopt->input_names)[orig_idx];
+                desc.obj_basename = fast_stem(desc.name) + ".o";
+            }
+        }
+
+        // 2) Hybrid Mini-GAS / Full-GAS TUs: 1 SINGLE contiguous D2H DMA for all Mini-GAS TUs!
+        double mini_d2h_ms = 0.0;
+        if (!mp_ref.tus.empty() || !full_asm_inputs.empty()) {
+            auto tmd0 = std::chrono::high_resolution_clock::now();
+            uint8_t* pin_mini = nullptr;
+            std::vector<uint8_t> mini_base_buf;
+            if (mini_elf_bytes > 0u && d_elf_buf) {
+                uint32_t sl_idx = 0u;
+                if (S.num_tus >= 1000u) {
+                    sl_idx = 0u;
+                    s_view_mini_slot = 1u; // Guarantee the next wave uses slot 1!
+                } else {
+                    sl_idx = (s_view_mini_slot++) & 1u;
+                }
+                pin_mini = ad_ensure_view_mini_pinned(sl_idx, (size_t)mini_elf_bytes);
+                if (!pin_mini) mini_base_buf.resize((size_t)mini_elf_bytes);
+                uint8_t* dst_base = pin_mini ? pin_mini : mini_base_buf.data();
+                CUDA_CHECK(cudaMemcpy(dst_base, d_elf_buf + mini_base_in_elf, (size_t)mini_elf_bytes, cudaMemcpyDeviceToHost));
+            }
+            auto tmd1 = std::chrono::high_resolution_clock::now();
+            mini_d2h_ms = std::chrono::duration<double, std::milli>(tmd1 - tmd0).count();
+            arena->hybrid_d2h_bytes += mini_elf_bytes;
+            arch_d::attach_hybrid_ram_finalizer(
+                out, S.num_tus,
+                pin_mini, std::move(mini_base_buf), std::move(h_mini_local_offs), out.tu_size,
+                bopt->wave_orig_indices,
+                std::move(mini_pack), std::move(full_asm_inputs), std::move(lazy_pch_src),
+                std::move(pre_asm));
+        }
+
+        // Optional scratch poisoning test: prove ZERO VramObjView pointers dangle into wave-local buffers!
+        if (poison_views) {
+            if (d_elf_buf && total_elf_bytes > 0u) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0xDE, total_elf_bytes));
+            if (d_view_meta && tot_meta_bytes > 0u) CUDA_CHECK(cudaMemsetAsync(d_view_meta, 0xDE, tot_meta_bytes));
+            if (S.d_code_arena && S.P.code_arena.cap > 0u) CUDA_CHECK(cudaMemsetAsync(S.d_code_arena, 0xDE, S.P.code_arena.cap));
+            if (S.d_reloc_arena && S.P.reloc_arena.cap > 0u) CUDA_CHECK(cudaMemsetAsync(S.d_reloc_arena, 0xDE, S.P.reloc_arena.cap));
+            CUDA_CHECK(cudaStreamSynchronize(0));
+        }
+
+        auto td1 = std::chrono::high_resolution_clock::now();
+        prof.d2h_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        if (tr_g) {
+            fprintf(stderr,
+                "[TRACE-G-B1] mode=%s tus=%u pure=%u mini=%zu full=%zu | elf_gpu_ms=%.3f total_elf_B=%u pure_elf_B=%llu view_meta_B=%zu view_pay_B=%u mini_B=%llu | view_d2h_ms=%.3f mini_d2h_ms=%.3f d2d_ms=%.3f d4_d2h_ms=%.3f\n",
+                elide_pure_elf ? "views_direct" : (verify_views ? "views_verify" : "views_cached_pack"),
+                S.num_tus, n_pure, mp_ref.tus.size(), full_asm_inputs.size(),
+                prof.gpu_elf_build_ms, total_elf_bytes, (unsigned long long)pure_elf_bytes,
+                tot_meta_bytes, tot_payload, (unsigned long long)mini_elf_bytes,
+                view_d2h_ms, mini_d2h_ms, pure_d2d_ms, prof.d2h_ms);
+            fflush(stderr);
+        }
+        return;
     }
 
     uint32_t total_elf_bytes = 0;
@@ -2189,6 +2599,7 @@ static void run_d4_emit_elf_and_d2h(
     // Pure-GPU TUs NEVER get copied D2H! Copy their d_elf_buf slice D2D into VramLinkArena,
     // and D2H ONLY the Mini-GAS TU slices (into reusable pinned host memory) for parallel RAM finalization.
     if (bopt && bopt->vram_link_arena) {
+        const bool tr_g = (getenv("GPUCC_TRACE_G") != nullptr);
         VramLinkArena* arena = bopt->vram_link_arena;
         const auto& mp_ref = pre_asm ? arch_d::get_preassembled_mini_pack(*pre_asm) : mini_pack;
         std::vector<uint8_t> tu_mode(S.num_tus, 0u);
@@ -2202,6 +2613,7 @@ static void run_d4_emit_elf_and_d2h(
                                        bopt->input_names &&
                                        (S.num_tus == bopt->input_names->size());
         if (single_wave_klink) {
+            auto tsw0 = std::chrono::high_resolution_clock::now();
             uint8_t* pin_all = nullptr;
             std::vector<uint8_t> fallback_all;
             if (total_elf_bytes > 0u) {
@@ -2213,11 +2625,14 @@ static void run_d4_emit_elf_and_d2h(
                     CUDA_CHECK(cudaMemcpy(fallback_all.data(), d_elf_buf, total_elf_bytes, cudaMemcpyDeviceToHost));
                 }
             }
+            auto tsw1 = std::chrono::high_resolution_clock::now();
             const uint8_t* host_base = pin_all ? pin_all : (fallback_all.empty() ? nullptr : fallback_all.data());
             uint32_t n_pure = 0u;
+            uint64_t pure_bytes = 0u;
             for (uint32_t i = 0; i < S.num_tus; i++) {
                 if (tu_mode[i] != 0u) continue;
                 n_pure++;
+                pure_bytes += h_elf_out[i].out_size;
                 uint32_t orig_idx = bopt->wave_orig_indices ? bopt->wave_orig_indices[i] : i;
                 if (orig_idx >= arena->compiled_tu_objs.size()) {
                     arena->compiled_tu_objs.resize(orig_idx + 1);
@@ -2241,8 +2656,8 @@ static void run_d4_emit_elf_and_d2h(
             if (!pin_all && !fallback_all.empty()) {
                 arena->host_slabs.push_back(std::move(fallback_all));
             }
+            size_t mini_bytes = 0;
             if (!mp_ref.tus.empty() || !full_asm_inputs.empty()) {
-                size_t mini_bytes = 0;
                 for (const auto& sl : mp_ref.tus) mini_bytes += h_elf_out[sl.tu_id].out_size;
                 arena->hybrid_d2h_bytes += mini_bytes;
                 std::vector<uint8_t> empty_mini_buf;
@@ -2256,6 +2671,15 @@ static void run_d4_emit_elf_and_d2h(
             }
             auto td1 = std::chrono::high_resolution_clock::now();
             prof.d2h_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+            if (tr_g) {
+                double dma_ms = std::chrono::duration<double, std::milli>(tsw1 - tsw0).count();
+                fprintf(stderr,
+                    "[TRACE-G-B1] mode=single_wave tus=%u pure=%u mini=%zu full=%zu | elf_gpu_ms=%.3f total_elf_B=%u pure_B=%llu mini_B=%zu | full_d2h_B=%u full_d2h_ms=%.3f d2d_B=0 d2d_ms=0.000 d4_d2h_ms=%.3f\n",
+                    S.num_tus, n_pure, mp_ref.tus.size(), full_asm_inputs.size(),
+                    prof.gpu_elf_build_ms, total_elf_bytes, (unsigned long long)pure_bytes, mini_bytes,
+                    total_elf_bytes, dma_ms, prof.d2h_ms);
+                fflush(stderr);
+            }
             return;
         }
 
@@ -2263,10 +2687,12 @@ static void run_d4_emit_elf_and_d2h(
         uint32_t min_pure_off = UINT32_MAX;
         uint32_t max_pure_end = 0u;
         uint32_t n_pure = 0u;
+        uint64_t pure_bytes = 0u;
         for (uint32_t i = 0; i < S.num_tus; i++) {
             if (tu_mode[i] != 0u) continue;
             n_pure++;
             uint32_t sz = h_elf_out[i].out_size;
+            pure_bytes += sz;
             if (sz > 0u) {
                 if (h_elf_out[i].out_off < min_pure_off) min_pure_off = h_elf_out[i].out_off;
                 uint32_t end = h_elf_out[i].out_off + sz;
@@ -2276,12 +2702,14 @@ static void run_d4_emit_elf_and_d2h(
 
         uint8_t* d_pure_dst = nullptr;
         size_t pure_span = 0;
+        double this_d2d_ms = 0.0;
         if (n_pure > 0u && max_pure_end > min_pure_off) {
             auto td2d0 = std::chrono::high_resolution_clock::now();
             pure_span = (size_t)(max_pure_end - min_pure_off);
             d_pure_dst = arena->append_d2d(d_elf_buf + min_pure_off, pure_span, 16);
             auto td2d1 = std::chrono::high_resolution_clock::now();
-            arena->vram_d2d_ms += std::chrono::duration<double, std::milli>(td2d1 - td2d0).count();
+            this_d2d_ms = std::chrono::duration<double, std::milli>(td2d1 - td2d0).count();
+            arena->vram_d2d_ms += this_d2d_ms;
             arena->d2d_bytes += pure_span;
         }
         arena->pure_gpu_tus += n_pure;
@@ -2306,8 +2734,10 @@ static void run_d4_emit_elf_and_d2h(
         }
 
         // 2) Hybrid Mini-GAS / Full-GAS TUs: selective D2H ONLY for Mini-GAS slices into pinned memory!
+        size_t mini_d2h_bytes = 0;
+        double mini_d2h_ms = 0.0;
         if (!mp_ref.tus.empty() || !full_asm_inputs.empty()) {
-            size_t mini_d2h_bytes = 0;
+            auto tmd0 = std::chrono::high_resolution_clock::now();
             std::vector<uint32_t> mini_local_off(S.num_tus, 0u);
             for (const auto& sl : mp_ref.tus) {
                 mini_local_off[sl.tu_id] = (uint32_t)mini_d2h_bytes;
@@ -2345,6 +2775,8 @@ static void run_d4_emit_elf_and_d2h(
                 }
                 CUDA_CHECK(cudaStreamSynchronize(0));
             }
+            auto tmd1 = std::chrono::high_resolution_clock::now();
+            mini_d2h_ms = std::chrono::duration<double, std::milli>(tmd1 - tmd0).count();
             arena->hybrid_d2h_bytes += mini_d2h_bytes;
             arch_d::attach_hybrid_ram_finalizer(
                 out, S.num_tus,
@@ -2356,6 +2788,14 @@ static void run_d4_emit_elf_and_d2h(
 
         auto td1 = std::chrono::high_resolution_clock::now();
         prof.d2h_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        if (tr_g) {
+            fprintf(stderr,
+                "[TRACE-G-B1] mode=multi_wave tus=%u pure=%u mini=%zu full=%zu | elf_gpu_ms=%.3f total_elf_B=%u pure_B=%llu pure_span_B=%zu mini_B=%zu | mini_d2h_ms=%.3f d2d_ms=%.3f d4_d2h_ms=%.3f\n",
+                S.num_tus, n_pure, mp_ref.tus.size(), full_asm_inputs.size(),
+                prof.gpu_elf_build_ms, total_elf_bytes, (unsigned long long)pure_bytes, pure_span, mini_d2h_bytes,
+                mini_d2h_ms, this_d2d_ms, prof.d2h_ms);
+            fflush(stderr);
+        }
         return;
     }
 

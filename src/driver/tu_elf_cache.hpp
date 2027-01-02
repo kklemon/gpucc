@@ -88,5 +88,9 @@ bool has_any_tu_cache_data();
 // Release all cached VRAM + Host slabs (called on daemon cache invalidation or clean exit)
 void release_tu_elf_cache();
 
+// Returns a globally unique monotonic non-zero immutable ID if h_ptr resides in a live
+// immutable TuCache DualSlab (used by gpu_kernel_link to bypass 128-bit ELF re-hashing).
+uint64_t immutable_id_for_hptr(const uint8_t* h_ptr);
+
 } // namespace tucache
 } // namespace gpucc

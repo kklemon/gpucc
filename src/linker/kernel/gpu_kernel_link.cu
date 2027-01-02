@@ -231,6 +231,8 @@ struct ParsedObj {
     std::string name;
     const uint8_t* data = nullptr;
     const uint8_t* dev_data = nullptr;
+    const VramObjView* view = nullptr;
+    bool use_view_relas = false;
     size_t size = 0;
     bool included = false;
     int archive_group = -1;
@@ -250,7 +252,99 @@ struct ParsedObj {
     std::vector<ObjRela> relas;
     std::vector<uint32_t> ref_global_sym_indices;
     std::vector<int32_t> sec_to_insec;
+
+    size_t rela_count() const {
+        return (use_view_relas && view) ? (size_t)view->num_relas : relas.size();
+    }
 };
+
+static bool ingest_vram_view(ParsedObj& o, const VramObjView& v, bool collect_ksym, std::string& err) {
+    if (!v.valid || v.version != VRAM_OBJ_VIEW_VERSION) {
+        err = "Invalid or unsupported VramObjView version (" + std::to_string(v.version) + ") for " + o.name;
+        return false;
+    }
+    o.view        = &v;
+    o.shnum       = v.num_secs;
+    o.shstrtab    = v.shstrtab;
+    o.shstrtab_sz = v.shstrtab_sz;
+    o.nsyms       = v.num_syms;
+    o.sym_sh_info = v.sym_local_cnt;
+    o.strtab      = v.strtab;
+    o.strtab_sz   = v.strtab_sz;
+
+    if (v.syms && v.strtab && v.num_syms > 0u) {
+        const uint32_t n = v.num_syms;
+        const uint32_t loc_end = std::min(v.sym_local_cnt, n);
+        o.global_defs.reserve(32);
+        for (uint32_t j = loc_end; j < n; ++j) {
+            const VramViewSymDesc& s = v.syms[j];
+            if (s.shndx == 0u) continue;
+            if (s.name_len == 0u || s.name_off >= v.strtab_sz) continue;
+            const char* nm = v.strtab + s.name_off;
+            size_t nlen = s.name_len;
+            o.global_defs.push_back({std::string_view(nm, nlen), j, s.shndx, s.bind, s.type, s.value, s.size});
+
+            if (collect_ksym && s.shndx < elf64::SHN_LORESERVE &&
+                s.shndx < v.num_secs &&
+                s.type != elf64::STT_SECTION && s.type != STT_FILE_VAL &&
+                (v.secs[s.shndx].sh_flags & elf64::SHF_ALLOC) &&
+                !kallsyms_is_ignored_name(nm, nlen)) {
+                o.ksym_cands.push_back({std::string_view(nm, nlen), s.shndx, s.bind, s.type, s.value});
+            }
+        }
+        if (collect_ksym) {
+            o.ksym_cands.reserve(o.ksym_cands.size() + loc_end / 2);
+            for (uint32_t j = 1u; j < loc_end; ++j) {
+                const VramViewSymDesc& s = v.syms[j];
+                if (s.shndx == 0u || s.shndx >= elf64::SHN_LORESERVE || s.shndx >= v.num_secs) continue;
+                if (s.type == elf64::STT_SECTION || s.type == STT_FILE_VAL) continue;
+                if (!(v.secs[s.shndx].sh_flags & elf64::SHF_ALLOC)) continue;
+                if (s.name_len == 0u || s.name_off >= v.strtab_sz) continue;
+                const char* nm = v.strtab + s.name_off;
+                size_t nlen = s.name_len;
+                if (kallsyms_is_ignored_name(nm, nlen)) continue;
+                o.ksym_cands.push_back({std::string_view(nm, nlen), s.shndx, s.bind, s.type, s.value});
+            }
+        }
+    }
+
+    if (v.num_relas > 0u && v.relas) {
+        std::vector<uint32_t> ref_g;
+        ref_g.reserve(v.num_relas / 2 + 8);
+        bool direct_ok = true;
+        for (uint32_t k = 0u; k < v.num_relas; ++k) {
+            const VramViewRelaDesc& r = v.relas[k];
+            if (r.r_type == R_X86_64_NONE_V || r.target_sec >= v.num_secs ||
+                !(v.secs[r.target_sec].sh_flags & elf64::SHF_ALLOC)) {
+                direct_ok = false;
+                continue;
+            }
+            if (r.sym_idx >= v.sym_local_cnt && r.sym_idx < v.num_syms) {
+                ref_g.push_back(r.sym_idx);
+            }
+        }
+        if (direct_ok) {
+            o.use_view_relas = true;
+        } else {
+            o.use_view_relas = false;
+            o.relas.reserve(v.num_relas);
+            for (uint32_t k = 0u; k < v.num_relas; ++k) {
+                const VramViewRelaDesc& r = v.relas[k];
+                if (r.r_type == R_X86_64_NONE_V || r.target_sec >= v.num_secs ||
+                    !(v.secs[r.target_sec].sh_flags & elf64::SHF_ALLOC)) continue;
+                o.relas.push_back({r.target_sec, r.sym_idx, r.r_type, r.r_offset, r.r_addend});
+            }
+        }
+        if (!ref_g.empty()) {
+            std::sort(ref_g.begin(), ref_g.end());
+            ref_g.erase(std::unique(ref_g.begin(), ref_g.end()), ref_g.end());
+            o.ref_global_sym_indices = std::move(ref_g);
+        }
+    } else {
+        o.use_view_relas = true;
+    }
+    return true;
+}
 
 static bool parse_elf_object(ParsedObj& o, bool collect_ksym, std::string& err) {
     if (o.size < sizeof(elf64::Ehdr)) { err = "Truncated ELF: " + o.name; return false; }
@@ -1203,12 +1297,16 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         const uint8_t* inline_data = nullptr;
         const uint8_t* dev_data = nullptr;
         size_t inline_size = 0;
+        const VramObjView* view = nullptr;
+        uint64_t immutable_id = 0;
+        bool is_transient = false;
     };
     std::vector<RawFileTask> tasks;
     tasks.reserve(opts.memory_objects.size() + opts.input_files.size() * 16);
 
     for (const auto& mo : opts.memory_objects) {
-        tasks.push_back({mo.name, mo.whole_archive, mo.whole_archive ? -1 : mo.group_id, mo.data, mo.dev_data, mo.size});
+        tasks.push_back({mo.name, mo.whole_archive, mo.whole_archive ? -1 : mo.group_id,
+                         mo.data, mo.dev_data, mo.size, mo.view, mo.immutable_id, mo.is_transient});
     }
 
     for (const auto& inf : opts.input_files) {
@@ -1240,7 +1338,10 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         objs[i].included = tasks[i].whole_archive;
         objs[i].archive_group = tasks[i].group_id;
         objs[i].dev_data = tasks[i].dev_data;
-        if (tasks[i].inline_data) {
+        if (tasks[i].view) {
+            objs[i].data = tasks[i].inline_data;
+            objs[i].size = tasks[i].inline_size;
+        } else if (tasks[i].inline_data) {
             objs[i].data = tasks[i].inline_data;
             objs[i].size = tasks[i].inline_size;
         } else {
@@ -1249,7 +1350,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     }
     if (any_disk_mmap) {
         for (size_t i = 0; i < tasks.size(); ++i) {
-            if (tasks[i].inline_data) continue;
+            if (tasks[i].view || tasks[i].inline_data) continue;
             auto mf = std::make_unique<MappedFile>();
             if (!mf->open_ro(tasks[i].path, err)) return false;
             objs[i].data = mf->data;
@@ -1267,6 +1368,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         uintptr_t data_addr = 0;
         size_t    size = 0;
         bool      collect_ksym = false;
+        uint64_t  immutable_id = 0;
         uint64_t  sig_lo = 0;
         uint64_t  sig_hi = 0;
         const elf64::Shdr* shdrs = nullptr;
@@ -1326,32 +1428,67 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     };
 
     const bool use_parse_cache = (std::getenv("GPUCC_NO_KLINK_PARSE_CACHE") == nullptr);
+    const bool tr_g = (std::getenv("GPUCC_TRACE_G") != nullptr);
+    std::atomic<uint64_t> g_b4_hash_objs{0}, g_b4_hash_bytes{0}, g_b4_hits{0}, g_b4_misses{0};
+    std::atomic<uint64_t> g_b4_view_objs{0}, g_b4_imm_hits{0}, g_b4_transient_objs{0}, g_b4_verified_views{0};
+    std::atomic<uint64_t> g_b4_parsed_bytes{0}, g_b4_hash_ns{0}, g_b4_parse_ns{0}, g_b4_cache_store_ns{0};
+    std::atomic<uint64_t> g_b4_progbits_bytes{0}, g_b4_meta_bytes{0};
+    auto t_b4_0 = Clock::now();
     parallel_for(tasks.size(), opts.num_threads, [&](size_t b, size_t e, int) {
         for (size_t i = b; i < e; ++i) {
             if (parse_failed.load(std::memory_order_relaxed)) return;
             ParsedObj& o = objs[i];
-            const bool can_cache = use_parse_cache && (tasks[i].inline_data != nullptr) && (o.data != nullptr) && (o.size >= 64u);
+
+            // Fast Path 1: Direct VramObjView ingestion (0 hash, 0 ELF64 parse, 0 slab D2H!)
+            if (tasks[i].view != nullptr) {
+                std::string lerr;
+                if (tasks[i].inline_data != nullptr && tasks[i].inline_size > 0u) {
+                    // Stage 2 differential verification mode: compare VramObjView vs ELF64 bit-for-bit!
+                    if (!verify_vram_view_against_elf64(
+                            *tasks[i].view, tasks[i].inline_data, tasks[i].inline_size, o.name, true, lerr)) {
+                        if (!parse_failed.exchange(true)) parse_err = lerr;
+                        return;
+                    }
+                    g_b4_verified_views.fetch_add(1, std::memory_order_relaxed);
+                }
+                auto tp0 = tr_g ? Clock::now() : Clock::time_point{};
+                if (!ingest_vram_view(o, *tasks[i].view, opts.enable_kallsyms, lerr)) {
+                    if (!parse_failed.exchange(true)) parse_err = lerr;
+                    return;
+                }
+                if (tr_g) {
+                    g_b4_parse_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - tp0).count(), std::memory_order_relaxed);
+                    g_b4_view_objs.fetch_add(1, std::memory_order_relaxed);
+                }
+                continue;
+            }
+
+            // Fast Path 2: Validated immutable cached object (O(1) lookup by immutable_id, 0 bytes hashed!)
+            const bool has_imm_id = use_parse_cache && (tasks[i].immutable_id != 0u) && (o.data != nullptr) && (o.size >= 64u);
+            const bool can_cache  = use_parse_cache && !tasks[i].is_transient && (tasks[i].inline_data != nullptr) && (o.data != nullptr) && (o.size >= 64u);
             uint64_t key = 0, slo = 0, shi = 0;
             size_t shard_idx = 0;
-            if (can_cache) {
-                full_hash_elf_128(o.data, o.size, slo, shi);
+            if (has_imm_id) {
                 uintptr_t addr = reinterpret_cast<uintptr_t>(o.data);
-                key = slo ^ (uint64_t)addr ^ (opts.enable_kallsyms ? 0xA5A5A5A5ULL : 0ULL);
+                key = (tasks[i].immutable_id * 0x9e3779b97f4a7c15ULL) ^ (opts.enable_kallsyms ? 0x5A5A5A5AULL : 0ULL);
                 shard_idx = (size_t)((key >> 4) & 31u);
                 std::shared_ptr<const CachedParsedMeta> hit;
                 {
                     std::lock_guard<std::mutex> lk(s_parse_shards[shard_idx].mtx);
                     auto it = s_parse_shards[shard_idx].map.find(key);
                     if (it != s_parse_shards[shard_idx].map.end() &&
+                        it->second->immutable_id == tasks[i].immutable_id &&
                         it->second->data_addr == addr &&
                         it->second->size == o.size &&
-                        it->second->collect_ksym == opts.enable_kallsyms &&
-                        it->second->sig_lo == slo &&
-                        it->second->sig_hi == shi) {
+                        it->second->collect_ksym == opts.enable_kallsyms) {
                         hit = it->second;
                     }
                 }
                 if (hit) {
+                    if (tr_g) {
+                        g_b4_hits.fetch_add(1, std::memory_order_relaxed);
+                        g_b4_imm_hits.fetch_add(1, std::memory_order_relaxed);
+                    }
                     o.shdrs                  = hit->shdrs;
                     o.shnum                  = hit->shnum;
                     o.shstrtab               = hit->shstrtab;
@@ -1367,17 +1504,77 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                     o.ref_global_sym_indices = hit->ref_global_sym_indices;
                     continue;
                 }
+                if (tr_g) g_b4_misses.fetch_add(1, std::memory_order_relaxed);
+            } else if (can_cache) {
+                auto th0 = tr_g ? Clock::now() : Clock::time_point{};
+                full_hash_elf_128(o.data, o.size, slo, shi);
+                if (tr_g) {
+                    g_b4_hash_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - th0).count(), std::memory_order_relaxed);
+                    g_b4_hash_objs.fetch_add(1, std::memory_order_relaxed);
+                    g_b4_hash_bytes.fetch_add(o.size, std::memory_order_relaxed);
+                }
+                uintptr_t addr = reinterpret_cast<uintptr_t>(o.data);
+                key = slo ^ (uint64_t)addr ^ (opts.enable_kallsyms ? 0xA5A5A5A5ULL : 0ULL);
+                shard_idx = (size_t)((key >> 4) & 31u);
+                std::shared_ptr<const CachedParsedMeta> hit;
+                {
+                    std::lock_guard<std::mutex> lk(s_parse_shards[shard_idx].mtx);
+                    auto it = s_parse_shards[shard_idx].map.find(key);
+                    if (it != s_parse_shards[shard_idx].map.end() &&
+                        it->second->immutable_id == 0u &&
+                        it->second->data_addr == addr &&
+                        it->second->size == o.size &&
+                        it->second->collect_ksym == opts.enable_kallsyms &&
+                        it->second->sig_lo == slo &&
+                        it->second->sig_hi == shi) {
+                        hit = it->second;
+                    }
+                }
+                if (hit) {
+                    if (tr_g) g_b4_hits.fetch_add(1, std::memory_order_relaxed);
+                    o.shdrs                  = hit->shdrs;
+                    o.shnum                  = hit->shnum;
+                    o.shstrtab               = hit->shstrtab;
+                    o.shstrtab_sz            = hit->shstrtab_sz;
+                    o.syms                   = hit->syms;
+                    o.nsyms                  = hit->nsyms;
+                    o.sym_sh_info            = hit->sym_sh_info;
+                    o.strtab                 = hit->strtab;
+                    o.strtab_sz              = hit->strtab_sz;
+                    o.global_defs            = hit->global_defs;
+                    o.ksym_cands             = hit->ksym_cands;
+                    o.relas                  = hit->relas;
+                    o.ref_global_sym_indices = hit->ref_global_sym_indices;
+                    continue;
+                }
+                if (tr_g) g_b4_misses.fetch_add(1, std::memory_order_relaxed);
+            } else if (tasks[i].is_transient && tr_g) {
+                g_b4_transient_objs.fetch_add(1, std::memory_order_relaxed);
             }
+            auto tp0 = tr_g ? Clock::now() : Clock::time_point{};
             std::string lerr;
             if (!parse_elf_object(o, opts.enable_kallsyms, lerr)) {
                 if (!parse_failed.exchange(true)) parse_err = lerr;
                 return;
             }
-            if (can_cache) {
+            if (tr_g) {
+                g_b4_parse_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - tp0).count(), std::memory_order_relaxed);
+                g_b4_parsed_bytes.fetch_add(o.size, std::memory_order_relaxed);
+                uint64_t pb = 0;
+                for (uint32_t si = 1; si < o.shnum; ++si) {
+                    const auto& sh = o.shdrs[si];
+                    if ((sh.sh_flags & elf64::SHF_ALLOC) && sh.sh_type != elf64::SHT_NOBITS) pb += sh.sh_size;
+                }
+                g_b4_progbits_bytes.fetch_add(pb, std::memory_order_relaxed);
+                g_b4_meta_bytes.fetch_add(o.size > pb ? (o.size - pb) : 0, std::memory_order_relaxed);
+            }
+            if (has_imm_id || can_cache) {
+                auto ts0 = tr_g ? Clock::now() : Clock::time_point{};
                 auto cm = std::make_shared<CachedParsedMeta>();
                 cm->data_addr              = reinterpret_cast<uintptr_t>(o.data);
                 cm->size                   = o.size;
                 cm->collect_ksym           = opts.enable_kallsyms;
+                cm->immutable_id           = has_imm_id ? tasks[i].immutable_id : 0u;
                 cm->sig_lo                 = slo;
                 cm->sig_hi                 = shi;
                 cm->shdrs                  = o.shdrs;
@@ -1398,10 +1595,21 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                     s_parse_shards[shard_idx].map.clear();
                 }
                 s_parse_shards[shard_idx].map[key] = std::move(cm);
+                if (tr_g) {
+                    g_b4_cache_store_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - ts0).count(), std::memory_order_relaxed);
+                }
             }
         }
     });
     if (parse_failed.load()) { err = parse_err; return false; }
+    if (g_b4_verified_views.load() > 0 && (tr_g || gpucc_views_verify_enabled())) {
+        fprintf(stderr, "[VIEWS-VERIFY] PASSED %llu/%llu pure-GPU VramObjViews with ZERO mismatches vs ELF64!\n",
+                (unsigned long long)g_b4_verified_views.load(),
+                (unsigned long long)g_b4_verified_views.load());
+        fflush(stderr);
+    }
+    double b4_par_wall_ms = tr_g ? ms_since(t_b4_0) : 0.0;
+    auto t_b4_sym0 = tr_g ? Clock::now() : Clock::time_point{};
 
     // 3. Build Global Symbol Table using FlatSymMap + Lazy Archive Extraction
     FlatSymMap sym_map;
@@ -1467,13 +1675,20 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         auto push_obj_undefs = [&](int32_t oi) {
             const auto& o = objs[oi];
             for (uint32_t rsym : o.ref_global_sym_indices) {
-                const auto& s = o.syms[rsym];
-                if (s.st_shndx != 0) continue;
-                uint32_t soff = s.st_name;
-                if (soff == 0 || soff >= o.strtab_sz) continue;
-                const char* nm = o.strtab + soff;
-                std::string_view sv(nm, std::strlen(nm));
-                if (sym_map.find(sv) == FlatSymMap::kEmpty) undef_queue.push_back(sv);
+                if (o.view) {
+                    const auto& s = o.view->syms[rsym];
+                    if (s.shndx != 0u || s.name_len == 0u || s.name_off >= o.view->strtab_sz) continue;
+                    std::string_view sv(o.view->strtab + s.name_off, s.name_len);
+                    if (sym_map.find(sv) == FlatSymMap::kEmpty) undef_queue.push_back(sv);
+                } else {
+                    const auto& s = o.syms[rsym];
+                    if (s.st_shndx != 0) continue;
+                    uint32_t soff = s.st_name;
+                    if (soff == 0 || soff >= o.strtab_sz) continue;
+                    const char* nm = o.strtab + soff;
+                    std::string_view sv(nm, std::strlen(nm));
+                    if (sym_map.find(sv) == FlatSymMap::kEmpty) undef_queue.push_back(sv);
+                }
             }
         };
         for (int32_t oi = 0; oi < (int32_t)objs.size(); ++oi) {
@@ -1497,6 +1712,23 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     }
 
     res.timings.parse_ms = ms_since(t0);
+    if (tr_g) {
+        double sym_wall_ms = ms_since(t_b4_sym0);
+        fprintf(stderr,
+            "[TRACE-G-B4] objs=%zu views=%llu imm_hits=%llu trans=%llu hashed=%llu(%lluB) hits=%llu misses=%llu parsed_B=%llu (progbits=%lluB meta=%lluB) | par_wall=%.3fms (cpu_sum: hash=%.2fms parse=%.2fms store=%.2fms) | gsym_wall=%.3fms | parse_total=%.3fms\n",
+            tasks.size(),
+            (unsigned long long)g_b4_view_objs.load(),
+            (unsigned long long)g_b4_imm_hits.load(),
+            (unsigned long long)g_b4_transient_objs.load(),
+            (unsigned long long)g_b4_hash_objs.load(), (unsigned long long)g_b4_hash_bytes.load(),
+            (unsigned long long)g_b4_hits.load(), (unsigned long long)g_b4_misses.load(),
+            (unsigned long long)g_b4_parsed_bytes.load(),
+            (unsigned long long)g_b4_progbits_bytes.load(), (unsigned long long)g_b4_meta_bytes.load(),
+            b4_par_wall_ms,
+            g_b4_hash_ns.load() / 1e6, g_b4_parse_ns.load() / 1e6, g_b4_cache_store_ns.load() / 1e6,
+            sym_wall_ms, res.timings.parse_ms);
+        fflush(stderr);
+    }
     t0 = Clock::now();
 
     // 4. Collect all SHF_ALLOC input sections from included objects
@@ -1510,14 +1742,26 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     for (int32_t oi = 0; oi < (int32_t)objs.size(); ++oi) {
         if (!objs[oi].included) continue;
         ++included_obj_count;
-        total_r_hint += objs[oi].relas.size();
+        total_r_hint += objs[oi].rela_count();
         if (opts.build_id_sha1 && !has_input_build_id) {
-            for (uint32_t si = 1; si < objs[oi].shnum; ++si) {
-                const auto& sh = objs[oi].shdrs[si];
-                if (!(sh.sh_flags & elf64::SHF_ALLOC)) continue;
-                if (std::strcmp(objs[oi].shstrtab + sh.sh_name, ".note.gnu.build-id") == 0) {
-                    has_input_build_id = true;
-                    break;
+            if (objs[oi].view) {
+                const VramObjView& v = *objs[oi].view;
+                for (uint32_t si = 1; si < v.num_secs; ++si) {
+                    const auto& sc = v.secs[si];
+                    if (!(sc.sh_flags & elf64::SHF_ALLOC)) continue;
+                    if (sc.name_len == 18 && std::memcmp(v.shstrtab + sc.name_off, ".note.gnu.build-id", 18) == 0) {
+                        has_input_build_id = true;
+                        break;
+                    }
+                }
+            } else {
+                for (uint32_t si = 1; si < objs[oi].shnum; ++si) {
+                    const auto& sh = objs[oi].shdrs[si];
+                    if (!(sh.sh_flags & elf64::SHF_ALLOC)) continue;
+                    if (std::strcmp(objs[oi].shstrtab + sh.sh_name, ".note.gnu.build-id") == 0) {
+                        has_input_build_id = true;
+                        break;
+                    }
                 }
             }
         }
@@ -1539,23 +1783,44 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         if (!objs[oi].included) continue;
         auto& o = objs[oi];
         o.sec_to_insec.assign(o.shnum, -1);
-        for (uint32_t si = 1; si < o.shnum; ++si) {
-            const auto& sh = o.shdrs[si];
-            if (!(sh.sh_flags & elf64::SHF_ALLOC)) continue;
-            const char* sn = (o.shstrtab && sh.sh_name < o.shstrtab_sz) ? (o.shstrtab + sh.sh_name) : "";
-            int32_t idx = (int32_t)in_secs.size();
-            o.sec_to_insec[si] = idx;
-            InputSec is;
-            is.obj_idx = oi;
-            is.sec_idx = si;
-            is.name = std::string_view(sn);
-            is.sh_type = sh.sh_type;
-            is.sh_flags = sh.sh_flags;
-            is.size = sh.sh_size;
-            is.align = sh.sh_addralign ? sh.sh_addralign : 1;
-            is.src_data = (sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.data + sh.sh_offset) : nullptr;
-            is.dev_src_data = (o.dev_data && sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.dev_data + sh.sh_offset) : nullptr;
-            in_secs.push_back(is);
+        if (o.view) {
+            const VramObjView& v = *o.view;
+            for (uint32_t si = 1; si < v.num_secs; ++si) {
+                const auto& sc = v.secs[si];
+                if (!(sc.sh_flags & elf64::SHF_ALLOC)) continue;
+                int32_t idx = (int32_t)in_secs.size();
+                o.sec_to_insec[si] = idx;
+                InputSec is;
+                is.obj_idx      = oi;
+                is.sec_idx      = si;
+                is.name         = std::string_view(v.shstrtab + sc.name_off, sc.name_len);
+                is.sh_type      = sc.sh_type;
+                is.sh_flags     = sc.sh_flags;
+                is.size         = sc.sh_size;
+                is.align        = sc.sh_align ? sc.sh_align : 1;
+                is.src_data     = nullptr;
+                is.dev_src_data = (sc.sh_type != elf64::SHT_NOBITS && sc.sh_size > 0) ? sc.d_ptr : nullptr;
+                in_secs.push_back(is);
+            }
+        } else {
+            for (uint32_t si = 1; si < o.shnum; ++si) {
+                const auto& sh = o.shdrs[si];
+                if (!(sh.sh_flags & elf64::SHF_ALLOC)) continue;
+                const char* sn = (o.shstrtab && sh.sh_name < o.shstrtab_sz) ? (o.shstrtab + sh.sh_name) : "";
+                int32_t idx = (int32_t)in_secs.size();
+                o.sec_to_insec[si] = idx;
+                InputSec is;
+                is.obj_idx = oi;
+                is.sec_idx = si;
+                is.name = std::string_view(sn);
+                is.sh_type = sh.sh_type;
+                is.sh_flags = sh.sh_flags;
+                is.size = sh.sh_size;
+                is.align = sh.sh_addralign ? sh.sh_addralign : 1;
+                is.src_data = (sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.data + sh.sh_offset) : nullptr;
+                is.dev_src_data = (o.dev_data && sh.sh_type != elf64::SHT_NOBITS && sh.sh_size > 0) ? (o.dev_data + sh.sh_offset) : nullptr;
+                in_secs.push_back(is);
+            }
         }
     }
 
@@ -1680,7 +1945,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         for (const auto& o : objs) {
             if (!o.included) continue;
             for (uint32_t rsym : o.ref_global_sym_indices) {
-                uint32_t soff = o.syms[rsym].st_name;
+                uint32_t soff = o.view ? o.view->syms[rsym].name_off : o.syms[rsym].st_name;
                 if (soff < o.strtab_sz && std::strncmp(o.strtab + soff, "kallsyms_", 9) == 0) {
                     any_ksym_ref = true;
                     break;
@@ -2264,9 +2529,10 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     all_copy_insec_ids.reserve(in_secs.size());
 
     uint64_t total_stage_bytes = 0;
+    uint64_t b5_vram_secs = 0, b5_vram_bytes = 0;
     for (int32_t ii = 0; ii < (int32_t)in_secs.size(); ++ii) {
         InputSec& is = in_secs[ii];
-        if (is.discarded || is.out_sec_idx < 0 || !is.src_data || is.size == 0) continue;
+        if (is.discarded || is.out_sec_idx < 0 || (!is.src_data && !is.dev_src_data) || is.size == 0) continue;
         const OutSec& os = out_secs[is.out_sec_idx];
         if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
         all_copy_insec_ids.push_back(ii);
@@ -2274,11 +2540,27 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             is.payload_stage_off = total_stage_bytes;
             total_stage_bytes = align_up(total_stage_bytes + is.size, 16);
             copy_insec_ids.push_back(ii);
+        } else {
+            b5_vram_secs++;
+            b5_vram_bytes += is.size;
+        }
+    }
+
+    // Order GPU section scatter after any producer completion events recorded on VramObjViews (0 CPU stall!)
+    {
+        void* last_ev = nullptr;
+        for (const auto& o : objs) {
+            if (!o.included || !o.view || !o.view->ready_event) continue;
+            if (o.view->ready_event != last_ev) {
+                last_ev = o.view->ready_event;
+                cudaStreamWaitEvent(0, static_cast<cudaEvent_t>(last_ev), 0);
+            }
         }
     }
 
     // Reserve d_out_img & d_stage immediately and kick off d_out_img zero + d_stage H2D + GPU fill/scatter
     // BEFORE CPU builds h_relas, so PCIe H2D + GPU section scatter overlap 100% with CPU relocation prep!
+    auto t_b5_st0 = tr_g ? Clock::now() : Clock::time_point{};
     size_t out_reserve = load_img_end ? (load_img_end + (opts.keep_vmlinux_in_vram ? 131072ull : 0ull)) : 64ull;
     PooledDevBuf& out_dev_buf = opts.compact_skip_section.empty() ? pool.d_out_img : pool.d_comp_out_img;
     uint8_t* d_out_img = out_dev_buf.ensure<uint8_t>(out_reserve);
@@ -2341,6 +2623,8 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         dim3 grid(128, (uint32_t)copy_descs_large.size());
         k_scatter_sections_large<<<grid, 256>>>(d_out_img, d_large, (uint32_t)copy_descs_large.size());
     }
+    double b5_stage_launch_ms = tr_g ? ms_since(t_b5_st0) : 0.0;
+    auto t_b5_rel0 = tr_g ? Clock::now() : Clock::time_point{};
 
     // Count exact kept relocations per object first (parallel), then write directly into pinned h_relas
     // WHILE GPU is already executing d_stage H2D + k_fill + k_scatter_sections!
@@ -2348,14 +2632,26 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     parallel_for(objs.size(), opts.num_threads, [&](size_t b, size_t e, int) {
         for (size_t oi = b; oi < e; ++oi) {
             const auto& o = objs[oi];
-            if (!o.included || o.relas.empty()) continue;
+            size_t nr = o.rela_count();
+            if (!o.included || nr == 0) continue;
             uint32_t kept = 0;
-            for (const auto& r : o.relas) {
-                int32_t t_insec = o.sec_to_insec[r.target_sec];
-                if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) continue;
-                const OutSec& os = out_secs[in_secs[t_insec].out_sec_idx];
-                if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
-                ++kept;
+            if (o.use_view_relas && o.view) {
+                const VramViewRelaDesc* vr = o.view->relas;
+                for (size_t k = 0; k < nr; ++k) {
+                    int32_t t_insec = o.sec_to_insec[vr[k].target_sec];
+                    if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) continue;
+                    const OutSec& os = out_secs[in_secs[t_insec].out_sec_idx];
+                    if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
+                    ++kept;
+                }
+            } else {
+                for (const auto& r : o.relas) {
+                    int32_t t_insec = o.sec_to_insec[r.target_sec];
+                    if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) continue;
+                    const OutSec& os = out_secs[in_secs[t_insec].out_sec_idx];
+                    if (os.sh_type == elf64::SHT_NOBITS || os.skipped_payload) continue;
+                    ++kept;
+                }
             }
             obj_kept_off[oi + 1] = kept;
         }
@@ -2375,61 +2671,108 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             const auto& o = objs[oi];
             const auto& refs = o.ref_global_sym_indices;
             local_vmas.resize(refs.size());
-            for (size_t ri = 0; ri < refs.size(); ++ri) {
-                uint32_t rsym = refs[ri];
-                const auto& s = o.syms[rsym];
-                uint64_t vma = 0;
-                uint32_t soff = s.st_name;
-                if (soff < o.strtab_sz && o.strtab[soff] != '\0') {
-                    const char* nm = o.strtab + soff;
-                    uint32_t gid = sym_map.find(std::string_view(nm, std::strlen(nm)));
-                    if (gid != FlatSymMap::kEmpty) {
-                        vma = gsyms[gid].final_vma;
-                    } else if ((s.st_info >> 4) == elf64::STB_WEAK) {
-                        vma = 0;
-                    } else if (s.st_shndx != 0 && s.st_shndx < o.sec_to_insec.size() && o.sec_to_insec[s.st_shndx] >= 0) {
-                        vma = in_secs[o.sec_to_insec[s.st_shndx]].out_vma + s.st_value;
-                    } else {
-                        vma = UINT64_MAX;
+            if (o.view) {
+                const VramObjView& v = *o.view;
+                for (size_t ri = 0; ri < refs.size(); ++ri) {
+                    uint32_t rsym = refs[ri];
+                    const VramViewSymDesc& s = v.syms[rsym];
+                    uint64_t vma = 0;
+                    if (s.name_len > 0u && s.name_off < v.strtab_sz) {
+                        uint32_t gid = sym_map.find(std::string_view(v.strtab + s.name_off, s.name_len));
+                        if (gid != FlatSymMap::kEmpty) {
+                            vma = gsyms[gid].final_vma;
+                        } else if (s.bind == elf64::STB_WEAK) {
+                            vma = 0;
+                        } else if (s.shndx == SHN_ABS_VAL) {
+                            vma = s.value;
+                        } else if (s.shndx != 0u && s.shndx < o.sec_to_insec.size() && o.sec_to_insec[s.shndx] >= 0) {
+                            vma = in_secs[o.sec_to_insec[s.shndx]].out_vma + s.value;
+                        } else {
+                            vma = UINT64_MAX;
+                        }
                     }
+                    local_vmas[ri] = vma;
                 }
-                local_vmas[ri] = vma;
+            } else {
+                for (size_t ri = 0; ri < refs.size(); ++ri) {
+                    uint32_t rsym = refs[ri];
+                    const auto& s = o.syms[rsym];
+                    uint64_t vma = 0;
+                    uint32_t soff = s.st_name;
+                    if (soff < o.strtab_sz && o.strtab[soff] != '\0') {
+                        const char* nm = o.strtab + soff;
+                        uint32_t gid = sym_map.find(std::string_view(nm, std::strlen(nm)));
+                        if (gid != FlatSymMap::kEmpty) {
+                            vma = gsyms[gid].final_vma;
+                        } else if ((s.st_info >> 4) == elf64::STB_WEAK) {
+                            vma = 0;
+                        } else if (s.st_shndx != 0 && s.st_shndx < o.sec_to_insec.size() && o.sec_to_insec[s.st_shndx] >= 0) {
+                            vma = in_secs[o.sec_to_insec[s.st_shndx]].out_vma + s.st_value;
+                        } else {
+                            vma = UINT64_MAX;
+                        }
+                    }
+                    local_vmas[ri] = vma;
+                }
             }
 
             uint32_t dst = obj_kept_off[oi];
-            for (const auto& r : o.relas) {
-                int32_t t_insec = o.sec_to_insec[r.target_sec];
-                if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) continue;
+            auto emit_one_rela = [&](uint32_t target_sec, uint32_t sym_idx, uint32_t r_type,
+                                     uint64_t r_offset, int64_t r_addend) -> bool {
+                int32_t t_insec = o.sec_to_insec[target_sec];
+                if (t_insec < 0 || in_secs[t_insec].discarded || in_secs[t_insec].out_sec_idx < 0) return true;
                 const InputSec& tis = in_secs[t_insec];
                 const OutSec& tos = out_secs[tis.out_sec_idx];
-                if (tos.sh_type == elf64::SHT_NOBITS || tos.skipped_payload) continue;
+                if (tos.sh_type == elf64::SHT_NOBITS || tos.skipped_payload) return true;
 
                 uint64_t S = 0;
-                if (r.sym_idx < o.sym_sh_info) {
-                    const auto& sym = o.syms[r.sym_idx];
-                    if (sym.st_shndx == SHN_ABS_VAL) {
-                        S = sym.st_value;
-                    } else if (sym.st_shndx < o.sec_to_insec.size() && o.sec_to_insec[sym.st_shndx] >= 0) {
-                        int32_t sii = o.sec_to_insec[sym.st_shndx];
+                if (sym_idx < o.sym_sh_info) {
+                    uint16_t sym_shndx = o.view ? o.view->syms[sym_idx].shndx : o.syms[sym_idx].st_shndx;
+                    uint64_t sym_val   = o.view ? o.view->syms[sym_idx].value : o.syms[sym_idx].st_value;
+                    if (sym_shndx == SHN_ABS_VAL) {
+                        S = sym_val;
+                    } else if (sym_shndx < o.sec_to_insec.size() && o.sec_to_insec[sym_shndx] >= 0) {
+                        int32_t sii = o.sec_to_insec[sym_shndx];
                         if (!in_secs[sii].discarded && in_secs[sii].out_sec_idx >= 0)
-                            S = in_secs[sii].out_vma + sym.st_value;
+                            S = in_secs[sii].out_vma + sym_val;
                     }
                 } else {
-                    auto it = std::lower_bound(refs.begin(), refs.end(), r.sym_idx);
-                    if (it != refs.end() && *it == r.sym_idx) {
+                    auto it = std::lower_bound(refs.begin(), refs.end(), sym_idx);
+                    if (it != refs.end() && *it == sym_idx) {
                         uint64_t v = local_vmas[(size_t)(it - refs.begin())];
                         if (v == UINT64_MAX) {
-                            const char* nm = o.strtab + o.syms[r.sym_idx].st_name;
-                            if (!undef_err_flag.exchange(true)) {
-                                undef_err_msg = "Undefined symbol '" + std::string(nm) + "' referenced from " + o.name;
+                            std::string sname;
+                            if (o.view) {
+                                const auto& vs = o.view->syms[sym_idx];
+                                sname.assign(o.view->strtab + vs.name_off, vs.name_len);
+                            } else {
+                                sname = (o.strtab + o.syms[sym_idx].st_name);
                             }
-                            return;
+                            if (!undef_err_flag.exchange(true)) {
+                                undef_err_msg = "Undefined symbol '" + sname + "' referenced from " + o.name;
+                            }
+                            return false;
                         }
                         S = v;
                     }
                 }
-                h_relas[dst++] = {tis.out_file_off + r.r_offset, tis.out_vma + r.r_offset,
-                                  (uint64_t)((int64_t)S + r.r_addend), r.r_type, 0u};
+                h_relas[dst++] = {tis.out_file_off + r_offset, tis.out_vma + r_offset,
+                                  (uint64_t)((int64_t)S + r_addend), r_type, 0u};
+                return true;
+            };
+
+            if (o.use_view_relas && o.view) {
+                const VramViewRelaDesc* vr = o.view->relas;
+                const uint32_t nr = o.view->num_relas;
+                for (uint32_t k = 0; k < nr; ++k) {
+                    if (!emit_one_rela(vr[k].target_sec, vr[k].sym_idx, vr[k].r_type, vr[k].r_offset, vr[k].r_addend))
+                        return;
+                }
+            } else {
+                for (const auto& r : o.relas) {
+                    if (!emit_one_rela(r.target_sec, r.sym_idx, r.r_type, r.r_offset, r.r_addend))
+                        return;
+                }
             }
         }
     });
@@ -2444,6 +2787,16 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     cudaMemsetAsync(d_err, 0, 2 * sizeof(uint32_t));
 
     res.timings.stage_h2d_ms = ms_since(t0);
+    if (tr_g) {
+        double rel_build_h2d_ms = ms_since(t_b5_rel0);
+        fprintf(stderr,
+            "[TRACE-G-B5] vram_direct_secs=%llu(%lluB) host_staged_secs=%zu(%lluB) | stage_launch_ms=%.3f | kept_relas=%u(%zuB) rel_build_h2d_ms=%.3f | stage_h2d_total=%.3fms\n",
+            (unsigned long long)b5_vram_secs, (unsigned long long)b5_vram_bytes,
+            copy_insec_ids.size(), (unsigned long long)total_stage_bytes,
+            b5_stage_launch_ms, total_kept_relas, (size_t)total_kept_relas * sizeof(GpuRelaWork),
+            rel_build_h2d_ms, res.timings.stage_h2d_ms);
+        fflush(stderr);
+    }
     t0 = Clock::now();
 
     // 11. GPU Relocations (runs on default stream right after already-queued scatter!)
@@ -2920,6 +3273,174 @@ bool materialize_vmlinux_to_host(KernelLinkResult& res, std::string& err) {
     res.d2h_async_pending = false;
     res.host_elf_materialized = true;
     res.host_elf_state = HostElfState::Ready;
+    return true;
+}
+
+bool verify_vram_view_against_elf64(
+    const VramObjView& view,
+    const uint8_t* elf_data,
+    size_t elf_size,
+    const std::string& obj_name,
+    bool check_gpu_payloads,
+    std::string& err)
+{
+    if (!view.valid || view.version != VRAM_OBJ_VIEW_VERSION) {
+        err = "[VIEWS-VERIFY] invalid VramObjView header on " + obj_name;
+        return false;
+    }
+    ParsedObj eo;
+    eo.name = obj_name;
+    eo.data = elf_data;
+    eo.size = elf_size;
+    if (!parse_elf_object(eo, true, err)) {
+        err = "[VIEWS-VERIFY] parse_elf_object failed on " + obj_name + ": " + err;
+        return false;
+    }
+    ParsedObj vo;
+    vo.name = obj_name;
+    if (!ingest_vram_view(vo, view, true, err)) {
+        err = "[VIEWS-VERIFY] ingest_vram_view failed on " + obj_name + ": " + err;
+        return false;
+    }
+
+    // 1. Compare normalized SHF_ALLOC section tuples + VRAM payload bytes
+    std::vector<uint32_t> elf_alloc_secs;
+    for (uint32_t si = 1; si < eo.shnum; ++si) {
+        if (eo.shdrs[si].sh_flags & elf64::SHF_ALLOC) elf_alloc_secs.push_back(si);
+    }
+    std::vector<uint32_t> view_alloc_secs;
+    for (uint32_t si = 1; si < view.num_secs; ++si) {
+        if (view.secs[si].sh_flags & elf64::SHF_ALLOC) view_alloc_secs.push_back(si);
+    }
+    if (elf_alloc_secs != view_alloc_secs) {
+        err = "[VIEWS-VERIFY] SHF_ALLOC section ordinal mismatch on " + obj_name +
+              " (elf=" + std::to_string(elf_alloc_secs.size()) +
+              " view=" + std::to_string(view_alloc_secs.size()) + ")";
+        return false;
+    }
+    std::vector<uint8_t> tmp_pay;
+    for (uint32_t si : elf_alloc_secs) {
+        const auto& sh = eo.shdrs[si];
+        const auto& sc = view.secs[si];
+        std::string_view en(eo.shstrtab + sh.sh_name);
+        std::string_view vn(view.shstrtab + sc.name_off, sc.name_len);
+        uint64_t ealign = sh.sh_addralign ? sh.sh_addralign : 1;
+        uint64_t valign = sc.sh_align ? sc.sh_align : 1;
+        if (en != vn || sh.sh_type != sc.sh_type || sh.sh_flags != sc.sh_flags ||
+            sh.sh_size != sc.sh_size || ealign != valign) {
+            err = "[VIEWS-VERIFY] section mismatch on " + obj_name + " sec#" + std::to_string(si) +
+                  " elf=(" + std::string(en) + ",t=" + std::to_string(sh.sh_type) + ",f=" + std::to_string(sh.sh_flags) +
+                  ",sz=" + std::to_string(sh.sh_size) + ",al=" + std::to_string(ealign) + ")" +
+                  " view=(" + std::string(vn) + ",t=" + std::to_string(sc.sh_type) + ",f=" + std::to_string(sc.sh_flags) +
+                  ",sz=" + std::to_string(sc.sh_size) + ",al=" + std::to_string(valign) + ")";
+            return false;
+        }
+        if (sc.sh_type == elf64::SHT_NOBITS || sc.sh_size == 0) {
+            if (sc.d_ptr != nullptr) {
+                err = "[VIEWS-VERIFY] non-null d_ptr on SHT_NOBITS/empty section " + std::string(vn) + " in " + obj_name;
+                return false;
+            }
+        } else {
+            if (sc.d_ptr == nullptr) {
+                err = "[VIEWS-VERIFY] null d_ptr on non-empty PROGBITS section " + std::string(vn) + " in " + obj_name;
+                return false;
+            }
+            if (check_gpu_payloads) {
+                tmp_pay.resize((size_t)sc.sh_size);
+                cudaError_t ce = cudaMemcpy(tmp_pay.data(), sc.d_ptr, (size_t)sc.sh_size, cudaMemcpyDeviceToHost);
+                if (ce != cudaSuccess) {
+                    err = "[VIEWS-VERIFY] cudaMemcpy failed reading payload of " + std::string(vn) + " in " + obj_name +
+                          ": " + cudaGetErrorString(ce);
+                    return false;
+                }
+                if (std::memcmp(tmp_pay.data(), elf_data + sh.sh_offset, (size_t)sc.sh_size) != 0) {
+                    err = "[VIEWS-VERIFY] section payload byte mismatch on " + std::string(vn) + " in " + obj_name;
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 2. Compare normalized symbol tuples (exact ordering, STB_LOCAL before global, duplicate local names)
+    if (view.num_syms != eo.nsyms || view.sym_local_cnt != eo.sym_sh_info) {
+        err = "[VIEWS-VERIFY] symtab count mismatch on " + obj_name +
+              " elf=(" + std::to_string(eo.nsyms) + ",loc=" + std::to_string(eo.sym_sh_info) + ")" +
+              " view=(" + std::to_string(view.num_syms) + ",loc=" + std::to_string(view.sym_local_cnt) + ")";
+        return false;
+    }
+    for (uint32_t j = 0; j < eo.nsyms; ++j) {
+        const auto& es = eo.syms[j];
+        const auto& vs = view.syms[j];
+        std::string_view enm = (es.st_name < eo.strtab_sz) ? std::string_view(eo.strtab + es.st_name) : std::string_view();
+        std::string_view vnm = (vs.name_off < view.strtab_sz) ? std::string_view(view.strtab + vs.name_off, vs.name_len) : std::string_view();
+        uint8_t ebind = es.st_info >> 4;
+        uint8_t etype = es.st_info & 0xf;
+        if (enm != vnm || ebind != vs.bind || etype != vs.type || es.st_other != vs.other ||
+            es.st_shndx != vs.shndx || es.st_value != vs.value || es.st_size != vs.size) {
+            err = "[VIEWS-VERIFY] symbol mismatch on " + obj_name + " sym#" + std::to_string(j) +
+                  " elf=(" + std::string(enm) + ",b=" + std::to_string(ebind) + ",t=" + std::to_string(etype) +
+                  ",sh=" + std::to_string(es.st_shndx) + ",v=" + std::to_string(es.st_value) + ",sz=" + std::to_string(es.st_size) + ")" +
+                  " view=(" + std::string(vnm) + ",b=" + std::to_string(vs.bind) + ",t=" + std::to_string(vs.type) +
+                  ",sh=" + std::to_string(vs.shndx) + ",v=" + std::to_string(vs.value) + ",sz=" + std::to_string(vs.size) + ")";
+            return false;
+        }
+    }
+
+    // 3. Compare normalized relocation tuples (exact order, signed r_addend)
+    size_t v_rcnt = vo.rela_count();
+    if (v_rcnt != eo.relas.size()) {
+        err = "[VIEWS-VERIFY] rela count mismatch on " + obj_name +
+              " elf=" + std::to_string(eo.relas.size()) + " view=" + std::to_string(v_rcnt);
+        return false;
+    }
+    for (size_t k = 0; k < eo.relas.size(); ++k) {
+        const auto& er = eo.relas[k];
+        uint32_t vt = vo.use_view_relas ? view.relas[k].target_sec : vo.relas[k].target_sec;
+        uint32_t vs = vo.use_view_relas ? view.relas[k].sym_idx    : vo.relas[k].sym_idx;
+        uint32_t vy = vo.use_view_relas ? view.relas[k].r_type     : vo.relas[k].r_type;
+        uint64_t vo_off = vo.use_view_relas ? view.relas[k].r_offset : vo.relas[k].r_offset;
+        int64_t  va = vo.use_view_relas ? view.relas[k].r_addend   : vo.relas[k].r_addend;
+        if (er.target_sec != vt || er.sym_idx != vs || er.r_type != vy ||
+            er.r_offset != vo_off || er.r_addend != va) {
+            err = "[VIEWS-VERIFY] rela mismatch on " + obj_name + " rela#" + std::to_string(k) +
+                  " elf=(sec=" + std::to_string(er.target_sec) + ",sym=" + std::to_string(er.sym_idx) +
+                  ",t=" + std::to_string(er.r_type) + ",off=" + std::to_string(er.r_offset) + ",add=" + std::to_string(er.r_addend) + ")" +
+                  " view=(sec=" + std::to_string(vt) + ",sym=" + std::to_string(vs) +
+                  ",t=" + std::to_string(vy) + ",off=" + std::to_string(vo_off) + ",add=" + std::to_string(va) + ")";
+            return false;
+        }
+    }
+
+    // 4. Compare derived linker sets (global_defs, ksym_cands, ref_global_sym_indices)
+    if (eo.global_defs.size() != vo.global_defs.size()) {
+        err = "[VIEWS-VERIFY] global_defs size mismatch on " + obj_name;
+        return false;
+    }
+    for (size_t k = 0; k < eo.global_defs.size(); ++k) {
+        const auto& a = eo.global_defs[k];
+        const auto& b = vo.global_defs[k];
+        if (a.name != b.name || a.sym_idx != b.sym_idx || a.shndx != b.shndx ||
+            a.bind != b.bind || a.type != b.type || a.value != b.value || a.size != b.size) {
+            err = "[VIEWS-VERIFY] global_defs mismatch at #" + std::to_string(k) + " on " + obj_name;
+            return false;
+        }
+    }
+    if (eo.ksym_cands.size() != vo.ksym_cands.size()) {
+        err = "[VIEWS-VERIFY] ksym_cands size mismatch on " + obj_name;
+        return false;
+    }
+    for (size_t k = 0; k < eo.ksym_cands.size(); ++k) {
+        const auto& a = eo.ksym_cands[k];
+        const auto& b = vo.ksym_cands[k];
+        if (a.name != b.name || a.shndx != b.shndx || a.bind != b.bind || a.type != b.type || a.value != b.value) {
+            err = "[VIEWS-VERIFY] ksym_cands mismatch at #" + std::to_string(k) + " on " + obj_name;
+            return false;
+        }
+    }
+    if (eo.ref_global_sym_indices != vo.ref_global_sym_indices) {
+        err = "[VIEWS-VERIFY] ref_global_sym_indices mismatch on " + obj_name;
+        return false;
+    }
     return true;
 }
 

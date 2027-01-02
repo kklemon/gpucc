@@ -1,4 +1,5 @@
 #pragma once
+#include "driver/vram_obj_view.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -42,7 +43,10 @@ struct MemoryObject {
     size_t size = 0;
     bool whole_archive = true;
     int group_id = -1;
-    const uint8_t* dev_data = nullptr; // Optional VRAM pointer for zero-bounce VRAM-direct scatter!
+    const uint8_t* dev_data = nullptr;      // Optional VRAM pointer for zero-bounce VRAM-direct scatter!
+    const VramObjView* view = nullptr;      // Optional direct VramObjView (bypasses ELF64 hash + CPU parse!)
+    uint64_t immutable_id = 0;              // Optional validated immutable cache ID (bypasses 128-bit ELF hash!)
+    bool is_transient = false;              // True for per-invocation transient host buffers (skips parse-cache churn!)
 };
 
 struct InputFileSpec {
@@ -136,6 +140,17 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
 // Synchronously materialize d_elf_ptr[0..elf_size) into host pinned memory if host_elf_state != Ready.
 // Safe fallback helper so callers never dereference a null/incomplete res.elf_ptr.
 bool materialize_vmlinux_to_host(KernelLinkResult& res, std::string& err);
+
+// Differential parity verifier: normalizes a VramObjView and an emitted ELF64 ET_REL blob into
+// ordered tuples of sections, symbols, relocations, and section payload bytes; returns false on
+// any mismatch with a detailed diagnostic in err.
+bool verify_vram_view_against_elf64(
+    const VramObjView& view,
+    const uint8_t* elf_data,
+    size_t elf_size,
+    const std::string& obj_name,
+    bool check_gpu_payloads,
+    std::string& err);
 
 // Expand archive/object file list into flat (path, whole_archive, group_id) or inline memory blobs (helper for benchmarks)
 bool expand_link_inputs_to_memory(
