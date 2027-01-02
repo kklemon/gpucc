@@ -4,7 +4,7 @@
 #include "gpu_decl_pass.cuh"
 #include "gpu_func_codegen.cuh"
 #include "gpu_elf.cuh"
-#include <cub/cub.cuh>
+#include "gpu_cub.cuh"
 #include <chrono>
 
 __global__ void k_compact_func_jobs_c(
@@ -488,7 +488,7 @@ static void run_arch_ab_common(
 
     size_t n_sc = is_warp_b ? ((size_t)num_tus * 32) : (size_t)num_tus;
     CUDA_CHECK(cudaMalloc(&d_scratches, n_sc * sizeof(FuncScratch)));
-    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES));
 
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));

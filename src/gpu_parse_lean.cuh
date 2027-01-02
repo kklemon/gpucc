@@ -156,7 +156,7 @@ struct LeanCompiler {
             tid = env->types[tid].base;
             p++;
         }
-        if (tid >= env->max_types || env->types[tid].addr_space != 0) { fail(3u); return {TID_I32, 0}; }
+        if (tid >= env->max_types || env->types[tid].addr_space != 0 || ty_is_bitint(env->types[tid]) || (p == 0u && (ty_is_wide(env->types[tid]) || ty_is_vector(env->types[tid])))) { fail(3u); return {TID_I32, 0}; }
         return {tid, p};
     }
 
@@ -290,7 +290,8 @@ struct LeanCompiler {
     __device__ __forceinline__ void emit_load(LeanType t, uint8_t base, int32_t disp) {
         if (t.ptr > 0u) { a.mov_rm64(RAX, base, disp); return; }
         const TypeRec& tr = env->types[t.tid];
-        if (tr.size == 8u) a.mov_rm64(RAX, base, disp);
+        if (ty_is_wide(tr)) fail(5u);
+        else if (tr.size == 8u) a.mov_rm64(RAX, base, disp);
         else if (tr.size == 4u) { if (tr.is_unsigned) a.mov_rm32(RAX, base, disp); else a.movsxd_rm(RAX, base, disp); }
         else if (tr.size == 2u) { if (tr.is_unsigned) a.movzx_rm16(RAX, base, disp); else a.movsx_rm16(RAX, base, disp); }
         else if (tr.size == 1u) { if (tr.is_unsigned || tr.kind == TY_BOOL) a.movzx_rm8(RAX, base, disp); else a.movsx_rm8(RAX, base, disp); }
@@ -315,6 +316,7 @@ struct LeanCompiler {
         }
         const TypeRec& dt = env->types[to.tid];
         if (dt.kind == TY_VOID) return;
+        if (dt.size > 8u) { fail(5u); return; }
         if (dt.kind == TY_BOOL) { a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX); return; }
         if (dt.size == 1u) { if (dt.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
         else if (dt.size == 2u) { if (dt.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
@@ -359,7 +361,7 @@ struct LeanCompiler {
                 uint64_t th = __ldg(vals + pos);
                 int32_t tsid = tu_find_sym_ro(*env, wave_src, env->tag_hash, th, src + __ldg(offs + pos), __ldg(lens + pos));
                 pos++;
-                if (kind() == TK_LBRACE) { fail(6u); return ty; }
+                if (kind() == TK_LBRACE || kind() == TK_SEMI) { fail(6u); return ty; }
                 ty = (tsid >= 0 && env->syms[tsid].type_id < env->max_types) ? norm_tid(env->syms[tsid].type_id) : LeanType{TID_I32, 0};
                 got_explicit = true;
                 continue;
@@ -380,7 +382,7 @@ struct LeanCompiler {
                 if (tsid < 0 || env->syms[tsid].type_id >= env->max_types) { fail(6u); return ty; }
                 uint32_t tid = env->syms[tsid].type_id;
                 pos++;
-                if (kind() == TK_LBRACE) { fail(6u); return ty; }
+                if (kind() == TK_LBRACE || kind() == TK_SEMI) { fail(6u); return ty; }
                 ty = {tid, 0};
                 got_explicit = true;
                 continue;
@@ -542,15 +544,12 @@ struct LeanCompiler {
         uint32_t p0 = pos;
         uint32_t total = 0u;
         while (pos < end && kind() == TK_STR) {
-            if (__ldg(flags + pos) & TF_WIDE) { fail(9u); return 0u; }
+            if (__ldg(flags + pos) & (TF_WIDE | TF_STR_U8)) { fail(9u); return 0u; }
             const char* s = src + __ldg(offs + pos);
             uint32_t l = __ldg(lens + pos);
-            uint32_t i = 1u, e = (l > 0u) ? (l - 1u) : 0u;
-            while (i < e) {
-                if (s[i] == '\\') { i++; (void)decode_escape_char(s, i, e); }
-                else i++;
-                total++;
-            }
+            StrUnitReader rd(s, l, TF_NONE, 1u);
+            uint32_t u = 0u;
+            while (rd.next(u)) total++;
             pos++;
         }
         uint32_t roff = tu_alloc_rodata(*env, total + 1u, 1u);
@@ -560,11 +559,9 @@ struct LeanCompiler {
         while (p < pos) {
             const char* s = src + __ldg(offs + p);
             uint32_t l = __ldg(lens + p);
-            uint32_t i = 1u, e = (l > 0u) ? (l - 1u) : 0u;
-            while (i < e) {
-                int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
-                env->rodata[roff + w++] = (uint8_t)ch;
-            }
+            StrUnitReader rd(s, l, TF_NONE, 1u);
+            uint32_t u = 0u;
+            while (rd.next(u)) env->rodata[roff + w++] = (uint8_t)u;
             p++;
         }
         env->rodata[roff + w] = 0u;
@@ -764,7 +761,7 @@ struct LeanCompiler {
                     }
                     fail(10u); return {{TID_I32, 0}, false, 0};
                 }
-                if (sr.is_inline_asm != 0) { fail(10u); return {{TID_I32, 0}, false, 0}; }
+                if (sr.is_inline_asm != 0 || is_builtin_alloca(sr)) { fail(10u); return {{TID_I32, 0}, false, 0}; }
                 if (kind() == TK_LPAREN) {
                     rt_ops++;
                     return gen_call_common(sr.type_id, (uint32_t)sid, depth + 1);
@@ -1546,7 +1543,7 @@ struct LeanCompiler {
 
     __device__ bool compile(const FuncJob& fj) {
         const TypeRec& ft = env->types[fj.type_id];
-        if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > LEAN_MAX_ARGS) { fail(1u); return false; }
+        if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > LEAN_MAX_ARGS || env->has_param_scope) { fail(1u); return false; }
         if (ft.members_start + ft.members_count > env->max_params) { fail(1u); return false; }
 
         ret_ty = norm_tid(ft.base);
@@ -1605,6 +1602,9 @@ struct LeanCompiler {
             a.patch_branch(wb->goto_ir[g], tgt);
         }
 
+        const SymRec& fsym = env->syms[func_sym_id];
+        if (fsym.name_hash == decl_fnv1a_cstr("main") && fsym.name_len == 4) a.mov_ri32(RAX, 0);
+
         uint32_t epil = a.pos;
         for (uint32_t i = 0; i < nret; i++) a.patch_branch(wb->ret_p[i], epil);
         a.leave();
@@ -1620,7 +1620,8 @@ struct LeanCompiler {
 __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
     return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC ||
             k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE ||
-            k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 ||
+            k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 || k == TK_BITINT || k == TK_SOFT_TYPE || k == TK_SOFT_LIT || k == TK_COMPLEX || k == TK_IMAG_LIT ||
+            k == TK_REAL || k == TK_IMAG || k == TK_BUILTIN_COMPLEX || (k >= TK_BUILTIN_SSE && k <= TK_BUILTIN_CONVERTVECTOR) ||
             k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_CONSTANT_P ||
             k == TK_BUILTIN_CHOOSE_EXPR || k == TK_BUILTIN_OFFSETOF || k == TK_BUILTIN_VA_START ||
             k == TK_BUILTIN_VA_ARG || k == TK_BUILTIN_VA_LIST || k == TK_BUILTIN_TYPES_COMPAT ||

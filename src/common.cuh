@@ -1,10 +1,12 @@
 #pragma once
-#include <cuda_runtime.h>
+#include "gpu_backend.cuh"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static constexpr unsigned GPU_STACK_BYTES = 49152;  // per thread
 
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
@@ -13,6 +15,29 @@
         exit(1); \
     } \
 } while (0)
+
+// Polling backoff. `nanosleep` only exists on sm_70+; older GPUs spin on the SM clock (~1 cycle/ns).
+__device__ __forceinline__ void gpu_backoff(uint32_t ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    const uint32_t t0 = (uint32_t)clock();
+    while ((uint32_t)clock() - t0 < ns) {}
+#else
+    __nanosleep(ns);
+#endif
+}
+
+// Lanes of a fully active warp holding the same `key`. `match.any` only exists on sm_70+.
+__device__ __forceinline__ uint32_t gpu_match_any_warp(uint32_t key) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    uint32_t same = 0u;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        if (__shfl_sync(0xFFFFFFFFu, key, i) == key) same |= 1u << i;
+    }
+    return same;
+#else
+    return __match_any_sync(0xFFFFFFFFu, key);
+#endif
+}
 
 struct GpuDevInfo {
     int    sm_count;
@@ -62,6 +87,7 @@ enum CompileFlags : uint32_t {
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_C23           = 1u << 3, // -std=c23 and later: `auto` deduces the type, `true` and `false` are keywords
 };
 
 // ============================================================
@@ -136,12 +162,28 @@ __host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32
         case 'e': return 27;
         case 'x': {
             int val = 0;
+            if (i < end && s[i] == '{') {   // C2y delimited escape
+                i++;
+                while (i < end && s[i] != '}') {
+                    char d = s[i++];
+                    val = (val << 4) | ((d <= '9') ? (d - '0') : ((d | 32) - 'a' + 10));
+                }
+                if (i < end) i++;
+                return val;
+            }
             while (i < end && is_xdigit_ch((unsigned char)s[i])) {
                 char d = s[i++];
                 int v = (d >= '0' && d <= '9') ? (d - '0') :
                         (d >= 'a' && d <= 'f') ? (d - 'a' + 10) : (d - 'A' + 10);
                 val = (val << 4) | v;
             }
+            return val;
+        }
+        case 'o': {
+            if (i >= end || s[i] != '{') return 'o';
+            int val = 0;
+            for (i++; i < end && s[i] != '}'; i++) val = (val << 3) | (s[i] - '0');
+            if (i < end) i++;
             return val;
         }
         default:
@@ -257,6 +299,17 @@ enum TokKind : uint8_t {
     TK_BUILTIN_MUL_OVF,     // __builtin_mul_overflow
     TK_BUILTIN_ALLOCA,      // __builtin_alloca / __builtin_alloca_uninitialized
     TK_INT128,         // __int128
+    TK_BITINT,         // _BitInt
+    TK_SOFT_TYPE,      // _Float16, _Float128, _Decimal32, 64, 128: the SoftKind is in d_val
+    TK_SOFT_LIT,       // 1.5f128, 1.5dd: the SoftKind is in d_val
+    TK_IMAG_LIT,       // GNU imaginary constant 1i, 2.0fi (TF_IMAG_FP: d_val is a double)
+    TK_REAL,           // __real__
+    TK_IMAG,           // __imag__
+    TK_BUILTIN_COMPLEX,// __builtin_complex
+    TK_BUILTIN_SSE,    // __builtin_gpucc_sse: one SSE instruction, for the intrinsic headers
+    TK_BUILTIN_SHUFFLE,       // __builtin_shuffle
+    TK_BUILTIN_SHUFFLEVECTOR, // __builtin_shufflevector
+    TK_BUILTIN_CONVERTVECTOR, // __builtin_convertvector
     TK_FLOAT32,        // _Float32
     TK_FLOAT64,        // _Float64
     TK_FLOAT32X,       // _Float32x
@@ -325,6 +378,79 @@ enum TokFlags : uint16_t {
     TF_LDOUBLE  = 1 << 4,
     TF_WIDE     = 1 << 5,
     TF_HEX      = 1 << 6,
+    TF_STR16    = 1 << 7,  // with TF_WIDE: u"", u'' (2-byte elements)
+    // The lexer packs flags into 8 bits, so literals reuse the bits that only numbers have.
+    TF_STR32U   = TF_UNSIGNED, // with TF_WIDE: U"", U'' (unsigned 4-byte elements)
+    TF_STR_U8   = TF_HEX,      // u8"", u8''
+    TF_IMAG_FP  = TF_WIDE,     // floating TK_IMAG_LIT
+    TF_BOOL     = 1 << 8,      // TK_INT: C23 `true` and `false`
+    TF_BITINT   = 1 << 9,      // TK_INT: suffix wb
+};
+
+// Offset of the first character inside a string or character literal token.
+__host__ __device__ __forceinline__ uint32_t str_body_start(uint16_t flags) {
+    return (flags & TF_WIDE) ? 2u : (flags & TF_STR_U8) ? 3u : 1u;
+}
+// Element size of a string literal token.
+__host__ __device__ __forceinline__ uint32_t str_elem_size(uint16_t flags) {
+    return (flags & TF_STR16) ? 2u : (flags & TF_WIDE) ? 4u : 1u;
+}
+
+// Decodes a string or character literal token into the elements of its array: bytes for "" and u8"",
+// UTF-16 for u"", UTF-32 for U"" and L"". `esz` may exceed the token's own: "a" L"b" is all wide.
+struct StrUnitReader {
+    const char* s;
+    uint32_t i, e;
+    uint32_t esz;
+    uint32_t pend[3];   // rest of a character that takes several elements
+    uint32_t np;
+
+    __host__ __device__ StrUnitReader(const char* str, uint32_t len, uint16_t flags, uint32_t elem_size)
+        : s(str), i(str_body_start(flags)), e(len > 0 ? len - 1u : 0u), esz(elem_size), np(0) {}
+
+    __host__ __device__ bool next(uint32_t& u) {
+        if (np > 0) { u = pend[--np]; return true; }
+        if (i >= e) return false;
+        uint32_t c = (unsigned char)s[i];
+        if (c != '\\') {
+            if (esz == 1u || c < 0x80u) { i++; u = c; return true; }
+            uint32_t n = (c >= 0xF0u) ? 3u : (c >= 0xE0u) ? 2u : (c >= 0xC0u) ? 1u : 0u;
+            uint32_t cp = n ? (c & (0x3Fu >> n)) : c;
+            for (i++; n > 0 && i < e && ((unsigned char)s[i] & 0xC0u) == 0x80u; n--) cp = (cp << 6) | ((unsigned char)s[i++] & 0x3Fu);
+            u = encode(cp);
+            return true;
+        }
+        i++;
+        if (i < e && (s[i] == 'u' || s[i] == 'U')) {
+            uint32_t digits = (s[i] == 'u') ? 4u : 8u, cp = 0;
+            i++;
+            bool braced = (i < e && s[i] == '{');
+            if (braced) { i++; digits = 8u; }
+            for (; digits > 0 && i < e && is_xdigit_ch((unsigned char)s[i]); digits--) {
+                uint32_t d = (unsigned char)s[i++];
+                cp = (cp << 4) | ((d <= '9') ? d - '0' : (d | 32u) - 'a' + 10u);
+            }
+            if (braced && i < e) i++;
+            u = encode(cp);
+            return true;
+        }
+        u = (uint32_t)decode_escape_char(s, i, e);
+        return true;
+    }
+
+private:
+    // First element of code point `cp`; the others go to pend[], last one first.
+    __host__ __device__ uint32_t encode(uint32_t cp) {
+        if (esz == 4u || cp < 0x80u) return cp;
+        if (esz == 2u) {
+            if (cp < 0x10000u) return cp;
+            pend[np++] = 0xDC00u | ((cp - 0x10000u) & 0x3FFu);
+            return 0xD800u | ((cp - 0x10000u) >> 10);
+        }
+        uint32_t n = (cp < 0x800u) ? 1u : (cp < 0x10000u) ? 2u : 3u;
+        for (uint32_t k = 0; k < n; k++) { pend[np++] = 0x80u | (cp & 0x3Fu); cp >>= 6; }
+        return ((0xF00u >> (n + 1u)) & 0xFFu) | cp;
+    }
 };
 
 // ============================================================
@@ -376,6 +502,7 @@ struct GpuVfs {
     // CLI -include forced header file IDs (processed before every TU)
     int32_t        force_inc_fids[8];
     uint32_t       num_force_inc;
+    uint32_t       has_counter;     // a file contains __COUNTER__: its values are numbered after the expansion
 };
 
 // ============================================================
@@ -414,6 +541,12 @@ struct TokenStreamSoA {
 // ============================================================
 // Function Compilation Job (Phase 3 -> Phase 4/5)
 // ============================================================
+// FuncJob::error_code of a function that could not be compiled
+enum FuncError : int32_t { FERR_CASES = 1, FERR_NESTING = 2, FERR_ARGS = 3, FERR_LIMIT = 4, FERR_LABEL = 5, FERR_TYPE = 6, FERR_VLA = 7, FERR_ASSERT = 8, FERR_FILE_ASSERT = 9, FERR_REDEF = 10, FERR_IR_SPACE = -98, FERR_ARENA = -99 };
+
+// FuncJob::func_flags: another definition of the function follows
+static constexpr uint32_t FJ_SUPERSEDED = 1u << 20;
+
 struct FuncJob {
     uint32_t tu_id;
     uint32_t sym_id;        // symbol index in TU's symbol table

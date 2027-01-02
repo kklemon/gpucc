@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA GPU.</strong>
+  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA or AMD GPU.</strong>
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 
 ---
 
-**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
+**`gpucc`** is an end-to-end C compiler written in CUDA (also built with HIP for AMD GPUs) where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
 
 The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting ELF64 objects to disk.
 
@@ -34,6 +34,14 @@ Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCP
 | **Linux 6.12.6 UP** (`x86_64`) | 695 | 614K | **~0.24 s** | ~11.6 s (`-O2`) | **~47×** | Boots live in QEMU |
 | **Linux 6.12.6 SMP** (`x86_64`) | 1,648 | 1.46M | **~0.56 s** | ~27.6 s (`-O2`) | **~49×** | Boots live in QEMU (`-smp 2`) |
 
+### Conformance
+
+The combined test suites of [rcc](https://github.com/rurban/rcc#test-results) (TCC compatibility, rcc unit tests, NCC compliance against GCC, c-testsuite, GCC torture and open GCC bugs), run with its `test-all-compilers.sh` on Linux `x86_64`:
+
+| Passed | Failed | Skipped | Notes |
+|---:|---:|---:|---|
+| 4,508 | 187 | 699 | 96% |
+
 Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](docs/benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
 
 > [!WARNING]
@@ -43,11 +51,24 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 ## Quickstart
 
-**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
+**Requirements**: Linux (`x86_64`), a host C compiler (`cc`/`gcc`) for linking, and one of:
+
+| GPU | Toolchain | `make` |
+|---|---|---|
+| NVIDIA (`sm_75`+ tested) | CUDA Toolkit (`nvcc`) | `make` (default when `nvcc` is on `PATH`) |
+| NVIDIA | `clang++` + CUDA SDK (untested) | `make BACKEND=clang-cuda CUDA_PATH=/usr/local/cuda` |
+| AMD (ROCm-supported `gfx*`) | ROCm: `hipcc`, hipCUB, rocPRIM | `make BACKEND=hip` (default when only `hipcc` is found) |
 
 ```bash
-# Build gpucc (auto-detects your GPU architecture via nvidia-smi)
+# Build gpucc (auto-detects the backend, and the GPU architecture via nvidia-smi / hipcc)
 make -j$(nproc)
+
+# Cross-build for another card: NVIDIA compute capability or AMD ISA
+make GPU_ARCH=sm_89
+make BACKEND=hip GPU_ARCH=gfx1100
+
+# Optional: install to /usr/local (override with PREFIX=...; `make uninstall` removes it)
+sudo make install
 
 # Run the C99, kernel-features, and inline-asm torture suites
 make test
@@ -107,8 +128,11 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **Experimental research compiler**: Built to test how far full-GPU compilation can go, not a drop-in production replacement for GCC or Clang.
 - **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
 - **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
+- **Size of a function**: The GPU stack is 48 KB per thread, so expressions can be nested about 45 calls deep, and statement expressions and compound literals about 12. The tables of a function have fixed sizes: 128 parameters or call arguments, 128 nested blocks, 2,048 locals, 3,072 `case` labels, 4,096 `return`s and `break`s each, 512 labels, 1,024 `goto`s. A function beyond that is a compile error (`error: function 'f' is nested too deeply`).
+- **SIMD**: GNU vector types (`vector_size`, operators, `__builtin_shuffle`, `__builtin_shufflevector`, `__builtin_convertvector`) and the SSE to SSE4.2, AES and CLMUL intrinsics work, without the SSE4.2 string comparisons. There is no AVX: vectors of 32 bytes and more are calculated in halves. The intrinsics, and small `static inline` functions with one expression of vectors, are expanded at the call. Every result still goes through memory, so the speed is below `gcc -O0`. `__SSE2__` and the like are only predefined with `-msse2`, ..., `-msse4.2`.
+- **C23 and C2y**: With `-std=c23` or `-std=c2y`. `_BitInt(N)` has up to 128 bits. `_Float16`, `_Float128`, and `_Decimal32`, `64` and `128` calculate with libgcc (conversions between decimal types and `__int128` need the one of GCC 14); static initializers of these types can contain literals and conversions, but no arithmetic. `limit()` and `offset()` of `#embed` need an integer literal. Digit separators are missing in a stringified argument. Variable-length arrays can only have constant inner dimensions. `#line` does not change `__LINE__`, and `nullptr_t` is the same type as `void *`.
 - **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested; auto-detected by `Makefile`).
+- **GPU support**: NVIDIA via CUDA (`sm_75`+ tested, plus Maxwell `sm_50` with CUDA 12.4; auto-detected by `Makefile`) and AMD via ROCm/HIP (tested on a `gfx902` Radeon Vega 3 APU: `make test`, zlib, Lua, zstd, SQLite). The benchmark numbers on this page are NVIDIA-only; the AMD build is not tuned. See [GPU Backends](docs/architecture.md#5-gpu-backends-srcgpu_backendcuh).
 
 ---
 
@@ -120,7 +144,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [ ] **GPU-native linking**. Move symbol resolution and ELF linking onto the GPU alongside compilation
 - [ ] **Debug symbols**. DWARF (`-g`) emission for `gdb` / profiling
 - [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
-- [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
+- [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and tune the AMD (HIP / ROCm) build: wavefront-sized workers, RDNA/CDNA testing
 - [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
 - [ ] **C++ support**. Exploratory frontend/IR work for a practical C++ subset
 

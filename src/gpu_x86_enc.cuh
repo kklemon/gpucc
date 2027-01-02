@@ -394,6 +394,20 @@ struct X64Asm {
         if (pfx) emit8(pfx);
         rex(false, dst, 0, src); emit8(0x0F); emit8(op); modrm(3, dst, src);
     }
+    // Any SSE instruction. enc: opcode (bits 0-7), prefix (8-15), map (16-17: 0F, 0F 38, 0F 3A), REX.W (18),
+    // memory operand [rm + arg] (19), immediate byte arg (20)
+    static constexpr uint32_t SSE_W = 1u << 18, SSE_MEM = 1u << 19, SSE_IMM = 1u << 20;
+    __device__ __noinline__ void sse_op(uint32_t enc, uint8_t reg, uint8_t rm, int32_t arg) {
+        uint8_t pfx = (uint8_t)(enc >> 8), map = (uint8_t)((enc >> 16) & 3u);
+        if (pfx) emit8(pfx);
+        rex((enc & SSE_W) != 0, reg, 0, rm);
+        emit8(0x0F);
+        if (map) emit8(map == 1 ? 0x38 : 0x3A);
+        emit8((uint8_t)enc);
+        if (enc & SSE_MEM) emit_mem_disp(reg, rm, arg);
+        else modrm(3, reg, rm);
+        if (enc & SSE_IMM) emit8((uint8_t)arg);
+    }
     __device__ __forceinline__ void movsd_rr(uint8_t d, uint8_t s) { sse_rr(0xF2, 0x10, d, s); }
     __device__ __forceinline__ void movss_rr(uint8_t d, uint8_t s) { sse_rr(0xF3, 0x10, d, s); }
     __device__ __forceinline__ void movsd_xm(uint8_t d, uint8_t base, int32_t disp) {

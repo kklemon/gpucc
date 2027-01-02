@@ -476,6 +476,18 @@ struct HostX64Enc {
         if (pfx) emit8(pfx);
         rex(false, d, 0, s); emit8(0x0F); emit8(op); modrm(3, d, s);
     }
+    // The same encoding word as X64Asm::sse_op
+    inline void sse_op(uint32_t enc, uint8_t reg, uint8_t rm, int32_t arg) {
+        uint8_t pfx = (uint8_t)(enc >> 8), map = (uint8_t)((enc >> 16) & 3u);
+        if (pfx) emit8(pfx);
+        rex((enc & X64Asm::SSE_W) != 0, reg, 0, rm);
+        emit8(0x0F);
+        if (map) emit8(map == 1 ? 0x38 : 0x3A);
+        emit8((uint8_t)enc);
+        if (enc & X64Asm::SSE_MEM) emit_mem_disp(reg, rm, arg);
+        else modrm(3, reg, rm);
+        if (enc & X64Asm::SSE_IMM) emit8((uint8_t)arg);
+    }
     inline void sse_xm(uint8_t pfx, uint8_t d, uint8_t b, int32_t disp) {
         emit8(pfx); rex(false, d, 0, b); emit8(0x0F); emit8(0x10); emit_mem_disp(d, b, disp);
     }

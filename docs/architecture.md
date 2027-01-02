@@ -56,6 +56,8 @@ During development we implemented four GPU backend architectures to study parall
 src/
 ├── main.cu                 # CLI, auto-linker, resident --daemon driver, wave scheduler
 ├── gpucc_client.c          # Zero-CUDA pure-C thin client for daemon mode
+├── gpu_backend.cuh         # CUDA / HIP runtime selection, 32-lane logical warps on AMD
+├── gpu_cub.cuh             # CUB / hipCUB under one `cub` namespace
 ├── common.cuh              # Shared SoA token structs, GpuVfs, TuDesc, DFA monoid
 ├── compiler_api.hpp        # Frontend/backend interface & ABI flags
 ├── frontend.cu             # Shared GPU frontend orchestration
@@ -76,3 +78,27 @@ src/
 ├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver
 └── host_elf_merge.hpp      # In-memory ELF64 relocatable object merger
 ```
+
+---
+
+## 5. GPU Backends (`src/gpu_backend.cuh`)
+
+The sources stay in the CUDA dialect. `gpu_backend.cuh` is the only file that knows which runtime they are built against; `make BACKEND=...` picks the compiler.
+
+| `BACKEND` | Compiler | Target | Status |
+|---|---|---|---|
+| `cuda` | `nvcc` | NVIDIA `sm_XX` | Reference; all benchmarks |
+| `clang-cuda` | `clang++ -x cuda` | NVIDIA `sm_XX` (needs the CUDA SDK) | Untested |
+| `hip` | `hipcc` (`clang++ -x hip`) | AMD `gfxNNNN` via ROCm | `make test`, zlib, Lua, zstd, SQLite on `gfx902` |
+
+What the HIP build changes:
+
+- **Runtime API**: `cuda*` names map to `hip*` by macro; CUB becomes hipCUB (rocPRIM).
+- **32-lane logical warps**: every kernel assumes `lane = threadIdx.x & 31` and 32-bit ballot masks. AMD wavefronts are 64 lanes on GCN/CDNA and 32 on RDNA, so `__ballot_sync`, `__shfl*_sync`, `__any/__all_sync` and `__match_any_sync` are reimplemented per 32-lane half of the wavefront. HIP's own versions address the whole wavefront and are disabled.
+- **`__syncwarp()`** is a wave barrier: a no-op at run time, but a point the compiler must let all lanes reach together.
+- **`-mllvm -keep-loops`**: LLVM otherwise threads `if (lane == 0)` branches through loop headers. Lane 0 then claims work in a different loop iteration than the lanes waiting for its `__shfl_sync` broadcast, and the work-stealing loops never terminate.
+- **SM affinity**: the solo-SM scheduler of `k_arch_d_parse_to_ir` takes HIP's `__smid()`, the packed compute-unit and shader-engine id, where CUDA reads `%smid`.
+- **NVIDIA-only tuning is dropped**: the L1 / shared-memory carveout, and the blocks-per-SM argument of `__launch_bounds__` (HIP would read it as a waves-per-execution-unit register budget).
+- **Stack**: kernels recurse, so `hipLimitStackSize` (49152 bytes per lane, as on CUDA) bounds parser depth; an overflow is a GPU memory access fault.
+
+The AMD build is untuned: worker counts still follow NVIDIA's blocks-per-SM heuristics, and kernels that run one serial worker per warp put two workers into one 64-lane wavefront.

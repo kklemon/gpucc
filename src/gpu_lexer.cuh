@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
-#include <cub/cub.cuh>
+#include "gpu_cub.cuh"
+#include "gpu_soft_float.cuh"
 
 // ============================================================
 // Data-Parallel 9-State Lexical DFA Monoid Prefix Scan
@@ -90,6 +91,18 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("_Generic"):              return (len == 8)  ? TK_GENERIC : TK_IDENT;
         case lex_kw_hash("__auto_type"):           return (len == 11) ? TK_AUTO_TYPE : TK_IDENT;
         case lex_kw_hash("_Complex"):              return (len == 8)  ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__complex__"):           return (len == 11) ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__complex"):             return (len == 9)  ? TK_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__real__"):              return (len == 8)  ? TK_REAL : TK_IDENT;
+        case lex_kw_hash("__real"):                return (len == 6)  ? TK_REAL : TK_IDENT;
+        case lex_kw_hash("__imag__"):              return (len == 8)  ? TK_IMAG : TK_IDENT;
+        case lex_kw_hash("__imag"):                return (len == 6)  ? TK_IMAG : TK_IDENT;
+        case lex_kw_hash("__builtin_complex"):     return (len == 17) ? TK_BUILTIN_COMPLEX : TK_IDENT;
+        case lex_kw_hash("__builtin_gpucc_sse"):   return (len == 19) ? TK_BUILTIN_SSE : TK_IDENT;
+        case lex_kw_hash("__builtin_shuffle"):     return (len == 17) ? TK_BUILTIN_SHUFFLE : TK_IDENT;
+        case lex_kw_hash("__builtin_shufflevector"): return (len == 23) ? TK_BUILTIN_SHUFFLEVECTOR : TK_IDENT;
+        case lex_kw_hash("__builtin_convertvector"): return (len == 23) ? TK_BUILTIN_CONVERTVECTOR : TK_IDENT;
+        case lex_kw_hash("_Countof"):              return (len == 8)  ? TK_SIZEOF : TK_IDENT;  // sizeof with another name
         case lex_kw_hash("_Alignof"):              return (len == 8)  ? TK_ALIGNOF : TK_IDENT;
         case lex_kw_hash("_Alignas"):              return (len == 8)  ? TK_ALIGNAS : TK_IDENT;
         case lex_kw_hash("_Noreturn"):             return (len == 9)  ? TK_NORETURN : TK_IDENT;
@@ -97,6 +110,12 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("_Float64"):              return (len == 8)  ? TK_FLOAT64 : TK_IDENT;
         case lex_kw_hash("_Float32x"):             return (len == 9)  ? TK_FLOAT32X : TK_IDENT;
         case lex_kw_hash("_Float64x"):             return (len == 9)  ? TK_FLOAT64X : TK_IDENT;
+        case lex_kw_hash("_Float16"):              return (len == 8)  ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("_Float128"):             return (len == 9)  ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("__float128"):            return (len == 10) ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("_Decimal32"):            return (len == 10) ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("_Decimal64"):            return (len == 10) ? TK_SOFT_TYPE : TK_IDENT;
+        case lex_kw_hash("_Decimal128"):           return (len == 11) ? TK_SOFT_TYPE : TK_IDENT;
         case lex_kw_hash("_Static_assert"):        return (len == 14) ? TK_STATIC_ASSERT : TK_IDENT;
         case lex_kw_hash("_Thread_local"):         return (len == 13) ? TK_THREAD : TK_IDENT;
         case lex_kw_hash("__attribute__"):         return (len == 13) ? TK_ATTRIBUTE : TK_IDENT;
@@ -120,6 +139,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__alignof__"):           return (len == 11) ? TK_ALIGNOF : TK_IDENT;
         case lex_kw_hash("__thread"):              return (len == 8)  ? TK_THREAD : TK_IDENT;
         case lex_kw_hash("__int128"):              return (len == 8)  ? TK_INT128 : TK_IDENT;
+        case lex_kw_hash("_BitInt"):               return (len == 7)  ? TK_BITINT : TK_IDENT;
         case lex_kw_hash("__int128_t"):            return (len == 10) ? TK_INT128 : TK_IDENT;
         case lex_kw_hash("__builtin_va_list"):     return (len == 17) ? TK_BUILTIN_VA_LIST : TK_IDENT;
         case lex_kw_hash("__builtin_va_start"):    return (len == 18) ? TK_BUILTIN_VA_START : TK_IDENT;
@@ -147,6 +167,8 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
         case lex_kw_hash("__builtin_huge_val"):    return (len == 18) ? TK_BUILTIN_INF : TK_IDENT;
         case lex_kw_hash("__builtin_nan"):         return (len == 13) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_nanf"):        return (len == 14) ? TK_BUILTIN_NAN : TK_IDENT;
+        case lex_kw_hash("__builtin_nans"):        return (len == 14) ? TK_BUILTIN_NAN : TK_IDENT;
+        case lex_kw_hash("__builtin_nansf"):       return (len == 15) ? TK_BUILTIN_NAN : TK_IDENT;
         case lex_kw_hash("__builtin_choose_expr"): return (len == 21) ? TK_BUILTIN_CHOOSE_EXPR : TK_IDENT;
         case lex_kw_hash("__builtin_types_compatible_p"): return (len == 28) ? TK_BUILTIN_TYPES_COMPAT : TK_IDENT;
         case lex_kw_hash("__builtin_trap"):        return (len == 14) ? TK_BUILTIN_TRAP : TK_IDENT;
@@ -249,14 +271,81 @@ __device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t le
 // ============================================================
 // Literal Parsers (device helpers used by parallel classifier)
 // ============================================================
+// Is m * 10^e10 less than, equal to, or greater than (2f + 1) * 2^(q - 1), the number between f * 2^q and its successor?
+static __device__ __noinline__ int cmp_decimal_to_midpoint(unsigned __int128 m, int e10, uint64_t f, int q) {
+    struct Big {
+        uint32_t w[40];
+        int n;
+        __device__ void set(unsigned __int128 v) { for (n = 0; v != 0; v >>= 32) w[n++] = (uint32_t)v; }
+        __device__ void mul(uint32_t k) {
+            uint64_t c = 0;
+            for (int i = 0; i < n; i++) { c += (uint64_t)w[i] * k; w[i] = (uint32_t)c; c >>= 32; }
+            if (c && n < 40) w[n++] = (uint32_t)c;
+        }
+        __device__ void mul_pow5(int e) { for (; e >= 13; e -= 13) mul(1220703125u); for (; e > 0; e--) mul(5u); }
+        __device__ void shl(int s) { for (; s >= 31; s -= 31) mul(1u << 31); if (s > 0) mul(1u << s); }
+    } l, r;
+    l.set(m);
+    r.set(((unsigned __int128)f << 1) | 1u);
+    int s = e10 - (q - 1);
+    if (e10 > 0) l.mul_pow5(e10); else r.mul_pow5(-e10);
+    if (s > 0) l.shl(s); else r.shl(-s);
+    if (l.n != r.n) return (l.n < r.n) ? -1 : 1;
+    for (int i = l.n - 1; i >= 0; i--) if (l.w[i] != r.w[i]) return (l.w[i] < r.w[i]) ? -1 : 1;
+    return 0;
+}
+
+// The double nearest to m * 10^e10. `more` tells that nonzero digits follow after the 38 of m: enough for all but
+// constructed cases, as the exact middle between two doubles with more digits.
+static __device__ __noinline__ double decimal_to_double(unsigned __int128 m, int digits, int e10, bool more) {
+    if (m == 0 || digits + e10 < -325) return 0.0;
+    if (digits + e10 > 310) return ldexp(1.0, 1024);
+    double p = 1.0;
+    if (!more && m < ((unsigned __int128)1 << 53) && e10 >= -22 && e10 <= 22) {  // both are exact
+        for (int i = (e10 < 0) ? -e10 : e10; i > 0; i--) p *= 10.0;
+        return (e10 < 0) ? (double)(uint64_t)m / p : (double)(uint64_t)m * p;
+    }
+    // Start close to it, and step to the nearest one
+    double d = (double)m;
+    if (e10 < -290) d = d * pow(10.0, (double)(e10 + 60)) * 1e-60;
+    else d *= pow(10.0, (double)e10);
+    uint64_t b;
+    memcpy(&b, &d, 8);
+    const uint64_t INF = 0x7FF0000000000000ULL;
+    if (b >= INF) b = INF - 1u;
+    auto cmp_above = [&](uint64_t x) {
+        int ex = (int)(x >> 52);
+        uint64_t f = x & 0xFFFFFFFFFFFFFULL;
+        int c = ex ? cmp_decimal_to_midpoint(m, e10, f | (1ULL << 52), ex - 1075) : cmp_decimal_to_midpoint(m, e10, f, -1074);
+        return (c == 0 && more) ? 1 : c;
+    };
+    while (b < INF) {
+        int c = cmp_above(b);
+        if (c < 0 || (c == 0 && !(b & 1u))) break;
+        b++;
+    }
+    while (b > 0) {
+        int c = cmp_above(b - 1u);
+        if (c > 0 || (c == 0 && !(b & 1u))) break;
+        b--;
+    }
+    memcpy(&d, &b, 8);
+    return d;
+}
+
 // Cold float literal parser (keeps k_lex_emit_chunks register-lean!)
 __device__ __noinline__ void parse_float_token(
     const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
 {
     uint16_t fl = 0;
     uint32_t end = len;
-    if (end > 0 && (s[end-1] == 'f' || s[end-1] == 'F')) { fl |= TF_FLOAT32; end--; }
-    else if (end > 0 && (s[end-1] == 'l' || s[end-1] == 'L')) { fl |= TF_LDOUBLE; end--; }
+    for (; end > 0; end--) {
+        char c = (char)(s[end-1] | 32);
+        if (c == 'f') fl |= TF_FLOAT32;
+        else if (c == 'l') fl |= TF_LDOUBLE;
+        else if (c == 'i' || c == 'j') fl |= TF_IMAG_FP;
+        else break;
+    }
 
     double dv = 0.0;
     if (is_hex) {
@@ -290,27 +379,19 @@ __device__ __noinline__ void parse_float_token(
         dv = ldexp(mant, exp2);
     } else {
         uint32_t i = 0;
-        double mant = 0.0;
+        unsigned __int128 mant = 0;
         int exp10 = 0;
         int sig_digits = 0;
-        while (i < end && is_digit_ch((unsigned char)s[i])) {
-            if (sig_digits < 19) {
-                mant = mant * 10.0 + (s[i] - '0');
-                if (mant > 0.0) sig_digits++;
+        bool more = false;
+        for (bool frac = false; i < end && (is_digit_ch((unsigned char)s[i]) || (s[i] == '.' && !frac)); i++) {
+            if (s[i] == '.') { frac = true; continue; }
+            if (sig_digits < 38) {
+                mant = mant * 10u + (unsigned)(s[i] - '0');
+                if (mant != 0) sig_digits++;
+                if (frac) exp10--;
             } else {
-                exp10++;
-            }
-            i++;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (sig_digits < 19) {
-                    mant = mant * 10.0 + (s[i] - '0');
-                    if (mant > 0.0) sig_digits++;
-                    exp10--;
-                }
-                i++;
+                if (s[i] != '0') more = true;
+                if (!frac) exp10++;
             }
         }
         if (i < end && (s[i] == 'e' || s[i] == 'E')) {
@@ -324,11 +405,7 @@ __device__ __noinline__ void parse_float_token(
             }
             exp10 += sign * e;
         }
-        if (exp10 != 0 && mant != 0.0) {
-            dv = mant * pow(10.0, (double)exp10);
-        } else {
-            dv = mant;
-        }
+        dv = decimal_to_double(mant, sig_digits, exp10, more);
     }
     uint64_t bits = 0;
     memcpy(&bits, &dv, sizeof(double));
@@ -366,7 +443,7 @@ __device__ __forceinline__ void parse_number_token(
                 v = (v << 1) | (s[i++] - '0');
             }
         } else if (s[0] == '0' && len > 1) {
-            i = 1;
+            i = (s[1] == 'o' || s[1] == 'O') ? 2 : 1;
             while (i < len && s[i] >= '0' && s[i] <= '7') {
                 v = (v << 3) | (s[i++] - '0');
             }
@@ -380,14 +457,25 @@ __device__ __forceinline__ void parse_number_token(
             char c = s[i++];
             if (c == 'u' || c == 'U') fl |= TF_UNSIGNED;
             else if (c == 'l' || c == 'L') lcnt++;
+            else if (c == 'w' || c == 'W') fl |= TF_BITINT;
+            else if (c == 'i' || c == 'j' || c == 'I' || c == 'J') out_kind = TK_IMAG_LIT;
         }
         if (lcnt >= 2) fl |= TF_LLONG;
         else if (lcnt == 1) fl |= TF_LONG;
         out_val = v;
         out_flags = fl;
     } else {
+        uint32_t body = len;
+        uint8_t soft = soft_literal_kind(s, body);
+        if (soft != SOFT_NONE) { out_kind = TK_SOFT_LIT; out_val = soft; out_flags = 0; return; }
         out_kind = TK_FLOAT;
+        if (len > 3u && (s[len - 1u] | 32) == 'x' && (s[len - 4u] | 32) == 'f') len--;  // f32x and f64x
+        uint16_t sized = 0;
+        bool is_sized = (len > 3u && (s[len - 3u] | 32) == 'f' && ((s[len - 2u] == '3' && s[len - 1u] == '2') || (s[len - 2u] == '6' && s[len - 1u] == '4')));
+        if (is_sized) { if (body == len && s[len - 1u] == '2') sized = TF_FLOAT32; if (body != len && s[len - 1u] == '4') sized = TF_LDOUBLE; len -= 3u; }
         parse_float_token(s, len, is_hex, out_val, out_flags);
+        out_flags |= sized;
+        if (out_flags & TF_IMAG_FP) out_kind = TK_IMAG_LIT;
     }
 }
 
@@ -417,6 +505,16 @@ __device__ __forceinline__ uint32_t find_chunk_safe_start(
         pos++;
     }
     return n;
+}
+
+// Value of a character constant. 'ab' packs its bytes, as GCC does. A single one has the value of a `char`.
+__device__ __noinline__ uint64_t parse_char_token(const char* s, uint32_t len, uint16_t flags, bool signed_char) {
+    StrUnitReader rd(s, len, flags, (flags & TF_WIDE) ? 4u : 1u);
+    uint64_t ch = 0;
+    uint32_t u = 0, n = 0;
+    for (; rd.next(u); n++) ch = (flags & TF_WIDE) ? (uint64_t)u : ((ch << 8) | (uint64_t)(u & 0xFFu));
+    if (n == 1 && signed_char && !(flags & (TF_WIDE | TF_STR_U8))) return (uint64_t)(int64_t)(int8_t)ch;
+    return ch;
 }
 
 // 1-thread-per-token inline classifier (called inside the coalesced write-out loop while `src` is hot in L1!)
@@ -453,16 +551,7 @@ __device__ __forceinline__ void lex_classify_and_store_one(
         d_flags[gidx] = nf;
         d_val[gidx]   = nv;
     } else if (k == TK_CHAR) {
-        const char* s = src + off;
-        uint32_t ci = (fl & TF_WIDE) ? 2u : 1u;
-        uint32_t cend = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (ci < cend) {
-            int cv;
-            if (s[ci] == '\\') { ci++; cv = decode_escape_char(s, ci, cend); }
-            else { cv = (unsigned char)s[ci++]; }
-            ch = (ch << 8) | (uint64_t)(cv & 0xFF);
-        }
+        uint64_t ch = parse_char_token(src + off, len, fl, true);
         d_kind[gidx]  = TK_CHAR;
         d_flags[gidx] = fl;
         d_val[gidx]   = ch;
@@ -550,13 +639,20 @@ __device__ __forceinline__ uint32_t tokenize_range(
         uint8_t kind = TK_EOF;
         uint16_t flags = 0;
 
-        // Wide string/char literal L"..." / L'...'
-        if (c == 'L' && i + 1 < n) {
+        // Prefixed string/char literal: L"", u"", U"", u8""
+        if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
             unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
             if (c1 == '"' || c1 == '\'') {
-                flags = TF_WIDE;
+                flags = (c == 'L') ? TF_WIDE : (uint16_t)(TF_WIDE | (c == 'u' ? TF_STR16 : TF_STR32U));
                 i++;
                 c = c1;
+            } else if (c == 'u' && c1 == '8' && i + 2 < n) {
+                unsigned char c2 = (unsigned char)__ldg(&src[i + 2]);
+                if (c2 == '"' || c2 == '\'') {
+                    flags = TF_STR_U8;
+                    i += 2;
+                    c = c2;
+                }
             }
         }
 
@@ -746,10 +842,12 @@ __global__ void k_lex_count_chunks(
         unsigned char c = (unsigned char)__ldg(&src[i]);
         if (lex_is_space(c)) { i++; continue; }
         if (lex_is_id_s(c)) {
-            if (c == 'L' && i + 1 < n) {
+            if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
                 unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
+                bool is_u8 = (c == 'u' && c1 == '8' && i + 2 < n);
+                if (is_u8) c1 = (unsigned char)__ldg(&src[i + 2]);
                 if (c1 == '"' || c1 == '\'') {
-                    i += 2;
+                    i += is_u8 ? 3u : 2u;
                     while (i < n) {
                         unsigned char cc = (unsigned char)__ldg(&src[i]);
                         if (cc == c1 || cc == '\n' || cc == '\0') { if (cc == c1) i++; break; }
@@ -905,6 +1003,24 @@ __global__ void k_lex_emit_chunks(
     }
 }
 
+// `[[ ... ]]` becomes `__attribute__ ( ... ) __extension__`, token by token. Brackets are not changed by any other
+// thread: attributes do not nest.
+__device__ __noinline__ void lex_std_attribute(uint8_t* d_kind, uint32_t t, uint32_t total) {
+    if (t + 3u >= total || d_kind[t + 1u] != TK_LBRACK) return;
+    int depth = 0;
+    for (uint32_t p = t + 2u; p + 1u < total; p++) {
+        uint8_t k = d_kind[p];
+        if (k == TK_EOF || k == TK_SEMI) return;
+        if (k == TK_LBRACK) depth++;
+        else if (k == TK_RBRACK && --depth < 0) {
+            if (d_kind[p + 1u] != TK_RBRACK) return;
+            d_kind[t] = TK_ATTRIBUTE; d_kind[t + 1u] = TK_LPAREN;
+            d_kind[p] = TK_RPAREN;    d_kind[p + 1u] = TK_EXTENSION;
+            return;
+        }
+    }
+}
+
 // Pass 3: 48-warp/SM parallel classifier (skips 57% non-ident/int/char BEFORE reading d_off/d_len,
 // 1-cycle single-digit int fast path, 1-cycle first-char keyword bitmask + conditional d_kind write!)
 __global__ void k_lex_classify_tokens(
@@ -914,12 +1030,14 @@ __global__ void k_lex_classify_tokens(
     const uint32_t* __restrict__ d_len,
     uint64_t* __restrict__ d_val,
     uint16_t* __restrict__ d_flags,
-    uint32_t total_tokens)
+    uint32_t total_tokens,
+    bool signed_char, bool c23)
 {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_tokens) return;
 
     uint8_t k = d_kind[tid];
+    if (k == TK_LBRACK) { lex_std_attribute(d_kind, tid, total_tokens); return; }
     if (k != TK_IDENT && k != TK_INT && k != TK_CHAR) return;
 
     uint32_t off = d_off[tid];
@@ -935,8 +1053,17 @@ __global__ void k_lex_classify_tokens(
         }
         if (h == 0ULL) h = 1ULL;
         TokKind kw = classify_keyword_hash_fast(c0, h, len);
+        if (c23 && kw == TK_AUTO) kw = TK_AUTO_TYPE;
         if (kw != TK_IDENT) {
             d_kind[tid] = (uint8_t)kw;
+            if (kw == TK_SOFT_TYPE) {
+                d_val[tid] = (h == lex_kw_hash("_Float16")) ? SOFT_F16 : (h == lex_kw_hash("_Decimal32")) ? SOFT_D32 :
+                             (h == lex_kw_hash("_Decimal64")) ? SOFT_D64 : (h == lex_kw_hash("_Decimal128")) ? SOFT_D128 : SOFT_F128;
+            }
+        } else if (c23 && (h == lex_kw_hash("true") || h == lex_kw_hash("false"))) {
+            d_kind[tid]  = TK_INT;
+            d_val[tid]   = (len == 4u) ? 1ULL : 0ULL;
+            d_flags[tid] = TF_BOOL;
         } else {
             d_val[tid] = h;
         }
@@ -953,16 +1080,7 @@ __global__ void k_lex_classify_tokens(
         d_val[tid] = nv;
         if (nf != 0) d_flags[tid] = nf;
     } else {
-        uint32_t i = (d_flags[tid] & TF_WIDE) ? 2u : 1u;
-        uint32_t end = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (i < end) {
-            int c;
-            if (s[i] == '\\') { i++; c = decode_escape_char(s, i, end); }
-            else { c = (unsigned char)s[i++]; }
-            ch = (ch << 8) | (uint64_t)(c & 0xFF);
-        }
-        d_val[tid] = ch;
+        d_val[tid] = parse_char_token(s, len, d_flags[tid], signed_char);
     }
 }
 
@@ -1014,7 +1132,7 @@ inline void lex_release_cache() { g_lex_cache.release_all(); }
 inline void run_gpu_data_parallel_lexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
-    double& out_dfa_ms, double& out_tok_ms)
+    double& out_dfa_ms, double& out_tok_ms, bool signed_char = true, bool c23 = false)
 {
     GpuLexCache& L = g_lex_cache;
     L.init_events();
@@ -1088,7 +1206,7 @@ inline void run_gpu_data_parallel_lexer(
                                                 ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
-        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens);
+        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, signed_char, c23);
     } else if (tr_lex) {
         cudaEventRecord(el_e);
     }

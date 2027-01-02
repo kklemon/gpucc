@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "gpu_soft_float.cuh"
 
 // ============================================================
 // C99 Type System, Struct/Union/Bitfield & SysV AMD64 ABI Layout
@@ -27,10 +28,14 @@ enum TypeKind : uint8_t {
     TY_ENUM,
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
-    TY_U128     // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_COMPLEX, // _Complex: two numbers of type `base`
+    TY_VECTOR,  // GNU vector_size: `array_len` numbers of type `base`
+    TY_SOFT,    // _Float16 and the others in the order of SoftKind
+    TY_SOFT_LAST = TY_SOFT + SOFT_D128
 };
 
-// Builtin fixed type IDs (always present at indices 0..17 of every TU's type pool!)
+// Builtin fixed type IDs (always present at indices 0..28 of every TU's type pool!)
 enum BuiltinTypeId : uint32_t {
     TID_VOID    = 0,
     TID_BOOL    = 1,
@@ -50,7 +55,9 @@ enum BuiltinTypeId : uint32_t {
     TID_VA_LIST = 15,
     TID_I128    = 16,
     TID_U128    = 17,
-    TID_FIRST_CUSTOM = 18
+    TID_COMPLEX = 18,   // _Complex of TID_I8..TID_F80 (GNU has complex integers)
+    TID_SOFT    = TID_COMPLEX + (TID_F80 - TID_I8) + 1,  // _Float16 and the others in the order of SoftKind
+    TID_FIRST_CUSTOM = TID_SOFT + SOFT_D128 + 1
 };
 
 struct TypeRec {
@@ -59,7 +66,8 @@ struct TypeRec {
     uint8_t  is_variadic;    // for TY_FUNC
     uint8_t  is_complete;    // for TY_STRUCT / TY_UNION / TY_ARRAY
     uint8_t  is_packed;      // __attribute__((packed))
-    uint8_t  is_vla : 4;     // C99 VLA
+    uint8_t  is_vla : 3;     // C99 VLA
+    uint8_t  is_unproto : 1; // for TY_FUNC: declared with (), before C23
     uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs
     uint16_t align;
     uint32_t size;
@@ -153,7 +161,7 @@ struct SymRec {
     uint8_t  is_referenced; // set if referenced in global initializer (keeps static inline alive!)
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
-    uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
+    uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!), 5: vector leaf
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)
@@ -249,9 +257,14 @@ struct TuEnv {
     uint32_t        top_asm_lens[64];
     uint32_t        num_top_asms;
     uint32_t        has_real_asm;
+    uint32_t        has_param_scope;  // a parameter list declares tags or enumerators, which the scans of function bodies miss
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_arch_d_decl_pass!
     const char*     wave_src;       // always points to current wave's ts.d_src!
     const char*     pch_src;        // points to shared Multi-PCH pch_ts.d_src (for 0x40000000u offsets!)
+    TokenStreamSoA  pch_toks;       // its tokens
+    uint32_t        bad_type_off;   // source text of a type that is not supported, 0 length if none
+    uint32_t        bad_type_len;
+    uint32_t        max_align;      // largest alignment of an object in .rodata, .data and .bss
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
@@ -264,7 +277,7 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     auto set = [&](uint32_t id, uint8_t k, uint8_t u, uint32_t sz, uint16_t al, uint32_t base = 0) {
         TypeRec& t = env.types[id];
         t.kind = k; t.is_unsigned = u; t.is_variadic = 0; t.is_complete = (k != TY_VOID);
-        t.is_packed = 0; t.is_vla = 0; t.addr_space = 0; t.align = al; t.size = sz; t.base = base;
+        t.is_packed = 0; t.is_vla = 0; t.is_unproto = 0; t.addr_space = 0; t.align = al; t.size = sz; t.base = base;
         t.array_len = 0; t.members_start = 0; t.members_count = 0; t.ptr_tid = UINT32_MAX;
     };
     set(TID_VOID,    TY_VOID,  0, 0,  1);
@@ -285,6 +298,9 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
+    for (uint32_t e = TID_I8; e <= TID_F80; e++)
+        set(TID_COMPLEX + (e - TID_I8), TY_COMPLEX, 0, 2u * env.types[e].size, env.types[e].align, e);
+    for (uint32_t k = 0; k <= SOFT_D128; k++) set(TID_SOFT + k, (uint8_t)(TY_SOFT + k), 0, soft_size((uint8_t)k), (uint16_t)soft_size((uint8_t)k));
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
     env.types[TID_I8].ptr_tid   = TID_CHARPTR;
     env.num_types = TID_FIRST_CUSTOM;
@@ -343,6 +359,16 @@ __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uin
     return tu_alloc_type(env, t);
 }
 
+__device__ __forceinline__ uint32_t tu_make_vector(TuEnv& env, uint32_t elem, uint32_t bytes) {
+    TypeRec t{};
+    t.kind = TY_VECTOR; t.is_complete = 1;
+    t.align = (uint16_t)bytes;
+    t.size  = bytes;
+    t.base  = elem;
+    t.array_len = bytes / env.types[elem].size;
+    return tu_alloc_type(env, t);
+}
+
 __device__ __forceinline__ bool ty_is_int(const TypeRec& t) {
     return (t.kind >= TY_BOOL && t.kind <= TY_U64) || t.kind == TY_ENUM;
 }
@@ -358,24 +384,83 @@ __device__ __forceinline__ bool ty_is_ptr(const TypeRec& t) {
 __device__ __forceinline__ bool ty_is_scalar(const TypeRec& t) {
     return ty_is_arith(t) || t.kind == TY_PTR;
 }
-__device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
-    return t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_I128 || t.kind == TY_U128;
+// _BitInt(N) is the integer type that holds N bits, with array_len = N. Values are extended to that type.
+__device__ __forceinline__ bool ty_is_bitint(const TypeRec& t) {
+    return t.array_len != 0 && ((t.kind >= TY_I8 && t.kind <= TY_U64) || t.kind == TY_I128 || t.kind == TY_U128);
 }
+static constexpr uint32_t BITINT_MAX = 128;
+__device__ inline uint32_t tu_make_bitint(TuEnv& env, uint32_t bits, bool is_unsigned) {
+    TypeRec t{};
+    t.kind = bits <= 8 ? TY_I8 : bits <= 16 ? TY_I16 : bits <= 32 ? TY_I32 : bits <= 64 ? TY_I64 : TY_I128;
+    if (is_unsigned) t.kind++;
+    t.is_unsigned = is_unsigned; t.is_complete = 1;
+    t.size = bits <= 8 ? 1 : bits <= 16 ? 2 : bits <= 32 ? 4 : bits <= 64 ? 8 : 16;
+    t.align = t.size > 8 ? 8 : (uint16_t)t.size;
+    t.array_len = bits;
+    t.ptr_tid = UINT32_MAX;
+    return tu_alloc_type(env, t);
+}
+// Type of a literal with the suffix wb: the smallest one that has its value
+__device__ inline uint32_t bitint_lit_type(TuEnv& env, uint64_t v, uint16_t fl) {
+    uint32_t n = v ? 64u - (uint32_t)__clzll(v) : 0u;
+    return (fl & TF_UNSIGNED) ? tu_make_bitint(env, n ? n : 1u, true) : tu_make_bitint(env, n ? n + 1u : 2u, false);
+}
+
+// A number of several words. Its value is the address of its memory, as with structs, but it converts and calculates.
+__device__ __forceinline__ bool ty_is_128(const TypeRec& t) {
+    return t.kind == TY_I128 || t.kind == TY_U128;
+}
+__device__ __forceinline__ bool ty_is_complex(const TypeRec& t) { return t.kind == TY_COMPLEX; }
+// Without hardware support. Handled as the other numbers of several words, also the small ones.
+__device__ __forceinline__ bool ty_is_soft(const TypeRec& t) { return t.kind >= TY_SOFT && t.kind <= TY_SOFT_LAST; }
+__device__ __forceinline__ bool ty_is_wide(const TypeRec& t) { return ty_is_128(t) || ty_is_complex(t) || ty_is_soft(t); }
+__device__ __forceinline__ uint32_t ty_make_complex(uint32_t elem) {
+    return (elem >= TID_I8 && elem <= TID_F80) ? TID_COMPLEX + (elem - TID_I8) : TID_COMPLEX + (TID_F64 - TID_I8);
+}
+// A vector is handled as a struct, but it calculates
+__device__ __forceinline__ bool ty_is_vector(const TypeRec& t) { return t.kind == TY_VECTOR; }
+__device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
+    return t.kind == TY_STRUCT || t.kind == TY_UNION || ty_is_wide(t) || ty_is_vector(t);
+}
+// Has elements and no members: its initializer list goes by index
+__device__ __forceinline__ bool ty_is_indexed(const TypeRec& t) { return t.kind == TY_ARRAY || t.kind == TY_VECTOR; }
 
 // C99 Integer Promotion
 __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t tid) {
     uint8_t k = env.types[tid].kind;
+    if (ty_is_bitint(env.types[tid])) return tid;
     if (k == TY_BOOL || k == TY_I8 || k == TY_U8 || k == TY_I16 || k == TY_U16) return TID_I32;
-    if (k == TY_ENUM) return env.types[tid].is_unsigned ? TID_U32 : TID_I32;
+    if (k == TY_ENUM) {
+        const TypeRec& t = env.types[tid];
+        if (t.size == 8) return t.is_unsigned ? TID_U64 : TID_I64;
+        return (t.is_unsigned && t.size == 4) ? TID_U32 : TID_I32;
+    }
     return tid;
 }
 
 // C99 Usual Arithmetic Conversions
-__device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
+__device__ __forceinline__ uint32_t ty_usual_arith_real(const TuEnv& env, uint32_t t1, uint32_t t2) {
     uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
+    if (k1 > TY_SOFT || k2 > TY_SOFT) {  // _Float128 and the decimal types, in this order
+        bool first = (k1 > TY_SOFT && k1 <= TY_SOFT_LAST && (k1 >= k2 || k2 > TY_SOFT_LAST));
+        if (first || (k2 > TY_SOFT && k2 <= TY_SOFT_LAST)) return first ? t1 : t2;
+    }
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
     if (k1 == TY_F32 || k2 == TY_F32) return TID_F32;
+    if (k1 == TY_SOFT || k2 == TY_SOFT) return TID_SOFT;
+    if (ty_is_bitint(env.types[t1]) || ty_is_bitint(env.types[t2])) {  // the wider one, or else the standard one, or else the unsigned one
+        t1 = ty_int_promote(env, t1);
+        t2 = ty_int_promote(env, t2);
+        const TypeRec& a = env.types[t1];
+        const TypeRec& b = env.types[t2];
+        uint32_t w1 = ty_is_bitint(a) ? a.array_len : a.size * 8u, w2 = ty_is_bitint(b) ? b.array_len : b.size * 8u;
+        if (w1 != w2) return (w1 > w2) ? t1 : t2;
+        if (ty_is_bitint(a) != ty_is_bitint(b)) return ty_is_bitint(a) ? t2 : t1;
+        return b.is_unsigned ? t2 : t1;
+    }
+    if (k1 == TY_U128 || k2 == TY_U128) return TID_U128;
+    if (k1 == TY_I128 || k2 == TY_I128) return TID_I128;
     t1 = ty_int_promote(env, t1);
     t2 = ty_int_promote(env, t2);
     k1 = env.types[t1].kind; k2 = env.types[t2].kind;
@@ -383,6 +468,19 @@ __device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1
     if (k1 == TY_I64 || k2 == TY_I64) return TID_I64;
     if (k1 == TY_U32 || k2 == TY_U32) return TID_U32;
     return TID_I32;
+}
+__device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
+    uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
+    if (k1 == TY_COMPLEX || k2 == TY_COMPLEX) {
+        uint32_t e1 = (k1 == TY_COMPLEX) ? env.types[t1].base : t1, e2 = (k2 == TY_COMPLEX) ? env.types[t2].base : t2;
+        if (e1 != e2) {
+            uint8_t s1 = env.types[e1].size, s2 = env.types[e2].size;
+            bool small = (ty_is_int(env.types[e1]) && ty_is_int(env.types[e2]) && k1 == k2 && s1 < 4 && s2 < 4);
+            e1 = small ? (s1 >= s2 ? e1 : e2) : ty_usual_arith_real(env, e1, e2);  // GNU does not promote complex integers
+        }
+        return ty_make_complex(e1);
+    }
+    return ty_usual_arith_real(env, t1, t2);
 }
 
 // Array/Function decay to pointer
@@ -401,7 +499,8 @@ enum SysvEightbyte : uint8_t {
     SYSV_NO_CLASS = 0,
     SYSV_INT      = 1,
     SYSV_SSE      = 2,
-    SYSV_MEM      = 3
+    SYSV_MEM      = 3,
+    SYSV_SSEUP    = 4   // the upper half of the vector register of the eightbyte before
 };
 
 struct SysvClass {
@@ -427,11 +526,21 @@ __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t
         }
         return;
     }
-    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64) ? SYSV_SSE : SYSV_INT;
-    if (t.kind == TY_F80) c = SYSV_MEM;
+    if (t.kind == TY_COMPLEX) {
+        for (uint32_t i = 0; i < 2; i++) sysv_merge_field(env, t.base, base_off + i * env.types[t.base].size, cls, depth + 1);
+        return;
+    }
+    if ((t.kind == TY_VECTOR || ty_is_soft(t)) && t.size == 16 && base_off == 0) {
+        if (cls[0] == SYSV_NO_CLASS) cls[0] = SYSV_SSE;
+        if (cls[1] == SYSV_NO_CLASS) cls[1] = SYSV_SSEUP;
+        return;
+    }
+    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64 || ty_is_soft(t) || (t.kind == TY_VECTOR && t.size == 8)) ? SYSV_SSE : SYSV_INT;
+    if (t.kind == TY_F80 || (t.kind == TY_VECTOR && t.size == 8 && env.types[t.base].kind == TY_F64)) c = SYSV_MEM;
     uint32_t eb = base_off / 8;
     if (eb < 2) {
         if (cls[eb] == SYSV_NO_CLASS) cls[eb] = c;
+        else if (cls[eb] == SYSV_SSEUP && c == SYSV_SSE) cls[eb] = c;
         else if (cls[eb] != c) {
             if (cls[eb] == SYSV_MEM || c == SYSV_MEM) cls[eb] = SYSV_MEM;
             else cls[eb] = SYSV_INT;
@@ -449,6 +558,7 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
     if (cls[0] == SYSV_NO_CLASS) cls[0] = SYSV_INT;
     uint8_t n = (t.size > 8) ? 2 : 1;
     if (n == 2 && cls[1] == SYSV_NO_CLASS) cls[1] = SYSV_INT;
+    if (cls[1] == SYSV_SSEUP && cls[0] != SYSV_SSE) cls[1] = SYSV_SSE;
     return {cls[0], cls[1], n};
 }
 
@@ -713,15 +823,23 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
     }
 }
 
+__device__ __forceinline__ void tu_note_align(TuEnv& env, uint32_t align) {
+    if (align > 16u && align > env.max_align) { if (env.single_threaded) env.max_align = align; else atomicMax(&env.max_align, align); }
+}
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
+    if (bytes >= 16u && align < 16u) align = 16u;  // SysV AMD64 ABI 3.1.2
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
+    if (bytes >= 16u && align < 16u) align = 16u;
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
 }
 
@@ -798,15 +916,32 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
     if (depth > 8 || t1 >= env.max_types || t2 >= env.max_types) return false;
     const TypeRec& a = env.types[t1];
     const TypeRec& b = env.types[t2];
-    if (a.kind == TY_ENUM && b.kind == (a.is_unsigned ? TY_U32 : TY_I32)) return true;
-    if (b.kind == TY_ENUM && a.kind == (b.is_unsigned ? TY_U32 : TY_I32)) return true;
+    if ((a.kind == TY_ENUM) != (b.kind == TY_ENUM)) {  // an enum and its integer type
+        const TypeRec& i = (a.kind == TY_ENUM) ? b : a;
+        return i.kind >= TY_I8 && i.kind <= TY_U64 && !ty_is_bitint(i) && a.size == b.size && a.is_unsigned == b.is_unsigned;
+    }
     if (a.kind != b.kind) return false;
+    if (ty_is_bitint(a) || ty_is_bitint(b)) return a.array_len == b.array_len;
     if (a.kind == TY_PTR) return ty_are_compatible(env, a.base, b.base, depth + 1);
     if (a.kind == TY_ARRAY) {
         if (a.is_complete && b.is_complete && a.array_len != b.array_len) return false;
         return ty_are_compatible(env, a.base, b.base, depth + 1);
     }
+    if (a.kind == TY_VECTOR) return a.size == b.size && ty_are_compatible(env, a.base, b.base, depth + 1);
     if (a.kind == TY_STRUCT || a.kind == TY_UNION) return t1 == t2;
-    if (a.kind == TY_FUNC) return ty_are_compatible(env, a.base, b.base, depth + 1) && a.members_count == b.members_count;
+    if (a.kind == TY_ENUM) return false;  // two of them
+    if (a.kind == TY_FUNC) {
+        if (!ty_are_compatible(env, a.base, b.base, depth + 1)) return false;
+        if (a.is_unproto || b.is_unproto) return true;
+        if (a.members_count != b.members_count || a.is_variadic != b.is_variadic) return false;
+        for (uint32_t i = 0; i < a.members_count; i++) {
+            uint32_t p1 = env.params[a.members_start + i].type_id, p2 = env.params[b.members_start + i].type_id;
+            // A pointer to a function can be recorded as `void *`
+            if (p1 == TID_VOIDPTR && p2 < env.max_types && env.types[p2].kind == TY_PTR) continue;
+            if (p2 == TID_VOIDPTR && p1 < env.max_types && env.types[p1].kind == TY_PTR) continue;
+            if (!ty_are_compatible(env, p1, p2, depth + 1)) return false;
+        }
+        return true;
+    }
     return a.size == b.size && a.is_unsigned == b.is_unsigned;
 }

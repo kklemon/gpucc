@@ -66,6 +66,7 @@ enum IrOpcode : uint8_t {
     IR_UCOMISD, IR_UCOMISS, IR_PXOR_XX,
     IR_CVTSS2SD, IR_CVTSD2SS,
     IR_CVTSI2SD64, IR_CVTSI2SS64, IR_CVTTSD2SI64, IR_CVTTSS2SI64,
+    IR_SSE,          // aux = encoding of X64Asm::sse_op, r1 = reg, r2 = rm, imm = its arg
     // Frame placeholder (patched with aligned frame size!)
     IR_PROLOGUE_SUB_RSP,
     // Inline assembly & symbolic C labels for asm goto
@@ -265,6 +266,7 @@ struct X64IrRec {
     __device__ __forceinline__ void popcnt32(uint8_t d, uint8_t s) { emit_ir(IR_POPCNT32, d, s); }
     __device__ __forceinline__ void popcnt64(uint8_t d, uint8_t s) { emit_ir(IR_POPCNT64, d, s); }
 
+    __device__ __forceinline__ void sse_op(uint32_t enc, uint8_t reg, uint8_t rm, int32_t arg) { emit_ir(IR_SSE, reg, rm, (uint64_t)(int64_t)arg, enc); }
     __device__ __forceinline__ void movsd_rr(uint8_t d, uint8_t s) { emit_ir(IR_MOVSD_RR, d, s); }
     __device__ __forceinline__ void movss_rr(uint8_t d, uint8_t s) { emit_ir(IR_MOVSS_RR, d, s); }
     __device__ __forceinline__ void movsd_xm(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVSD_XM, d, b, (uint64_t)(int64_t)disp); }
@@ -603,6 +605,9 @@ __device__ inline void opt_regalloc_warp(
         if (op == IR_LEA && o.r2 == RBP) {
             req_k = 255;
             lea_sp = o.aux ? (int32_t)o.aux : 1024;
+        } else if (op == IR_SSE && (o.aux & X64Asm::SSE_MEM) && o.r2 == RBP) {
+            req_k = 255;
+            lea_sp = 16;
         } else if (op == IR_MOV_RM64 && o.r2 == RBP) req_k = 1;
         else if (op == IR_MOV_MR64 && o.r1 == RBP) req_k = 1;
         else if (op == IR_MOVSXD_RM && o.r2 == RBP) req_k = 2;
@@ -695,10 +700,11 @@ __device__ inline void opt_regalloc_warp(
         // Rare fallback (>256 distinct stack locals or >128 unique LEAs): scan ops[] in parallel
         for (uint32_t i = lane; i < n; i += 32u) {
             IrOp o = ops[i];
-            if (o.op == IR_LEA && o.r2 == RBP) {
+            bool is_sse = (o.op == IR_SSE && (o.aux & X64Asm::SSE_MEM));
+            if ((o.op == IR_LEA || is_sse) && o.r2 == RBP) {
                 int32_t bd = (int32_t)(int64_t)o.imm;
                 if (bd < 0) {
-                    int32_t span = o.aux ? (int32_t)o.aux : 1024;
+                    int32_t span = is_sse ? 16 : o.aux ? (int32_t)o.aux : 1024;
                     for (uint32_t s = 0; s < 256u; s++) {
                         int32_t cd = ws.ht_disp[s];
                         if (cd < 0 && cd < bd + span && cd + 8 > bd) {
@@ -1074,6 +1080,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_BSF64:    a.bsf64(o.r1, o.r2); break;
             case IR_POPCNT32: a.popcnt32(o.r1, o.r2); break;
             case IR_POPCNT64: a.popcnt64(o.r1, o.r2); break;
+            case IR_SSE:      a.sse_op(o.aux, o.r1, o.r2, (int32_t)(int64_t)o.imm); break;
             case IR_MOVSD_RR: a.movsd_rr(o.r1, o.r2); break;
             case IR_MOVSS_RR: a.movss_rr(o.r1, o.r2); break;
             case IR_MOVSD_XM: a.movsd_xm(o.r1, o.r2, (int32_t)(int64_t)o.imm); break;

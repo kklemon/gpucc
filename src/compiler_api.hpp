@@ -107,7 +107,14 @@ inline bool write_gnu_ar_archive(
     return true;
 }
 
+struct FailedFunc {
+    uint32_t tu_id;
+    int32_t  error;      // FuncError
+    char     name[56];
+};
+
 struct CompiledObjResult {
+    std::vector<FailedFunc> failed_funcs;  // live functions without code; the object is not usable then
     std::vector<uint8_t> elf_buf;
     uint8_t* pinned_buf = nullptr;   // optional caller-owned cudaMallocHost buffer!
     size_t   pinned_cap = 0;
@@ -153,18 +160,22 @@ void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
 // frontend.cu
+// Finds active #error and unresolved #include directives, which the preprocessor copies into its output. Sets error_code = 1
+// and error_line = offset in ts.d_src for the first one of each TU. Returns false if there is none.
+bool gpu_find_error_directives(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus);
+
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id, uint32_t compile_flags);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
     TuDesc* d_pch_tus, uint32_t num_pchs,
     TokenStreamSoA& pch_ts,
-    double& out_ms);
+    double& out_ms, uint32_t compile_flags);
 
 void gpu_pp_refresh_pch_states(
     const GpuVfs& vfs,

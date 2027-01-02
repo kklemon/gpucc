@@ -21,6 +21,10 @@
 #include <thread>
 #include <atomic>
 #if defined(__AVX2__) || defined(__SSE2__)
+// nvcc's front end lacks the AMX tile builtins GCC 13+ headers use; skip that header (AVX2 only here).
+#if defined(__CUDACC__) && !defined(_AMXTILEINTRIN_H_INCLUDED)
+#define _AMXTILEINTRIN_H_INCLUDED
+#endif
 #include <immintrin.h>
 #endif
 
@@ -164,6 +168,9 @@ struct DaemonCachedFile {
     uint64_t g_hash = 0;
     std::string g_name;
     bool     guard_checked = false;
+    bool     has_counter = false;  // contains __COUNTER__
+    bool     has_seps = false;     // digit separators, which were removed if c23
+    bool     c23 = false;
     std::vector<VfsIncReq> incs;
 };
 
@@ -370,6 +377,7 @@ struct HostVfsBuilder {
         const std::vector<VfsIncReq>* incs_ptr = nullptr;
     };
     std::vector<FilePayload> payloads;
+    bool number_counter = false;  // not in the kernel, which has __COUNTER__ in every file, and needs unique numbers only
     uint32_t cur_data_off = 0;
 
     std::vector<std::vector<int32_t>> file_direct_incs;
@@ -768,6 +776,181 @@ struct HostVfsBuilder {
         const std::string& guard_name() const { return cached ? cached->g_name : g_name; }
     };
 
+    // `1'000` -> `1000`. The preprocessor and lexer look at chunks of the text in parallel, and take a quote for the
+    // start of a character constant. Returns the new length. `found`: has some; they stay if `keep`.
+    static size_t strip_digit_separators(char* b, size_t n, bool keep, bool& found) {
+        auto word = [](char c) { return is_ident_cont_ch((unsigned char)c); };
+        auto is_sep = [&](size_t q) {
+            if (q == 0 || q + 1 >= n || !is_xdigit_ch((unsigned char)b[q - 1]) || !isalnum((unsigned char)b[q + 1])) return false;
+            size_t t = q;
+            while (t > 0 && (word(b[t - 1]) || b[t - 1] == '.' || (b[t - 1] == '\'' && t > 1 && word(b[t - 2])))) t--;
+            if (b[t] == '.') t++;
+            if (!is_digit_ch((unsigned char)b[t])) return false;
+            size_t p = t;
+            while (p > 0 && b[p - 1] != '\n') p--;
+            while (p < t) {  // is it within a string of this line?
+                if (is_digit_ch((unsigned char)b[p]) && (p == 0 || !word(b[p - 1]))) {
+                    while (p < t && (word(b[p]) || b[p] == '.' || (b[p] == '\'' && word(b[p + 1])))) p++;
+                    continue;
+                }
+                if (b[p] != '"' && b[p] != '\'') { p++; continue; }
+                char c = b[p++];
+                while (p < n && b[p] != c && b[p] != '\n') p += (b[p] == '\\') ? 2 : 1;
+                p++;
+            }
+            return p == t;
+        };
+        std::vector<size_t> del;
+        for (const char* q = (const char*)memchr(b, '\'', n); q; q = (const char*)memchr(q + 1, '\'', (size_t)(b + n - q - 1))) {
+            if (is_sep((size_t)(q - b))) del.push_back((size_t)(q - b));
+        }
+        found = !del.empty();
+        if (!found || keep) return n;
+        size_t w = del[0];
+        for (size_t i = 0; i < del.size(); i++) {
+            size_t s = del[i] + 1, e = (i + 1 < del.size()) ? del[i + 1] : n;
+            memmove(b + w, b + s, e - s);
+            w += e - s;
+        }
+        return w;
+    }
+
+    // Parameters of `#embed` and `__has_embed`
+    struct EmbedReq {
+        std::string path, prefix, suffix, if_empty, error;
+        size_t limit = SIZE_MAX, offset = 0;
+    };
+    static EmbedReq parse_embed(const std::string& s, const std::string& dir, const std::vector<std::string>& embed_dirs) {
+        EmbedReq r;
+        size_t p = s.find_first_not_of(" \t");
+        if (p == std::string::npos || (s[p] != '"' && s[p] != '<')) { r.error = "#embed needs a file name"; return r; }
+        bool quoted = (s[p] == '"');
+        size_t e = s.find(quoted ? '"' : '>', p + 1);
+        if (e == std::string::npos) { r.error = "#embed needs a file name"; return r; }
+        std::string name = s.substr(p + 1, e - p - 1);
+        std::vector<std::string> cands;
+        if (!name.empty() && name[0] == '/') cands.push_back(name);
+        else {
+            if (quoted) cands.push_back(dir + "/" + name);
+            for (const auto& d : embed_dirs) cands.push_back(d + "/" + name);
+        }
+        struct stat st{};
+        for (const auto& c : cands) if (r.path.empty() && ::stat(c.c_str(), &st) == 0 && S_ISREG(st.st_mode)) r.path = c;
+        if (r.path.empty()) r.error = name + ": No such file for #embed";
+        for (p = e + 1;;) {
+            p = s.find_first_not_of(" \t", p);
+            if (p == std::string::npos) return r;
+            size_t k = p;
+            while (p < s.size() && (is_ident_cont_ch((unsigned char)s[p]) || s[p] == ':')) p++;
+            std::string key = s.substr(k, p - k), arg;
+            p = s.find_first_not_of(" \t", p);
+            if (key.empty() || p == std::string::npos || s[p] != '(') { r.error = "malformed #embed parameter"; return r; }
+            size_t as = ++p;
+            for (int pd = 1; p < s.size(); p++) {
+                if (s[p] == '"' || s[p] == '\'') { char q = s[p++]; while (p < s.size() && s[p] != q) p += (s[p] == '\\') ? 2 : 1; }
+                else if (s[p] == '(') pd++;
+                else if (s[p] == ')' && --pd == 0) break;
+            }
+            arg = s.substr(as, std::min(p, s.size()) - as);
+            p++;
+            size_t c = key.rfind(':');
+            std::string ns = (c == std::string::npos) ? "" : key.substr(0, c - 1);
+            if (c != std::string::npos) key = key.substr(c + 1);
+            if (key.size() > 4 && key.compare(0, 2, "__") == 0) key = key.substr(2, key.size() - 4);
+            if (key == "limit" || key == "offset") {
+                size_t f = arg.find_first_not_of(" \t"), l = arg.find_last_not_of(" \t");
+                char* end = nullptr;
+                if (f != std::string::npos) arg = arg.substr(f, l - f + 1);
+                size_t v = (!arg.empty() && isdigit((unsigned char)arg[0])) ? strtoull(arg.c_str(), &end, 0) : 0;
+                while (end && (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L' || *end == 'z' || *end == 'Z')) end++;
+                if (!end || *end) { r.error = "the " + key + " of #embed must be an integer literal"; return r; }
+                (key == "limit" ? r.limit : r.offset) = v;
+            }
+            else if (key == "prefix" && ns.empty())   r.prefix = arg;
+            else if (key == "suffix" && ns.empty())   r.suffix = arg;
+            else if (key == "if_empty" && ns.empty()) r.if_empty = arg;
+            else { r.error = "unknown #embed parameter '" + key + "'"; return r; }
+        }
+    }
+
+    // Replaces `#embed` lines with the numbers, and `__has_embed(...)` in #if with its value. Each line stays one line.
+    bool expand_embeds(const char* b, size_t n, const std::string& dir, std::string& out) {
+        bool any = false;
+        for (size_t p = 0; p < n;) {
+            size_t ls = p, nls = 0;
+            std::string line;
+            while (p < n) {
+                const char* nl = (const char*)memchr(b + p, '\n', n - p);
+                size_t e = nl ? (size_t)(nl - b) : n;
+                size_t s = p;
+                p = e + 1;
+                bool dir_line = (nls > 0);
+                if (!dir_line) { size_t h = s; while (h < e && (b[h] == ' ' || b[h] == '\t')) h++; dir_line = (h < e && b[h] == '#'); }
+                if (dir_line && e > s && b[e - 1] == '\\' && nl) { line.append(b + s, e - 1 - s); nls++; continue; }
+                line.append(b + s, e - s);
+                break;
+            }
+            size_t h = line.find_first_not_of(" \t");
+            size_t d = (h != std::string::npos && line[h] == '#') ? line.find_first_not_of(" \t", h + 1) : std::string::npos;
+            auto starts = [&](const char* w) { size_t l = strlen(w); return d != std::string::npos && line.compare(d, l, w) == 0 && (d + l == line.size() || !is_ident_cont_ch((unsigned char)line[d + l])); };
+            size_t he = std::string::npos;
+            if (starts("embed")) {
+                any = true;
+                EmbedReq r = parse_embed(line.substr(d + 5), dir, embed_dirs);
+                std::string data;
+                if (r.error.empty()) {
+                    std::ifstream f(r.path, std::ios::binary);
+                    data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+                    data = (r.offset < data.size()) ? data.substr(r.offset, r.limit) : std::string();
+                }
+                if (!r.error.empty()) out += "#error " + r.error;
+                else if (data.empty()) out += r.if_empty;
+                else {
+                    out += r.prefix;
+                    out += ' ';
+                    out.reserve(out.size() + data.size() * 4 + 64);
+                    char num[8];
+                    for (size_t i = 0; i < data.size(); i++) {
+                        int l = snprintf(num, sizeof(num), i ? ",%u" : "%u", (unsigned)(unsigned char)data[i]);
+                        out.append(num, (size_t)l);
+                    }
+                    out += ' ';
+                    out += r.suffix;
+                }
+            } else if ((starts("if") || starts("elif")) && (he = line.find("__has_embed")) != std::string::npos) {
+                any = true;
+                size_t from = 0;
+                for (; he != std::string::npos; he = line.find("__has_embed", from)) {
+                    size_t a = line.find_first_not_of(" \t", he + 11);
+                    if (a == std::string::npos || line[a] != '(') { out.append(line, from, he + 11 - from); from = he + 11; continue; }
+                    size_t e = a;
+                    for (int pd = 0; e < line.size(); e++) {
+                        if (line[e] == '"') { e = line.find('"', e + 1); if (e == std::string::npos) { e = line.size(); break; } }
+                        else if (line[e] == '(') pd++;
+                        else if (line[e] == ')' && --pd == 0) break;
+                    }
+                    EmbedReq r = parse_embed(line.substr(a + 1, e - a - 1), dir, embed_dirs);
+                    int v = 0;
+                    struct stat st{};
+                    if (r.error.empty() && ::stat(r.path.c_str(), &st) == 0) {
+                        v = (std::min((size_t)st.st_size - std::min((size_t)st.st_size, r.offset), r.limit) == 0) ? 2 : 1;
+                    }
+                    out.append(line, from, he - from);
+                    out += std::to_string(v);
+                    from = std::min(e + 1, line.size());
+                }
+                out.append(line, from);
+            } else {
+                out.append(b + ls, std::min(p, n) - ls);
+                continue;
+            }
+            out.append(nls + 1, '\n');
+        }
+        return any;
+    }
+    std::vector<std::string> embed_dirs;
+    bool c23 = false;  // has digit separators
+
     RawFileBuf read_and_guard_file(
         const std::string& np, int32_t inc_dir_id, bool detect_guard,
         int dir_fd = -1, const char* rel_name = nullptr)
@@ -787,7 +970,7 @@ struct HostVfsBuilder {
                     st.st_size == cf->st_size &&
                     st.st_mtim.tv_sec == cf->mtime_sec && st.st_mtim.tv_nsec == cf->mtime_nsec)
                 {
-                    if (!detect_guard || cf->guard_checked) {
+                    if ((!detect_guard || cf->guard_checked) && (!cf->has_seps || cf->c23 == c23)) {
                         rf.cached = std::move(cf);
                         rf.ok = true;
                         return rf;
@@ -830,6 +1013,18 @@ struct HostVfsBuilder {
             rd += (size_t)n;
         }
         ::close(fd);
+        bool has_seps = false;
+        rd = strip_digit_separators(buf.data(), rd, !c23, has_seps);
+        bool has_embed = false;
+        if (rd > 0 && memmem(buf.data(), rd, "embed", 5)) {
+            std::string text;
+            has_embed = expand_embeds(buf.data(), rd, dirname_of(np), text);
+            if (has_embed) {
+                rd = text.size();
+                buf.alloc_uninit(rd + 2);
+                memcpy(buf.data(), text.data(), rd);
+            }
+        }
         buf.sz = rd + 2;
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';
@@ -843,13 +1038,16 @@ struct HostVfsBuilder {
             detect_include_guard(buf.data(), rd, g_hash, g_name);
         }
 
-        if (daemon_cache) {
+        if (daemon_cache && !has_embed) {  // the daemon does not watch embedded files
             auto cf = std::make_shared<DaemonCachedFile>();
             cf->st_dev = st.st_dev;
             cf->st_ino = st.st_ino;
             cf->st_size = st.st_size;
             cf->mtime_sec = st.st_mtim.tv_sec;
             cf->mtime_nsec = st.st_mtim.tv_nsec;
+            cf->has_seps = has_seps;
+            cf->c23 = c23;
+            cf->has_counter = memmem(buf.data(), rd, "__COUNTER__", 11) != nullptr;
             cf->data = std::move(buf);
             cf->rd_len = (uint32_t)rd;
             cf->g_hash = g_hash;
@@ -1677,6 +1875,228 @@ struct HostVfsBuilder {
         }
     }
 
+    // The other macros GCC predefines: limits, widths and the <stdint.h> types.
+    // long double has the value range of double here.
+    static constexpr const char* TYPE_LIMITS =
+        "#define __BIGGEST_ALIGNMENT__ 16\n"
+        "#define __CHAR16_TYPE__ short unsigned int\n"
+        "#define __CHAR32_TYPE__ unsigned int\n"
+        "#define __DBL_DECIMAL_DIG__ 17\n"
+        "#define __DBL_DENORM_MIN__ 4.94065645841246544176568792868221372e-324\n"
+        "#define __DBL_DIG__ 15\n"
+        "#define __DBL_EPSILON__ 2.22044604925031308084726333618164062e-16\n"
+        "#define __DBL_HAS_DENORM__ 1\n"
+        "#define __DBL_HAS_INFINITY__ 1\n"
+        "#define __DBL_HAS_QUIET_NAN__ 1\n"
+        "#define __DBL_IS_IEC_60559__ 1\n"
+        "#define __DBL_MANT_DIG__ 53\n"
+        "#define __DBL_MAX_10_EXP__ 308\n"
+        "#define __DBL_MAX_EXP__ 1024\n"
+        "#define __DBL_MAX__ 1.79769313486231570814527423731704357e+308\n"
+        "#define __DBL_MIN_10_EXP__ (-307)\n"
+        "#define __DBL_MIN_EXP__ (-1021)\n"
+        "#define __DBL_MIN__ 2.22507385850720138309023271733240406e-308\n"
+        "#define __DBL_NORM_MAX__ 1.79769313486231570814527423731704357e+308\n"
+        "#define __FLT_DECIMAL_DIG__ 9\n"
+        "#define __FLT_DENORM_MIN__ 1.40129846432481707092372958328991613e-45F\n"
+        "#define __FLT_DIG__ 6\n"
+        "#define __FLT_EPSILON__ 1.19209289550781250000000000000000000e-7F\n"
+        "#define __FLT_EVAL_METHOD__ 0\n"
+        "#define __FLT_HAS_DENORM__ 1\n"
+        "#define __FLT_HAS_INFINITY__ 1\n"
+        "#define __FLT_HAS_QUIET_NAN__ 1\n"
+        "#define __FLT_IS_IEC_60559__ 1\n"
+        "#define __FLT_MANT_DIG__ 24\n"
+        "#define __FLT_MAX_10_EXP__ 38\n"
+        "#define __FLT_MAX_EXP__ 128\n"
+        "#define __FLT_MAX__ 3.40282346638528859811704183484516925e+38F\n"
+        "#define __FLT_MIN_10_EXP__ (-37)\n"
+        "#define __FLT_MIN_EXP__ (-125)\n"
+        "#define __FLT_MIN__ 1.17549435082228750796873653722224568e-38F\n"
+        "#define __FLT_NORM_MAX__ 3.40282346638528859811704183484516925e+38F\n"
+        "#define __FLT_RADIX__ 2\n"
+        "#define __INT16_C(c) c\n"
+        "#define __INT16_MAX__ 0x7fff\n"
+        "#define __INT32_C(c) c\n"
+        "#define __INT32_MAX__ 0x7fffffff\n"
+        "#define __INT64_C(c) c ## L\n"
+        "#define __INT64_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INT8_C(c) c\n"
+        "#define __INT8_MAX__ 0x7f\n"
+        "#define __INTMAX_C(c) c ## L\n"
+        "#define __INTMAX_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INTMAX_WIDTH__ 64\n"
+        "#define __INTPTR_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INTPTR_WIDTH__ 64\n"
+        "#define __INT_FAST16_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INT_FAST16_TYPE__ long int\n"
+        "#define __INT_FAST16_WIDTH__ 64\n"
+        "#define __INT_FAST32_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INT_FAST32_TYPE__ long int\n"
+        "#define __INT_FAST32_WIDTH__ 64\n"
+        "#define __INT_FAST64_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INT_FAST64_TYPE__ long int\n"
+        "#define __INT_FAST64_WIDTH__ 64\n"
+        "#define __INT_FAST8_MAX__ 0x7f\n"
+        "#define __INT_FAST8_TYPE__ signed char\n"
+        "#define __INT_FAST8_WIDTH__ 8\n"
+        "#define __INT_LEAST16_MAX__ 0x7fff\n"
+        "#define __INT_LEAST16_TYPE__ short int\n"
+        "#define __INT_LEAST16_WIDTH__ 16\n"
+        "#define __INT_LEAST32_MAX__ 0x7fffffff\n"
+        "#define __INT_LEAST32_TYPE__ int\n"
+        "#define __INT_LEAST32_WIDTH__ 32\n"
+        "#define __INT_LEAST64_MAX__ 0x7fffffffffffffffL\n"
+        "#define __INT_LEAST64_TYPE__ long int\n"
+        "#define __INT_LEAST64_WIDTH__ 64\n"
+        "#define __INT_LEAST8_MAX__ 0x7f\n"
+        "#define __INT_LEAST8_TYPE__ signed char\n"
+        "#define __INT_LEAST8_WIDTH__ 8\n"
+        "#define __INT_WIDTH__ 32\n"
+        "#define __LDBL_DECIMAL_DIG__ 17\n"
+        "#define __LDBL_DENORM_MIN__ 4.94065645841246544176568792868221372e-324L\n"
+        "#define __LDBL_DIG__ 15\n"
+        "#define __LDBL_EPSILON__ 2.22044604925031308084726333618164062e-16L\n"
+        "#define __LDBL_HAS_DENORM__ 1\n"
+        "#define __LDBL_HAS_INFINITY__ 1\n"
+        "#define __LDBL_HAS_QUIET_NAN__ 1\n"
+        "#define __LDBL_IS_IEC_60559__ 1\n"
+        "#define __LDBL_MANT_DIG__ 53\n"
+        "#define __LDBL_MAX_10_EXP__ 308\n"
+        "#define __LDBL_MAX_EXP__ 1024\n"
+        "#define __LDBL_MAX__ 1.79769313486231570814527423731704357e+308L\n"
+        "#define __LDBL_MIN_10_EXP__ (-307)\n"
+        "#define __LDBL_MIN_EXP__ (-1021)\n"
+        "#define __LDBL_MIN__ 2.22507385850720138309023271733240406e-308L\n"
+        "#define __LDBL_NORM_MAX__ 1.79769313486231570814527423731704357e+308L\n"
+        "#define __LONG_LONG_WIDTH__ 64\n"
+        "#define __LONG_WIDTH__ 64\n"
+        "#define __PTRDIFF_MAX__ 0x7fffffffffffffffL\n"
+        "#define __PTRDIFF_WIDTH__ 64\n"
+        "#define __SCHAR_WIDTH__ 8\n"
+        "#define __SHRT_WIDTH__ 16\n"
+        "#define __SIG_ATOMIC_MAX__ 0x7fffffff\n"
+        "#define __SIG_ATOMIC_MIN__ (-__SIG_ATOMIC_MAX__ - 1)\n"
+        "#define __SIG_ATOMIC_TYPE__ int\n"
+        "#define __SIG_ATOMIC_WIDTH__ 32\n"
+        "#define __SIZE_MAX__ 0xffffffffffffffffUL\n"
+        "#define __SIZE_WIDTH__ 64\n"
+        "#define __UINT16_C(c) c\n"
+        "#define __UINT16_MAX__ 0xffff\n"
+        "#define __UINT32_C(c) c ## U\n"
+        "#define __UINT32_MAX__ 0xffffffffU\n"
+        "#define __UINT64_C(c) c ## UL\n"
+        "#define __UINT64_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINT8_C(c) c\n"
+        "#define __UINT8_MAX__ 0xff\n"
+        "#define __UINTMAX_C(c) c ## UL\n"
+        "#define __UINTMAX_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINTPTR_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINT_FAST16_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINT_FAST16_TYPE__ long unsigned int\n"
+        "#define __UINT_FAST32_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINT_FAST32_TYPE__ long unsigned int\n"
+        "#define __UINT_FAST64_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINT_FAST64_TYPE__ long unsigned int\n"
+        "#define __UINT_FAST8_MAX__ 0xff\n"
+        "#define __UINT_FAST8_TYPE__ unsigned char\n"
+        "#define __UINT_LEAST16_MAX__ 0xffff\n"
+        "#define __UINT_LEAST16_TYPE__ short unsigned int\n"
+        "#define __UINT_LEAST32_MAX__ 0xffffffffU\n"
+        "#define __UINT_LEAST32_TYPE__ unsigned int\n"
+        "#define __UINT_LEAST64_MAX__ 0xffffffffffffffffUL\n"
+        "#define __UINT_LEAST64_TYPE__ long unsigned int\n"
+        "#define __UINT_LEAST8_MAX__ 0xff\n"
+        "#define __UINT_LEAST8_TYPE__ unsigned char\n"
+        "#define __WCHAR_MAX__ 0x7fffffff\n"
+        "#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)\n"
+        "#define __WCHAR_WIDTH__ 32\n"
+        "#define __WINT_MAX__ 0xffffffffU\n"
+        "#define __WINT_MIN__ 0U\n"
+        "#define __WINT_WIDTH__ 32\n";
+
+    // __has_builtin(x), __has_attribute(x), __has_c_attribute(x): paste x to a name that is defined for
+    // what gpucc implements. Any other name is an undefined identifier, so 0 in #if.
+    static void add_feature_tests(std::string& pd) {
+        static constexpr const char* builtins[] = {
+            "va_start", "va_end", "va_arg", "va_copy", "offsetof", "expect", "constant_p", "unreachable", "bswap16",
+            "bswap32", "bswap64", "clz", "clzl", "clzll", "ctz", "ctzl", "ctzll", "popcount", "popcountl", "popcountll",
+            "ffs", "ffsl", "ffsll", "inf", "inff", "huge_val", "nan", "nanf", "complex", "choose_expr", "types_compatible_p", "trap",
+            "prefetch", "object_size", "dynamic_object_size", "return_address", "frame_address", "memcpy", "memset",
+            "memmove", "memcmp", "strlen", "add_overflow", "sub_overflow", "mul_overflow", "alloca",
+            "shuffle", "shufflevector", "convertvector" };
+        static constexpr const char* attributes[] = {
+            "packed", "aligned", "section", "weak", "alias", "used", "unused", "constructor", "destructor", "vector_size", "mode" };
+        static constexpr const char* c_attributes[] = {
+            "nodiscard", "maybe_unused", "deprecated", "fallthrough", "noreturn", "unsequenced", "reproducible" };
+        pd += "#define __has_builtin(x) __gpucc_has_builtin(x)\n#define __gpucc_has_builtin(x) __gpucc_hb_##x\n"
+              "#define __has_attribute(x) __gpucc_has_attribute(x)\n#define __gpucc_has_attribute(x) __gpucc_ha_##x\n"
+              "#define __has_c_attribute(x) __gpucc_has_c_attribute(x)\n#define __gpucc_has_c_attribute(x) __gpucc_hca_##x\n";
+        for (const char* b : builtins) { pd += "#define __gpucc_hb___builtin_"; pd += b; pd += " 1\n"; }
+        for (const char* a : attributes) {
+            pd += "#define __gpucc_ha_"; pd += a; pd += " 1\n#define __gpucc_ha___"; pd += a; pd += "__ 1\n";
+        }
+        for (const char* a : c_attributes) {
+            pd += "#define __gpucc_hca_"; pd += a; pd += " 202311L\n#define __gpucc_hca___"; pd += a; pd += "__ 202311L\n";
+        }
+        pd += "#define __gpucc_hca__Noreturn 202311L\n#define __gpucc_hca____Noreturn__ 202311L\n";
+    }
+
+    static std::string_view ident_at(const char* p, const char* end) {
+        const char* e = p;
+        while (e < end && (isalnum((unsigned char)*e) || *e == '_')) e++;
+        return std::string_view(p, (size_t)(e - p));
+    }
+
+    // Calls f(name) for each `__builtin_*`, `__sync_*` or `__atomic_*` identifier in the text until f returns true.
+    template <class F>
+    static bool any_builtin_name(std::string_view text, F&& f) {
+        const char* end = text.data() + text.size();
+        for (std::string_view pre : {std::string_view("__builtin_"), std::string_view("__sync_"), std::string_view("__atomic_")}) {
+            const char* p = text.data();
+            while ((p = (const char*)memmem(p, (size_t)(end - p), pre.data(), pre.size())) != nullptr) {
+                std::string_view name = ident_at(p, end);
+                if (f(name)) return true;
+                p += name.size();
+            }
+        }
+        return false;
+    }
+
+    // The names gpucc_builtins.h itself declares: `extern ... NAME(` or `#define NAME`, one per line.
+    static void declared_builtins(std::string_view text, std::unordered_set<std::string_view>& names) {
+        for (size_t s = 0; s < text.size();) {
+            size_t e = std::min(text.find('\n', s), text.size());
+            std::string_view line = text.substr(s, e - s);
+            if (line.rfind("#define ", 0) == 0) {
+                names.insert(ident_at(line.data() + 8, line.data() + line.size()));
+            } else if (line.rfind("extern ", 0) == 0 || line.rfind("static ", 0) == 0) {
+                any_builtin_name(line, [&](std::string_view n) { names.insert(n); return true; });
+            }
+            s = e + 1;
+        }
+    }
+
+    // Force-include gpucc_builtins.h (prototypes for __builtin_abort, __builtin_malloc, ...)
+    // when a loaded file uses one of the names it declares. Other builds do not pay for it.
+    void force_builtin_protos(const std::string& builtin_dir, std::queue<int32_t>& bfs) {
+        int32_t hdr = load_file(builtin_dir + "/gpucc_builtins.h", -1, bfs);
+        if (hdr < 0) return;
+        auto text_of = [&](size_t i) {
+            const auto& pl = payloads[i];
+            return std::string_view(pl.ptr ? pl.ptr : pl.virt_bytes.data(), pl.len);
+        };
+        std::unordered_set<std::string_view> names;
+        declared_builtins(text_of((size_t)hdr), names);
+        std::atomic<bool> used{false};
+        global_vfs_pool().parallel_for(files.size(), [&](size_t i) {
+            if ((int32_t)i == hdr || used.load(std::memory_order_relaxed)) return;
+            if (any_builtin_name(text_of(i), [&](std::string_view n) { return names.count(n) != 0; }))
+                used.store(true, std::memory_order_relaxed);
+        }, 16);
+        if (used.load()) built_force_fids.insert(built_force_fids.begin(), hdr);
+    }
+
     // ============================================================
     // Phase 0A (100% Pure CPU/Disk — ZERO CUDA calls!)
     // ============================================================
@@ -1688,7 +2108,7 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        bool is_c11 = false,
+        long stdc_version = 201710L,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
         DaemonVfsCache* dcache = nullptr)
@@ -1719,11 +2139,21 @@ struct HostVfsBuilder {
             if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
         }
 
+        number_counter = !is_kernel;
+
         std::string pd;
         pd.reserve(4096);
         pd += "#define __STDC__ 1\n";
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
-        pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
+        if (is_kernel && stdc_version < 201112L) stdc_version = 201112L;
+        pd += "#define __STDC_VERSION__ " + std::to_string(stdc_version) + "L\n";
+        if (stdc_version >= 202311L) {
+            pd += "#define bool _Bool\n#define true true\n#define false false\n#define nullptr ((void *)0)\n"
+                  "#define alignas _Alignas\n#define alignof _Alignof\n#define thread_local _Thread_local\n"
+                  "#define constexpr static const\n#define __BITINT_MAXWIDTH__ 128\n";
+        }
+        pd += "#define __has_embed(x) 0\n#define __STDC_EMBED_NOT_FOUND__ 0\n#define __STDC_EMBED_FOUND__ 1\n#define __STDC_EMBED_EMPTY__ 2\n";
+        if (!is_kernel) add_feature_tests(pd);
         pd +=
             "#define __GPUCC__ 1\n"
             "#define __x86_64__ 1\n"
@@ -1749,6 +2179,7 @@ struct HostVfsBuilder {
             "#define __SIZEOF_INT__ 4\n"
             "#define __SIZEOF_SHORT__ 2\n"
             "#define __SIZEOF_FLOAT__ 4\n"
+            "#define __SIZEOF_FLOAT128__ 16\n"
             "#define __SIZEOF_DOUBLE__ 8\n"
             "#define __SIZEOF_LONG_DOUBLE__ 16\n"
             "#define __SIZEOF_INT128__ 16\n"
@@ -1781,6 +2212,7 @@ struct HostVfsBuilder {
             "#define __TIME__ \"00:00:00\"\n"
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
+        pd += TYPE_LIMITS;
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
         }
@@ -1850,6 +2282,8 @@ struct HostVfsBuilder {
             }
             process_bfs_level(level, bfs);
         }
+
+        if (!is_kernel) force_builtin_protos(norm_path(builtin_inc_dir), bfs);
 
         close_inc_dir_fds();
 
@@ -1953,6 +2387,10 @@ struct HostVfsBuilder {
         out_vfs.d_keys    = out_vfs.d_paths;
         out_vfs.num_force_inc = (uint32_t)(built_force_fids.size() < 8 ? built_force_fids.size() : 8);
         for (uint32_t k = 0; k < out_vfs.num_force_inc; k++) out_vfs.force_inc_fids[k] = built_force_fids[k];
+        for (const auto& pl : payloads) {
+            if (!number_counter || out_vfs.has_counter) break;
+            out_vfs.has_counter = pl.cached ? pl.cached->has_counter : (pl.ptr && memmem(pl.ptr, pl.len, "__COUNTER__", 11) != nullptr);
+        }
     }
 
     std::vector<int32_t> build_and_upload(
@@ -1964,12 +2402,12 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        bool is_c11 = false,
+        long stdc_version = 201710L,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0)
     {
         auto fids = build_host(tu_paths, user_inc_dirs, builtin_inc_dir, cli_defines,
-                               force_includes, nostdinc, compile_flags, is_c11,
+                               force_includes, nostdinc, compile_flags, stdc_version,
                                out_pch_plan, max_pchs, nullptr);
         if (fids.empty() && !tu_paths.empty()) exit(1);
         upload_to_gpu(out_vfs, nullptr);
