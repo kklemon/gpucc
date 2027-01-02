@@ -1312,7 +1312,12 @@ struct ConstEval {
         return 0;
     }
 
-    __device__ static __forceinline__ uint8_t ce_enum_ct(int64_t ev) {
+    // Class of an integer type after promotion
+    __device__ static __forceinline__ uint8_t ce_type_ct(uint32_t tid) {
+        return (tid == TID_U32) ? 1 : (tid == TID_I64) ? 2 : (tid == TID_U64) ? 3 : 0;
+    }
+    __device__ static __forceinline__ uint8_t ce_enum_ct(int64_t ev, uint32_t tid) {
+        if (tid != TID_I32) return ce_type_ct(tid);
         if (ev >= -2147483648LL && ev <= 2147483647LL) return 0;
         if (ev > 2147483647LL && ev <= 0xFFFFFFFFLL) return 1;
         return 2;
@@ -1654,7 +1659,7 @@ struct ConstEval {
                     (ltabs->locals[li].kind == 0 && ltabs->locals[li].known_kind == 1))) {
                     cur.pos++;
                     int64_t ev = ltabs->locals[li].enum_val;
-                    last_ct = ce_enum_ct(ev);
+                    last_ct = ce_enum_ct(ev, ltabs->locals[li].kind == 3 ? ltabs->locals[li].type_id : TID_I32);
                     return ev;
                 }
                 int64_t cv = 0;
@@ -1676,7 +1681,7 @@ struct ConstEval {
             cur.pos++;
             if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) {
                 int64_t ev = env.syms[sid].val;
-                last_ct = ce_enum_ct(ev);
+                last_ct = ce_enum_ct(ev, env.syms[sid].type_id);
                 return ev;
             }
             int64_t cv = 0;
@@ -2007,7 +2012,7 @@ struct ConstEval {
                                           cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
                 if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) {
                     v = env.syms[sid].val;
-                    ct = ce_enum_ct(v);
+                    ct = ce_enum_ct(v, env.syms[sid].type_id);
                     return true;
                 }
             }
@@ -2086,6 +2091,7 @@ struct ConstEval {
         uint64_t last_td_h = 0, last_ev_h = 0;
         uint8_t  last_td_op = 0;
         int64_t  last_ev_val = 0;
+        uint8_t last_ev_ct = 0;
 
         // Op codes in ops[]:
         //   1 = '('
@@ -2161,7 +2167,7 @@ struct ConstEval {
                     if (eh == last_ev_h && last_ev_h != 0) {
                         if (vsp >= 62) { cur.pos = save_pos; return false; }
                         vals[vsp] = last_ev_val;
-                        vct[vsp]  = ce_enum_ct(last_ev_val);
+                        vct[vsp]  = last_ev_ct;
                         vsp++;
                         pos++;
                         expect_val = false;
@@ -2173,7 +2179,7 @@ struct ConstEval {
                         last_ev_h = eh;
                         last_ev_val = env.syms[sid].val;
                         vals[vsp] = last_ev_val;
-                        vct[vsp]  = ce_enum_ct(last_ev_val);
+                        vct[vsp]  = last_ev_ct = ce_enum_ct(last_ev_val, env.syms[sid].type_id);
                         vsp++;
                         pos++;
                         expect_val = false;
@@ -2418,6 +2424,16 @@ struct ConstEval {
             p++;
         }
         cur.pos = p;
+    }
+
+    // The value `v` of a conditional expression has the common type of its operands. The other one is at [s, e).
+    __device__ __noinline__ void convert_to_common(uint32_t s, uint32_t e, int64_t& v, uint8_t& ct) {
+        if (ct == 3 || s >= e || e - s > 24u) return;
+        uint32_t tid = resolve_expr_type_id(TokCursor{cur.ts, s, e, cur.dscr}, env, ltabs, depth + 1);
+        uint8_t oct = (tid < env.max_types) ? ce_type_ct(tid) : 0;
+        if (oct <= ct) return;
+        ct = oct;
+        if (oct == 1) v = (int64_t)(uint32_t)v;
     }
 
     __device__ int64_t eval_cond() {
@@ -2934,6 +2950,28 @@ static __device__ __noinline__ int64_t label_address_value(const TokenStreamSoA&
 // ============================================================
 // Struct / Union / Enum Parser + Bitfield Layout (SysV AMD64)
 // ============================================================
+// The enumerators between the braces at `lb` and `rb` get the type of their enum, in C17 only those that do not fit into `int`
+static __device__ __noinline__ void retype_enumerators(const TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, uint32_t lb, uint32_t rb, uint32_t tid) {
+    int pd = 0;
+    for (uint32_t p = lb + 1u; p < rb; p++) {
+        uint8_t k = cur.kinds[p], prev = cur.kinds[p - 1u];
+        if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) pd++;
+        else if (k == TK_RPAREN || k == TK_RBRACE || k == TK_RBRACK) pd--;
+        if (k != TK_IDENT || pd != 0 || (p != lb + 1u && prev != TK_COMMA)) continue;
+        uint32_t* type_id;
+        int64_t v;
+        int32_t i = ltabs ? ltabs->find_local_var(cur.src, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]) : -1;
+        if (i >= 0 && ltabs->new_locals) {
+            type_id = &ltabs->new_locals[i].type_id; v = ltabs->new_locals[i].enum_val;
+        } else {
+            i = tu_find_sym(env, cur.src, env.sym_hash, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
+            if (i < 0 || env.syms[i].kind != SYM_ENUMVAL) continue;
+            type_id = &env.syms[i].type_id; v = env.syms[i].val;
+        }
+        if (*type_id != TID_I32 || v < -2147483648LL || v > 2147483647LL || (env.compile_flags & CF_C23)) *type_id = tid;
+    }
+}
+
 static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs) {
     const uint8_t*  kinds = cur.kinds;
     const uint64_t* tvals = cur.vals;
@@ -2986,8 +3024,10 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
     }
 
     if (pos < end && __ldg(kinds + pos) == TK_LBRACE) {
+        uint32_t lb = pos;
         pos++;
         int64_t next_val = 0;
+        uint8_t ct = 0;  // type class of next_val
         bool has_neg = false;
         int64_t min_val = 0;
         uint64_t max_pos = 0;
@@ -3012,14 +3052,19 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                     uint8_t vk1 = (pos + 1 < end) ? __ldg(kinds + pos + 1) : TK_EOF;
                     if (vk0 == TK_INT && (vk1 == TK_COMMA || vk1 == TK_RBRACE)) {
                         next_val = (int64_t)__ldg(tvals + pos);
+                        ct = ConstEval::ce_int_lit_ct((uint64_t)next_val, __ldg(cur.ts->d_flags + pos));
                         pos++;
                     } else if (vk0 == TK_MINUS && vk1 == TK_INT && pos + 2 < end &&
                                (__ldg(kinds + pos + 2) == TK_COMMA || __ldg(kinds + pos + 2) == TK_RBRACE)) {
                         next_val = -(int64_t)__ldg(tvals + pos + 1);
+                        ct = ConstEval::ce_int_lit_ct((uint64_t)-next_val, __ldg(cur.ts->d_flags + pos + 1));
+                        if (ct == 1) next_val = (int64_t)(uint32_t)next_val;
                         pos += 2;
                     } else {
                         cur.pos = pos;
-                        next_val = eval_const_expr_lt(cur, env, ltabs, depth + 1);
+                        ConstEval ev{cur, env, depth + 2, ltabs};
+                        next_val = ev.eval_cond();
+                        ct = ev.last_ct;
                         pos = cur.pos;
                         // Defensive recovery: skip any unconsumed tokens up to top-level ',' or '}'
                         int pd = 0, bd = 0, br = 0;
@@ -3036,15 +3081,19 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                         }
                     }
                 }
-                if (next_val < 0) { has_neg = true; if (next_val < min_val) min_val = next_val; }
+                if (next_val < 0 && ct != 3) { has_neg = true; if (next_val < min_val) min_val = next_val; }
                 else if ((uint64_t)next_val > max_pos) max_pos = (uint64_t)next_val;
-                if (!ltabs || !ltabs->declare(h, off, len, val_tid, 3, next_val)) {
+                if (next_val >= -2147483648LL && next_val <= 2147483647LL && !(next_val < 0 && ct == 3)) ct = 0;
+                // Until the end of the enum, each has the type of its value
+                uint32_t etid = (fixed_tid != UINT32_MAX || ct == 0) ? val_tid : (ct == 1) ? TID_U32 : (ct == 2) ? TID_I64 : TID_U64;
+                if (!ltabs || !ltabs->declare(h, off, len, etid, 3, next_val)) {
                     SymRec es{};
                     es.name_hash = h; es.name_off = off; es.name_len = len;
-                    es.type_id = val_tid; es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
+                    es.type_id = etid; es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
                     tu_add_sym(env, env.sym_hash, es);
                 }
                 next_val++;
+                if ((ct == 0 && next_val > 2147483647LL) || (ct == 1 && next_val > 0xFFFFFFFFLL)) ct = 2;
             }
             if (pos < end && __ldg(kinds + pos) == TK_COMMA) {
                 pos++;
@@ -3052,6 +3101,9 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                 if (pos == before) pos++;
                 break;
             }
+        }
+        if (fixed_tid == UINT32_MAX && (max_pos > 0x7FFFFFFFULL || min_val < -2147483648LL)) {
+            retype_enumerators(cur, env, ltabs, lb, pos, has_neg ? TID_I64 : (max_pos <= 0xFFFFFFFFULL) ? TID_U32 : TID_U64);
         }
         if (pos < end && __ldg(kinds + pos) == TK_RBRACE) pos++;
         if (pos < end) {
@@ -3063,7 +3115,8 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
         bool is_packed = (df & SF_PACKED) != 0;
         bool need_64 = (max_pos > 0xFFFFFFFFULL) || (min_val < -2147483648LL) || (has_neg && max_pos > 0x7FFFFFFFULL);
         if (fixed_tid != UINT32_MAX) { is_packed = need_64 = false; has_neg = true; }
-        if ((is_packed || need_64) && enum_tid < TID_FIRST_CUSTOM) {
+        // Each enum is a type of its own. One that declares nothing does not need it.
+        if ((is_packed || need_64 || (pos < end && __ldg(kinds + pos) != TK_SEMI)) && enum_tid < TID_FIRST_CUSTOM) {
             TypeRec tr{};
             tr.kind = TY_ENUM; tr.is_complete = 1; tr.size = 4; tr.align = 4;
             enum_tid = tu_alloc_type(env, tr);
@@ -3374,7 +3427,7 @@ __device__ inline bool try_eval_simple_int_expr_dev(
                 if (sid < 0 || env.syms[sid].kind != SYM_ENUMVAL || vsp >= 16) return false;
                 int64_t ev = env.syms[sid].val;
                 vstk[vsp] = ev;
-                cstk[vsp] = ConstEval::ce_enum_ct(ev);
+                cstk[vsp] = ConstEval::ce_enum_ct(ev, env.syms[sid].type_id);
                 vsp++;
                 expect_val = false;
             } else if (k == TK_LPAREN) {
@@ -8997,6 +9050,15 @@ __device__ inline void exec_fast_enum_warp_dev(
                 next_val++;
                 if (p < rb && __ldg(kinds + p) == TK_COMMA) p++;
             }
+        }
+    }
+    if (lane == 0) {  // once more, with the types of the enumerators
+        bool large = max_pos > 0x7FFFFFFFULL || min_val < -2147483648LL || (is_expr && has_neg);
+        for (uint32_t p = lb; has_neg && !large && p < rb; p++) large = (kinds[p] == TK_INT && (int64_t)tvals[p] < 0);
+        if (large) {
+            TokCursor c{&ts, (tag_tok != UINT32_MAX) ? (tag_tok - 1u) : (lb - 1u), rb + 2u, nullptr};
+            parse_enum_spec(c, env, 1, nullptr);
+            return;
         }
     }
     if (lane == 0 && enum_tid >= TID_FIRST_CUSTOM) {
