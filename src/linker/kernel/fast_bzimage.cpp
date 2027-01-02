@@ -2,12 +2,15 @@
 #include "linker/kernel/gpu_kernel_link.hpp"
 #include "linker/kernel/gpu_klink_pool.hpp"
 #include "core/elf_format.hpp"
+#include "driver/output_writer.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -686,11 +689,20 @@ bool build_linux_bzimage_from_vram(
     std::function<void()> on_vmlinux_d2h_ready,
     BzImageTimings* timings_out,
     std::string& err,
-    int num_threads)
+    int num_threads,
+    const std::string& out_vmlinux_writev_path,
+    bool* gpu_fallback_recommended)
 {
     auto t_all = Clock::now();
     auto t0 = t_all;
     BzImageTimings tm{};
+    if (gpu_fallback_recommended) *gpu_fallback_recommended = false;
+
+    if (!out_vmlinux_writev_path.empty() && std::getenv("GPUCC_TEST_FORCE_BZ_CPU_FALLBACK") != nullptr) {
+        if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
+        err = "GPU bzImage CPU fallback forced via GPUCC_TEST_FORCE_BZ_CPU_FALLBACK";
+        return false;
+    }
 
     auto& cache = BzImageCache::instance();
     if (!cache.load_tree(linux_tree_dir, err)) return false;
@@ -766,6 +778,10 @@ bool build_linux_bzimage_from_vram(
     size_t body_start  = setup_padded_sz + zo_input_data + 10;
     size_t body_end    = body_start + body_len;
     size_t crc_end     = total_bz_sz - 4;
+    if (body_start > body_end || body_end > total_bz_sz || body_end + 8 > total_bz_sz) {
+        err = "stored-DEFLATE body bounds exceed bzImage buffer";
+        return false;
+    }
 
     auto& pool = KernelLinkPool::instance();
     pool.ensure_streams();
@@ -775,39 +791,134 @@ bool build_linux_bzimage_from_vram(
     uint8_t*       h_bz      = pool.h_bz_img.ensure<uint8_t>(total_bz_sz, cudaHostAllocDefault);
     GpuBzBlockCrc* h_crcs    = pool.h_bz_crcs.ensure<GpuBzBlockCrc>(num_blocks, cudaHostAllocDefault);
     if (!d_bz_body || !d_bz_crcs || !h_bz || !h_crcs) {
+        if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
         err = "Failed to allocate GPU/pinned buffers for bzImage";
         return false;
     }
 
-    // 2. Launch GPU Stored-Gzip + Parallel Warp-Shuffle CRC32 on stream_bzimage (overlaps vmlinux D2H!)
-    cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_vmlinux_ready, 0);
-    if (!gpu_launch_bzimage_gzip_crc32(d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs, pool.stream_bzimage, err)) {
-        return false;
-    }
-    cudaMemcpyAsync(h_crcs, d_bz_crcs, num_blocks * sizeof(GpuBzBlockCrc), cudaMemcpyDeviceToHost, pool.stream_bzimage);
-    cudaEventRecord(pool.ev_bz_crcs, pool.stream_bzimage);
-
-    // Stream bzImage body D2H in 4 chunks so disk write starts after the FIRST 25% arrives!
+    // 2. Launch GPU Stored-Gzip + Parallel Warp-Shuffle CRC32 + 4-chunk D2H
+    // Align chunk boundaries to stored-block stride (65,540 B) when num_blocks >= kChunks so
+    // no stored-DEFLATE block straddles a chunk boundary.
     constexpr int kChunks = KernelLinkPool::kBzD2hChunks;
+    size_t blk_off[kChunks + 1];
     size_t chunk_off[kChunks + 1];
+    blk_off[0] = 0;
     chunk_off[0] = 0;
-    for (int c = 1; c <= kChunks; ++c) {
-        chunk_off[c] = (body_len * (size_t)c) / (size_t)kChunks;
-    }
-    for (int c = 0; c < kChunks; ++c) {
-        size_t len_c = chunk_off[c + 1] - chunk_off[c];
-        if (len_c > 0) {
-            cudaMemcpyAsync(h_bz + body_start + chunk_off[c], d_bz_body + chunk_off[c],
-                            len_c, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+    if (num_blocks >= static_cast<size_t>(kChunks)) {
+        for (int c = 1; c < kChunks; ++c) {
+            blk_off[c] = (num_blocks * static_cast<size_t>(c)) / static_cast<size_t>(kChunks);
+            chunk_off[c] = blk_off[c] * (kBlockMax + 5u);
         }
-        cudaEventRecord(pool.ev_bz_chunk[c], pool.stream_bzimage);
+        blk_off[kChunks] = num_blocks;
+        chunk_off[kChunks] = body_len;
+    } else {
+        for (int c = 1; c <= kChunks; ++c) {
+            blk_off[c] = (c == kChunks) ? num_blocks : 0u;
+            chunk_off[c] = (body_len * static_cast<size_t>(c)) / static_cast<size_t>(kChunks);
+        }
     }
+
+    const size_t crc_d2h_bytes = num_blocks * sizeof(GpuBzBlockCrc);
+    // In single-D2H writev mode, stream_vmlinux is idle (no redundant vmlinux D2H!).
+    // Pipeline chunk 0 GPU compute + chunk 0 D2H on stream_bzimage while chunks 1..3 compute
+    // concurrently on stream_vmlinux so chunk 0 arrives in host RAM in ~1/4 the compute latency!
+    const bool pipelined_writev = (!out_vmlinux_writev_path.empty() && !vmlinux_d2h_async_pending &&
+                                   num_blocks >= static_cast<size_t>(kChunks));
+    if (pipelined_writev) {
+        cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_vmlinux_ready, 0);
+
+        // Give chunk 0 100% of all SMs so it finishes in ~1/4 the compute time, then immediately
+        // start chunk 0 D2H on stream_bzimage while chunks 1..3 compute on stream_vmlinux!
+        if (!gpu_launch_bzimage_gzip_crc32_range(
+                d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs,
+                static_cast<uint32_t>(blk_off[0]),
+                static_cast<uint32_t>(blk_off[1] - blk_off[0]),
+                pool.stream_bzimage, err)) {
+            if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
+            return false;
+        }
+        cudaEventRecord(pool.ev_bz_comp[0], pool.stream_bzimage);
+        size_t len_0 = chunk_off[1] - chunk_off[0];
+        if (len_0 > 0) {
+            cudaMemcpyAsync(h_bz + body_start + chunk_off[0], d_bz_body + chunk_off[0],
+                            len_0, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+        }
+        cudaEventRecord(pool.ev_bz_chunk[0], pool.stream_bzimage);
+
+        // Chunks 1..3 compute on stream_vmlinux right after chunk 0 compute completes
+        // (100% overlapped with chunk 0..2 D2H on stream_bzimage!)
+        cudaStreamWaitEvent(pool.stream_vmlinux, pool.ev_bz_comp[0], 0);
+        for (int c = 1; c < kChunks; ++c) {
+            if (!gpu_launch_bzimage_gzip_crc32_range(
+                    d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs,
+                    static_cast<uint32_t>(blk_off[c]),
+                    static_cast<uint32_t>(blk_off[c + 1] - blk_off[c]),
+                    pool.stream_vmlinux, err)) {
+                cudaStreamSynchronize(pool.stream_bzimage);
+                cudaStreamSynchronize(pool.stream_vmlinux);
+                if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
+                return false;
+            }
+            cudaEventRecord(pool.ev_bz_comp[c], pool.stream_vmlinux);
+
+            cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_bz_comp[c], 0);
+            size_t len_c = chunk_off[c + 1] - chunk_off[c];
+            if (len_c > 0) {
+                cudaMemcpyAsync(h_bz + body_start + chunk_off[c], d_bz_body + chunk_off[c],
+                                len_c, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+            }
+            cudaEventRecord(pool.ev_bz_chunk[c], pool.stream_bzimage);
+        }
+
+        // Chunk 0 already completed before chunks 1..3 started, so d_bz_crcs[0..num_blocks) is complete
+        cudaMemcpyAsync(h_crcs, d_bz_crcs, crc_d2h_bytes, cudaMemcpyDeviceToHost, pool.stream_vmlinux);
+        cudaEventRecord(pool.ev_bz_crcs, pool.stream_vmlinux);
+    } else {
+        cudaStreamWaitEvent(pool.stream_bzimage, pool.ev_vmlinux_ready, 0);
+        if (!gpu_launch_bzimage_gzip_crc32(d_vmlinux, vmlinux_sz, d_bz_body, d_bz_crcs, pool.stream_bzimage, err)) {
+            if (gpu_fallback_recommended) *gpu_fallback_recommended = true;
+            return false;
+        }
+        cudaMemcpyAsync(h_crcs, d_bz_crcs, crc_d2h_bytes, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+        cudaEventRecord(pool.ev_bz_crcs, pool.stream_bzimage);
+        for (int c = 0; c < kChunks; ++c) {
+            size_t len_c = chunk_off[c + 1] - chunk_off[c];
+            if (len_c > 0) {
+                cudaMemcpyAsync(h_bz + body_start + chunk_off[c], d_bz_body + chunk_off[c],
+                                len_c, cudaMemcpyDeviceToHost, pool.stream_bzimage);
+            }
+            cudaEventRecord(pool.ev_bz_chunk[c], pool.stream_bzimage);
+        }
+    }
+    tm.bz_d2h_bytes = static_cast<uint64_t>(body_len) + static_cast<uint64_t>(crc_d2h_bytes);
+
+    // RAII guard guarantees worker thread join, fd cleanup, and stream drain on ALL paths
+    // before KernelLinkPool::h_bz_img / h_bz_crcs can ever be recycled!
+    int bz_fd = -1;
+    int vml_fd = -1;
+    std::thread vml_write_thr;
+    struct PinnedIoGuard {
+        std::thread* thr = nullptr;
+        int* bz_fd = nullptr;
+        int* vml_fd = nullptr;
+        cudaStream_t stream = nullptr;
+        cudaStream_t aux_stream = nullptr;
+        bool stream_synced = false;
+        bool aux_synced = false;
+        ~PinnedIoGuard() {
+            if (thr && thr->joinable()) thr->join();
+            if (vml_fd && *vml_fd >= 0) { ::close(*vml_fd); *vml_fd = -1; }
+            if (bz_fd && *bz_fd >= 0) { ::close(*bz_fd); *bz_fd = -1; }
+            if (stream && !stream_synced) cudaStreamSynchronize(stream);
+            if (aux_stream && !aux_synced) cudaStreamSynchronize(aux_stream);
+        }
+    } io_guard{&vml_write_thr, &bz_fd, &vml_fd, pool.stream_bzimage,
+               pipelined_writev ? pool.stream_vmlinux : nullptr, false, !pipelined_writev};
 
     // 3. Concurrently on CPU: fill tiny prefix [0..body_start) (~16 KB) and suffix [body_end..total_bz_sz) (~20 KB)!
     std::memcpy(h_bz, cache.setup_bin.data(), setup_raw_sz);
     std::memset(h_bz + setup_raw_sz, 0, setup_padded_sz - setup_raw_sz);
     if (get_le16(h_bz + 510) != 0xAA55u || std::memcmp(h_bz + 0x202, "HdrS", 4) != 0) {
-        cudaStreamSynchronize(pool.stream_bzimage);
         err = "Invalid setup.bin boot signature/HdrS magic";
         return false;
     }
@@ -858,19 +969,24 @@ bool build_linux_bzimage_from_vram(
     // Compute prefix CRC (~16 KB -> 5 us) while GPU & DMA run!
     uint32_t std_bz_crc = crc32_slice8(h_bz, body_start);
 
-    // Pre-open bzImage fd while vmlinux D2H is finishing!
-    int bz_fd = -1;
+    // Pre-open output file descriptors while GPU kernel & chunk 0 DMA are in flight!
     if (!out_bzimage_path.empty()) {
         bz_fd = ::open(out_bzimage_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (bz_fd < 0) {
-            cudaStreamSynchronize(pool.stream_bzimage);
-            err = "Failed to open output file for writing: " + out_bzimage_path;
+            err = "Failed to open output file for writing: " + out_bzimage_path + ": " + std::strerror(errno);
+            return false;
+        }
+    }
+    if (!out_vmlinux_writev_path.empty()) {
+        vml_fd = ::open(out_vmlinux_writev_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        if (vml_fd < 0) {
+            err = "cannot open output file '" + out_vmlinux_writev_path + "': " + std::strerror(errno);
             return false;
         }
     }
 
-    // Wait for vmlinux async D2H to finish, then IMMEDIATELY trigger vmlinux disk write thread
-    // while bzImage chunks are streaming over PCIe D2H!
+    // Baseline dual-D2H path: wait for vmlinux async D2H to finish, then trigger vmlinux disk write thread.
+    // (In single-D2H writev mode, vmlinux_d2h_async_pending is false and on_vmlinux_d2h_ready is empty!)
     if (vmlinux_d2h_async_pending) {
         cudaEventSynchronize(pool.ev_vmlinux_d2h);
         if (on_vmlinux_d2h_ready) on_vmlinux_d2h_ready();
@@ -878,38 +994,126 @@ bool build_linux_bzimage_from_vram(
         on_vmlinux_d2h_ready();
     }
 
-    // 4. Wait for tiny GPU block CRCs (5 KB), combine via precomputed GF(2) matrices in ~0.015 ms!
-    cudaEventSynchronize(pool.ev_bz_crcs);
-    const auto& bmats = crc32_block_mats();
-    uint32_t total_gz_crc = 0;
-    bool gz_started = false;
-    for (size_t b = 0; b < num_blocks; ++b) {
-        size_t src_off = b * kBlockMax;
-        size_t blen = (vmlinux_sz > src_off) ? std::min(kBlockMax, vmlinux_sz - src_off) : 0;
-        uint32_t pc = h_crcs[b].pay_crc;
-        uint32_t bc = h_crcs[b].bz_crc;
-        if (blen == kBlockMax) {
-            total_gz_crc = gz_started ? (gf2_matrix_times(bmats.m_65535, total_gz_crc) ^ pc) : pc;
-            gz_started = true;
-            std_bz_crc = gf2_matrix_times(bmats.m_65540, std_bz_crc) ^ bc;
-        } else {
-            if (blen > 0) {
-                total_gz_crc = gz_started ? crc32_combine_gf2(total_gz_crc, pc, blen) : pc;
+    // 4. Helper to synchronize GPU block CRCs (~6 KB), combine via GF(2) matrices in ~0.015 ms,
+    // and patch the 8-byte gzip trailer + 4-byte wrapper CRC at the tail of h_bz.
+    // In pipelined_writev mode, this is deferred until right before writing chunk kChunks-1 so
+    // chunks 0..2 can start streaming to disk immediately without waiting for chunk 3 GPU compute!
+    auto patch_crc_trailer = [&]() {
+        cudaEventSynchronize(pool.ev_bz_crcs);
+        if (pipelined_writev) io_guard.aux_synced = true;
+        const auto& bmats = crc32_block_mats();
+        uint32_t total_gz_crc = 0;
+        bool gz_started = false;
+        for (size_t b = 0; b < num_blocks; ++b) {
+            size_t src_off = b * kBlockMax;
+            size_t blen = (vmlinux_sz > src_off) ? std::min(kBlockMax, vmlinux_sz - src_off) : 0;
+            uint32_t pc = h_crcs[b].pay_crc;
+            uint32_t bc = h_crcs[b].bz_crc;
+            if (blen == kBlockMax) {
+                total_gz_crc = gz_started ? (gf2_matrix_times(bmats.m_65535, total_gz_crc) ^ pc) : pc;
                 gz_started = true;
+                std_bz_crc = gf2_matrix_times(bmats.m_65540, std_bz_crc) ^ bc;
+            } else {
+                if (blen > 0) {
+                    total_gz_crc = gz_started ? crc32_combine_gf2(total_gz_crc, pc, blen) : pc;
+                    gz_started = true;
+                }
+                std_bz_crc = crc32_combine_gf2(std_bz_crc, bc, blen + 5);
             }
-            std_bz_crc = crc32_combine_gf2(std_bz_crc, bc, blen + 5);
         }
+
+        put_le32(gz + gz_size - 8, total_gz_crc);
+        put_le32(gz + gz_size - 4, (uint32_t)vmlinux_sz);
+        if (crc_end > body_end) {
+            uint32_t tail_crc = crc32_slice8(h_bz + body_end, crc_end - body_end);
+            std_bz_crc = crc32_combine_gf2(std_bz_crc, tail_crc, crc_end - body_end);
+        }
+        put_le32(h_bz + crc_end, ~std_bz_crc);
+    };
+
+    if (!pipelined_writev) {
+        patch_crc_trailer();
     }
 
-    put_le32(gz + gz_size - 8, total_gz_crc);
-    put_le32(gz + gz_size - 4, (uint32_t)vmlinux_sz);
-    if (crc_end > body_end) {
-        uint32_t tail_crc = crc32_slice8(h_bz + body_end, crc_end - body_end);
-        std_bz_crc = crc32_combine_gf2(std_bz_crc, tail_crc, crc_end - body_end);
-    }
-    put_le32(h_bz + crc_end, ~std_bz_crc);
+    // Lock-free per-chunk event sync shared between bzImage writer and concurrent writev vmlinux writer
+    std::atomic<bool> chunk_synced[kChunks];
+    for (int c = 0; c < kChunks; ++c) chunk_synced[c].store(false, std::memory_order_relaxed);
+    auto wait_chunk = [&](int c) {
+        if (!chunk_synced[c].load(std::memory_order_acquire)) {
+            cudaEventSynchronize(pool.ev_bz_chunk[c]);
+            chunk_synced[c].store(true, std::memory_order_release);
+        }
+    };
 
-    // 5. Pipelined chunked D2H -> write(): write each 25% slice as soon as its DMA event completes!
+    // 5a. If single-D2H writev path is active, launch concurrent vmlinux scatter-gather writer thread!
+    bool vml_ok = true;
+    std::string vml_err;
+    double vml_write_ms = 0.0;
+    if (vml_fd >= 0) {
+        const bool wait_all = (std::getenv("GPUCC_WRITEV_WAIT_ALL") != nullptr);
+        tm.used_writev = true;
+        tm.writev_chunked = !wait_all;
+        const int vfd = vml_fd;
+        vml_fd = -1; // Ownership transferred to vml_write_thr (always closed before join!)
+
+        vml_write_thr = std::thread([&, vfd, wait_all]() {
+            bool ok = true;
+            std::string local_err;
+            Clock::time_point tv0 = Clock::now();
+            if (wait_all) {
+                wait_chunk(kChunks - 1);
+                tv0 = Clock::now();
+                std::vector<struct iovec> iovs;
+                if (!build_stored_deflate_iovecs(h_bz + body_start, body_len, vmlinux_sz, iovs, local_err, true)) {
+                    ok = false;
+                } else if (!iovs.empty() && !gpucc::writev_all_fd(vfd, iovs.data(), iovs.size(), local_err)) {
+                    ok = false;
+                }
+            } else {
+                size_t total_written = 0;
+                std::vector<struct iovec> chunk_iovs;
+                chunk_iovs.reserve((num_blocks / static_cast<size_t>(kChunks)) + 4u);
+                bool started = false;
+                for (int c = 0; c < kChunks && ok; ++c) {
+                    wait_chunk(c);
+                    if (!started) {
+                        tv0 = Clock::now();
+                        started = true;
+                    }
+                    size_t c_bytes = 0;
+                    if (!build_stored_deflate_chunk_iovecs(
+                            h_bz + body_start, body_len, vmlinux_sz,
+                            chunk_off[c], chunk_off[c + 1], chunk_iovs, c_bytes, local_err, true)) {
+                        ok = false;
+                        break;
+                    }
+                    if (!chunk_iovs.empty() && !gpucc::writev_all_fd(vfd, chunk_iovs.data(), chunk_iovs.size(), local_err)) {
+                        ok = false;
+                        break;
+                    }
+                    total_written += c_bytes;
+                }
+                if (ok && total_written != vmlinux_sz) {
+                    ok = false;
+                    local_err = "stored-DEFLATE writev byte count mismatch: got " +
+                                std::to_string(total_written) + ", expected " + std::to_string(vmlinux_sz);
+                }
+            }
+            if (::close(vfd) != 0) {
+                if (ok) {
+                    ok = false;
+                    local_err = "close failed for '" + out_vmlinux_writev_path + "': " + std::strerror(errno);
+                }
+            }
+            vml_write_ms = ms_since(tv0);
+            vml_ok = ok;
+            vml_err = std::move(local_err);
+        });
+    }
+
+    // 5b. Pipelined chunked D2H -> write(): write each 25% bzImage slice as soon as its DMA event completes!
+    bool bz_write_ok = true;
+    std::string bz_write_err;
     if (bz_fd >= 0) {
         auto write_slice = [&](const uint8_t* p, size_t len) -> bool {
             size_t done = 0;
@@ -917,6 +1121,11 @@ bool build_linux_bzimage_from_vram(
                 ssize_t n = ::write(bz_fd, p + done, len - done);
                 if (n < 0) {
                     if (errno == EINTR) continue;
+                    bz_write_err = "Write failed on '" + out_bzimage_path + "': " + std::strerror(errno);
+                    return false;
+                }
+                if (n == 0) {
+                    bz_write_err = "Write made zero progress on '" + out_bzimage_path + "'";
                     return false;
                 }
                 done += (size_t)n;
@@ -924,35 +1133,68 @@ bool build_linux_bzimage_from_vram(
             return true;
         };
 
-        cudaEventSynchronize(pool.ev_bz_chunk[0]);
+        wait_chunk(0);
         tm.gzip_ms = ms_since(t0);
         t0 = Clock::now();
 
-        bool wok = write_slice(h_bz, body_start + chunk_off[1]);
-        for (int c = 1; c < kChunks && wok; ++c) {
-            cudaEventSynchronize(pool.ev_bz_chunk[c]);
+        bz_write_ok = write_slice(h_bz, body_start + chunk_off[1]);
+        for (int c = 1; c < kChunks && bz_write_ok; ++c) {
+            if (pipelined_writev && c + 1 == kChunks) {
+                patch_crc_trailer();
+            }
+            wait_chunk(c);
             size_t s_off = body_start + chunk_off[c];
             size_t e_off = (c + 1 == kChunks) ? total_bz_sz : (body_start + chunk_off[c + 1]);
-            wok = write_slice(h_bz + s_off, e_off - s_off);
+            bz_write_ok = write_slice(h_bz + s_off, e_off - s_off);
         }
-        ::close(bz_fd);
-        if (!wok) {
-            cudaStreamSynchronize(pool.stream_bzimage);
-            err = "Write failed on: " + out_bzimage_path;
-            return false;
+        int fd_to_close = bz_fd;
+        bz_fd = -1;
+        if (::close(fd_to_close) != 0) {
+            if (bz_write_ok) {
+                bz_write_ok = false;
+                bz_write_err = "Close failed on '" + out_bzimage_path + "': " + std::strerror(errno);
+            }
         }
     } else {
-        cudaStreamSynchronize(pool.stream_bzimage);
+        wait_chunk(kChunks - 1);
         tm.gzip_ms = ms_since(t0);
         t0 = Clock::now();
     }
 
+    // Join concurrent vmlinux writev thread BEFORE returning or recycling KernelLinkPool::h_bz_img!
+    if (vml_write_thr.joinable()) {
+        vml_write_thr.join();
+    }
+    // Ensure all stream_bzimage DMA transfers are completely drained before returning
+    if (chunk_synced[kChunks - 1].load(std::memory_order_acquire)) {
+        io_guard.stream_synced = true;
+    } else {
+        cudaStreamSynchronize(pool.stream_bzimage);
+        io_guard.stream_synced = true;
+    }
+
+    tm.vmlinux_write_ms = vml_write_ms;
     tm.patch_crc_write_ms = ms_since(t0);
     tm.total_ms = ms_since(t_all);
+
+    if (!bz_write_ok) {
+        err = bz_write_err;
+        return false;
+    }
+    if (!vml_ok) {
+        err = vml_err;
+        return false;
+    }
+
     if (std::getenv("GPUCC_TRACE")) {
-        std::fprintf(stderr, "[TRACE-BZ-GPU] link_c=%.2fms gpu+crc+d2h=%.2fms write=%.2fms total=%.2fms (sz=%.2fMB)\n",
-                     tm.link_compressed_ms, tm.gzip_ms, tm.patch_crc_write_ms, tm.total_ms,
-                     (double)total_bz_sz / (1024.0 * 1024.0));
+        const char* mode_str = !tm.used_writev ? "dual-d2h"
+                             : (tm.writev_chunked ? "writev-chunked" : "writev-waitall");
+        std::fprintf(stderr,
+                     "[TRACE-BZ-GPU] link_c=%.2fms gpu+crc+d2h=%.2fms write=%.2fms vml_writev=%.2fms total=%.2fms "
+                     "(bz_sz=%.2fMB vml_sz=%.2fMB bz_d2h=%lluB mode=%s)\n",
+                     tm.link_compressed_ms, tm.gzip_ms, tm.patch_crc_write_ms, tm.vmlinux_write_ms, tm.total_ms,
+                     (double)total_bz_sz / (1024.0 * 1024.0), (double)vmlinux_sz / (1024.0 * 1024.0),
+                     (unsigned long long)tm.bz_d2h_bytes, mode_str);
         std::fflush(stderr);
     }
     if (timings_out) *timings_out = tm;

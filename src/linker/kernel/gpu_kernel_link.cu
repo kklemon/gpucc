@@ -826,10 +826,11 @@ __global__ void k_bzimage_gzip_crc32(
     const uint8_t* __restrict__ d_vmlinux,
     uint64_t vmlinux_sz,
     uint32_t num_blocks,
+    uint32_t block_offset,
     uint8_t* __restrict__ d_bz_body,
     GpuBzBlockCrc* __restrict__ d_blk_crcs)
 {
-    uint32_t b = blockIdx.x;
+    uint32_t b = block_offset + blockIdx.x;
     if (b >= num_blocks) return;
     uint32_t tid = threadIdx.x;
     uint32_t lane = tid & 31u;
@@ -1006,6 +1007,31 @@ __global__ void k_bzimage_gzip_crc32(
 
 } // namespace
 
+bool gpu_launch_bzimage_gzip_crc32_range(
+    const uint8_t* d_vmlinux,
+    size_t vmlinux_sz,
+    uint8_t* d_bz_body,
+    GpuBzBlockCrc* d_blk_crcs,
+    uint32_t block_offset,
+    uint32_t block_count,
+    void* cuda_stream,
+    std::string& err)
+{
+    init_bz_gpu_crc_tables();
+    uint32_t num_blocks = (vmlinux_sz == 0) ? 1u : (uint32_t)((vmlinux_sz + 65534ull) / 65535ull);
+    if (block_count == 0u || block_offset >= num_blocks) return true;
+    if (block_offset + block_count > num_blocks) block_count = num_blocks - block_offset;
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    k_bzimage_gzip_crc32<<<block_count, 256, 0, st>>>(
+        d_vmlinux, (uint64_t)vmlinux_sz, num_blocks, block_offset, d_bz_body, d_blk_crcs);
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("CUDA error in k_bzimage_gzip_crc32: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
 bool gpu_launch_bzimage_gzip_crc32(
     const uint8_t* d_vmlinux,
     size_t vmlinux_sz,
@@ -1014,16 +1040,9 @@ bool gpu_launch_bzimage_gzip_crc32(
     void* cuda_stream,
     std::string& err)
 {
-    init_bz_gpu_crc_tables();
     uint32_t num_blocks = (vmlinux_sz == 0) ? 1u : (uint32_t)((vmlinux_sz + 65534ull) / 65535ull);
-    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
-    k_bzimage_gzip_crc32<<<num_blocks, 256, 0, st>>>(d_vmlinux, (uint64_t)vmlinux_sz, num_blocks, d_bz_body, d_blk_crcs);
-    cudaError_t ce = cudaGetLastError();
-    if (ce != cudaSuccess) {
-        err = std::string("CUDA error in k_bzimage_gzip_crc32: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    return true;
+    return gpu_launch_bzimage_gzip_crc32_range(
+        d_vmlinux, vmlinux_sz, d_bz_body, d_blk_crcs, 0u, num_blocks, cuda_stream, err);
 }
 
 void gpu_kernel_link_warmup() {
@@ -2590,6 +2609,12 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
     t0 = Clock::now();
 
     // 14. Fast Pinned D2H + ELF64 Finalization
+    res.d_elf_ptr = nullptr;
+    res.d2h_async_pending = false;
+    res.host_elf_materialized = true;
+    res.host_elf_state = HostElfState::Ready;
+    res.vmlinux_d2h_bytes = 0;
+
     if (!opts.compact_skip_section.empty()) {
         // Compact raw sections output (no ELF headers needed, caller reads via res.out_sections)
         if (opts.reuse_pinned_out) {
@@ -2603,6 +2628,7 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             res.elf_ptr = res.elf_bytes.data();
             res.elf_size = res.elf_bytes.size();
         }
+        res.vmlinux_d2h_bytes = load_img_end;
     } else {
         std::vector<elf64::Shdr> shdrs;
         shdrs.push_back({});
@@ -2706,12 +2732,44 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
         eh.e_shnum = (uint16_t)shdrs.size();
         eh.e_shstrndx = (uint16_t)shstrndx;
 
-        uint8_t* h_pin = pool.h_out_img.ensure<uint8_t>(total_elf_size, cudaHostAllocDefault);
         bool can_vram_bz = opts.keep_vmlinux_in_vram && opts.reuse_pinned_out &&
                            (total_elf_size <= out_dev_buf.cap);
-        if (can_vram_bz) {
+        if (can_vram_bz && opts.skip_host_vmlinux_d2h) {
+            // Single-D2H writev path: patch ELF header + phdrs (~344 B) and tail shstrtab + shdrs (~3 KB)
+            // directly into d_out_img in VRAM and skip the redundant ~42-51 MB load-region D2H!
+            pool.ensure_streams();
+            const size_t hdr_bytes = sizeof(eh) + phdrs.size() * sizeof(Elf64Phdr);
+            const size_t tail_bytes = (total_elf_size > load_img_end) ? (size_t)(total_elf_size - load_img_end) : 0;
+            uint8_t* h_patch = pool.h_out_img.ensure<uint8_t>(
+                std::max<size_t>(hdr_bytes + tail_bytes, 4096u), cudaHostAllocDefault);
+
+            std::memcpy(h_patch, &eh, sizeof(eh));
+            if (!phdrs.empty()) std::memcpy(h_patch + sizeof(eh), phdrs.data(), phdrs.size() * sizeof(Elf64Phdr));
+            cudaMemcpyAsync(d_out_img, h_patch, hdr_bytes, cudaMemcpyHostToDevice, 0);
+
+            if (tail_bytes > 0) {
+                uint8_t* h_tail = h_patch + hdr_bytes;
+                std::memset(h_tail, 0, tail_bytes);
+                if (opts.emit_symtab) {
+                    std::memcpy(h_tail + (symtab_off - load_img_end), out_symtab.data(), out_symtab.size() * sizeof(elf64::Sym));
+                    std::memcpy(h_tail + (strtab_off - load_img_end), out_strtab.data(), out_strtab.size());
+                }
+                std::memcpy(h_tail + (shstrtab_off - load_img_end), shstrtab.data(), shstrtab.size());
+                std::memcpy(h_tail + (shoff - load_img_end), shdrs.data(), shdrs.size() * sizeof(elf64::Shdr));
+                cudaMemcpyAsync(d_out_img + load_img_end, h_tail, tail_bytes, cudaMemcpyHostToDevice, 0);
+            }
+            cudaEventRecord(pool.ev_vmlinux_ready, 0);
+            res.elf_ptr = nullptr;
+            res.elf_size = total_elf_size;
+            res.d_elf_ptr = d_out_img;
+            res.d2h_async_pending = false;
+            res.host_elf_materialized = false;
+            res.host_elf_state = HostElfState::VramOnly;
+            res.vmlinux_d2h_bytes = 0;
+        } else if (can_vram_bz) {
             // Patch ELF header + phdrs (~344 B) and tail shstrtab + shdrs (~3 KB) directly into d_out_img in VRAM!
             // Then kick off async D2H on stream_vmlinux so GPU bzImage can run IMMEDIATELY on stream_bzimage!
+            uint8_t* h_pin = pool.h_out_img.ensure<uint8_t>(total_elf_size, cudaHostAllocDefault);
             pool.ensure_streams();
             size_t hdr_bytes = sizeof(eh) + phdrs.size() * sizeof(Elf64Phdr);
             std::memcpy(h_pin, &eh, sizeof(eh));
@@ -2732,8 +2790,10 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             cudaEventRecord(pool.ev_vmlinux_ready, 0);
             cudaStreamWaitEvent(pool.stream_vmlinux, pool.ev_vmlinux_ready, 0);
             // Only need to D2H [hdr_bytes .. load_img_end) since h_pin already has [0..hdr_bytes) and [load_img_end..total)!
+            uint64_t d2h_bytes = 0;
             if (load_img_end > hdr_bytes) {
-                cudaMemcpyAsync(h_pin + hdr_bytes, d_out_img + hdr_bytes, load_img_end - hdr_bytes,
+                d2h_bytes = load_img_end - hdr_bytes;
+                cudaMemcpyAsync(h_pin + hdr_bytes, d_out_img + hdr_bytes, d2h_bytes,
                                 cudaMemcpyDeviceToHost, pool.stream_vmlinux);
             }
             cudaEventRecord(pool.ev_vmlinux_d2h, pool.stream_vmlinux);
@@ -2741,8 +2801,12 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
             res.elf_size = total_elf_size;
             res.d_elf_ptr = d_out_img;
             res.d2h_async_pending = true;
+            res.host_elf_materialized = false;
+            res.host_elf_state = HostElfState::AsyncD2hPending;
+            res.vmlinux_d2h_bytes = d2h_bytes;
         } else {
             // Pinned DMA D2H (~2.0 ms for 40 MB at 20 GB/s!)
+            uint8_t* h_pin = pool.h_out_img.ensure<uint8_t>(total_elf_size, cudaHostAllocDefault);
             if (load_img_end > 0) {
                 cudaMemcpy(h_pin, d_out_img, load_img_end, cudaMemcpyDeviceToHost);
             }
@@ -2768,6 +2832,9 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
                 res.elf_ptr = res.elf_bytes.data();
                 res.elf_size = total_elf_size;
             }
+            res.host_elf_materialized = true;
+            res.host_elf_state = HostElfState::Ready;
+            res.vmlinux_d2h_bytes = load_img_end;
         }
     }
 
@@ -2800,6 +2867,59 @@ bool gpu_kernel_link(const KernelLinkOptions& opts, KernelLinkResult& res, std::
 
     res.timings.d2h_finalize_ms = ms_since(t0);
     res.timings.total_ms = ms_since(t_total);
+    return true;
+}
+
+bool materialize_vmlinux_to_host(KernelLinkResult& res, std::string& err) {
+    if (res.host_elf_state == HostElfState::Ready && res.elf_ptr != nullptr) {
+        res.host_elf_materialized = true;
+        res.d2h_async_pending = false;
+        return true;
+    }
+    auto& pool = KernelLinkPool::instance();
+    if (res.host_elf_state == HostElfState::AsyncD2hPending) {
+        if (pool.ev_vmlinux_d2h) {
+            cudaError_t ce = cudaEventSynchronize(pool.ev_vmlinux_d2h);
+            if (ce != cudaSuccess) {
+                err = std::string("materialize_vmlinux_to_host: ev_vmlinux_d2h sync failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        res.d2h_async_pending = false;
+        res.host_elf_materialized = true;
+        res.host_elf_state = HostElfState::Ready;
+        return true;
+    }
+    // HostElfState::VramOnly: wait for ev_vmlinux_ready (which guarantees H2D patches from h_out_img finished),
+    // then synchronously D2H full d_elf_ptr[0..elf_size) into host pinned memory.
+    if (!res.d_elf_ptr) {
+        err = "materialize_vmlinux_to_host: d_elf_ptr is null in VramOnly state";
+        return false;
+    }
+    if (pool.ev_vmlinux_ready) {
+        cudaError_t ce = cudaEventSynchronize(pool.ev_vmlinux_ready);
+        if (ce != cudaSuccess) {
+            err = std::string("materialize_vmlinux_to_host: ev_vmlinux_ready sync failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    uint8_t* h_pin = pool.h_out_img.ensure<uint8_t>(res.elf_size ? res.elf_size : 64u, cudaHostAllocDefault);
+    if (!h_pin) {
+        err = "materialize_vmlinux_to_host: failed to allocate pinned host buffer";
+        return false;
+    }
+    if (res.elf_size > 0) {
+        cudaError_t ce = cudaMemcpy(h_pin, res.d_elf_ptr, res.elf_size, cudaMemcpyDeviceToHost);
+        if (ce != cudaSuccess) {
+            err = std::string("materialize_vmlinux_to_host: D2H copy failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        res.vmlinux_d2h_bytes += res.elf_size;
+    }
+    res.elf_ptr = h_pin;
+    res.d2h_async_pending = false;
+    res.host_elf_materialized = true;
+    res.host_elf_state = HostElfState::Ready;
     return true;
 }
 

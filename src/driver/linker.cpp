@@ -781,7 +781,10 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
     opts.emit_symtab     = !is_linux_vmlinux;
     opts.reuse_pinned_out = true;
     const bool use_gpu_bz = !spec.emit_bzimage.empty() && !gpucc::experiments::env_flag_enabled("GPUCC_NO_GPU_BZIMAGE");
+    const bool want_writev = use_gpu_bz && !spec.output_path.empty() && !spec.linux_tree.empty() &&
+                             gpucc_experiment_enabled("writev");
     opts.keep_vmlinux_in_vram = use_gpu_bz;
+    opts.skip_host_vmlinux_d2h = want_writev;
     if (!spec.emit_bzimage.empty() && !use_gpu_bz) {
         prof.fallbacks.emplace_back("cpu_bzimage");
     }
@@ -889,28 +892,42 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         if (spec.output_path.empty()) return;
         const uint8_t* eptr = res.elf_ptr;
         size_t esz = res.elf_size;
+        if (!eptr && esz > 0) {
+            vmlinux_write_ok = false;
+            vmlinux_write_err = "internal error: attempted host vmlinux write with unmaterialized elf_ptr";
+            return;
+        }
         std::string opath = spec.output_path;
         vmlinux_write_thr = std::thread([eptr, esz, opath, &vmlinux_write_ok, &vmlinux_write_err]() {
             vmlinux_write_ok = write_output_file_0755(opath, eptr, esz, vmlinux_write_err);
         });
     };
 
-    if (!spec.output_path.empty() && !spec.emit_bzimage.empty() && !res.d2h_async_pending) {
-        // Overlap 42 MB vmlinux disk write with in-memory bzImage build + write!
-        start_vmlinux_write_async();
-    } else if (!spec.output_path.empty() && spec.emit_bzimage.empty()) {
-        if (!write_output_file_0755(spec.output_path, res.elf_ptr, res.elf_size, err)) {
-            fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
-            return 1;
-        }
-    }
+    uint64_t bz_d2h_bytes = 0;
 
-    if (!spec.emit_bzimage.empty()) {
+    if (spec.emit_bzimage.empty()) {
+        if (!spec.output_path.empty()) {
+            if (res.host_elf_state != HostElfState::Ready) {
+                if (!materialize_vmlinux_to_host(res, err)) {
+                    fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+                    return 1;
+                }
+            }
+            if (!write_output_file_0755(spec.output_path, res.elf_ptr, res.elf_size, err)) {
+                fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+                return 1;
+            }
+        }
+    } else {
         if (spec.linux_tree.empty()) {
-            if (vmlinux_write_thr.joinable()) vmlinux_write_thr.join();
             fprintf(stderr, "gpucc: link error: --emit-bzimage requires --linux-tree <dir> or -T <tree>/arch/x86/kernel/vmlinux.lds\n");
             return 1;
         }
+        if (!spec.output_path.empty() && res.host_elf_state == HostElfState::Ready) {
+            // Overlap 42 MB vmlinux disk write with in-memory bzImage build + write!
+            start_vmlinux_write_async();
+        }
+
         BzImageVmlinuxInfo vo;
         auto get_sym = [&](const char* nm) -> uint64_t {
             auto it = res.symbols.find(nm);
@@ -924,12 +941,48 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         BzImageTimings bzt{};
         bool bz_ok = false;
         if (use_gpu_bz && res.d_elf_ptr != nullptr) {
-            bz_ok = build_linux_bzimage_from_vram(
-                res.d_elf_ptr, res.elf_size, vo, spec.linux_tree, spec.emit_bzimage,
-                res.d2h_async_pending,
-                res.d2h_async_pending ? std::function<void()>(start_vmlinux_write_async) : std::function<void()>(),
-                &bzt, err);
+            bool gpu_fallback_recommended = false;
+            if (res.host_elf_state == HostElfState::VramOnly) {
+                // Single-D2H stored-DEFLATE writev path: both bzImage and vmlinux written from h_bz!
+                bz_ok = build_linux_bzimage_from_vram(
+                    res.d_elf_ptr, res.elf_size, vo, spec.linux_tree, spec.emit_bzimage,
+                    false, std::function<void()>(), &bzt, err, 0,
+                    spec.output_path, &gpu_fallback_recommended);
+            } else {
+                const bool async_d2h = (res.host_elf_state == HostElfState::AsyncD2hPending);
+                bz_ok = build_linux_bzimage_from_vram(
+                    res.d_elf_ptr, res.elf_size, vo, spec.linux_tree, spec.emit_bzimage,
+                    async_d2h,
+                    async_d2h ? std::function<void()>(start_vmlinux_write_async) : std::function<void()>(),
+                    &bzt, err, 0, std::string(), &gpu_fallback_recommended);
+            }
+            if (bz_ok) {
+                bz_d2h_bytes = bzt.bz_d2h_bytes;
+            } else if (gpu_fallback_recommended) {
+                // Safe fallback to CPU bzImage: materialize d_out_img -> host synchronously first!
+                std::string mat_err;
+                if (!materialize_vmlinux_to_host(res, mat_err)) {
+                    if (vmlinux_write_thr.joinable()) vmlinux_write_thr.join();
+                    fprintf(stderr, "gpucc: bzImage fallback error: %s\n", mat_err.c_str());
+                    return 1;
+                }
+                if (!spec.output_path.empty() && !vmlinux_write_thr.joinable()) {
+                    start_vmlinux_write_async();
+                }
+                err.clear();
+                bz_ok = build_linux_bzimage(res.elf_ptr, res.elf_size, vo, spec.linux_tree,
+                                            spec.emit_bzimage, &bzt, err);
+            }
         } else {
+            if (res.host_elf_state != HostElfState::Ready) {
+                if (!materialize_vmlinux_to_host(res, err)) {
+                    fprintf(stderr, "gpucc: link error: %s\n", err.c_str());
+                    return 1;
+                }
+                if (!spec.output_path.empty() && !vmlinux_write_thr.joinable()) {
+                    start_vmlinux_write_async();
+                }
+            }
             bz_ok = build_linux_bzimage(res.elf_ptr, res.elf_size, vo, spec.linux_tree,
                                         spec.emit_bzimage, &bzt, err);
         }
@@ -953,12 +1006,15 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         double prep_ms = std::chrono::duration<double, std::milli>(tk1 - tk0).count();
         double kld_ms  = std::chrono::duration<double, std::milli>(tk2 - tk1).count();
         double out_ms  = std::chrono::duration<double, std::milli>(tk3 - tk2).count();
-        fprintf(stderr, "[TRACE-KLINK] prep=%.2fms | klink=%.2fms(parse=%.2f layout=%.2f h2d=%.2f gpu=%.2f ks=%.2f sort=%.2f) | write+bz=%.2fms(bz=%.2fms)\n",
+        fprintf(stderr, "[TRACE-KLINK] prep=%.2fms | klink=%.2fms(parse=%.2f layout=%.2f h2d=%.2f gpu=%.2f ks=%.2f sort=%.2f) | write+bz=%.2fms(bz=%.2fms) | d2h(vml=%lluB bz=%lluB tot=%lluB)\n",
                 prep_ms, kld_ms,
                 res.timings.parse_ms, res.timings.layout_ms,
                 res.timings.stage_h2d_ms, res.timings.gpu_reloc_ms,
                 res.timings.gpu_kallsyms_ms, res.timings.gpu_sorttable_ms,
-                out_ms, prof.bzimage_ms);
+                out_ms, prof.bzimage_ms,
+                (unsigned long long)res.vmlinux_d2h_bytes,
+                (unsigned long long)bz_d2h_bytes,
+                (unsigned long long)(res.vmlinux_d2h_bytes + bz_d2h_bytes));
         fflush(stderr);
     }
     return 0;

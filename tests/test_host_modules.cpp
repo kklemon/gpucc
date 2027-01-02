@@ -1,6 +1,9 @@
 #include "core/elf_format.hpp"
 #include "core/experiments.hpp"
 #include "driver/cli.hpp"
+#include "driver/output_writer.hpp"
+#include "linker/kernel/fast_bzimage.hpp"
+#include "linker/kernel/gpu_kernel_link.hpp"
 #include "host/asm/att_encoder.hpp"
 #include "host/asm/mini_elf_builder.hpp"
 #include "host/elf/ar_reader.hpp"
@@ -1470,6 +1473,286 @@ static int test_experiments_registry() {
     return 0;
 }
 
+static int test_experiments_parser() {
+    using gpucc::klink::gpucc_experiment_enabled;
+    const char* prev = std::getenv("GPUCC_EXPERIMENTS");
+    std::string saved = prev ? prev : "";
+    bool had_prev = (prev != nullptr);
+    auto restore = [&]() {
+        if (had_prev) setenv("GPUCC_EXPERIMENTS", saved.c_str(), 1);
+        else unsetenv("GPUCC_EXPERIMENTS");
+    };
+
+    unsetenv("GPUCC_EXPERIMENTS");
+    CHECK(!gpucc_experiment_enabled("writev"));
+
+    setenv("GPUCC_EXPERIMENTS", "", 1);
+    CHECK(!gpucc_experiment_enabled("writev"));
+
+    setenv("GPUCC_EXPERIMENTS", "none", 1);
+    CHECK(!gpucc_experiment_enabled("writev"));
+
+    setenv("GPUCC_EXPERIMENTS", "writev", 1);
+    CHECK(gpucc_experiment_enabled("writev"));
+    CHECK(!gpucc_experiment_enabled("parse"));
+
+    setenv("GPUCC_EXPERIMENTS", "parse, writev , decl", 1);
+    CHECK(gpucc_experiment_enabled("writev"));
+    CHECK(gpucc_experiment_enabled("parse"));
+    CHECK(gpucc_experiment_enabled("decl"));
+    CHECK(!gpucc_experiment_enabled("writev2"));
+
+    setenv("GPUCC_EXPERIMENTS", "writev,none", 1);
+    CHECK(!gpucc_experiment_enabled("writev"));
+
+    setenv("GPUCC_EXPERIMENTS", "none,writev", 1);
+    CHECK(!gpucc_experiment_enabled("writev"));
+
+    setenv("GPUCC_EXPERIMENTS", "writev2,mywritev", 1);
+    CHECK(!gpucc_experiment_enabled("writev"));
+
+    restore();
+    return 0;
+}
+
+static std::vector<uint8_t> make_stored_deflate_body(const std::vector<uint8_t>& payload) {
+    static constexpr size_t kBlockMax = 65535u;
+    size_t n = payload.size();
+    size_t num_blocks = (n == 0) ? 1u : ((n - 1u) / kBlockMax + 1u);
+    std::vector<uint8_t> body;
+    body.reserve(n + num_blocks * 5u);
+    for (size_t b = 0; b < num_blocks; ++b) {
+        size_t off = b * kBlockMax;
+        size_t blen = (n > off) ? std::min(kBlockMax, n - off) : 0u;
+        uint8_t hdr0 = (b + 1u == num_blocks) ? 0x01u : 0x00u;
+        uint16_t len16 = static_cast<uint16_t>(blen);
+        uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        body.push_back(hdr0);
+        body.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        body.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFFu));
+        body.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        body.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFFu));
+        if (blen > 0) {
+            body.insert(body.end(), payload.begin() + off, payload.begin() + off + blen);
+        }
+    }
+    return body;
+}
+
+static int test_stored_deflate_iovecs_and_writev() {
+    using namespace gpucc::klink;
+
+    std::string tmp_dir = "/tmp/gpucc_test_writev_" + std::to_string(::getpid());
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    struct Cleanup {
+        std::string dir;
+        ~Cleanup() { std::filesystem::remove_all(dir); }
+    } cleanup{tmp_dir};
+
+    // 1. Boundary payload sizes: 0, 1, 65534, 65535, 65536, 131070, 131071
+    const size_t sizes[] = {0, 1, 65534, 65535, 65536, 131070, 131071};
+    for (size_t sz : sizes) {
+        std::vector<uint8_t> payload(sz);
+        for (size_t i = 0; i < sz; ++i) payload[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        std::vector<uint8_t> body = make_stored_deflate_body(payload);
+
+        std::vector<struct iovec> iovs;
+        std::string err;
+        CHECK(build_stored_deflate_iovecs(body.data(), body.size(), sz, iovs, err, true));
+
+        // Write via writev_file_all with small forced iov_limit=2 (tests batching on multi-block payloads!)
+        std::string out_path = tmp_dir + "/full_" + std::to_string(sz) + ".bin";
+        CHECK(gpucc::writev_file_all(out_path, iovs.data(), iovs.size(), 0755, err, 2));
+
+        std::ifstream ifs(out_path, std::ios::binary);
+        std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(got == payload);
+
+        // Verify unaligned 4-chunk splits (including mid-header and mid-payload boundaries!)
+        size_t splits[5] = {0, 0, 0, 0, body.size()};
+        if (body.size() >= 8) {
+            splits[1] = 3; // mid 5-byte header of block 0!
+            splits[2] = 7;
+            splits[3] = std::max<size_t>(splits[2], (body.size() > 65542u) ? 65542u : (body.size() * 3u / 4u));
+        } else {
+            for (int c = 1; c < 4; ++c) splits[c] = (body.size() * static_cast<size_t>(c)) / 4u;
+        }
+
+        std::string chunk_path = tmp_dir + "/chunk_" + std::to_string(sz) + ".bin";
+        int fd = ::open(chunk_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0);
+        size_t tot_chunk_bytes = 0;
+        for (int c = 0; c < 4; ++c) {
+            std::vector<struct iovec> ciovs;
+            size_t cbytes = 0;
+            CHECK(build_stored_deflate_chunk_iovecs(
+                body.data(), body.size(), sz, splits[c], splits[c + 1], ciovs, cbytes, err, true));
+            if (!ciovs.empty()) {
+                CHECK(gpucc::writev_all_fd(fd, ciovs.data(), ciovs.size(), err, 2));
+            }
+            tot_chunk_bytes += cbytes;
+        }
+        CHECK(::close(fd) == 0);
+        CHECK(tot_chunk_bytes == sz);
+
+        std::ifstream cifs(chunk_path, std::ios::binary);
+        std::vector<uint8_t> cgot((std::istreambuf_iterator<char>(cifs)), std::istreambuf_iterator<char>());
+        CHECK(cgot == payload);
+    }
+
+    // 2. > IOV_MAX blocks test: 1,030 full blocks + 123 tail bytes = 1,031 stored blocks (> SC_IOV_MAX = 1024!)
+    {
+        const size_t big_sz = 1030u * 65535u + 123u;
+        std::vector<uint8_t> big_payload(big_sz);
+        for (size_t i = 0; i < big_sz; ++i) big_payload[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+        std::vector<uint8_t> big_body = make_stored_deflate_body(big_payload);
+
+        std::vector<struct iovec> big_iovs;
+        std::string err;
+        CHECK(build_stored_deflate_iovecs(big_body.data(), big_body.size(), big_sz, big_iovs, err, true));
+        CHECK(big_iovs.size() == 1031u);
+
+        // Write to /dev/shm temp file (fast & plenty of space) using real system SC_IOV_MAX batching!
+        std::string big_out = "/dev/shm/gpucc_test_writev_big_" + std::to_string(::getpid()) + ".bin";
+        CHECK(gpucc::writev_file_all(big_out, big_iovs.data(), big_iovs.size(), 0755, err));
+        struct stat st{};
+        CHECK(::stat(big_out.c_str(), &st) == 0);
+        CHECK(static_cast<size_t>(st.st_size) == big_sz);
+        // Spot check start, mid-boundary around block 1024, and end
+        int rfd = ::open(big_out.c_str(), O_RDONLY);
+        CHECK(rfd >= 0);
+        std::vector<uint8_t> check_buf(4096);
+        size_t check_offs[] = {0, 1023u * 65535u, 1024u * 65535u - 100u, big_sz - 4096u};
+        for (size_t off : check_offs) {
+            CHECK(::pread(rfd, check_buf.data(), check_buf.size(), static_cast<off_t>(off)) == (ssize_t)check_buf.size());
+            CHECK(std::memcmp(check_buf.data(), big_payload.data() + off, check_buf.size()) == 0);
+        }
+        ::close(rfd);
+        ::unlink(big_out.c_str());
+    }
+
+    // 3. Simulated short/partial writes mid-iovec, EINTR, iov_limit=4, max_bytes_per_call=19, zero-progress, ENOSPC
+    {
+        std::vector<uint8_t> src(500);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>((i * 53u + 3u) & 0xFFu);
+        std::vector<struct iovec> iovs;
+        size_t pos = 0;
+        for (int k = 0; k < 20; ++k) {
+            size_t len = (k == 19) ? (src.size() - pos) : (10u + (k % 5) * 7u);
+            if (k == 5) {
+                // Inject an empty iovec to confirm it is skipped safely
+                iovs.push_back(iovec{src.data() + pos, 0});
+            }
+            iovs.push_back(iovec{src.data() + pos, len});
+            pos += len;
+        }
+        CHECK(pos == src.size());
+
+        std::vector<uint8_t> captured;
+        int call_num = 0;
+        const size_t step_pattern[] = {1, 3, 7, 13, 2, 11};
+        std::string err;
+        bool ok = gpucc::writev_all_with_fn(
+            iovs.data(), iovs.size(),
+            [&](const struct iovec* v, int n) -> ssize_t {
+                if (n <= 0 || n > 4) { errno = EINVAL; return -1; }
+                size_t total_sub = 0;
+                for (int i = 0; i < n; ++i) total_sub += v[i].iov_len;
+                if (total_sub > 19u) { errno = EINVAL; return -1; }
+                ++call_num;
+                if (call_num % 3 == 0) {
+                    errno = EINTR;
+                    return -1;
+                }
+                size_t want = std::min(total_sub, step_pattern[call_num % 6]);
+                size_t left = want;
+                for (int i = 0; i < n && left > 0; ++i) {
+                    size_t take = std::min(left, v[i].iov_len);
+                    const uint8_t* p = static_cast<const uint8_t*>(v[i].iov_base);
+                    captured.insert(captured.end(), p, p + take);
+                    left -= take;
+                }
+                return static_cast<ssize_t>(want);
+            },
+            err, /*iov_limit=*/4, /*max_bytes_per_call=*/19);
+        CHECK(ok);
+        CHECK(captured == src);
+
+        // Zero-progress rejection
+        err.clear();
+        ok = gpucc::writev_all_with_fn(
+            iovs.data(), iovs.size(),
+            [](const struct iovec*, int) -> ssize_t { return 0; },
+            err, 4);
+        CHECK(!ok);
+        CHECK(err.find("zero") != std::string::npos);
+
+        // Hard error propagation (ENOSPC)
+        err.clear();
+        ok = gpucc::writev_all_with_fn(
+            iovs.data(), iovs.size(),
+            [](const struct iovec*, int) -> ssize_t { errno = ENOSPC; return -1; },
+            err, 4);
+        CHECK(!ok);
+        CHECK(!err.empty());
+
+        // Invalid target path (missing parent dir -> ENOENT) & directory path (EISDIR)
+        err.clear();
+        CHECK(!gpucc::writev_file_all(tmp_dir + "/no_such_dir/out.bin", iovs.data(), iovs.size(), 0755, err));
+        CHECK(!err.empty());
+        err.clear();
+        CHECK(!gpucc::writev_file_all(tmp_dir, iovs.data(), iovs.size(), 0755, err));
+        CHECK(!err.empty());
+    }
+
+    // 4. Corrupt stored-DEFLATE framing & bounds rejection
+    {
+        std::vector<uint8_t> payload(70000, 0x5Au);
+        std::vector<uint8_t> good_body = make_stored_deflate_body(payload);
+        std::vector<struct iovec> iovs;
+        std::string err;
+
+        // Truncated body_len
+        CHECK(!build_stored_deflate_iovecs(good_body.data(), good_body.size() - 1u, payload.size(), iovs, err, true));
+        // Overlong body_len
+        CHECK(!build_stored_deflate_iovecs(good_body.data(), good_body.size() + 1u, payload.size(), iovs, err, true));
+        // Out-of-bounds chunk range
+        size_t cb = 0;
+        CHECK(!build_stored_deflate_chunk_iovecs(good_body.data(), good_body.size(), payload.size(),
+                                                 10, good_body.size() + 1u, iovs, cb, err, true));
+        CHECK(!build_stored_deflate_chunk_iovecs(good_body.data(), good_body.size(), payload.size(),
+                                                 50, 40, iovs, cb, err, true));
+
+        // Corrupt BFINAL on block 0 (should be 0x00 since there are 2 blocks)
+        {
+            auto bad = good_body;
+            bad[0] = 0x01u;
+            CHECK(!build_stored_deflate_iovecs(bad.data(), bad.size(), payload.size(), iovs, err, true));
+        }
+        // Corrupt BFINAL on last block (block 1 should be 0x01)
+        {
+            auto bad = good_body;
+            bad[65540u] = 0x00u;
+            CHECK(!build_stored_deflate_iovecs(bad.data(), bad.size(), payload.size(), iovs, err, true));
+        }
+        // Corrupt LEN in block 0
+        {
+            auto bad = good_body;
+            bad[1] ^= 0x01u;
+            CHECK(!build_stored_deflate_iovecs(bad.data(), bad.size(), payload.size(), iovs, err, true));
+        }
+        // Corrupt NLEN in block 1
+        {
+            auto bad = good_body;
+            bad[65540u + 4u] ^= 0x80u;
+            CHECK(!build_stored_deflate_iovecs(bad.data(), bad.size(), payload.size(), iovs, err, true));
+        }
+    }
+
+    return 0;
+}
+
 int main() {
     if (test_mini_elf_and_att_encoder() != 0) return 1;
     if (test_elf_merge() != 0) return 1;
@@ -1482,6 +1765,8 @@ int main() {
     if (test_o2_x64_encoding_and_gas_serialize() != 0) return 1;
     if (test_avx2_fma3_and_jtable_encoding() != 0) return 1;
     if (test_experiments_registry() != 0) return 1;
+    if (test_experiments_parser() != 0) return 1;
+    if (test_stored_deflate_iovecs_and_writev() != 0) return 1;
     printf("ALL HOST MODULE UNIT TESTS PASSED!\n");
     return 0;
 }
