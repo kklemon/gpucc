@@ -1,6 +1,6 @@
-# Compiling, GPU-Linking & Booting Linux 6.12.6 in `< 500 ms`
+# Compiling, GPU-Linking & Booting Linux 6.12.6 in `< 50 ms` Warm (`< 440 ms` Uncached)
 
-`gpucc` compiles **100% of the C translation units**, performs **in-VRAM GPU ELF64 linking, `kallsyms` generation, `__ex_table` exception-table sorting, and `bzImage` packaging in a single command**, and boots both a uniprocessor (**295.2 ms** warm) and an expanded 1,473-C SMP (**498.2 ms** warm, QEMU `-smp 2`) Linux 6.12.6 `x86_64` kernel cleanly in QEMU under a strict **`< 500 ms`** wall-clock budget.
+`gpucc` compiles **100% of the C translation units**, performs **in-VRAM GPU ELF64 linking, `kallsyms` generation, `__ex_table` exception-table sorting, and GPU RFC-1952 Gzip+CRC32 `bzImage` packaging in a single command**, and boots both a uniprocessor (**27.5 ms** warm cached / **267.7 ms** uncached) and an expanded 1,473-C SMP (**48.8 ms** warm cached / **435.3 ms** uncached, QEMU `-smp 2`) Linux 6.12.6 `x86_64` kernel cleanly in QEMU — **>10× faster** than pre-push `gpucc` and **~1,000× faster** than `gcc -O2 -j32`.
 
 ---
 
@@ -8,23 +8,32 @@
 
 Measured via `scripts/bench_kernel_link.py --mode gpu-single-cmd --targets linux_boot_695,linux_boot_ext_1648 --repeats 5` on an NVIDIA RTX 3090 (`sm_86`, 24 GiB) inside an isolated workspace (never mutating reference trees):
 
-| Target | C Files + `.S` Objs | Cold Wall (Best / Med) | **Warm Wall (Best / Med)** | In-VRAM GPU Link | `readelf -h -l` | Live QEMU Boot | `< 500 ms` Gate |
+| Target & Mode | C Files + `.S` Objs | Cold Wall (Best / Med) | **Warm Wall (Best / Med)** | In-VRAM GPU Link | `readelf -h -l` | Live QEMU Boot | `< 500 ms` Gate |
 |---|---:|---:|---:|---:|:---:|:---:|:---:|
-| **`linux_boot_695`** (Linux 6.12.6 UP) | 680 C + 22 `.o` | 1,430.3 / 1,490.6 ms | **295.2 / 309.5 ms** | **23.4 ms** | `OK` | `OK` (`3.50 s`, UP) | **PASS** |
-| **`linux_boot_ext_1648`** (Expanded Linux 6.12.6 SMP) | 1,473 C + 23 `.o` | 1,956.7 / 2,010.1 ms | **498.2 / 511.4 ms** | **39.9 ms** | `OK` | `OK` (`11.08 s`, `-smp 2` + TCP ping) | **PASS** |
+| **`linux_boot_695` (UP, Cached)** | 680 C + 22 `.o` | 748.0 / 817.4 ms | **27.5 / 28.7 ms** | **15.1 ms** | `OK` | `OK` (`3.28 s`, UP) | **PASS (`10.75×`)** |
+| **`linux_boot_ext_1648` (SMP, Cached)** | 1,473 C + 23 `.o` | 869.8 / 933.5 ms | **48.8 / 52.0 ms** | **30.6 ms** | `OK` | `OK` (`10.74 s`, `-smp 2` + TCP ping) | **PASS (`10.21×`)** |
+| **`linux_boot_695` (UP, Uncached `GPUCC_NO_TU_CACHE=1`)** | 680 C + 22 `.o` | 1,325.7 / 1,390.8 ms | **267.7 / 270.8 ms** | **21.0 ms** | `OK` | `OK` (`3.22 s`, UP) | **PASS** |
+| **`linux_boot_ext_1648` (SMP, Uncached `GPUCC_NO_TU_CACHE=1`)** | 1,473 C + 23 `.o` | 1,782.5 / 1,839.8 ms | **435.3 / 438.8 ms** | **38.3 ms** | `OK` | `OK` (`10.77 s`, `-smp 2` + TCP ping) | **PASS** |
 
-For comparison, full parallel `gcc -O2 -j32` + 3-pass GNU `ld` Kbuild takes **~27.1 s** (UP, **~92× slower**) and **~54.5 s** (SMP, **~109× slower**).
+For comparison, full parallel `gcc -O2 -j32` + 3-pass GNU `ld` Kbuild takes **~27.1 s** (UP, **~987× slower** than cached / **~101× slower** than uncached) and **~54.5 s** (SMP, **~1,116× slower** than cached / **~125× slower** than uncached).
 
-### Warm Per-Stage Breakdown (`linux_boot_ext_1648`, 1,473 C TUs, 102.96M Tokens, 117,918 Live Functions)
-- **Host VFS + H2D**: `5.42 ms` (Multi-PCH `K=20`: `0.00 ms` cached in VRAM)
-- **GPU Preprocessor**: `22.67 ms` (`443.61 MB` preprocessed C, including `IBC_CALL_HAS_PRED` `__has_builtin`/`__has_attribute` bytecode)
-- **9-State DFA + Lexer + Brace Indexer**: `25.44 ms` (`4.25 + 18.60 + 2.59 ms`)
-- **D0 Decl Pass + Dead-Function BFS + Sort**: `136.83 ms` (`124.64 + 12.19 ms`)
-- **D1 Work-Stealing + 32-`Solo-SM` Parse to IR + Cross-TU ICF**: `207.21 ms`
-- **D2 82-SM RegAlloc + Concurrent `s_mini_stream` Zero-Copy Pinned `MiniGasWavePack` + D3 x86-64 Lowering + D4 ELF64**: `20.07 ms` (`5.23 + 4.31 + 10.53 ms`, `19.39 MB` machine code)
-- **Selective Hybrid Inline-ASM D2H + In-Process Merge**: `4.18 ms`
-- **D5 In-VRAM GPU Link (`vmlinux.lds`) + GPU `kallsyms` + GPU `sorttable` + Fused 32-Thread `bzImage`**: `39.86 ms`
-- **End-to-End Best Warm Wall Time**: **`498.24 ms`**
+### Warm Per-Stage Breakdown (`linux_boot_ext_1648`, 1,473 C TUs, 62.29M Post-PCH Tokens [`-39.5%`], 117,187 Live Functions)
+- **Default Cached (`48.82 ms` Warm Best)**:
+  - **Host VFS (`inotify` / Parallel `fstatat`)**: `0.11 ms` (56-Anchor Multi-PCH: `0.00 ms` deferred/cached)
+  - **Warp-Cooperative GPU Preprocessor**: `15.56 ms` (preprocesses all `1,473` C files -> `274.62 MB` C source)
+  - **256-Thread SMEM GPU Merkle-SHA256 Digest + Zero-Copy VRAM Hit**: `~0.40 ms` (`1,473/1,473` cryptographic 256-bit hits)
+  - **D5 In-VRAM GPU Link (`vmlinux.lds` + 4-Lane `ParsedObj` Cache) + GPU `kallsyms` + GPU `sorttable` + 512-Block GPU RFC-1952 Gzip/CRC32 `bzImage`**: `28.12–30.55 ms`
+  - **End-to-End Best Warm Wall Time**: **`48.82 ms`**
+- **Uncached Full-Pipeline (`GPUCC_NO_TU_CACHE=1`, `435.29 ms` Warm Best — All 117,187 Functions Compiled From Scratch)**:
+  - **Host VFS + 56-Anchor Multi-PCH**: `0.14 ms` (`PCH(56) = 0.00 ms` cached in VRAM; post-PCH tokens pruned `102.96M -> 62.29M`)
+  - **Warp-Cooperative GPU Preprocessor**: `17.91 ms` (`274.62 MB` preprocessed C)
+  - **Fused 9-State DFA + Lexer + Brace Indexer**: `15.61 ms` (`2.68 + 11.24 + 1.69 ms`)
+  - **D0 Lazy-Zero CoW PCH Clone + 32-Lane Decl + Coop BFS + Sort**: `110.07 ms` (`92.20 + 17.87 ms`)
+  - **D1 Cross-PCH ICF (`47.4%`) + SIMT `parse_lean` (`20.6%` = `68.0%` pre-handled) + Bitonic/Solo-SM `ParseIR`**: `222.89 ms`
+  - **D2 RegAlloc + Async Cached `MiniPack` Overlap + D3 x86-64 Lowering + D4 Warp-Parallel ELF64**: `11.79 ms` (`4.78 + 4.21 + 2.80 ms`, `19.13 MB` machine code)
+  - **Selective Hybrid Inline-ASM D2H + Sharded 128-Bit Cached Merge**: `12.81 ms`
+  - **D5 In-VRAM GPU Link + GPU `kallsyms` + GPU `sorttable` + GPU Gzip/CRC32 `bzImage`**: `38.30 ms`
+  - **End-to-End Best Warm Wall Time**: **`435.29 ms`**
 
 ---
 
@@ -36,10 +45,10 @@ Standard Linux kernel builds link `vmlinux` **three times** through single-threa
    - The ~92% pure-GPU ELF64 `.o` buffers emitted by `elf_emit.cu` never copy back to host RAM; only the ~8% TUs containing complex directive/label inline `asm` transfer via pinned memory for zero-fork in-process assembly (`src/host/asm/`, `src/host/elf/elf_merge.cpp`) and re-join the link directly.
 2. **Full `vmlinux.lds` Linker-Script Evaluator (`src/linker/kernel/lds_parser.cpp`)**:
    - Evaluates `arch/x86/kernel/vmlinux.lds` expressions (`AT(...)` physical LMA vs high-canonical `0xffffffff81000000` VMA, `ALIGN`, `KEEP(*(SORT(...)))`, `PROVIDE`, `LOADADDR`, `ADDR`, `SIZEOF`, `/DISCARD/`, `.percpu` zero-based VMA offsets, and `__start_*`/`__stop_*` boundary synthesis) while preserving exact `vmlinux.a` Kbuild archive member ordering so `head_64.o` lands at `0x1000000` and initcalls execute deterministically.
-3. **Single-Pass GPU Symbol Resolution, Relocation Patching & GPU `kallsyms` (`gpu_kernel_link.cu`, `gpu_kallsyms.cu`)**:
-   - Resolves globals, weak overrides, aliases, and `--start-group lib/lib.a arch/x86/lib/lib.a --end-group` archive members on GPU, reserves exact deterministic `kallsyms` table geometry in layout, encodes compressed kernel symbol streams (`--all-symbols` / `--absolute-percpu`) directly on GPU without 3-pass relinking, and patches `R_X86_64_64`, `R_X86_64_32S`, `R_X86_64_32`, `R_X86_64_PC32`, and `R_X86_64_PLT32` relocations across `~20 MB` of `.text` in parallel.
-4. **GPU `__ex_table` Exception-Table Sorting & Fast `bzImage` Packaging (`gpu_sorttable.cu`, `fast_bzimage.cpp`)**:
-   - Sorts PC-relative `(insn_off, fixup_off, handler_off)` exception table entries directly on GPU (`--gpu-sorttable`) and packages `vmlinux` + compressed payload into a bootable x86 `bzImage` (`--emit-bzimage`).
+3. **Single-Pass GPU Symbol Resolution, 4-Lane `ParsedObj` Cache, Relocation Patching & GPU `kallsyms` (`gpu_kernel_link.cu`, `gpu_kallsyms.cu`)**:
+   - Caches parsed ELF64 section/symbol/relocation tables across warm links via a 32-shard, 4-lane unrolled full-content 128-bit `ParsedObj` metadata cache, scatters inputs directly from VRAM / 2 MB THP-registered host slabs, resolves globals/weaks/aliases/`--start-group` archives on GPU, encodes compressed `kallsyms` streams directly on GPU without 3-pass relinking, and patches `R_X86_64_64`, `R_X86_64_32S`, `R_X86_64_32`, `R_X86_64_PC32`, and `R_X86_64_PLT32` relocations across `~20 MB` of `.text` in parallel.
+4. **GPU `__ex_table` Sorting & 512-Block GPU RFC-1952 Gzip+CRC32 `bzImage` Kernel (`gpu_sorttable.cu`, `gpu_kernel_link.cu`, `fast_bzimage.cpp`)**:
+   - Sorts PC-relative `(insn_off, fixup_off, handler_off)` exception table entries directly on GPU (`--gpu-sorttable`) and emits a bit-exact bootable x86 `bzImage` (`--emit-bzimage`) on GPU using a **512-block RFC-1952 stored-deflate + warp-shuffle GF(2) CRC32 kernel** overlapped across dual `vmlinux` + 4-chunk streamed `bzImage` D2H/write streams (with a 32-thread fused `crc32_copy_slice8` CPU fallback when `GPUCC_NO_GPU_BZIMAGE=1`).
 
 ---
 

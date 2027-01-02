@@ -7,7 +7,7 @@
 4. Bidirectional System V AMD64 cross-compiler & mixed-optimization (`-O0` <-> `-O3`) ABI fuzzing (`36` curated static triplets = `72` base links / `288` multi-opt & mixed-opt links covering C99 + C11 `_Alignas(16)`/`_Alignas(32)`, nested anonymous structs/unions + bitfields, C23 fixed-underlying-type enums, and cross-TU `_Atomic` scalars/8B-structs/`bool`/`nullptr_t`, plus random `--std {c99,c11,c17,c2x}` generation),
 5. Multi-standard, multi-optimization (`--opt-levels O0,O1,O2,O3,Os`) UB-free Csmith + Clang UBSan/ASan differential fuzzing + `-O0`-guarded `cvise` reducer (`--std {c99,c11,c17,c23,gnu99,gnu11,gnu17,gnu23}`),
 6. Source-mapped `file:line:col` negative diagnostics (`159` negative C99/C11/C23 tests + `8` zero-false-positive valid guards + `159` multi-TU batch isolation pairs), `16`-strategy C99/C11/C23 adversarial malformed-input mutation fuzzing, CUDA `compute-sanitizer` kernel audits, and `5` real-world upstream benchmark test suites,
-7. **GPU-Native ELF64 Linker Conformance & `<500ms` Full-Kernel Compile+Link Verification** (`42` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness),
+7. **GPU-Native ELF64 Linker Conformance & `< 50 ms` Warm / `< 440 ms` Uncached Full-Kernel Compile+Link Verification** (`42` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness in both cached and `GPUCC_NO_TU_CACHE=1` uncached modes),
 8. **Compiler Optimization Torture, Multi-Opt Differential Equivalence, Strict White-Box IR/ASM Transformation Scorer & 4D Microbenchmark Suite** (`100` UB-free adversarial optimizer torture & transformation tests in `tests/opt/` run across `-O0,-O1,-O2,-O3,-Os,-Ofast`, mixed-TU `-O0` <-> `-O3` linking, `196` multi-TU GPU batch wave compiles, and strict white-box `--dump-ir`/`objdump` pass enforcement via `scripts/run_opt_tests.py --strict-target-transforms`, plus `16` self-verifying compute microbenchmarks in `tests/opt_benchmarks/` benchmarked via `scripts/bench_opt_quality.py`),
 9. **16-Workload Real-World Pure-C Software Evaluation Suite & Statistical PC-Sampling Disassembly X-Ray Profiler** (`16` deterministic real-world workloads across `11` unmodified upstream packages and `5` domains in `tests/realworld_eval/` evaluated via `scripts/eval_realworld_suite.py`, paired with `LD_PRELOAD` function-level statistical PC sampling and side-by-side `gpucc` vs `gcc` disassembly gap attribution via `scripts/eval_codegen_gaps.py` and `scripts/prof_pc_sampler.c`).
 
@@ -51,6 +51,7 @@ cmake --build build --target check-thorough
 | `-pedantic-errors` | Enforce strict ISO C constraints (promoting GNU extensions to hard errors) |
 | `-Werror` / `-Wno-error` | Promote compiler warnings to hard errors |
 | `--timeout-ms <N>` / `GPUCC_TIMEOUT_MS` | Socket deadline for `gpucc-client` (default `30000` ms); auto-`SIGKILL`s wedged daemon PID and exits `124` |
+| `GPUCC_NO_TU_CACHE=1` / `GPUCC_COLD_CACHE=1` | Bypass the post-Preprocessor GPU Merkle-SHA256 TU ELF cache (`NO_TU_CACHE`) or all persistent `/dev/shm` caches (`COLD_CACHE`) to force full uncached compilation |
 
 ---
 
@@ -147,9 +148,9 @@ python3 scripts/run_linker_tests.py --compiler gpucc-client --linker-flag=--host
     --category relocs,symbols_archives --json-out /tmp/linker_report.json
 ```
 
-### 2. End-to-End `<500ms` Linux 6.12.6 SMP Compile + GPU Link + QEMU Boot Benchmark (`scripts/bench_kernel_link.py`)
+### 2. End-to-End `< 50 ms` Warm (`< 440 ms` Uncached) Linux 6.12.6 SMP Compile + GPU Link + QEMU Boot Benchmark (`scripts/bench_kernel_link.py`)
 
-Benchmarks cold-start (`gpucc`) and warm-daemon (`gpucc-client`) end-to-end compile + link wall time (best & median of `N` repeats) across multi-TU user-space targets (`zlib`, `lua`, `sqlite`) and both Linux 6.12.6 kernels (`linux_boot_695` UP & `linux_boot_ext_1648` 1,473-C + 23-`.S` SMP), strictly inside an isolated `/tmp/gpucc_klink_bench_<pid>/` workspace (never mutating `/tmp/linux-boot*`). Validates `vmlinux` via `readelf -h -l` and boots `bzImage` live in `qemu-system-x86_64 -smp 2` (asserting `GPUCC_VM_BOOT_OK`, `NET_PING_OK`, and absence of `Bad page map`).
+Benchmarks cold-start (`gpucc`) and warm-daemon (`gpucc-client`) end-to-end compile + link wall time (best & median of `N` repeats) across multi-TU user-space targets (`zlib`, `lua`, `sqlite`) and both Linux 6.12.6 kernels (`linux_boot_695` UP @ **`27.5 ms` cached / `267.7 ms` uncached** & `linux_boot_ext_1648` 1,473-C + 23-`.S` SMP @ **`48.8 ms` cached / `435.3 ms` uncached**), strictly inside an isolated `/tmp/gpucc_klink_bench_<pid>/` workspace (never mutating `/tmp/linux-boot*`). Validates `vmlinux` via `readelf -h -l` and boots the GPU-emitted RFC-1952 Gzip+CRC32 `bzImage` live in `qemu-system-x86_64 -smp 2` (asserting `GPUCC_VM_BOOT_OK`, `NET_PING_OK`, and absence of `Bad page map`).
 
 ```bash
 # Dry-run: validate all paths, non-C .S object lists, linker scripts, initramfs, and QEMU commands

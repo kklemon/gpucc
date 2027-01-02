@@ -8,15 +8,18 @@
 
 ```mermaid
 flowchart TD
-    VFS["Host VFS + Header Guard Cache<br/>(src/host/vfs/, 0.03 ms warm)"] --> PP["GPU Preprocessor + Incremental Pass-0<br/>+ 6-Level p1hdr + Multi-PCH (src/frontend/preprocess/)"]
-    PP --> LEX["9-State DFA Monoid Lexer<br/>(src/frontend/lexer.cu, 5.8B tok/s)"]
+    VFS["Host VFS + inotify / Parallel fstatat + /dev/shm WC-DMA<br/>+ 56-PCH Tail-Shaving Planner (src/host/vfs/, 0.01–0.11 ms warm)"] --> PP["GPU Preprocessor + Incremental Pass-0 + 2-Way p1hdr<br/>+ Warp-Coop Pass-2 + 56-Anchor Multi-PCH (src/frontend/preprocess/)"]
+    PP --> TUC["256-Thread SMEM Merkle-SHA256 TU ELF Cache<br/>(src/driver/tu_elf_cache*, ~0.4 ms digest + lookup)"]
+    TUC -- "100% / Partial Cache Hit" --> D5
+    TUC -- "Uncached / Modified TUs" --> LEX["Fused 9-State DFA Monoid Lexer<br/>(src/frontend/lexer.cu, emit+classify)"]
     LEX --> IDX["Vectorized Brace Indexer<br/>(src/frontend/struct_index.cu, 37B tok/s)"]
-    IDX --> D0["D0: GPU Decl Pass + Dead-Func BFS + Cross-TU ICF<br/>(src/backend/decl/)"]
-    D0 --> D1["D1: Work-Stealing Parse → 16B IrOp Arena<br/>+ PAR_SWITCH O(log K) Split (src/backend/codegen/)"]
-    D1 --> D2["D2: 8-Stage GPU -O2/-O3/-Os/-Ofast Optimizer<br/>Inliner/LTO/SROA → Loop/TCO → Unroll → CFG/GVN<br/>→ CMOV → O(1)-SMEM RegAlloc → Post-RA → AVX2/JTABLE<br/>(src/backend/ir/)"]
-    D2 --> D3["D3: Parallel GPU x86-64 / SSE2 / AVX2 / FMA3 Encoder<br/>(src/backend/ir/ir_lower_x86.cu)"]
-    D3 --> D4["D4: Parallel GPU ELF64 Emitter + In-VRAM Arena<br/>+ Zero-Fork In-Process Mini-GAS Merge (src/backend/elf/)"]
-    D4 --> D5["D5: GPU-Native ELF64 Linkers<br/>Userspace (gpucc-ld / UserspaceLinkerCache)<br/>Full Linux Kernel (gpucc-kernel-ld + kallsyms + sorttable + bzImage)"]
+    IDX --> D0["D0: Lazy-Zero CoW PCH Clone + 32-Lane Decl<br/>+ Coop Reachability BFS + 2-Stage Cross-PCH ICF (src/backend/decl/)"]
+    D0 --> D1["D1: SIMT parse_lean (< -O2) + Work-Stealing Parse → 16B IrOp Arena<br/>+ Bitonic Sched + PAR_SWITCH O(log K) Split (src/backend/codegen/)"]
+    D1 --> D2["D2: 8-Stage GPU -O2/-O3/-Os/-Ofast Optimizer (Dynamic SM Grid)<br/>Inliner/LTO/SROA → Loop/TCO → Unroll → CFG/GVN<br/>→ CMOV → O(1)-SMEM RegAlloc → Post-RA → AVX2/JTABLE (src/backend/ir/)"]
+    D2 --> D3["D3: Zero-Sync Parallel GPU x86-64 / SSE2 / AVX2 / FMA3 Encoder<br/>(src/backend/ir/ir_lower_x86.cu)"]
+    D3 --> D4["D4: Warp-Parallel GPU ELF64 Emitter + In-VRAM Arena<br/>+ Async Cached Mini-GAS Merge (src/backend/elf/)"]
+    D4 --> TUC
+    D4 --> D5["D5: GPU-Native ELF64 Linkers<br/>Userspace (gpucc-ld / UserspaceLinkerCache)<br/>Full Linux Kernel (gpucc-kernel-ld + kallsyms + sorttable + GPU Gzip/CRC32 bzImage)"]
     PP -.-> DIAG["Source-Mapped GpuDiagArena<br/>exact file:line:col errors & warnings"]
     D0 -.-> DIAG
     D1 -.-> DIAG
@@ -24,13 +27,14 @@ flowchart TD
 
 ---
 
-## 1. Host VFS, Immutable System-Header Cache & Multi-PCH Planner (`src/host/vfs/`)
+## 1. Host VFS, `inotify` Validation, Two-Tier Persistent WC-DMA Cache & 56-PCH Planner (`src/host/vfs/`)
 
-Before launching GPU kernels, the host discovers reachable headers via multi-threaded POSIX `open/fstat/read` and SIMD `memchr('#')` BFS (`vfs_scanner.cpp`), detects `#ifndef` / `#pragma once` guards, deduplicates files, plans automatic Multi-PCH header closures (`pch_planner.cpp`, enabled automatically on multi-TU builds `>= 16` TUs), and uploads the deduplicated source slab into VRAM (`vfs_upload.cpp`).
+Before launching GPU kernels, the host discovers reachable headers via multi-threaded POSIX `open/fstat/read` and SIMD `memchr('#')` BFS (`vfs_scanner.cpp`), detects `#ifndef` / `#pragma once` guards, deduplicates files, plans config-aware `#ifdef`-pruned Multi-PCH header closures (`pch_planner.cpp`, up to **56 composite, single-TU critical-path pre-define, and Phase-6 tail-shaving PCH anchors** on `>= 1,000`-TU builds — cutting Linux 6.12.6 SMP post-PCH tokens by **`-39.5%`**, from `102.96M` to `62.29M`), and uploads the deduplicated source slab into VRAM (`vfs_upload.cpp`).
 
-In resident daemon mode (`vfs_cache.cpp`):
-- Immutable system headers under `/usr/include` and compiler builtin directories bypass redundant `stat()` syscalls while mutable project headers and `.c` inputs remain strictly `mtime` + `size` + `inode` validated (`HostVFS+H2D` drops to **`0.01–0.04 ms`** on single-TU builds and **`5.4 ms`** across `1,473` Linux kernel TUs).
-- CUDA transient allocations across both the preprocessor and backend share `cudaDeviceGetDefaultMemPool` (`cudaMallocAsync` / `cudaFreeAsync`) with `ReleaseThreshold = UINT64_MAX` and TU-growth-gated emergency trimming, paired with persistent double-buffered pinned host staging slabs (`s_wide_pinned[2]`, `s_mini_pinned[2]`, `s_mini_ctrl_pinned`), eliminating OS page-table teardown and `mmap`/`munmap` page-fault storms on warm waves.
+Across both resident daemon (`daemon_state.cpp`) and standalone builds (`persistent_cache.cpp`):
+- **Linux `inotify` + Parallel `O_PATH`/`fstatat` 4-Slot LRU VFS Snapshots**: Resident `DaemonVfsSnapshot` slots arm kernel `inotify` watches on tracked directories and fall back to multi-threaded directory-grouped `O_PATH`/`fstatat()` sweeps, dropping warm `HostVFS+H2D` to **`0.01 ms`** on single-TU builds and **`0.11 ms`** across `1,473` Linux kernel TUs (`~60×` faster than serial `stat()`).
+- **Two-Tier Persistent Content-Addressed Cache (`/dev/shm/gpucc_cache` L1 + Opt-In `/var/tmp/gpucc_cache` L2)**: Persists validated VFS snapshots (`.gvfs`), Preprocessor Pass-0 + `PpPchState` macro tables (`.gpp0`), 2-way `p1hdr` expansion caches (`.gpphc`), and Multi-PCH `TuEnv` slabs (`.gpch`) across process restarts using a 4-stream Write-Combined (`cudaHostAllocWriteCombined`) pinned GDDR6X DMA engine (`WcH2dPool`).
+- **Lazy `cudaLimitStackSize` Escalation & Reusable VRAM Accounting**: Initializes CUDA threads with a compact `16 KB` frontend stack (`ensure_cuda_stack_size`, escalating lazily to `20 KB` in `D0` and `56 KB` in `D1` only when uncached functions compile) and defers loading the `1.90 GiB` Arch-D `GpuPchContext` slab whenever `GpuTuElfCache` hits, saving **~4.35+ GiB VRAM** on cached builds while `cudaDeviceGetDefaultMemPool` + reusable slab accounting (`gpu_arch_d_reusable_vram_bytes()`) keeps `1,473`-TU uncached waves single-wave with zero OS page-table churn.
 
 ---
 
@@ -41,12 +45,16 @@ Orchestrated by `src/frontend/frontend.cpp` and `src/frontend/preprocess/pp_driv
 ### GPU Preprocessor (`src/frontend/preprocess/`)
 - **Pass 0 & Incremental Header-Suffix Rebase (`pp_pass0.cu`)**: Indexes `#` directives across VFS files using the 9-state lexical DFA, builds the shared macro table (`VfsMacroDef`), compiles `#if` bytecode (`pp_if_bc.cuh`, `pp_if_expr.cuh`, including `IBC_CALL_HAS_PRED` non-mutating bytecode evaluation of `__has_builtin` / `__has_attribute` so `compiler_attributes.h` and glibc headers stay 100% cacheable), evaluates constant function-like macro invocations in `#if` expressions (such as glibc `__GNUC_PREREQ` / `__GLIBC_PREREQ` and Linux `IS_ENABLED`), defines userspace GNU-C 4.2.1 feature macros (`__GNUC__=4`, `__GNUC_MINOR__=2`, `__GNUC_PATCHLEVEL__=1`, `__GNUC_STDC_INLINE__=1`, `_GCC_LIMITS_H_`), and supports C23 `#elifdef`, `#elifndef`, `#embed`, `#warning`, and `__VA_OPT__`. On warm single-TU compiles with unchanged headers, a 5-kernel single-sync incremental header-suffix Pass 0 scans only `fid=0` (`0.57 ms`) while rebasing cached header directives in place.
 - **Pre-split (`pp_presplit.cu`)**: Splits large source gaps across parallel GPU blocks for load-balanced expansion.
-- **Pass 1 Fast & Fallback (`pp_pass1_fast.cu`, `pp_pass1_fallback.cu`)**: `pp_pass1_fast.cu` stays isolated from the full macro expander (~30 KB SASS) for L1I locality and caches up to **6 levels of nested pure-guarded headers** (`p1hdr`, `44/44` standard glibc headers cached in VRAM). Complex `#if` expressions fall back to `pp_pass1_fallback.cu`.
-- **Pass 2 (`pp_pass2.cu`)**: 2-phase chunk expander backed by a lock-free 2-way header expansion cache in VRAM (`pp_expand_iter.cuh`, `pp_expand_rec.cuh`). Warm single-TU glibc preprocessing completes in **`0.57–0.70 ms`**.
+- **Pass 1 Fast & Fallback (`pp_pass1_fast.cu`, `pp_pass1_fallback.cu`)**: `pp_pass1_fast.cu` stays isolated from the full macro expander (~30 KB SASS) for L1I locality and caches up to **6 levels of nested pure-guarded headers** in a 2-way set-associative VRAM + persistent `/dev/shm` header cache (`p1hdr`, `44/44` standard glibc headers cached). Complex `#if` expressions fall back to `pp_pass1_fallback.cu`.
+- **Warp-Cooperative Pass 2 (`pp_pass2.cu`)**: GPU tile builder (`k_pp_build_tiles`) + CTA early-cull + 32-lane warp-cooperative miss expansion (`k_pp_expand_misses<<<workers, 32>>>`, `5.0×` faster on wide kernel waves) backed by a lock-free 2-way header expansion cache (`pp_expand_iter.cuh`, `pp_expand_rec.cuh`). Warm single-TU glibc preprocessing completes in **`0.57–0.70 ms`**, and all `1,473` Linux 6.12.6 SMP TUs (`274.6 MB` output) preprocess in **`15.6 ms`**.
 
-### 9-State DFA Monoid Lexer (`src/frontend/lexer.cu`)
-- Packs C99/C11/C17/C23 lexical states (normal, `//` comment, `/*` comment, string/char literals, UTF-8/UTF-16/UTF-32 prefixes, binary literals `0b`, C23 digit separators `'`, escapes) into a 64-bit finite transformation monoid resolved via parallel prefix scan.
-- Shared-memory-staged tokenization emits coalesced Structure-of-Arrays (`TokenStreamSoA`) tokens and classifies standard-gated keywords (`-std=c89`..`-std=gnu23`, default `-std=gnu17`) via FNV-1a hash dispatch.
+### Post-Preprocessor GPU Merkle-SHA256 TU ELF Cache (`src/driver/tu_elf_cache*`)
+- After running full VFS disk validation and full GPU preprocessing on every TU, `tu_elf_cache_gpu.cu` computes a **256-bit cryptographic Merkle-SHA256 digest** over every preprocessed byte (`ts.d_src[pp_off..+pp_len]`) + compiler binary ABI salt + `compile_flags` + per-TU PCH signature using a 256-thread bank-conflict-free SMEM-coalesced (`s_tile[256 * 17]`) GPU kernel (`~0.4 ms` across `1,473` TUs).
+- Hits map zero-copy directly into persistent VRAM + monotonic host slabs (and L1 `/dev/shm` `.gtup` packs filtered by wanted missing digests prior to VRAM upload); partial incremental hits (`1..75%` modified TUs) repack and compile only the changed TUs as a compact sub-wave (`GPUCC_NO_TU_CACHE=1` or `GPUCC_COLD_CACHE=1` forces full uncached compilation).
+
+### Fused 9-State DFA Monoid Lexer (`src/frontend/lexer.cu`)
+- Packs C99/C11/C17/C23 lexical states (normal, `//` comment, `/*` comment, string/char literals, UTF-8/UTF-16/UTF-32 prefixes, binary literals `0b`, C23 digit separators `'`, escapes) into a 64-bit finite transformation monoid resolved via parallel prefix scan (`CHK_HAS_CONT` line-splice cached).
+- Shared-memory-staged tokenization fuses token emission and inline keyword/literal classification into coalesced Structure-of-Arrays (`TokenStreamSoA`) arrays across `-std=c89`..`-std=gnu23` (default `-std=gnu17`).
 
 ### Vectorized Structural Brace Indexer (`src/frontend/struct_index.cu`)
 - Computes `( )`, `[ ]`, and `{ }` nesting depth via vectorized `uint4` scan and `cub::DeviceRadixSort` (`gpu_primitives.cu`) to build an $O(1)$ delimiter match table (`d_match[]`), enabling $O(1)$ body skipping in `D0` and intra-function parallel splitting in `D1`.
@@ -61,15 +69,16 @@ Orchestrated by `src/frontend/frontend.cpp` and `src/frontend/preprocess/pp_driv
 
 Orchestrated by pure-host `src/backend/arch_d/` (`arch_d_driver.cpp`, `multi_pch.cpp`, `hybrid_finalize.cpp`, `arch_d_pool.hpp`):
 
-1. **D0 — Declaration Pass, Dead-Function BFS & Cross-TU ICF (`src/backend/decl/`)**:
-   - `decl_pass.cu` (`decl_top_fast.cuh`, `decl_warp_scan.cuh`, `decl_deferred.cuh`, `decl_warp_inits.cuh`): Multi-PCH cloning, giant-TU and small-wave (1–4 TU) 16-warp parallel read-only prescan, full C11/C23 type/declaration semantics (`_Static_assert`, `_Alignas`/`_Alignof`, `_Atomic`, `_Thread_local`, `typeof`/`typeof_unqual`, `constexpr`, `nullptr_t`, `bool`, fixed-underlying-type enums, `[[]]` attributes, `SYMF2_ALWAYS_INLINE`, leading & trailing `__attribute__((mode(TI)))` 128-bit integers, anonymous structs/unions, bitfields), and warp-cooperative global initializers.
-   - `reach_classify.cu`: GPU-parallel reachability BFS pruning dead `static inline` header helpers, lazy deferred signature parsing, and const/inline classification.
-   - `icf.cu`: Lock-free cross-TU GPU Identical-Code-Folding deduplication for identical PCH and `static inline` functions (including `IR_ASM_BARRIER`-containing Linux kernel helpers, with token-inlined asm pre-filtering and descending token-length fallback sorting).
+1. **D0 — Lazy-Zero CoW PCH Clone, Declaration Pass, Dead-Function BFS & 2-Stage Cross-PCH ICF (`src/backend/decl/`)**:
+   - `decl_pass.cu` (`decl_top_fast.cuh`, `decl_warp_scan.cuh`, `decl_deferred.cuh`, `decl_warp_inits.cuh`): Lazy-zero `uint4` vectorized L2-grouped Multi-PCH cloning (`k_clone_pch_envs`, `11.57 -> 4.47 ms`, eliminating ~1.95 GB/wave dead zeroing) with per-TU right-sized `TuEnv` slabs (`>= 256` TUs), 16-warp giant/small-wave prescan, 32-lane `is_expr` enum evaluation & 128-bit struct bloom filtering, full C11/C23 type/declaration semantics (`_Static_assert`, `_Alignas`/`_Alignof`, `_Atomic`, `_Thread_local`, `typeof`/`typeof_unqual`, `constexpr`, `nullptr_t`, `bool`, fixed-underlying-type enums, `[[]]` attributes, `SYMF2_ALWAYS_INLINE`, leading & trailing `__attribute__((mode(TI)))` 128-bit integers, anonymous structs/unions, bitfields), and warp-cooperative global initializers.
+   - `reach_classify.cu`: Race-free warp-cooperative reachability BFS (`k_reach_expand_coop`) pruning dead `static inline` header helpers, lazy deferred signature parsing, and const/inline classification.
+   - `icf.cu`: 2-stage lock-free **Cross-PCH + cross-TU GPU Identical-Code-Folding** (`47.4%` net live functions folded on Linux 6.12.6 SMP, including `IR_ASM_BARRIER` kernel helpers with `TK_ASM` / PCH `is_inline_asm` pre-filtering and descending token-length fallback sorting; non-leaf `SYMF_INLINE` / `SYMF2_ALWAYS_INLINE` functions are exempted at userspace `-O2+` so 6-round non-leaf DAG inlining across PCH headers is never impeded).
 
-2. **D1 — Parallel Parse to IR (`src/backend/codegen/`)**:
-   - `parse_ir.cu` + `func_compiler.cuh` (`fc_*.cuh`): Work-stealing + dedicated `Solo-SM` (16–32 SMs at 1 warp/SM for zero-L1D-contention straggler execution) C-to-IR compiler emitting compact 16-byte `IrOp` micro-ops (~228 opcodes). Giant functions (e.g., `sqlite3VdbeExec`, `luaV_execute`) split across 32-warp parallel chunks (`PAR_SWITCH` with $O(\log_2 K)$ range-merged binary-search skeletons and disjoint 16B-aligned escaped-chunk frame slicing, `PAR_IF`, `PAR_SEQ`) and stitch in parallel.
+2. **D1 — SIMT `parse_lean` & Work-Stealing Parse to IR (`src/backend/codegen/`)**:
+   - `parse_lean.cu`: Lightweight warp-SIMT fast-path compiler active by default on `< -O2` and Linux kernel waves (`+20.6%` of live kernel functions — pre-handling **68.0%** of all live kernel functions alongside Cross-PCH ICF; gated off at `-O2+` so `-O2`/`-O3`/`-Os` builds always receive full `func_compiler.cuh` arithmetic/SROA lowering).
+   - `parse_ir.cu` + `func_compiler.cuh` (`fc_*.cuh`): GPU SMEM bitonic-scheduled (`k_par_sort_sched`), persistent cross-function SMEM symbol/field-cached (`s_sym_cache`/`s_field_cache`), work-stealing + dedicated `Solo-SM` (16–32 SMs at 1 warp/SM) C-to-IR compiler emitting compact 16-byte `IrOp` micro-ops (~228 opcodes), followed by 4× device-gated post-IR reachability. Giant functions (e.g., `sqlite3VdbeExec`, `luaV_execute`) split across 32-warp parallel chunks (`PAR_SWITCH` with $O(\log_2 K)$ range-merged binary-search skeletons and disjoint 16B-aligned escaped-chunk frame slicing, `PAR_IF`, `PAR_SEQ`) and stitch in parallel.
    - At `-O2+`, `D1` lowers small constant-size `memcpy`/`memset`/`memcmp` (`0..32 B`, including trivial static forwarding wrappers) and `<= 64 B` struct assignments inline without `IR_LEA` stack escapes or `rep movsb`, scalarizes local `__int128` variables into `(lo, hi)` pairs with `ADD` `CF` carry-flag fusion and 1-instruction `64x64->128` widening `IR_MUL64`/`IR_IMUL64`, folds 32/64-bit shifts into `ROL`/`ROR` rotates, zero-extends `&&label` block addresses (`UINT32_MAX` sentinel for `LUA_USE_JUMPTABLE`), emits Hacker's Delight magic-multiplier division with per-BB `div+mod` quotient reuse, and eliminates cross-diamond `%rsp` pushes.
-   - `mini_gas_pack.cu`: Compacts complex directive/label GNU inline-`asm` functions on a non-blocking CUDA stream (`s_mini_stream`) into zero-copy double-buffered pinned host memory (`MiniPinnedVec<T>`) concurrently with `D3` x86 lowering and `D4` ELF layout, waking 48 host worker threads for zero-fork in-process assembly (`src/host/asm/`).
+   - `mini_gas_pack.cu` + `hybrid_finalize.cpp`: Compacts complex directive/label GNU inline-`asm` functions on a dedicated non-blocking CUDA stream (`MiniPackAsyncState`) into zero-copy THP-backed double-buffered pinned host memory (`MiniPinnedVec<T>`) concurrently with `D3` x86 lowering and `D4` ELF layout, backed by 32-shard 128-bit RAM + `/dev/shm` Mini-GAS / Merged-ELF64 caches for zero-fork in-process assembly (`src/host/asm/`).
 
 3. **D2 — 8-Stage GPU-Parallel `-O2` / `-O3` / `-Os` / `-Ofast` Optimizer & Register Allocator (`src/backend/ir/`)**:
    - Executed completely in VRAM with **zero blocking host D2H synchronizations** between passes (see [docs/optimizations.md](optimizations.md) for pass algorithms and invariants):
@@ -85,16 +94,16 @@ Orchestrated by pure-host `src/backend/arch_d/` (`arch_d_driver.cpp`, `multi_pch
 4. **D3 — Parallel GPU x86-64 / SSE2 / AVX2 / FMA3 Lowering (`src/backend/ir/ir_lower_x86.cu`)**:
    - Two-pass exact-offset encoder (`X64EncoderBase` CRTP in `src/core/x86_defs.hpp`) supporting baseline x86-64, C11 atomics (`LOCK CMPXCHG`/`XADD`/`XCHG`, `MFENCE`), TLS (`%fs:0`, `R_X86_64_TPOFF32`/`GOTTPOFF`), SSE2, 256-bit VEX/VEX-SIB `AVX2` + `FMA3`, zero-relocation PIC jump tables (`leaq table(%rip), r_base; movslq (r_base, r_idx, 4), r_idx; addq r_base, r_idx; jmp *r_idx`), and strict `-mno-sse` / `-mcmodel=kernel` kernel mode.
 
-5. **D4 — Parallel GPU ELF64 Emission & Zero-D2H In-VRAM Arena (`src/backend/elf/elf_emit.cu`)**:
-   - Emits complete relocatable ELF64 `.o` images in VRAM at 45–88 GB/s. When linking on GPU (`--gpu-ld`), object slices remain directly in VRAM (`InVramObjArena`) with selective pinned D2H only for the ~8% hybrid inline-`asm` TUs (`hybrid_finalize.cpp`).
+5. **D4 — Warp-Parallel GPU ELF64 Emission & Zero-D2H In-VRAM Arena (`src/backend/elf/elf_emit.cu`)**:
+   - 32-lane warp-cooperative layout and ELF64 emitter generating complete relocatable `.o` images in VRAM in **`1.98–2.80 ms`** across `1,473` Linux kernel TUs (`4.5×` faster than single-thread-per-TU emission). When linking on GPU (`--gpu-ld`), object slices remain directly in VRAM (`VramLinkArena`) with selective pinned D2H only for the ~8% hybrid inline-`asm` TUs (`hybrid_finalize.cpp`).
 
 ---
 
 ## 4. GPU-Native ELF64 Linkers (`src/linker/`)
 
 `gpucc` includes both a general-purpose userspace ELF64 linker (`gpucc-ld` / `--gpu-ld`) and a dedicated Linux kernel linker (`gpucc-kernel-ld`):
-- **Userspace Linker (`src/linker/userspace_linker.cpp`, `gpu_elf_index.cu`, `gpu_sym_resolve.cu`, `gpu_reloc_patch.cu`, `elf_archive_loader.cpp`)**: Supports static (`-static`), dynamic (`libc.so.6`, `libm`, `libpthread`, `.plt`/`.got`/`.dynsym`/`.rela.dyn`, `R_X86_64_COPY`), freestanding (`-nostdlib`), `_Thread_local` `PT_TLS`, GNU `ar` & thin archives (`--whole-archive`, `--start-group`/`--end-group`), and custom `.lds` linker scripts (`AT(...)`, `PROVIDE`, `__start_<sec>`/`__stop_<sec>`, `/DISCARD/`). In daemon mode, `UserspaceLinkerCache` (`src/daemon/daemon_link_cache.cpp`) caches parsed CRT startup objects and system DSO exports across builds, linking warm executables in **`0.37–0.50 ms`**.
-- **In-VRAM Linux Kernel Linker (`src/linker/kernel/`)**: Evaluates `arch/x86/kernel/vmlinux.lds` (`lds_parser.cpp`), links `1,496` kernel objects directly from VRAM (`gpu_kernel_link.cu`), synthesizes `kallsyms` (`gpu_kallsyms.cu`) and sorts `__ex_table` (`gpu_sorttable.cu`) on GPU without 3-pass GNU `ld` relinking, and packages a bootable x86 `bzImage` (`fast_bzimage.cpp`, fused single-pass 32-thread copy + IEEE CRC32) in **`23.4–39.9 ms`** (`295.2 ms` UP / `498.2 ms` 1,473-C SMP total compile + link for Linux 6.12.6).
+- **Userspace Linker (`src/linker/userspace_linker.cpp`, `gpu_elf_index.cu`, `gpu_sym_resolve.cu`, `gpu_reloc_patch.cu`, `elf_archive_loader.cpp`)**: Supports static (`-static`), dynamic (`libc.so.6`, `libm`, `libpthread`, `.plt`/`.got`/`.dynsym`/`.rela.dyn`, `R_X86_64_COPY`), freestanding (`-nostdlib`), `_Thread_local` `PT_TLS`, GNU `ar` & thin archives (`--whole-archive`, `--start-group`/`--end-group`), and custom `.lds` linker scripts (`AT(...)`, `PROVIDE`, `__start_<sec>`/`__stop_<sec>`, `/DISCARD/`). In daemon mode, `UserspaceLinkerCache` (`src/daemon/daemon_link_cache.cpp`) caches parsed CRT startup objects and system DSO exports across builds, linking warm executables in **`0.37–0.60 ms`**.
+- **In-VRAM Linux Kernel Linker & GPU `bzImage` Emitter (`src/linker/kernel/`)**: Evaluates `arch/x86/kernel/vmlinux.lds` (`lds_parser.cpp`), caches parsed object headers/relocations via a 32-shard 4-lane full-content 128-bit `ParsedObj` cache, scatters `1,496` kernel objects directly from VRAM / 2 MB THP-pinned buffers (`gpu_kernel_link.cu`), synthesizes `kallsyms` (`gpu_kallsyms.cu`) and sorts `__ex_table` (`gpu_sorttable.cu`) on GPU without 3-pass GNU `ld` relinking, and emits a bit-exact bootable x86 `bzImage` on GPU via a **512-block RFC-1952 stored-deflate + warp-shuffle GF(2) CRC32 kernel** streamed across dual `vmlinux`/`bzImage` CUDA streams (`15.1–30.6 ms` link+`bzImage`; **`27.46 ms` UP / `48.82 ms` SMP total cached compile+link**, **`267.74 ms` UP / `435.29 ms` SMP uncached**).
 
 ---
 
@@ -128,11 +137,13 @@ src/
 │   └── kernel/                   # lds_parser.{hpp,cpp}, gpu_klink_pool.hpp, gpu_kernel_link.{hpp,cu},
 │                                 # gpu_kallsyms.{hpp,cu}, gpu_sorttable.{hpp,cu}, fast_bzimage.{hpp,cpp}, gpu_kernel_ld_main.cpp
 ├── host/
-│   ├── vfs/                      # thread_pool.hpp, vfs_builder.hpp, vfs_cache.{hpp,cpp}, vfs_scanner.cpp, pch_planner.cpp, vfs_upload.cpp
+│   ├── vfs/                      # thread_pool.hpp, vfs_builder.hpp, vfs_cache.{hpp,cpp}, persistent_cache.{hpp,cpp},
+│   │                             # vfs_scanner.cpp, pch_planner.cpp, vfs_upload.cpp
 │   ├── asm/                      # att_{expr,parser,encoder}.{hpp,cpp}, gas_serialize.{hpp,cpp}, mini_elf_builder.{hpp,cpp}, inproc_asm.{hpp,cpp}
 │   ├── diag/                     # diag_printer.{hpp,cpp}
 │   ├── elf/                      # ar_reader.{hpp,cpp}, ar_writer.{hpp,cpp}, elf_merge.{hpp,cpp}
 │   └── verify/                   # ir_elf_verify.{hpp,cpp} (--verify-ir & --verify-elf structural validators)
 ├── daemon/                       # protocol.h, daemon_state.{hpp,cpp}, daemon_ipc.{hpp,cpp}, daemon_link_cache.{hpp,cpp}, gpucc_client.c
-└── driver/                       # cli.{hpp,cpp}, gpu_link_bridge.hpp, linker.{hpp,cpp}, output_writer.{hpp,cpp}, wave_runner.{hpp,cpp}, main.cpp
+└── driver/                       # cli.{hpp,cpp}, gpu_link_bridge.hpp, linker.{hpp,cpp}, output_writer.{hpp,cpp},
+                                  # tu_elf_cache.{hpp,cpp}, tu_elf_cache_gpu.cu, wave_runner.{hpp,cpp}, main.cpp
 ```
