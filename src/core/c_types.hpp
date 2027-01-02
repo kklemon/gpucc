@@ -170,6 +170,9 @@ enum SymExtraFlags2 : uint8_t {
     SYMF2_NONE          = 0,
     // bits 0..1 reserved for PENDF_CTOR / PENDF_DTOR in decl_top_fast.cuh
     SYMF2_ALWAYS_INLINE = 1u << 2, // __attribute__((always_inline)) / __always_inline__ / [[gnu::always_inline]]
+    SYMF2_VIS_SHIFT     = 3,
+    SYMF2_VIS_MASK      = 3u << 3, // ELF STV_* visibility (0=DEFAULT, 1=INTERNAL, 2=HIDDEN, 3=PROTECTED)
+    SYMF2_VIS_EXPLICIT  = 1u << 5, // explicit __attribute__((visibility(...))) / [[gnu::visibility(...)]] / #pragma GCC visibility
 };
 
 struct SymRec {
@@ -279,6 +282,8 @@ struct TuEnv {
     uint8_t         pack_align;
     uint8_t         pack_sp;
     uint8_t         pack_stk[8];
+    uint8_t         vis_sp;
+    uint8_t         vis_stk[8];
     uint32_t        tu_id;
     GpuDiagRec*     diags;
     uint32_t*       diag_cnt;
@@ -286,6 +291,49 @@ struct TuEnv {
 };
 
 #ifdef __CUDACC__
+__host__ __device__ inline uint8_t sym_vis_rank(uint8_t stv) {
+    // ELF visibility constraint precedence: STV_DEFAULT(0) < STV_PROTECTED(3) < STV_HIDDEN(2) < STV_INTERNAL(1)
+    switch (stv & 3u) {
+        case 1u: return 3u; // STV_INTERNAL
+        case 2u: return 2u; // STV_HIDDEN
+        case 3u: return 1u; // STV_PROTECTED
+        default: return 0u; // STV_DEFAULT
+    }
+}
+
+__host__ __device__ inline void sym_vis_apply(uint8_t& pad0, uint8_t vis, uint8_t has_vis) {
+    if (!has_vis) return;
+    uint8_t nv = vis & 3u;
+    if ((pad0 & SYMF2_VIS_EXPLICIT) == 0u) {
+        pad0 = (uint8_t)((pad0 & ~SYMF2_VIS_MASK) | (nv << SYMF2_VIS_SHIFT) | SYMF2_VIS_EXPLICIT);
+    } else {
+        uint8_t cur_v = (uint8_t)((pad0 >> SYMF2_VIS_SHIFT) & 3u);
+        if (sym_vis_rank(nv) > sym_vis_rank(cur_v)) {
+            pad0 = (uint8_t)((pad0 & ~SYMF2_VIS_MASK) | (nv << SYMF2_VIS_SHIFT));
+        }
+    }
+}
+
+__host__ __device__ inline uint8_t sym_vis_effective_stv(const SymRec& s, uint32_t compile_flags) {
+    if (s.linkage == LINK_STATIC || s.linkage == LINK_LOCAL) return 0u;
+    if ((s.pad_sym[0] & SYMF2_VIS_EXPLICIT) != 0u) {
+        return (uint8_t)((s.pad_sym[0] >> SYMF2_VIS_SHIFT) & 3u);
+    }
+    if (s.is_defined != 0u) {
+        return cf_default_stv(compile_flags);
+    }
+    return 0u;
+}
+
+__host__ __device__ inline bool sym_is_pic_preemptible(const SymRec& s, uint32_t compile_flags) {
+    if (!cf_is_shared_pic(compile_flags)) return false;
+    if (s.linkage == LINK_STATIC || s.linkage == LINK_LOCAL) return false;
+    if (s.is_defined != 0u && s.section != SEC_UNDEF && sym_vis_effective_stv(s, compile_flags) != 0u) {
+        return false;
+    }
+    return true;
+}
+
 __device__ __forceinline__ bool tu_is_pedantic_err(const TuEnv& env) {
     return (env.compile_flags & (3u << 4)) != 0u; // CF_PEDANTIC_ERRORS | CF_WERROR
 }

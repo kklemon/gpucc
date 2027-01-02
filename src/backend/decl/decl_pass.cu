@@ -217,6 +217,8 @@ __global__ void k_clone_pch_envs(
         dst.pack_align      = src.pack_align;
         dst.pack_sp         = src.pack_sp;
         for (int i = 0; i < 8; i++) dst.pack_stk[i] = src.pack_stk[i];
+        dst.vis_sp          = src.vis_sp;
+        for (int i = 0; i < 8; i++) dst.vis_stk[i]  = src.vis_stk[i];
         d_tu_func_counts[tu] = nj;
     }
 }

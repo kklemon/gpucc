@@ -372,6 +372,7 @@ __device__ __forceinline__ WarpFuncScanResult warp_scan_func_decl(
                     uint64_t ah = __ldg(tvals + pos);
                     if (ah == H_ALIAS || ah == H_PALIAS ||
                         ah == H_ALIGNED || ah == H_PALIGNED ||
+                        ah == H_VISIBILITY || ah == H_PVISIBILITY ||
                         ah == H_MODE || ah == H_PMODE || ah == H_CLEANUP || ah == H_PCLEANUP) {
                         reject = true;
                     }
@@ -469,18 +470,7 @@ __device__ __noinline__ void scan_ctor_dtor_attrs_dev(
     ctor_prio = -1;   dtor_prio = -1;
     const uint8_t*  kinds = ts.d_kind;
     const uint64_t* tvals = ts.d_val;
-    for (uint32_t p = start_p; p < end_p; p++) {
-        if (__ldg(kinds + p) != TK_ATTRIBUTE) continue;
-        p++;
-        if (p >= end_p || __ldg(kinds + p) != TK_LPAREN) continue;
-        uint32_t as = p, ae = p + 1u;
-        int pd = 1;
-        while (ae < end_p && pd > 0) {
-            uint8_t ck = __ldg(kinds + ae);
-            if (ck == TK_LPAREN) pd++;
-            else if (ck == TK_RPAREN) pd--;
-            ae++;
-        }
+    auto scan_range = [&](uint32_t as, uint32_t ae) {
         for (uint32_t i = as; i < ae; i++) {
             if (__ldg(kinds + i) != TK_IDENT) continue;
             uint64_t h = __ldg(tvals + i);
@@ -490,20 +480,41 @@ __device__ __noinline__ void scan_ctor_dtor_attrs_dev(
             int32_t prio = -1;
             if (i + 3u < ae && __ldg(kinds + i + 1u) == TK_LPAREN &&
                 __ldg(kinds + i + 2u) == TK_INT && __ldg(kinds + i + 3u) == TK_RPAREN) {
-                uint32_t no = __ldg(ts.d_off + i + 2u), nl = __ldg(ts.d_len + i + 2u);
-                int32_t v = 0;
-                bool ok_n = (nl > 0u);
-                for (uint32_t c = 0u; c < nl; c++) {
-                    char ch = ts.d_src[no + c];
-                    if (ch >= '0' && ch <= '9') v = v * 10 + (ch - '0');
-                    else { ok_n = false; break; }
-                }
-                if (ok_n && v >= 0 && v <= 65535) prio = v;
+                uint64_t v = __ldg(tvals + i + 2u);
+                if (v <= 65535ULL) prio = (int32_t)v;
             }
             if (is_c) { has_ctor = true; if (prio >= 0) ctor_prio = prio; }
             if (is_d) { has_dtor = true; if (prio >= 0) dtor_prio = prio; }
         }
-        p = ae - 1u;
+    };
+    for (uint32_t p = start_p; p < end_p; p++) {
+        uint8_t k = __ldg(kinds + p);
+        if (k == TK_ATTRIBUTE) {
+            p++;
+            if (p >= end_p || __ldg(kinds + p) != TK_LPAREN) continue;
+            uint32_t as = p, ae = p + 1u;
+            int pd = 1;
+            while (ae < end_p && pd > 0) {
+                uint8_t ck = __ldg(kinds + ae);
+                if (ck == TK_LPAREN) pd++;
+                else if (ck == TK_RPAREN) pd--;
+                ae++;
+            }
+            scan_range(as, ae);
+            p = ae - 1u;
+        } else if (k == TK_LBRACK && p + 1u < end_p && __ldg(kinds + p + 1u) == TK_LBRACK) {
+            uint32_t as = p + 2u, ae = p + 1u;
+            int brd = 1;
+            while (ae < end_p && brd > 0) {
+                uint8_t ck = __ldg(kinds + ae);
+                if (ck == TK_LBRACK) brd++;
+                else if (ck == TK_RBRACK) brd--;
+                ae++;
+            }
+            if (ae < end_p && __ldg(kinds + ae) == TK_RBRACK) ae++;
+            scan_range(as, ae);
+            p = ae - 1u;
+        }
     }
 }
 
@@ -579,17 +590,33 @@ __device__ __forceinline__ void handle_func_ctor_dtor_dev(
     bool has_ctor = (is_def && (pend & PENDF_CTOR) != 0u);
     bool has_dtor = (is_def && (pend & PENDF_DTOR) != 0u);
     int32_t ctor_prio = -1, dtor_prio = -1;
+    if (is_def && pend != 0u) {
+        if ((pend & PENDF_CTOR) != 0u && env.syms[fn_sid].body_start > 0u && env.syms[fn_sid].body_start <= 65536u) {
+            ctor_prio = (int32_t)(env.syms[fn_sid].body_start - 1u);
+        }
+        if ((pend & PENDF_DTOR) != 0u && env.syms[fn_sid].body_end > 0u && env.syms[fn_sid].body_end <= 65536u) {
+            dtor_prio = (int32_t)(env.syms[fn_sid].body_end - 1u);
+        }
+        env.syms[fn_sid].body_start = 0u;
+        env.syms[fn_sid].body_end   = 0u;
+    }
     if (flags & SF_USED) {
         bool sc = false, sd = false;
         int32_t cp = -1, dp = -1;
         scan_ctor_dtor_attrs_dev(ts, start_p, end_p, sc, sd, cp, dp);
-        if (sc) { has_ctor = true; ctor_prio = cp; }
-        if (sd) { has_dtor = true; dtor_prio = dp; }
+        if (sc) { has_ctor = true; if (cp >= 0) ctor_prio = cp; }
+        if (sd) { has_dtor = true; if (dp >= 0) dtor_prio = dp; }
     }
     if (!has_ctor && !has_dtor) return;
     if (!is_def) {
-        if (has_ctor) env.syms[fn_sid].pad_sym[0] |= PENDF_CTOR;
-        if (has_dtor) env.syms[fn_sid].pad_sym[0] |= PENDF_DTOR;
+        if (has_ctor) {
+            env.syms[fn_sid].pad_sym[0] |= PENDF_CTOR;
+            if (ctor_prio >= 0 && ctor_prio <= 65535) env.syms[fn_sid].body_start = (uint32_t)(ctor_prio + 1);
+        }
+        if (has_dtor) {
+            env.syms[fn_sid].pad_sym[0] |= PENDF_DTOR;
+            if (dtor_prio >= 0 && dtor_prio <= 65535) env.syms[fn_sid].body_end = (uint32_t)(dtor_prio + 1);
+        }
     } else {
         env.syms[fn_sid].pad_sym[0] &= (uint8_t)~(PENDF_CTOR | PENDF_DTOR);
         if (fj_ptr) fj_ptr->func_flags = (fj_ptr->func_flags | 32u) & ~(1u | 128u);
@@ -802,6 +829,7 @@ __device__ inline void warp_flush_func_batch_inline(
                         if (env.syms[s].kind == SYM_FUNC) {
                             env.syms[s].sym_flags |= inl_sf;
                             env.syms[s].pad_sym[0] |= inl_sf2;
+                            if (env.vis_sp > 0u) sym_vis_apply(env.syms[s].pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
                             handle_func_ctor_dtor_dev(ts, env, (uint32_t)s, ws.fb_start[i], ws.fb_end[i] + 1u, qf, false);
                         }
                     } else {
@@ -819,6 +847,7 @@ __device__ inline void warp_flush_func_batch_inline(
                             sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
                             sr.sym_flags = (uint8_t)(fast_classify_func_proto_flags(ts, env, ws.fb_start[i], ws.fb_end[i] + 1u, nt) | inl_sf);
                             sr.pad_sym[0] = inl_sf2;
+                            if (env.vis_sp > 0u) sym_vis_apply(sr.pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
                             sr.val = (int64_t)didx;
                             int32_t ns = tu_add_sym(env, env.sym_hash, sr);
                             if (ns >= 0) {
@@ -871,6 +900,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
                                 sr.sym_flags = (uint8_t)(fast_classify_func_proto_flags(ts, env, ws.fb_start[i], bs, nt) | inl_sf);
                                 sr.pad_sym[0] = inl_sf2;
+                                if (env.vis_sp > 0u) sym_vis_apply(sr.pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
                                 if (is_gnu_ext_inl) sr.sym_flags |= SYMF_GNU_EXT_INLINE;
                                 sr.val = (int64_t)didx;
                                 s = tu_add_sym(env, env.sym_hash, sr);
@@ -901,6 +931,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 env.syms[s].section = SEC_TEXT; env.syms[s].is_defined = 1;
                                 env.syms[s].sym_flags |= inl_sf;
                                 env.syms[s].pad_sym[0] |= inl_sf2;
+                                if (env.vis_sp > 0u) sym_vis_apply(env.syms[s].pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
                                 if (is_gnu_ext_inl) env.syms[s].sym_flags |= SYMF_GNU_EXT_INLINE;
                                 else env.syms[s].sym_flags &= (uint8_t)~SYMF_GNU_EXT_INLINE;
                                 if (qf & SF_WEAK) env.syms[s].is_weak = 1;
@@ -921,7 +952,8 @@ __device__ inline void warp_flush_func_batch_inline(
                                 bool is_si = !has_noinl && (((qf & SF_STATIC) || is_gnu_ext_inl) && ((qf & SF_INLINE) || (env.syms[s].sym_flags & SYMF_INLINE)) && !(qf & SF_USED));
                                 bool is_sc = !has_noinl && (((qf & SF_STATIC) || is_gnu_ext_inl) && !(qf & SF_USED));
                                 uint32_t jlim = (is_si && max_jobs_per_tu > 512u) ? (max_jobs_per_tu - 512u) : max_jobs_per_tu;
-                                if (!(qf & SF_WEAK) && tlen == 2u && __ldg(ts.d_kind + bs) == TK_LBRACE && __ldg(ts.d_kind + be) == TK_RBRACE) {
+                                if (!(qf & SF_WEAK) && !sym_is_pic_preemptible(env.syms[s], env.compile_flags) &&
+                                    tlen == 2u && __ldg(ts.d_kind + bs) == TK_LBRACE && __ldg(ts.d_kind + be) == TK_RBRACE) {
                                     env.syms[s].is_inline_asm = 3;
                                 }
                                 uint32_t jslot = UINT32_MAX;
@@ -961,6 +993,7 @@ __device__ inline void warp_flush_func_batch_inline(
         if (qflags & SF_WEAK) env.syms[sid].is_weak = 1;
         env.syms[sid].sym_flags |= my_inl_sf;
         env.syms[sid].pad_sym[0] |= my_inl_sf2;
+        if (env.vis_sp > 0u) sym_vis_apply(env.syms[sid].pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
     }
     uint32_t ctor_cand_mask = __ballot_sync(
         0xFFFFFFFFu,
@@ -1053,6 +1086,7 @@ __device__ inline void warp_flush_func_batch_inline(
                 sr.is_defined = (end_kind == 2) ? 1 : 0;
                 sr.is_weak    = (qflags & SF_WEAK) ? 1 : 0;
                 sr.pad_sym[0] = my_inl_sf2;
+                if (env.vis_sp > 0u) sym_vis_apply(sr.pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
                 sr.sym_flags  = (uint8_t)(fast_classify_func_proto_flags(ts, env, start_p, (end_kind == 1) ? (end_tok + 1u) : end_tok, ntok) | my_inl_sf);
                 if (end_kind == 2 && is_gnu_ext_inl) sr.sym_flags |= SYMF_GNU_EXT_INLINE;
                 sr.val        = (int64_t)didx;
@@ -1071,6 +1105,7 @@ __device__ inline void warp_flush_func_batch_inline(
                 apply_func_proto_flags(dst.sym_flags, fast_classify_func_proto_flags(ts, env, start_p, end_tok, ntok));
                 dst.sym_flags |= my_inl_sf;
                 dst.pad_sym[0] |= my_inl_sf2;
+                if (env.vis_sp > 0u) sym_vis_apply(dst.pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
                 if (is_gnu_ext_inl) dst.sym_flags |= SYMF_GNU_EXT_INLINE;
                 else dst.sym_flags &= (uint8_t)~SYMF_GNU_EXT_INLINE;
                 if (qflags & SF_WEAK) dst.is_weak = 1;
@@ -1078,7 +1113,7 @@ __device__ inline void warp_flush_func_batch_inline(
             }
             if (end_kind == 2) {
                 uint32_t tlen = body_e - end_tok + 1u;
-                if (!(qflags & SF_WEAK) && tlen == 2u &&
+                if (!(qflags & SF_WEAK) && !sym_is_pic_preemptible(dst, env.compile_flags) && tlen == 2u &&
                     __ldg(ts.d_kind + end_tok) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE) {
                     dst.is_inline_asm = 3;
                 }
@@ -1499,6 +1534,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
                     if (__ldg(kinds + i) == TK_IDENT) {
                         uint64_t h = __ldg(tvals + i);
                         if (h == H_WEAK || h == H_PWEAK || h == H_ALIAS || h == H_PALIAS ||
+                            h == H_VISIBILITY || h == H_PVISIBILITY ||
                             h == H_MODE || h == H_PMODE || h == H_CLEANUP || h == H_PCLEANUP) return false;
                     }
                 }
@@ -1627,6 +1663,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
         sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
         sr.type_id = btid; sr.kind = SYM_VAR; sr.linkage = LINK_EXTERN;
         sr.const_mask = var_cm;
+        if (env.vis_sp > 0u) sym_vis_apply(sr.pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
         tu_add_sym(env, env.sym_hash, sr);
     } else {
         if (env.diags && (env.syms[sid].kind != SYM_VAR || !ty_c99_types_compatible(env, env.syms[sid].type_id, btid))) {
@@ -1638,6 +1675,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
                 tu_hot_update_sym(env, nh, nl, sid, SYM_VAR, btid);
             }
             env.syms[sid].const_mask |= var_cm;
+            if (env.vis_sp > 0u) sym_vis_apply(env.syms[sid].pad_sym[0], env.vis_stk[env.vis_sp - 1u], 1u);
         }
     }
     return true;
