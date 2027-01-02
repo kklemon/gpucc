@@ -77,7 +77,10 @@ struct DsoExportSym {
 struct ParsedDsoData {
     std::string                                   path;
     std::string                                   soname;
+    std::vector<std::string>                      needed;
+    std::vector<std::string>                      rpaths;
     std::unordered_map<std::string, DsoExportSym> exports;
+    std::unordered_set<std::string>               undefs;
     // Key: ((uint64_t)st_shndx << 48) ^ st_value -> alias names (for R_X86_64_COPY)
     std::unordered_map<uint64_t, std::vector<std::string>> obj_addr_aliases;
 };
@@ -86,14 +89,18 @@ struct LoadedDso {
     std::shared_ptr<const ParsedDsoData> data;
     bool                                 as_needed = false;
     bool                                 is_needed = false; // marked true if any sym bound
+    bool                                 is_transitive = false;
 };
 
 struct SystemToolchainPaths {
     std::string crt1;
+    std::string Scrt1;
     std::string crti;
     std::string crtbegin;
+    std::string crtbeginS;
     std::string crtbeginT;
     std::string crtend;
+    std::string crtendS;
     std::string crtn;
     std::string dynamic_linker;
     std::vector<std::string> sys_lib_dirs;
@@ -149,10 +156,13 @@ private:
     std::vector<LoadedArchive>               archives_;
     std::vector<LoadedDso>                   dsos_;
     std::unordered_map<std::string, uint32_t> dso_path_to_idx_;
+    std::unordered_set<std::string>           loaded_dso_sonames_;
     std::vector<InputItem>                   items_;
     int32_t                                  next_group_id_ = 1;
 
     std::string find_library_file(const std::string& lib_name) const;
+    std::string find_transitive_dso_file(const std::string& soname, const ParsedDsoData& parent) const;
+    void load_transitive_dsos(uint32_t root_dso_idx);
     bool process_file_path(
         const std::string&        path,
         bool                      whole_archive,

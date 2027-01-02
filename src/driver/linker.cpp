@@ -435,7 +435,6 @@ std::string infer_linux_tree_from_opts(const CliOpts& opt) {
 
 bool should_use_gpu_linker(const CliOpts& opt) {
     if (opt.force_host_ld || !opt.use_gpu_ld) return false;
-    if (opt.is_shared) return false;
     if (opt.ld_emulation == "elf_i386" || opt.ld_emulation == "i386") return false;
     if (const char* env = getenv("GPUCC_FORCE_HOST_LD")) {
         if (env[0] && strcmp(env, "0") != 0) return false;
@@ -692,15 +691,102 @@ void detect_strip_flags(const LinkInvocationSpec& spec, bool& strip_all, bool& s
 int run_gpu_userspace_link_impl(LinkInvocationSpec& spec, LinkProfile& /*prof*/) {
     using namespace gpu_linker;
     GpuLinkRequest req;
-    req.output_path   = spec.output_path;
-    if (!spec.entry_symbol.empty()) req.entry_symbol = spec.entry_symbol;
-    req.library_paths = spec.lib_dirs;
-    req.is_static     = spec.is_static;
-    req.nostdlib      = spec.nostdlib || spec.nolibc;
-    req.nodefaultlibs = spec.nodefaultlibs;
-    req.relocatable   = spec.is_relocatable;
+    req.output_path    = spec.output_path;
+    if (!spec.entry_symbol.empty()) {
+        req.entry_symbol   = spec.entry_symbol;
+        req.entry_explicit = true;
+    }
+    req.library_paths  = spec.lib_dirs;
+    req.is_static      = spec.is_static;
+    req.nostdlib       = spec.nostdlib || spec.nolibc;
+    req.nodefaultlibs  = spec.nodefaultlibs;
+    req.relocatable    = spec.is_relocatable;
+    req.is_shared      = spec.is_shared && !spec.is_relocatable;
+    req.is_pie         = spec.is_pie && !spec.no_pie && !spec.is_static && !spec.is_shared && !spec.is_relocatable;
+    req.export_dynamic = spec.is_rdynamic;
     detect_strip_flags(spec, req.strip_all, req.strip_debug);
     if (req.strip_all) req.emit_symtab = false;
+
+    for (const auto& z : spec.z_options) {
+        if (z == "defs") req.no_undefined = true;
+        else if (z == "undefs") req.no_undefined = false;
+    }
+
+    // Parse extra -Wl,... linker flags (comma-split by cli.cpp)
+    bool soname_stolen_as_shared_lib = false;
+    for (size_t i = 0; i < spec.extra_wl_flags.size(); i++) {
+        const std::string& w = spec.extra_wl_flags[i];
+        auto has_next = [&]() -> bool { return i + 1 < spec.extra_wl_flags.size(); };
+        if (w == "-soname" || w == "--soname" || w == "-h") {
+            if (has_next() && !spec.extra_wl_flags[i + 1].empty() && spec.extra_wl_flags[i + 1][0] != '-') {
+                req.soname = spec.extra_wl_flags[++i];
+            } else {
+                // cli.cpp routes comma-split *.so* tokens inside -Wl,-soname,libfoo.so.1 into link_items(SharedLib).
+                soname_stolen_as_shared_lib = true;
+            }
+        } else if (w.rfind("-soname=", 0) == 0) {
+            req.soname = w.substr(8);
+        } else if (w.rfind("--soname=", 0) == 0) {
+            req.soname = w.substr(9);
+        } else if (w.size() > 2 && w[0] == '-' && w[1] == 'h') {
+            req.soname = w.substr(2);
+        } else if ((w == "-rpath-link" || w == "--rpath-link") && has_next()) {
+            req.rpath_links.push_back(spec.extra_wl_flags[++i]);
+        } else if (w.rfind("-rpath-link=", 0) == 0) {
+            req.rpath_links.push_back(w.substr(12));
+        } else if (w.rfind("--rpath-link=", 0) == 0) {
+            req.rpath_links.push_back(w.substr(13));
+        } else if ((w == "-rpath" || w == "--rpath" || w == "-R") && has_next()) {
+            req.rpaths.push_back(spec.extra_wl_flags[++i]);
+        } else if (w.rfind("-rpath=", 0) == 0) {
+            req.rpaths.push_back(w.substr(7));
+        } else if (w.rfind("--rpath=", 0) == 0) {
+            req.rpaths.push_back(w.substr(8));
+        } else if (w.size() > 2 && w[0] == '-' && w[1] == 'R') {
+            req.rpaths.push_back(w.substr(2));
+        } else if (w == "-E" || w == "--export-dynamic" || w == "-export-dynamic") {
+            req.export_dynamic = true;
+        } else if (w == "-Bsymbolic") {
+            req.bsymbolic = true;
+        } else if (w == "-Bsymbolic-functions") {
+            req.bsymbolic_functions = true;
+        } else if (w == "--enable-new-dtags") {
+            req.use_dt_rpath = false;
+        } else if (w == "--disable-new-dtags") {
+            req.use_dt_rpath = true;
+        } else if (w == "--no-undefined") {
+            req.no_undefined = true;
+        } else if (w == "--allow-shlib-undefined") {
+            req.no_undefined = false;
+        } else if ((w == "-u" || w == "--undefined") && has_next()) {
+            req.undef_syms.push_back(spec.extra_wl_flags[++i]);
+        } else if (w.rfind("--undefined=", 0) == 0) {
+            req.undef_syms.push_back(w.substr(12));
+        } else if ((w == "-dynamic-linker" || w == "--dynamic-linker") && has_next()) {
+            req.dynamic_linker = spec.extra_wl_flags[++i];
+        } else if (w.rfind("--dynamic-linker=", 0) == 0) {
+            req.dynamic_linker = w.substr(17);
+        } else if (w == "--no-relax") {
+            req.relax_got = false;
+        }
+    }
+
+    // Reconstruct exact positional --as-needed / --no-as-needed per -l<lib> from opt->link_flags!
+    std::vector<bool> lib_flag_as_needed;
+    bool trailing_as_needed = false;
+    if (spec.opt) {
+        bool cur_as_needed = false;
+        for (const auto& lf : spec.opt->link_flags) {
+            if (lf == "-Wl,--as-needed" || lf == "--as-needed") {
+                cur_as_needed = true;
+            } else if (lf == "-Wl,--no-as-needed" || lf == "--no-as-needed") {
+                cur_as_needed = false;
+            } else if (lf.size() > 2 && lf[0] == '-' && lf[1] == 'l') {
+                lib_flag_as_needed.push_back(cur_as_needed);
+            }
+        }
+        trailing_as_needed = cur_as_needed;
+    }
 
     auto add_vram_obj = [&](const VramObjDesc& d) {
         uint32_t idx = (uint32_t)req.in_mem_objs.size();
@@ -717,7 +803,43 @@ int run_gpu_userspace_link_impl(LinkInvocationSpec& spec, LinkProfile& /*prof*/)
         req.args.push_back(std::move(arg));
     };
 
-    for (const auto& item : spec.resolved_inputs) {
+    // Recover soname if cli.cpp placed the *.so* argument of -Wl,-soname,<name> into resolved_inputs(SharedLib)
+    size_t skip_soname_input_idx = SIZE_MAX;
+    if (soname_stolen_as_shared_lib && req.soname.empty()) {
+        for (size_t idx = 0; idx < spec.resolved_inputs.size(); idx++) {
+            const auto& item = spec.resolved_inputs[idx];
+            if (item.kind == LinkInputKind::SharedLib && ::access(item.path.c_str(), F_OK) != 0) {
+                req.soname = item.path;
+                skip_soname_input_idx = idx;
+                break;
+            }
+        }
+        if (skip_soname_input_idx == SIZE_MAX) {
+            for (size_t idx = 0; idx < spec.resolved_inputs.size(); idx++) {
+                const auto& item = spec.resolved_inputs[idx];
+                if (item.kind == LinkInputKind::SharedLib && item.path.find('/') == std::string::npos) {
+                    req.soname = item.path;
+                    skip_soname_input_idx = idx;
+                    break;
+                }
+            }
+        }
+    }
+
+    size_t lib_flag_cursor = 0;
+    bool emitted_as_needed = false;
+    auto set_as_needed = [&](bool want) {
+        if (want != emitted_as_needed) {
+            req.args.push_back(GpuLinkArg{
+                want ? GpuLinkArg::AS_NEEDED_ON : GpuLinkArg::AS_NEEDED_OFF, "", 0
+            });
+            emitted_as_needed = want;
+        }
+    };
+
+    for (size_t item_idx = 0; item_idx < spec.resolved_inputs.size(); item_idx++) {
+        if (item_idx == skip_soname_input_idx) continue;
+        const auto& item = spec.resolved_inputs[item_idx];
         switch (item.kind) {
             case LinkInputKind::CompiledTu:
                 for (const auto& d : item.vram_objs) {
@@ -746,9 +868,15 @@ int run_gpu_userspace_link_impl(LinkInvocationSpec& spec, LinkProfile& /*prof*/)
             case LinkInputKind::SharedLib:
                 req.args.push_back(GpuLinkArg{GpuLinkArg::FILE_PATH, item.path, 0});
                 break;
-            case LinkInputKind::LibraryFlag:
+            case LinkInputKind::LibraryFlag: {
+                bool want_an = (lib_flag_cursor < lib_flag_as_needed.size())
+                                   ? lib_flag_as_needed[lib_flag_cursor]
+                                   : false;
+                lib_flag_cursor++;
+                set_as_needed(want_an);
                 req.args.push_back(GpuLinkArg{GpuLinkArg::LIB_NAME, item.path, 0});
                 break;
+            }
             case LinkInputKind::WholeArchive:
                 req.args.push_back(GpuLinkArg{GpuLinkArg::WHOLE_ARCHIVE_ON, "", 0});
                 break;
@@ -764,7 +892,10 @@ int run_gpu_userspace_link_impl(LinkInvocationSpec& spec, LinkProfile& /*prof*/)
         }
     }
 
-    if (spec.is_pthread && !req.nostdlib && !req.nodefaultlibs) {
+    set_as_needed(trailing_as_needed);
+    if (emitted_as_needed) set_as_needed(false);
+
+    if (spec.is_pthread && !req.nostdlib && !req.nodefaultlibs && !req.relocatable) {
         req.args.push_back(GpuLinkArg{GpuLinkArg::LIB_NAME, "pthread", 0});
     }
 
@@ -1005,6 +1136,12 @@ int run_gpu_or_fallback_link(LinkInvocationSpec& spec, LinkProfile& prof) {
 #endif
 
     // Host fallback path (also live-exercises VramLinkArena end-to-end when GPUCC_HAS_GPU_LINKER == 0):
+    if (const char* strict = getenv("GPUCC_STRICT_GPU_LD")) {
+        if (strict[0] && strcmp(strict, "0") != 0) {
+            fprintf(stderr, "gpucc: link error: GPUCC_STRICT_GPU_LD=1 forbade fallback to host linker\n");
+            return 1;
+        }
+    }
     // Materialize compiled TUs from VramLinkArena in ONE bulk D2H per slab into fast /dev/shm tmpfs.
     prof.used_gpu_linker = false;
     std::string tmp_dir;

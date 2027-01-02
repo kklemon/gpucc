@@ -262,9 +262,64 @@ static int test_daemon_link_cache_and_invalidation() {
     return 0;
 }
 
+// 3. Test GPU linker routing for -shared, -pie, -r, and GPUCC_STRICT_GPU_LD=1 enforcement
+static int test_shared_pie_reloc_routing_and_strict_mode() {
+    auto parse_args = [](std::vector<std::string> argv_s, CliOpts& opt) -> bool {
+        std::vector<char*> argv_c;
+        for (auto& s : argv_s) argv_c.push_back(&s[0]);
+        return parse_cli_opts((int)argv_c.size(), argv_c.data(), opt);
+    };
+
+    // -shared routes to GPU linker (no host fallback!)
+    {
+        CliOpts opt;
+        CHECK(parse_args({"gpucc", "-shared", "-Wl,-soname,libfoo.so.1", "a.o", "-o", "libfoo.so.1.0"}, opt));
+        CHECK(opt.is_shared);
+        CHECK(should_use_gpu_linker(opt));
+    }
+
+    // -pie routes to GPU linker
+    {
+        CliOpts opt;
+        CHECK(parse_args({"gpucc", "-pie", "a.o", "-o", "app_pie"}, opt));
+        CHECK(opt.is_pie);
+        CHECK(should_use_gpu_linker(opt));
+    }
+
+    // -r routes to GPU linker
+    {
+        CliOpts opt;
+        CHECK(parse_args({"gpucc", "-r", "a.o", "b.o", "-o", "combined.o"}, opt));
+        CHECK(opt.is_relocatable);
+        CHECK(should_use_gpu_linker(opt));
+    }
+
+    // --host-ld + GPUCC_STRICT_GPU_LD=1 must refuse fallback and return 1
+    {
+        CliOpts opt;
+        CHECK(parse_args({"gpucc", "--host-ld", "a.o", "-o", "/tmp/strict_should_not_exist"}, opt));
+        CHECK(!should_use_gpu_linker(opt));
+
+        VramLinkArena arena;
+        arena.reset(0);
+        LinkInvocationSpec spec;
+        LinkProfile prof{};
+        CHECK(build_link_invocation_spec(opt, arena, nullptr, /*resolve_external_to_vram=*/false, spec, prof));
+
+        setenv("GPUCC_STRICT_GPU_LD", "1", 1);
+        int rc = run_gpu_or_fallback_link(spec, prof);
+        unsetenv("GPUCC_STRICT_GPU_LD");
+        CHECK(rc == 1);
+        CHECK(!prof.used_gpu_linker);
+    }
+
+    return 0;
+}
+
 int main() {
     if (test_vram_link_arena_d2d() != 0) return 1;
     if (test_daemon_link_cache_and_invalidation() != 0) return 1;
+    if (test_shared_pie_reloc_routing_and_strict_mode() != 0) return 1;
     printf("ALL LINK DRIVER & VRAM CACHE TESTS PASSED!\n");
     return 0;
 }

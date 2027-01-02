@@ -289,18 +289,26 @@ SystemToolchainPaths discover_system_toolchain() {
         return {};
     };
 
-    sys.crt1 = find_in(crt_dirs, 5, "crt1.o");
-    sys.crti = find_in(crt_dirs, 5, "crti.o");
-    sys.crtn = find_in(crt_dirs, 5, "crtn.o");
+    sys.crt1  = find_in(crt_dirs, 5, "crt1.o");
+    sys.Scrt1 = find_in(crt_dirs, 5, "Scrt1.o");
+    if (sys.Scrt1.empty()) sys.Scrt1 = sys.crt1;
+    sys.crti  = find_in(crt_dirs, 5, "crti.o");
+    sys.crtn  = find_in(crt_dirs, 5, "crtn.o");
 
     if (!gcc_dir.empty()) {
         if (file_exists(gcc_dir + "/crtbegin.o"))  sys.crtbegin  = gcc_dir + "/crtbegin.o";
+        if (file_exists(gcc_dir + "/crtbeginS.o")) sys.crtbeginS = gcc_dir + "/crtbeginS.o";
         if (file_exists(gcc_dir + "/crtbeginT.o")) sys.crtbeginT = gcc_dir + "/crtbeginT.o";
         if (file_exists(gcc_dir + "/crtend.o"))    sys.crtend    = gcc_dir + "/crtend.o";
+        if (file_exists(gcc_dir + "/crtendS.o"))   sys.crtendS   = gcc_dir + "/crtendS.o";
     }
     if (sys.crtbegin.empty())  sys.crtbegin  = find_in(crt_dirs, 5, "crtbegin.o");
+    if (sys.crtbeginS.empty()) sys.crtbeginS = find_in(crt_dirs, 5, "crtbeginS.o");
+    if (sys.crtbeginS.empty()) sys.crtbeginS = sys.crtbegin;
     if (sys.crtbeginT.empty()) sys.crtbeginT = sys.crtbegin;
     if (sys.crtend.empty())    sys.crtend    = find_in(crt_dirs, 5, "crtend.o");
+    if (sys.crtendS.empty())   sys.crtendS   = find_in(crt_dirs, 5, "crtendS.o");
+    if (sys.crtendS.empty())   sys.crtendS   = sys.crtend;
 
     const char* ld_cands[] = {
         "/lib64/ld-linux-x86-64.so.2",
@@ -681,7 +689,7 @@ bool InputLoader::parse_dso_data(
         else if (sh[i].sh_type == SHT_DYNAMIC)    dynamic_idx = (int)i;
     }
 
-    // Read DT_SONAME from SHT_DYNAMIC
+    // Read DT_SONAME, DT_NEEDED, DT_RPATH / DT_RUNPATH from SHT_DYNAMIC
     if (dynamic_idx >= 0 && sh[dynamic_idx].sh_link < nsh) {
         const auto& dyn_sh = sh[dynamic_idx];
         const auto& dstr_sh = sh[dyn_sh.sh_link];
@@ -690,11 +698,25 @@ bool InputLoader::parse_dso_data(
             const auto* dyns = reinterpret_cast<const Elf64_Dyn*>(buf + dyn_sh.sh_offset);
             size_t ndyn = (size_t)(dyn_sh.sh_size / sizeof(Elf64_Dyn));
             const char* dstr = reinterpret_cast<const char*>(buf + dstr_sh.sh_offset);
+            auto split_colon = [&](const std::string& s) {
+                size_t pos = 0;
+                while (pos <= s.size()) {
+                    size_t c = s.find(':', pos);
+                    std::string tok = (c == std::string::npos) ? s.substr(pos) : s.substr(pos, c - pos);
+                    if (!tok.empty()) dso.rpaths.push_back(std::move(tok));
+                    if (c == std::string::npos) break;
+                    pos = c + 1;
+                }
+            };
             for (size_t i = 0; i < ndyn; i++) {
                 if (dyns[i].d_tag == DT_NULL) break;
                 if (dyns[i].d_tag == DT_SONAME && dyns[i].d_val < dstr_sh.sh_size) {
                     dso.soname = dstr + dyns[i].d_val;
-                    break;
+                } else if (dyns[i].d_tag == DT_NEEDED && dyns[i].d_val < dstr_sh.sh_size) {
+                    dso.needed.emplace_back(dstr + dyns[i].d_val);
+                } else if ((dyns[i].d_tag == DT_RPATH || dyns[i].d_tag == DT_RUNPATH) &&
+                           dyns[i].d_val < dstr_sh.sh_size) {
+                    split_colon(dstr + dyns[i].d_val);
                 }
             }
         }
@@ -723,13 +745,15 @@ bool InputLoader::parse_dso_data(
         uint8_t bind = s.st_info >> 4;
         uint8_t type = s.st_info & 0xf;
         uint8_t vis  = s.st_other & 0x3;
-        if (s.st_shndx == elf64::SHN_UNDEF) continue;
         if (bind != elf64::STB_GLOBAL && bind != elf64::STB_WEAK) continue;
-        if (vis == STV_HIDDEN || vis == STV_INTERNAL) continue;
         if (s.st_name == 0 || s.st_name >= strtab_sz) continue;
-
         const char* nm = strtab + s.st_name;
         if (!nm[0]) continue;
+        if (s.st_shndx == elf64::SHN_UNDEF) {
+            dso.undefs.emplace(nm);
+            continue;
+        }
+        if (vis == STV_HIDDEN || vis == STV_INTERNAL) continue;
 
         bool is_default = true;
         if (versyms) {
@@ -972,7 +996,10 @@ bool InputLoader::process_file_path(
     if (art.kind == CachedLinkArtifact::DSO) {
         auto it = dso_path_to_idx_.find(path);
         if (it != dso_path_to_idx_.end()) {
-            if (!as_needed) dsos_[it->second].is_needed = true;
+            if (!as_needed) {
+                dsos_[it->second].is_needed = true;
+                dsos_[it->second].is_transitive = false;
+            }
             items_.push_back({InputItem::DSO, it->second, false, group_id});
             return true;
         }
@@ -980,8 +1007,10 @@ bool InputLoader::process_file_path(
         dso.data      = art.dso;
         dso.as_needed = as_needed;
         dso.is_needed = !as_needed;
+        dso.is_transitive = false;
         uint32_t didx = (uint32_t)dsos_.size();
         dso_path_to_idx_[path] = didx;
+        if (art.dso && !art.dso->soname.empty()) loaded_dso_sonames_.insert(art.dso->soname);
         dsos_.push_back(std::move(dso));
         items_.push_back({InputItem::DSO, didx, false, group_id});
         return true;
@@ -998,6 +1027,113 @@ bool InputLoader::process_file_path(
     return parse_ld_script_tokens(path, art.script_toks, whole_archive, as_needed, group_id, direct_objs, diags);
 }
 
+std::string InputLoader::find_transitive_dso_file(const std::string& soname, const ParsedDsoData& parent) const {
+    if (soname.empty()) return {};
+    if (soname[0] == '/') return file_exists(soname) ? soname : std::string{};
+    std::string pdir = dirname_of(parent.path);
+    auto expand_origin = [&](const std::string& rp) -> std::string {
+        std::string out = rp;
+        size_t pos = 0;
+        while ((pos = out.find("${ORIGIN}", pos)) != std::string::npos) {
+            out.replace(pos, 9, pdir);
+            pos += pdir.size();
+        }
+        pos = 0;
+        while ((pos = out.find("$ORIGIN", pos)) != std::string::npos) {
+            out.replace(pos, 7, pdir);
+            pos += pdir.size();
+        }
+        return out;
+    };
+    auto try_dirs = [&](const std::vector<std::string>& dirs, bool expand) -> std::string {
+        for (const auto& d : dirs) {
+            if (d.empty()) continue;
+            std::string dir = expand ? expand_origin(d) : d;
+            std::string cand = dir + "/" + soname;
+            if (file_exists(cand)) return cand;
+        }
+        return {};
+    };
+    std::string r;
+    if (!(r = try_dirs(req_.rpath_links, false)).empty()) return r;
+    if (!(r = try_dirs(req_.rpaths, true)).empty()) return r;
+    if (!(r = try_dirs(parent.rpaths, true)).empty()) return r;
+    if (!(r = try_dirs(search_dirs_, false)).empty()) return r;
+    std::string sibling = pdir + "/" + soname;
+    if (file_exists(sibling)) return sibling;
+    return {};
+}
+
+void InputLoader::load_transitive_dsos(uint32_t root_dso_idx) {
+    std::vector<uint32_t> queue;
+    queue.push_back(root_dso_idx);
+    auto& cache = get_userspace_linker_cache();
+
+    for (size_t qi = 0; qi < queue.size(); qi++) {
+        uint32_t cur_idx = queue[qi];
+        if (cur_idx >= dsos_.size() || !dsos_[cur_idx].data) continue;
+        // Copy shared_ptr so push_back on dsos_ never invalidates reference!
+        std::shared_ptr<const ParsedDsoData> parent = dsos_[cur_idx].data;
+        for (const auto& dep_soname : parent->needed) {
+            if (dep_soname.empty() || loaded_dso_sonames_.count(dep_soname)) continue;
+            std::string dep_path = find_transitive_dso_file(dep_soname, *parent);
+            if (dep_path.empty()) continue;
+            if (dso_path_to_idx_.count(dep_path)) {
+                loaded_dso_sonames_.insert(dep_soname);
+                continue;
+            }
+
+            const bool sys_immut = is_immutable_sys_lib_path(dep_path);
+            std::shared_ptr<const ParsedDsoData> dep_data;
+            CachedFileSig disk_sig{};
+            bool have_sig = false;
+            {
+                std::lock_guard<std::mutex> lk(cache.mtx);
+                auto it = cache.files.find(dep_path);
+                if (it != cache.files.end() && it->second.kind == CachedLinkArtifact::DSO) {
+                    if (sys_immut) {
+                        dep_data = it->second.dso;
+                    } else if (CachedFileSig::capture(dep_path, disk_sig)) {
+                        have_sig = true;
+                        if (it->second.sig.equals(disk_sig)) dep_data = it->second.dso;
+                    }
+                }
+            }
+            if (!dep_data) {
+                if (!have_sig && !CachedFileSig::capture(dep_path, disk_sig)) continue;
+                MappedFile mf;
+                std::string err;
+                if (!mf.open_readonly(dep_path, err)) continue;
+                if (!is_elf_magic(mf.data, mf.size)) continue;
+                const auto* eh = reinterpret_cast<const elf64::Ehdr*>(mf.data);
+                if (eh->e_type != ET_DYN) continue;
+                auto parsed = std::make_shared<ParsedDsoData>();
+                if (!parse_dso_data(mf, *parsed, err)) continue;
+                CachedLinkArtifact art;
+                art.kind = CachedLinkArtifact::DSO;
+                art.sig  = disk_sig;
+                art.dso  = parsed;
+                {
+                    std::lock_guard<std::mutex> lk(cache.mtx);
+                    cache.files[dep_path] = std::move(art);
+                }
+                dep_data = std::move(parsed);
+            }
+            LoadedDso td;
+            td.data          = dep_data;
+            td.as_needed     = true;
+            td.is_needed     = false;
+            td.is_transitive = true;
+            uint32_t tidx    = (uint32_t)dsos_.size();
+            dso_path_to_idx_[dep_path] = tidx;
+            loaded_dso_sonames_.insert(dep_soname);
+            if (!dep_data->soname.empty()) loaded_dso_sonames_.insert(dep_data->soname);
+            dsos_.push_back(std::move(td));
+            queue.push_back(tidx);
+        }
+    }
+}
+
 bool InputLoader::ingest_inputs(
     std::vector<LoadedObj>&   out_objs,
     std::vector<LoadedDso>&   out_dsos,
@@ -1005,18 +1141,36 @@ bool InputLoader::ingest_inputs(
     std::vector<GpuLinkDiag>& diags,
     uint32_t&                 out_archive_pulled)
 {
-    out_interp_path = req_.dynamic_linker.empty() ? sys_.dynamic_linker : req_.dynamic_linker;
+    if (req_.relocatable) {
+        out_interp_path.clear();
+    } else if (req_.is_shared) {
+        out_interp_path = req_.dynamic_linker;
+    } else {
+        out_interp_path = req_.dynamic_linker.empty() ? sys_.dynamic_linker : req_.dynamic_linker;
+    }
     out_archive_pulled = 0;
 
     std::vector<LoadedObj> direct_objs;
 
-    // 1. Pre-CRT objects (crt1.o, crti.o, crtbegin.o/crtbeginT.o)
+    // 1. Pre-CRT objects
+    //    - -r (relocatable): none
+    //    - -shared: crti.o, crtbeginS.o (NEVER crt1.o / Scrt1.o!)
+    //    - -pie: Scrt1.o, crti.o, crtbeginS.o
+    //    - normal exec: crt1.o, crti.o, crtbegin.o (or crtbeginT.o for -static)
     bool use_startfiles  = !req_.nostdlib && !req_.nostartfiles && !req_.relocatable;
     bool use_defaultlibs = !req_.nostdlib && !req_.nodefaultlibs && !req_.relocatable;
 
     if (use_startfiles) {
-        const std::string& crtbegin = req_.is_static ? sys_.crtbeginT : sys_.crtbegin;
-        for (const auto& p : {sys_.crt1, sys_.crti, crtbegin}) {
+        std::vector<std::string> pre_crts;
+        if (req_.is_shared) {
+            pre_crts = {sys_.crti, sys_.crtbeginS};
+        } else if (req_.is_pie) {
+            pre_crts = {sys_.Scrt1, sys_.crti, sys_.crtbeginS};
+        } else {
+            const std::string& crtbegin = req_.is_static ? sys_.crtbeginT : sys_.crtbegin;
+            pre_crts = {sys_.crt1, sys_.crti, crtbegin};
+        }
+        for (const auto& p : pre_crts) {
             if (!p.empty()) {
                 if (!process_file_path(p, false, false, -1, true, direct_objs, diags)) return false;
             }
@@ -1107,11 +1261,12 @@ bool InputLoader::ingest_inputs(
         }
     }
 
-    // 4. Post-CRT objects (crtend.o, crtn.o) MUST come LAST so .fini/.init/.tm_clone_table close properly!
+    // 4. Post-CRT objects (crtend.o/crtendS.o, crtn.o) MUST come LAST so .fini/.init/.tm_clone_table close properly!
     std::vector<LoadedObj> post_crt_objs;
     if (use_startfiles) {
         auto& cache = get_userspace_linker_cache();
-        for (const auto& p : {sys_.crtend, sys_.crtn}) {
+        const std::string& crtend_path = (req_.is_shared || req_.is_pie) ? sys_.crtendS : sys_.crtend;
+        for (const auto& p : {crtend_path, sys_.crtn}) {
             if (p.empty()) continue;
             CachedLinkArtifact art;
             bool hit = false;
@@ -1160,7 +1315,9 @@ bool InputLoader::ingest_inputs(
     std::unordered_set<std::string> undef_weak;
 
     for (const auto& u : req_.undef_syms) undef_strong.insert(u);
-    if (!req_.entry_symbol.empty()) undef_strong.insert(req_.entry_symbol);
+    if (!req_.relocatable && (!req_.is_shared || req_.entry_explicit) && !req_.entry_symbol.empty()) {
+        undef_strong.insert(req_.entry_symbol);
+    }
 
     auto absorb_host_obj = [&](const LoadedObj& obj) {
         if (obj.cached_syms) {
@@ -1301,9 +1458,17 @@ bool InputLoader::ingest_inputs(
         }
     }
 
-    // Append post-CRT objects (crtend.o, crtn.o) at the VERY END!
+    // Append post-CRT objects (crtend.o/crtendS.o, crtn.o) at the VERY END!
     for (auto& o : post_crt_objs) {
         out_objs.push_back(std::move(o));
+    }
+
+    // Load transitive DT_NEEDED DSOs (as secondary/as-needed providers; never pollute DT_NEEDED unless referenced)
+    if (!req_.is_static && !req_.relocatable) {
+        uint32_t num_direct_dsos = (uint32_t)dsos_.size();
+        for (uint32_t di = 0; di < num_direct_dsos; di++) {
+            load_transitive_dsos(di);
+        }
     }
 
     out_dsos = dsos_;

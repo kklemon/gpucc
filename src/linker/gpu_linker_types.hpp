@@ -105,15 +105,19 @@ static constexpr int64_t DT_SONAME       = 14;
 static constexpr int64_t DT_RPATH        = 15;
 static constexpr int64_t DT_PLTREL       = 20;
 static constexpr int64_t DT_DEBUG        = 21;
+static constexpr int64_t DT_TEXTREL      = 22;
 static constexpr int64_t DT_JMPREL       = 23;
 static constexpr int64_t DT_INIT_ARRAY   = 25;
 static constexpr int64_t DT_FINI_ARRAY   = 26;
 static constexpr int64_t DT_INIT_ARRAYSZ = 27;
 static constexpr int64_t DT_FINI_ARRAYSZ = 28;
 static constexpr int64_t DT_RUNPATH      = 29;
+static constexpr int64_t DT_FLAGS        = 30;
 static constexpr int64_t DT_PREINIT_ARRAY   = 32;
 static constexpr int64_t DT_PREINIT_ARRAYSZ = 33;
 static constexpr int64_t DT_GNU_HASH     = 0x6ffffef5LL;
+
+static constexpr uint64_t DF_TEXTREL     = 0x4ULL;
 
 // x86_64 relocation types
 static constexpr uint32_t R_X86_64_NONE          = 0;
@@ -190,12 +194,22 @@ struct GpuLinkRequest {
     std::vector<std::string>     library_paths; // -L directories
     std::vector<std::string>     libs;          // -l names (appended if args is empty)
     std::vector<std::string>     rpaths;        // -rpath directories
+    std::vector<std::string>     rpath_links;   // -rpath-link directories
     std::vector<std::string>     undef_syms;    // -u <sym>
     std::string                  output_path;
+    std::string                  soname;        // -soname / -h
     std::string                  entry_symbol   = "_start";
     std::string                  dynamic_linker; // Auto-detected if empty
     uint64_t                     base_vaddr     = 0x400000ULL;
     bool                         is_static      = false;
+    bool                         is_shared      = false;
+    bool                         is_pie         = false;
+    bool                         export_dynamic = false;
+    bool                         bsymbolic      = false;
+    bool                         bsymbolic_functions = false;
+    bool                         use_dt_rpath   = false;
+    bool                         no_undefined   = false;
+    bool                         entry_explicit = false;
     bool                         nostdlib       = false;
     bool                         nostartfiles   = false;
     bool                         nodefaultlibs  = false;
@@ -377,7 +391,9 @@ struct GpuGlobalSym {
     uint8_t  st_bind;
     uint8_t  flags;              // GSYM_* bitmask
     uint8_t  is_abs;             // 1 if SHN_ABS
-    uint8_t  pad[3];
+    uint8_t  st_other;           // merged ELF symbol visibility (STV_*)
+    uint8_t  is_preemptible;     // 1 if defined symbol is preemptible in -shared
+    uint8_t  pad;
 };
 
 struct GpuRelocWork {
@@ -418,6 +434,8 @@ struct GpuPatchParams {
     uint64_t tls_block_size;    // align_up(PT_TLS p_memsz, PT_TLS p_align)
     uint64_t out_image_size;    // total file-backed bytes in d_out_image
     uint32_t relax_got;         // 1 to enable R_X86_64_GOTPCRELX / REX_GOTPCRELX mov->lea
+    uint32_t is_et_dyn;         // 1 for -shared / -pie (ET_DYN)
+    uint32_t skip_relocs;       // 1 for -r (ET_REL scatter-only mode)
     uint32_t pad;
 };
 
