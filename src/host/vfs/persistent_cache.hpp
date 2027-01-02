@@ -93,7 +93,9 @@ struct PersistentVfsHandle {
     std::vector<VfsValWorkUnit> val_units;
     std::vector<int32_t>        all_tu_fids;
     std::vector<uint64_t>       tu_tail_weights;
+    std::vector<TuDepInfo>      tu_deps;
     MultiPchPlan                pch_plan;
+    std::vector<PchClosureSig>  pch_closure_sigs;
 
     ~PersistentVfsHandle();
     PersistentVfsHandle() = default;
@@ -123,7 +125,9 @@ void save_persistent_vfs(
     const std::vector<uint64_t>&       tu_tail_weights,
     const MultiPchPlan&                pch_plan,
     uint64_t pch_sig_lo,
-    uint64_t pch_sig_hi);
+    uint64_t pch_sig_hi,
+    const std::vector<PchClosureSig>* pch_closure_sigs = nullptr,
+    const std::vector<TuDepInfo>* tu_deps = nullptr);
 
 // ============================================================================
 // Two-Tier Persistent Multi-PCH Cache (L1 /dev/shm + L2 /var/tmp)

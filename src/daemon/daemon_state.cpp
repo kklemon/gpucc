@@ -85,6 +85,8 @@ void DaemonState::invalidate_vram_caches() {
         pch_slots[i].release();
     }
     clear_active_pp();
+    compile_manifest.invalidate();
+    last_validated_compile.invalidate();
     link_arena.release_all();
     link_cache.release_all();
     gpucc::tucache::release_tu_elf_cache();

@@ -66,6 +66,7 @@ add_library(gpucc_host OBJECT
     src/backend/arch_d/hybrid_finalize.cpp
     src/backend/arch_d/multi_pch.cpp
     src/backend/arch_d/arch_d_driver.cpp
+    src/daemon/compile_manifest.cpp
     src/daemon/daemon_link_cache.cpp
     src/daemon/daemon_state.cpp
     src/daemon/daemon_ipc.cpp
@@ -238,6 +239,23 @@ set_source_files_properties(tests/test_vram_views.cpp PROPERTIES
     COMPILE_OPTIONS "-O2;-Wall;-Wextra;-Wno-unused-parameter"
 )
 
+# GPU Compile Manifest + TU Cache Lease + VFS Detailed Validation unit test suite
+add_executable(test_compile_manifest_unit
+    tests/test_compile_manifest_unit.cpp
+    src/daemon/compile_manifest.cpp
+    src/driver/cli.cpp
+    src/driver/tu_elf_cache.cpp
+    src/driver/tu_elf_cache_gpu.cu
+    src/host/vfs/vfs_cache.cpp
+    src/host/vfs/persistent_cache.cpp
+)
+target_include_directories(test_compile_manifest_unit PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_compile_manifest_unit PRIVATE CUDA::cudart Threads::Threads)
+set_target_properties(test_compile_manifest_unit PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+target_compile_options(test_compile_manifest_unit PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2;-Wall;-Wextra;-Wno-unused-parameter>
+)
+
 # CTest integration (Fast PR Tier + Custom Thorough/Fuzz Targets)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 enable_testing()
@@ -262,6 +280,16 @@ set_tests_properties(link_driver PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_
 
 add_test(NAME vram_views COMMAND $<TARGET_FILE:test_vram_views>)
 set_tests_properties(vram_views PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
+
+add_test(NAME compile_manifest_unit COMMAND $<TARGET_FILE:test_compile_manifest_unit>)
+set_tests_properties(compile_manifest_unit PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
+
+add_test(NAME compile_manifest
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_compile_manifest.py
+        --gpucc $<TARGET_FILE:gpucc>
+        --gpucc-client $<TARGET_FILE:gpucc-client>
+)
+set_tests_properties(compile_manifest PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
 
 add_test(NAME c99_torture
     COMMAND sh -c "$<TARGET_FILE:gpucc> --verify ${CMAKE_SOURCE_DIR}/tests/c99_torture.c -lm -o ${CMAKE_BINARY_DIR}/test_c99_torture && ${CMAKE_BINARY_DIR}/test_c99_torture"

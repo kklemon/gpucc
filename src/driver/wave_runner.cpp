@@ -2,6 +2,7 @@
 #include "core/compiler_api.hpp"
 #include "core/dev_utils.cuh"
 #include "core/experiments.hpp"
+#include "daemon/compile_manifest.hpp"
 #include "daemon/daemon_state.hpp"
 #include "driver/linker.hpp"
 #include "driver/output_writer.hpp"
@@ -39,9 +40,13 @@ struct VfsSetupResult {
     MultiPchPlan pch_plan;
     std::vector<int32_t> all_tu_fids;
     std::vector<uint64_t> tu_tail_weights;
+    std::vector<PchClosureSig> pch_closure_sigs;
+    std::vector<TuDepInfo> tu_deps;
+    VfsValidationReport vfs_report;
     bool vfs_tier1_hit = false;
     bool have_tracking = false;
     uint64_t vfs_stat_hash = 0;
+    uint64_t vfs_generation = 0;
     uint64_t cur_pch_sig_lo = 0;
     uint64_t cur_pch_sig_hi = 0;
     double host_vfs_ms = 0.0;
@@ -60,6 +65,7 @@ uint64_t compute_vfs_stat_hash(
         mix((uint64_t)f.st_size);
         mix((uint64_t)f.mtime_sec);
         mix((uint64_t)f.mtime_nsec);
+        mix(f.content_hash);
     }
     mix((uint64_t)dirs.size());
     for (const auto& d : dirs) {
@@ -117,6 +123,7 @@ bool setup_vfs_and_snapshot(
     DaemonState* daemon,
     bool enable_pch,
     uint32_t max_pchs,
+    bool detailed_validation,
     std::thread& cuda_init_thr,
     Clock::time_point& wall_t0,
     VfsSetupResult& res)
@@ -134,20 +141,26 @@ bool setup_vfs_and_snapshot(
     if (daemon) {
         DaemonVfsSnapshot* hit_slot = daemon->find_vfs_slot(req_key_hash, req_key);
         if (hit_slot) {
-            if (hit_slot->validate_disk_unchanged()) {
+            bool disk_ok = detailed_validation
+                               ? hit_slot->validate_disk_detailed(res.vfs_report)
+                               : hit_slot->validate_disk_unchanged();
+            if (disk_ok) {
                 hit_slot->last_used = ++daemon->lru_clock;
                 if (daemon->active_pp_vfs_data != hit_slot->cached_vfs.d_data) {
                     daemon->clear_active_pp();
                 }
-                res.vfs_tier1_hit   = true;
-                res.have_tracking   = true;
-                res.vfs_stat_hash   = hit_slot->vfs_stat_hash;
-                res.vfs             = hit_slot->cached_vfs;
-                res.all_tu_fids     = hit_slot->cached_tu_fids;
-                res.tu_tail_weights = hit_slot->cached_tu_weights;
-                res.pch_plan        = hit_slot->cached_pch_plan;
-                res.cur_pch_sig_lo  = hit_slot->pch_sig_lo;
-                res.cur_pch_sig_hi  = hit_slot->pch_sig_hi;
+                res.vfs_tier1_hit    = true;
+                res.have_tracking    = true;
+                res.vfs_stat_hash    = hit_slot->vfs_stat_hash;
+                res.vfs_generation   = hit_slot->vfs_generation;
+                res.vfs              = hit_slot->cached_vfs;
+                res.all_tu_fids      = hit_slot->cached_tu_fids;
+                res.tu_tail_weights  = hit_slot->cached_tu_weights;
+                res.tu_deps          = hit_slot->cached_tu_deps;
+                res.pch_plan         = hit_slot->cached_pch_plan;
+                res.pch_closure_sigs = hit_slot->pch_closure_sigs;
+                res.cur_pch_sig_lo   = hit_slot->pch_sig_lo;
+                res.cur_pch_sig_hi   = hit_slot->pch_sig_hi;
                 if (getenv("GPUCC_TRACE")) {
                     fprintf(stderr, "[TRACE-VFS] Daemon Tier-1 VRAM VFS+Pass0 cache HIT (%zu files, %zu dirs validated)\n",
                             hit_slot->tracked_files.size(), hit_slot->tracked_dirs.size());
@@ -156,6 +169,12 @@ bool setup_vfs_and_snapshot(
                 auto t1 = Clock::now();
                 res.host_vfs_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 return true;
+            }
+            // Evict inotify-touched paths from host RAM file cache so sub-ms same-size edits re-read disk!
+            if (detailed_validation && !res.vfs_report.inotify_touched_paths.empty()) {
+                for (const auto& tp : res.vfs_report.inotify_touched_paths) {
+                    daemon->vfs_cache.erase_file(tp);
+                }
             }
             // Disk changed: reuse this slot's slab after invalidating
             hit_slot->invalidate(false);
@@ -180,16 +199,20 @@ bool setup_vfs_and_snapshot(
             daemon->clear_active_pp();
         }
         if (gpucc::cache::upload_persistent_vfs(pvf_handle, res.vfs, target_slot ? &target_slot->slab : nullptr)) {
-            res.all_tu_fids     = std::move(pvf_handle.all_tu_fids);
-            res.tu_tail_weights = std::move(pvf_handle.tu_tail_weights);
-            res.pch_plan        = std::move(pvf_handle.pch_plan);
-            res.cur_pch_sig_lo  = pvf_handle.pch_sig_lo;
-            res.cur_pch_sig_hi  = pvf_handle.pch_sig_hi;
-            res.have_tracking   = true;
-            res.vfs_stat_hash   = compute_vfs_stat_hash(pvf_handle.tracked_files, pvf_handle.tracked_dirs);
+            res.all_tu_fids      = std::move(pvf_handle.all_tu_fids);
+            res.tu_tail_weights  = std::move(pvf_handle.tu_tail_weights);
+            res.tu_deps          = std::move(pvf_handle.tu_deps);
+            res.pch_plan         = std::move(pvf_handle.pch_plan);
+            res.pch_closure_sigs = std::move(pvf_handle.pch_closure_sigs);
+            res.cur_pch_sig_lo   = pvf_handle.pch_sig_lo;
+            res.cur_pch_sig_hi   = pvf_handle.pch_sig_hi;
+            res.have_tracking    = true;
+            res.vfs_stat_hash    = compute_vfs_stat_hash(pvf_handle.tracked_files, pvf_handle.tracked_dirs);
             if (daemon && target_slot) {
                 target_slot->req_key_hash      = req_key_hash;
                 target_slot->vfs_stat_hash     = res.vfs_stat_hash;
+                target_slot->vfs_generation    = ++daemon->vfs_gen_clock;
+                res.vfs_generation             = target_slot->vfs_generation;
                 target_slot->req_key           = req_key;
                 target_slot->tracked_files     = std::move(pvf_handle.tracked_files);
                 target_slot->tracked_dirs      = std::move(pvf_handle.tracked_dirs);
@@ -199,7 +222,9 @@ bool setup_vfs_and_snapshot(
                 target_slot->cached_vfs        = res.vfs;
                 target_slot->cached_tu_fids    = res.all_tu_fids;
                 target_slot->cached_tu_weights = res.tu_tail_weights;
+                target_slot->cached_tu_deps    = res.tu_deps;
                 target_slot->cached_pch_plan   = res.pch_plan;
+                target_slot->pch_closure_sigs  = res.pch_closure_sigs;
                 target_slot->pch_sig_lo        = res.cur_pch_sig_lo;
                 target_slot->pch_sig_hi        = res.cur_pch_sig_hi;
                 target_slot->last_used         = ++daemon->lru_clock;
@@ -232,11 +257,12 @@ bool setup_vfs_and_snapshot(
         vfs_b.compute_tu_tail_weights(res.all_tu_fids, res.tu_tail_weights);
     }
 
-    // Collect file/dir tracking + content-addressed PCH signature (in BOTH daemon and standalone modes!)
+    // Collect file/dir tracking + content-addressed per-PCH-closure signatures + per-TU dependency hashes
     std::vector<VfsTrackedFile> tracked_files;
     std::vector<VfsTrackedDir>  tracked_dirs;
     res.have_tracking = vfs_b.collect_tracking_and_pch_sig(
-        env_key, res.pch_plan, tracked_files, tracked_dirs, res.cur_pch_sig_lo, res.cur_pch_sig_hi);
+        env_key, res.pch_plan, tracked_files, tracked_dirs, res.cur_pch_sig_lo, res.cur_pch_sig_hi,
+        &res.pch_closure_sigs, &res.all_tu_fids, &res.tu_deps);
     if (res.have_tracking) {
         res.vfs_stat_hash = compute_vfs_stat_hash(tracked_files, tracked_dirs);
     }
@@ -262,12 +288,15 @@ bool setup_vfs_and_snapshot(
         gpucc::cache::save_persistent_vfs(
             req_key, vfs_b, tracked_files, tracked_dirs,
             res.all_tu_fids, res.tu_tail_weights, res.pch_plan,
-            res.cur_pch_sig_lo, res.cur_pch_sig_hi);
+            res.cur_pch_sig_lo, res.cur_pch_sig_hi,
+            &res.pch_closure_sigs, &res.tu_deps);
     }
 
     if (daemon && target_slot && res.have_tracking) {
         target_slot->req_key_hash      = req_key_hash;
         target_slot->vfs_stat_hash     = res.vfs_stat_hash;
+        target_slot->vfs_generation    = ++daemon->vfs_gen_clock;
+        res.vfs_generation             = target_slot->vfs_generation;
         target_slot->req_key           = req_key;
         target_slot->tracked_files     = std::move(tracked_files);
         target_slot->tracked_dirs      = std::move(tracked_dirs);
@@ -275,7 +304,9 @@ bool setup_vfs_and_snapshot(
         target_slot->cached_vfs        = res.vfs;
         target_slot->cached_tu_fids    = res.all_tu_fids;
         target_slot->cached_tu_weights = res.tu_tail_weights;
+        target_slot->cached_tu_deps    = res.tu_deps;
         target_slot->cached_pch_plan   = res.pch_plan;
+        target_slot->pch_closure_sigs  = res.pch_closure_sigs;
         target_slot->pch_sig_lo        = res.cur_pch_sig_lo;
         target_slot->pch_sig_hi        = res.cur_pch_sig_hi;
         target_slot->last_used         = ++daemon->lru_clock;
@@ -833,12 +864,36 @@ bool upload_hybrid_ram_objs_to_arena(
     return true;
 }
 
+void print_manifest_summary(
+    gpucc::manifest::ManifestMode mode,
+    const gpucc::manifest::ManifestRunCounters& c,
+    bool to_stderr)
+{
+    if (mode == gpucc::manifest::ManifestMode::Off) return;
+    const char* hit_str = c.exact_hit ? "exact" : (c.partial_hit ? "partial" : "none");
+    FILE* fp = to_stderr ? stderr : stdout;
+    const char* tag = to_stderr ? "[TRACE-MANIFEST]" : "[gpucc manifest]";
+    fprintf(fp, "%s mode=%s requested=%u dirty=%u preprocessed=%u pp_visits=%u compiled=%u reused=%u hit=%s fallback=%s",
+            tag,
+            gpucc::manifest::manifest_mode_name(mode),
+            c.requested, c.dirty, c.preprocessed, c.pp_visits, c.compiled, c.reused,
+            hit_str, gpucc::manifest::manifest_fallback_name(c.fallback));
+    if (mode == gpucc::manifest::ManifestMode::Shadow) {
+        fprintf(fp, " shadow_checked=%u shadow_false_hits=%u shadow_missed=%u",
+                c.shadow_checked, c.shadow_false_hits, c.shadow_missed_opps);
+    }
+    fprintf(fp, "\n");
+    fflush(fp);
+}
+
 struct CompileRunSummary {
     CompileProfile prof{};
     gpucc::experiments::CompilePathStats path_stats{};
     uint32_t num_waves = 0;
     double pch_build_ms = 0.0;
     uint32_t npchs = 0;
+    gpucc::manifest::ManifestMode manifest_mode = gpucc::manifest::ManifestMode::Off;
+    gpucc::manifest::ManifestRunCounters manifest_cnt{};
 };
 
 int run_compile_impl(
@@ -900,8 +955,13 @@ int run_compile_impl(
                       (opt.inputs.size() >= 16 && !gpucc::experiments::env_flag_enabled("GPUCC_NO_PCH"));
     uint32_t max_pchs = compute_max_pchs(opt, daemon, enable_pch);
 
+    const gpucc::manifest::ManifestMode manifest_mode =
+        daemon ? gpucc::manifest::get_manifest_mode() : gpucc::manifest::ManifestMode::Off;
+    const bool manifest_enabled = (manifest_mode != gpucc::manifest::ManifestMode::Off);
+    const bool do_trace = gpucc::experiments::env_flag_enabled("GPUCC_TRACE");
+
     VfsSetupResult vfs_res;
-    if (!setup_vfs_and_snapshot(opt, daemon, enable_pch, max_pchs, cuda_init_thr, wall_t0, vfs_res) ||
+    if (!setup_vfs_and_snapshot(opt, daemon, enable_pch, max_pchs, manifest_enabled, cuda_init_thr, wall_t0, vfs_res) ||
         vfs_res.all_tu_fids.size() < opt.inputs.size()) {
         if (cuda_init_thr.joinable()) cuda_init_thr.join();
         if (out_dir_fd >= 0) ::close(out_dir_fd);
@@ -923,18 +983,271 @@ int run_compile_impl(
     }
     tot.host_vfs_ms = vfs_res.host_vfs_ms;
 
-    GpuPchContext local_pch_ctx;
-    double pch_build_ms = 0.0;
+    const uint32_t total_tus = (uint32_t)vfs_res.all_tu_fids.size();
     const uint32_t planned_npchs = enable_pch ? (uint32_t)vfs_res.pch_plan.synth_fids.size() : 0u;
-    const bool allow_tu_cache_check =
+    const bool use_tu_cache =
         need_outputs && !opt.dump_ir && !do_verify_ir && !do_verify_braces &&
         gpucc::cache::is_cache_enabled() && !gpucc::cache::is_cold_cache() &&
         !gpucc::experiments::env_flag_enabled("GPUCC_NO_TU_CACHE");
+
+    gpucc::experiments::CompilePathStats path_stats{};
+    path_stats.requested = total_tus;
+
+    auto install_vram_hit = [&](uint32_t orig_idx, const gpucc::tucache::TuCacheEntry* hit) -> bool {
+        if (do_verify_elf && hit->elf_size > 0u && hit->h_ptr) {
+            std::string err;
+            if (!verify_elf64_obj(hit->h_ptr, hit->elf_size, err)) {
+                fprintf(stderr, "[GPUCC_VERIFY_FAIL] ELF verification failed for '%s': %s\n",
+                        opt.inputs[orig_idx].c_str(), err.c_str());
+                return false;
+            }
+        }
+        if (orig_idx >= vram_arena->compiled_tu_objs.size()) {
+            vram_arena->compiled_tu_objs.resize(orig_idx + 1);
+        }
+        VramObjDesc& desc = vram_arena->compiled_tu_objs[orig_idx];
+        desc.tu_index     = orig_idx;
+        desc.origin       = hit->origin;
+        desc.size         = hit->elf_size;
+        desc.d_ptr        = hit->d_ptr;
+        desc.h_ptr        = hit->h_ptr;
+        desc.name         = opt.inputs[orig_idx];
+        desc.obj_basename = fast_stem(desc.name) + ".o";
+        if (hit->origin == 0u) vram_arena->pure_gpu_tus++;
+        else vram_arena->hybrid_tus++;
+        return true;
+    };
+
+    auto write_disk_hits = [&](const std::vector<const gpucc::tucache::TuCacheEntry*>& hits,
+                               const std::vector<std::string>& paths,
+                               const std::vector<std::string>& rels,
+                               bool append_ar, bool precreated_flag) -> bool {
+        const size_t nh = hits.size();
+        if (nh == 0u) return true;
+        WriteJob job;
+        job.tu_off.resize(nh);
+        job.tu_size.resize(nh);
+        job.sink.dir_fd = (!opt.batch_out_files.empty() || (total_tus == 1 && !opt.out_file.empty())) ? -1 : out_dir_fd;
+        job.sink.archive_path = opt.emit_archive;
+        job.sink.paths = paths;
+        job.sink.rel_names = rels;
+        job.append_archive = append_ar;
+        job.precreated = precreated_flag;
+
+        // Zero-copy if all hit h_ptr slices reside within a single monotonic <=256MB host slab!
+        const uint8_t* base0 = nullptr;
+        for (size_t i = 0; i < nh; i++) {
+            if (hits[i]->elf_size > 0u && hits[i]->h_ptr) { base0 = hits[i]->h_ptr; break; }
+        }
+        bool single_slab = (base0 != nullptr);
+        if (single_slab) {
+            uintptr_t p0 = reinterpret_cast<uintptr_t>(base0);
+            for (size_t i = 0; i < nh; i++) {
+                if (hits[i]->elf_size == 0u) { job.tu_off[i] = 0u; job.tu_size[i] = 0u; continue; }
+                uintptr_t pi = reinterpret_cast<uintptr_t>(hits[i]->h_ptr);
+                if (!hits[i]->h_ptr || pi < p0 || (pi - p0) > (256ULL << 20)) {
+                    single_slab = false;
+                    break;
+                }
+                job.tu_off[i]  = (uint32_t)(pi - p0);
+                job.tu_size[i] = hits[i]->elf_size;
+            }
+        }
+        if (single_slab) {
+            job.base_ptr = const_cast<uint8_t*>(base0);
+        } else {
+            size_t tot_b = 0;
+            for (size_t i = 0; i < nh; i++) tot_b += hits[i]->elf_size;
+            job.fallback_buf.resize(tot_b);
+            size_t cur = 0;
+            for (size_t i = 0; i < nh; i++) {
+                job.tu_off[i]  = (uint32_t)cur;
+                job.tu_size[i] = hits[i]->elf_size;
+                if (hits[i]->elf_size > 0u && hits[i]->h_ptr) {
+                    std::memcpy(job.fallback_buf.data() + cur, hits[i]->h_ptr, hits[i]->elf_size);
+                }
+                cur += hits[i]->elf_size;
+            }
+            job.base_ptr = job.fallback_buf.data();
+        }
+        if (do_verify_elf) {
+            for (size_t i = 0; i < nh; i++) {
+                std::string err;
+                if (!verify_elf64_obj(job.base_ptr + job.tu_off[i], job.tu_size[i], err)) {
+                    fprintf(stderr, "[GPUCC_VERIFY_FAIL] ELF verification failed for '%s': %s\n",
+                            job.sink.paths[i].c_str(), err.c_str());
+                    return false;
+                }
+            }
+        }
+        bool werr = false;
+        write_all_parallel(job, werr);
+        return !werr;
+    };
+
+    // Pre-compute per-input stem counts once when disk outputs are needed
+    std::unordered_map<std::string, int> disk_stem_counts;
+    auto make_tu_disk_names = [&](uint32_t orig_idx, std::string& out_p, std::string& out_r) {
+        bool dup = disk_stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
+        if (!opt.batch_out_files.empty() && orig_idx < opt.batch_out_files.size() &&
+            !opt.batch_out_files[orig_idx].empty()) {
+            out_p = opt.batch_out_files[orig_idx];
+            out_r = fast_stem(opt.batch_out_files[orig_idx]) + ".o";
+        } else if (total_tus == 1 && !opt.out_file.empty()) {
+            out_p = opt.out_file;
+            out_r = fast_stem(opt.out_file) + ".o";
+        } else {
+            make_obj_names(opt.inputs[orig_idx], opt.out_dir, orig_idx, dup, out_p, out_r);
+        }
+    };
+    if (need_disk_outputs) {
+        disk_stem_counts.reserve(opt.inputs.size() * 2 + 16);
+        for (const auto& p : opt.inputs) disk_stem_counts[fast_stem(p)]++;
+    }
+
+    // =========================================================================
+    // Pre-PP Compile Manifest Lookup (before PCH restore, wave alloc, or GPU PP!)
+    // =========================================================================
+    std::string cur_manifest_env_key;
+    std::string cur_manifest_req_key;
+    uint64_t cur_manifest_req_hash = 0;
+    gpucc::manifest::ManifestPlan manifest_plan;
+    gpucc::manifest::ManifestRunCounters manifest_cnt{};
+    manifest_cnt.requested = total_tus;
+
+    if (daemon && manifest_enabled) {
+        cur_manifest_env_key  = gpucc::manifest::build_manifest_env_key(opt, enable_pch, max_pchs);
+        cur_manifest_req_key  = gpucc::manifest::build_manifest_request_key(cur_manifest_env_key, opt.inputs);
+        cur_manifest_req_hash = fnv1a_hash(cur_manifest_req_key.data(), (uint32_t)cur_manifest_req_key.size());
+        const bool allow_partial = in_vram_mode || opt.emit_archive.empty();
+        manifest_plan = gpucc::manifest::plan_compile_manifest(
+            manifest_mode, daemon->compile_manifest, opt,
+            cur_manifest_env_key, cur_manifest_req_key,
+            vfs_res.vfs_tier1_hit, vfs_res.vfs_stat_hash, vfs_res.vfs_generation,
+            vfs_res.vfs_report, vfs_res.pch_plan, vfs_res.pch_closure_sigs, vfs_res.tu_deps,
+            use_tu_cache, allow_partial);
+        manifest_cnt.fallback = manifest_plan.fallback;
+
+        // Validated Exact-Repeat Shortcut: 0 PCH restore, 0 wave alloc, 0 GPU PP, 0 Merkle-SHA256!
+        if (manifest_mode == gpucc::manifest::ManifestMode::Active &&
+            manifest_plan.exact_hit &&
+            manifest_plan.clean_lease.entries.size() == total_tus &&
+            (in_vram_mode || opt.emit_archive.empty()))
+        {
+            auto tw0 = Clock::now();
+            if (in_vram_mode) {
+                vram_arena->reset(total_tus);
+                vram_arena->pinned_tu_slabs = manifest_plan.clean_lease.pinned_slabs;
+                for (uint32_t i = 0; i < total_tus; i++) {
+                    const auto& ent = manifest_plan.clean_lease.entries[i];
+                    if (!install_vram_hit(i, &ent)) {
+                        if (out_dir_fd >= 0) ::close(out_dir_fd);
+                        return 1;
+                    }
+                    tot.total_tokens     += ent.tok_count;
+                    tot.total_funcs      += ent.func_count;
+                    tot.total_code_bytes += ent.text_size;
+                }
+            } else {
+                std::vector<const gpucc::tucache::TuCacheEntry*> ptrs(total_tus);
+                std::vector<std::string> paths(total_tus), rels(total_tus);
+                for (uint32_t i = 0; i < total_tus; i++) {
+                    ptrs[i] = &manifest_plan.clean_lease.entries[i];
+                    make_tu_disk_names(i, paths[i], rels[i]);
+                    tot.total_tokens     += ptrs[i]->tok_count;
+                    tot.total_funcs      += ptrs[i]->func_count;
+                    tot.total_code_bytes += ptrs[i]->text_size;
+                }
+                if (!write_disk_hits(ptrs, paths, rels, false, false)) {
+                    if (out_dir_fd >= 0) ::close(out_dir_fd);
+                    return 1;
+                }
+            }
+            tot.host_write_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw0).count();
+            tot.total_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - wall_t0).count();
+
+            manifest_cnt.dirty        = 0u;
+            manifest_cnt.preprocessed = 0u;
+            manifest_cnt.pp_visits    = 0u;
+            manifest_cnt.compiled     = 0u;
+            manifest_cnt.reused       = total_tus;
+            manifest_cnt.exact_hit    = true;
+            manifest_cnt.fallback     = gpucc::manifest::ManifestFallbackReason::None;
+            daemon->compile_manifest.total_exact_hits++;
+
+            path_stats.requested    = total_tus;
+            path_stats.dirty        = 0u;
+            path_stats.preprocessed = 0u;
+            path_stats.pp_visits    = 0u;
+            path_stats.compiled     = 0u;
+            path_stats.reused       = total_tus;
+
+            // Publish validated generation + pinned object lease for Agent C (image replay / incremental link)
+            std::vector<uint32_t> no_dirty;
+            gpucc::manifest::publish_compile_manifest(
+                daemon->compile_manifest, daemon->last_validated_compile,
+                cur_manifest_env_key, cur_manifest_req_key, cur_manifest_req_hash,
+                vfs_res.vfs_stat_hash, vfs_res.vfs_generation,
+                /*exact_manifest_hit=*/true, /*had_any_diagnostics=*/false,
+                no_dirty, daemon->compile_manifest.tus, vfs_res.pch_closure_sigs,
+                &manifest_plan.clean_lease);
+
+            if (do_trace) print_manifest_summary(manifest_mode, manifest_cnt, true);
+            if (summary_out) {
+                summary_out->prof          = tot;
+                summary_out->path_stats    = path_stats;
+                summary_out->num_waves     = 0u;
+                summary_out->pch_build_ms  = 0.0;
+                summary_out->npchs         = planned_npchs;
+                summary_out->manifest_mode = manifest_mode;
+                summary_out->manifest_cnt  = manifest_cnt;
+            } else if (opt.profile) {
+                print_compile_profile(tot, 0u, 0.0, planned_npchs, true, nullptr, &path_stats);
+                print_manifest_summary(manifest_mode, manifest_cnt, false);
+            }
+            fflush(stdout);
+            fflush(stderr);
+            if (out_dir_fd >= 0) ::close(out_dir_fd);
+            return 0;
+        }
+    }
+
+    const bool use_manifest_partial =
+        (daemon != nullptr) &&
+        (manifest_mode == gpucc::manifest::ManifestMode::Active) &&
+        manifest_plan.partial_hit &&
+        !manifest_plan.dirty_tu_indices.empty() &&
+        !manifest_plan.clean_tu_indices.empty() &&
+        (in_vram_mode || opt.emit_archive.empty());
+
+    // Record manifest fallback reason in path_stats when manifest was active and fell back
+    if (daemon && manifest_mode == gpucc::manifest::ManifestMode::Active &&
+        !manifest_plan.exact_hit && !use_manifest_partial &&
+        manifest_plan.fallback != gpucc::manifest::ManifestFallbackReason::None) {
+        path_stats.fallbacks.push_back(
+            std::string("manifest:") + gpucc::manifest::manifest_fallback_name(manifest_plan.fallback));
+    }
+
+    // Determine whether any TU that will actually be preprocessed uses a PCH slot
+    bool any_work_uses_pch = (planned_npchs > 0u);
+    if (use_manifest_partial && planned_npchs > 0u) {
+        any_work_uses_pch = false;
+        for (uint32_t oi : manifest_plan.dirty_tu_indices) {
+            if (oi < vfs_res.pch_plan.tu_pch_id.size() && vfs_res.pch_plan.tu_pch_id[oi] >= 0) {
+                any_work_uses_pch = true;
+                break;
+            }
+        }
+    }
+
+    GpuPchContext local_pch_ctx;
+    double pch_build_ms = 0.0;
+    const bool allow_tu_cache_check = use_tu_cache;
     const bool likely_tu_cache_hit = allow_tu_cache_check && gpucc::tucache::has_any_tu_cache_data();
 
     const GpuPchContext* active_pch = nullptr;
     bool pp_pch_ready = false;
-    if (planned_npchs > 0u) {
+    if (planned_npchs > 0u && any_work_uses_pch) {
         if (likely_tu_cache_hit) {
             // Fast path for GPU Merkle-SHA256 TU Cache hits: only load lightweight PP Pass0 + PpPchState (~15MB),
             // deferring 1.9 GiB Arch-D GpuPchContext TuEnv slabs unless a TU actually misses the cache!
@@ -976,15 +1289,17 @@ int run_compile_impl(
         }
     }
     auto ensure_active_pch = [&]() {
-        if (!active_pch && planned_npchs > 0u) {
+        if (!active_pch && planned_npchs > 0u && any_work_uses_pch) {
             active_pch = setup_multi_pch(
                 opt, daemon, enable_pch, vfs_res, local_pch_ctx, pch_build_ms, pp_pch_ready);
         }
     };
 
-    uint32_t total_tus = (uint32_t)vfs_res.all_tu_fids.size();
+    const uint32_t work_tus = use_manifest_partial
+                                  ? (uint32_t)manifest_plan.dirty_tu_indices.size()
+                                  : total_tus;
     uint32_t eff_batch_size = opt.batch_size;
-    if (!likely_tu_cache_hit && total_tus >= 650u && eff_batch_size > 256u && !gpucc::experiments::env_flag_enabled("GPUCC_NO_ELASTIC_BATCH")) {
+    if (!likely_tu_cache_hit && work_tus >= 650u && eff_batch_size > 256u && !gpucc::experiments::env_flag_enabled("GPUCC_NO_ELASTIC_BATCH")) {
         size_t mfree = 0, mtotal = 0;
         if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess) {
             size_t own_reusable = gpu_arch_d_reusable_vram_bytes();
@@ -1002,9 +1317,11 @@ int run_compile_impl(
             }
         }
     }
-    uint32_t num_waves = (total_tus + eff_batch_size - 1) / eff_batch_size;
+    uint32_t num_waves = (work_tus + eff_batch_size - 1) / eff_batch_size;
     std::vector<uint32_t> wave_order;
-    if (opt.dump_pp || opt.dump_tokens || opt.dump_ir) {
+    if (use_manifest_partial) {
+        wave_order = manifest_plan.dirty_tu_indices;
+    } else if (opt.dump_pp || opt.dump_tokens || opt.dump_ir) {
         wave_order.resize(total_tus);
         for (uint32_t i = 0; i < total_tus; i++) wave_order[i] = i;
     } else {
@@ -1014,25 +1331,10 @@ int run_compile_impl(
     std::vector<std::string> all_out_paths;
     std::vector<std::string> all_rel_names;
     if (need_disk_outputs) {
-        std::unordered_map<std::string, int> stem_counts;
-        stem_counts.reserve(opt.inputs.size() * 2 + 16);
-        for (const auto& p : opt.inputs) stem_counts[fast_stem(p)]++;
-        all_out_paths.resize(total_tus);
-        all_rel_names.resize(total_tus);
-        for (uint32_t pos = 0; pos < total_tus; pos++) {
-            uint32_t orig_idx = wave_order[pos];
-            bool dup = stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
-            if (!opt.batch_out_files.empty() && orig_idx < opt.batch_out_files.size() &&
-                !opt.batch_out_files[orig_idx].empty()) {
-                all_out_paths[pos] = opt.batch_out_files[orig_idx];
-                all_rel_names[pos] = fast_stem(opt.batch_out_files[orig_idx]) + ".o";
-            } else if (total_tus == 1 && !opt.out_file.empty()) {
-                all_out_paths[pos] = opt.out_file;
-                all_rel_names[pos] = fast_stem(opt.out_file) + ".o";
-            } else {
-                make_obj_names(opt.inputs[orig_idx], opt.out_dir, orig_idx, dup,
-                               all_out_paths[pos], all_rel_names[pos]);
-            }
+        all_out_paths.resize(work_tus);
+        all_rel_names.resize(work_tus);
+        for (uint32_t pos = 0; pos < work_tus; pos++) {
+            make_tu_disk_names(wave_order[pos], all_out_paths[pos], all_rel_names[pos]);
         }
     }
 
@@ -1040,8 +1342,66 @@ int run_compile_impl(
         vram_arena->reset(total_tus);
     }
 
+    // Track per-TU manifest records across clean + dirty TUs for publishing on success
+    std::vector<gpucc::manifest::ManifestTuRecord> manifest_records;
+    std::vector<uint8_t> manifest_rec_valid;
+    bool any_wave_had_diag = false;
+    if (daemon && manifest_enabled) {
+        manifest_records.resize(total_tus);
+        manifest_rec_valid.assign(total_tus, 0u);
+        manifest_cnt.dirty = work_tus;
+    }
+
+    // On a partial manifest hit, install all clean TUs immediately before running 1 PP pass on dirty TUs!
+    if (use_manifest_partial) {
+        auto tcw0 = Clock::now();
+        const size_t n_clean = manifest_plan.clean_tu_indices.size();
+        if (in_vram_mode) {
+            vram_arena->pinned_tu_slabs = manifest_plan.clean_lease.pinned_slabs;
+            for (size_t k = 0; k < n_clean; k++) {
+                uint32_t oi = manifest_plan.clean_tu_indices[k];
+                const auto& ent = manifest_plan.clean_lease.entries[k];
+                if (!install_vram_hit(oi, &ent)) {
+                    if (out_dir_fd >= 0) ::close(out_dir_fd);
+                    return 1;
+                }
+                tot.total_tokens     += ent.tok_count;
+                tot.total_funcs      += ent.func_count;
+                tot.total_code_bytes += ent.text_size;
+            }
+        } else {
+            std::vector<const gpucc::tucache::TuCacheEntry*> ptrs(n_clean);
+            std::vector<std::string> paths(n_clean), rels(n_clean);
+            for (size_t k = 0; k < n_clean; k++) {
+                uint32_t oi = manifest_plan.clean_tu_indices[k];
+                ptrs[k] = &manifest_plan.clean_lease.entries[k];
+                make_tu_disk_names(oi, paths[k], rels[k]);
+                tot.total_tokens     += ptrs[k]->tok_count;
+                tot.total_funcs      += ptrs[k]->func_count;
+                tot.total_code_bytes += ptrs[k]->text_size;
+            }
+            if (!write_disk_hits(ptrs, paths, rels, false, false)) {
+                if (out_dir_fd >= 0) ::close(out_dir_fd);
+                return 1;
+            }
+        }
+        for (size_t k = 0; k < n_clean; k++) {
+            uint32_t oi = manifest_plan.clean_tu_indices[k];
+            manifest_records[oi] = daemon->compile_manifest.tus[oi];
+            // Refresh current slot index + dep info (PCH closure sig & digest remain identical!)
+            int8_t cpid = (oi < vfs_res.pch_plan.tu_pch_id.size()) ? vfs_res.pch_plan.tu_pch_id[oi] : int8_t(-1);
+            manifest_records[oi].pch_id = cpid;
+            if (oi < vfs_res.tu_deps.size()) manifest_records[oi].dep = vfs_res.tu_deps[oi];
+            manifest_rec_valid[oi] = 1u;
+        }
+        tot.host_write_ms += std::chrono::duration<double, std::milli>(Clock::now() - tcw0).count();
+        manifest_cnt.reused += (uint32_t)n_clean;
+        path_stats.reused   += (uint32_t)n_clean;
+        manifest_cnt.partial_hit = true;
+    }
+
     OutdirPrecreator precreator;
-    if (need_disk_outputs && !opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32) {
+    if (need_disk_outputs && !opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && work_tus >= 32) {
         precreator.start(out_dir_fd, all_rel_names, eff_batch_size, num_waves);
     }
 
@@ -1050,7 +1410,7 @@ int run_compile_impl(
         if (daemon) {
             pin_mgr.init_daemon(daemon->h_pinned[0], daemon->h_pinned[1], daemon->h_pinned_cap);
         } else {
-            pin_mgr.init_cold(total_tus, eff_batch_size, num_waves);
+            pin_mgr.init_cold(work_tus, eff_batch_size, num_waves);
         }
     }
 
@@ -1276,9 +1636,6 @@ int run_compile_impl(
     bool writer_err = false;
     bool had_error = false;
     double async_wait_ms = 0.0;
-    bool do_trace = gpucc::experiments::env_flag_enabled("GPUCC_TRACE");
-    gpucc::experiments::CompilePathStats path_stats{};
-    path_stats.requested = total_tus;
 
     auto flush_pending_hybrid = [&]() -> bool {
         if (writer_thr.joinable()) {
@@ -1296,107 +1653,43 @@ int run_compile_impl(
         return true;
     };
 
-    const bool use_tu_cache =
-        need_outputs && !opt.dump_ir && !do_verify_ir && !do_verify_braces &&
-        gpucc::cache::is_cache_enabled() && !gpucc::cache::is_cold_cache() &&
-        !gpucc::experiments::env_flag_enabled("GPUCC_NO_TU_CACHE");
+    // Prepare slot-independent per-PCH-closure signatures for manifest-mode Merkle-SHA256 digests
+    std::vector<std::pair<uint64_t, uint64_t>> per_pch_sigs_vec;
+    if (manifest_enabled && !vfs_res.pch_closure_sigs.empty()) {
+        per_pch_sigs_vec.resize(vfs_res.pch_closure_sigs.size());
+        for (size_t k = 0; k < vfs_res.pch_closure_sigs.size(); k++) {
+            per_pch_sigs_vec[k] = {vfs_res.pch_closure_sigs[k].lo, vfs_res.pch_closure_sigs[k].hi};
+        }
+    }
+    const uint64_t manifest_extra_wave_salt =
+        (manifest_enabled && manifest_plan.cross_tu_opt_active)
+            ? ((vfs_res.vfs_stat_hash ^ cur_manifest_req_hash) | 1ULL)
+            : 0ULL;
 
-    auto install_vram_hit = [&](uint32_t orig_idx, const gpucc::tucache::TuCacheEntry* hit) -> bool {
-        if (do_verify_elf && hit->elf_size > 0u && hit->h_ptr) {
-            std::string err;
-            if (!verify_elf64_obj(hit->h_ptr, hit->elf_size, err)) {
-                fprintf(stderr, "[GPUCC_VERIFY_FAIL] ELF verification failed for '%s': %s\n",
-                        opt.inputs[orig_idx].c_str(), err.c_str());
-                return false;
-            }
-        }
-        if (orig_idx >= vram_arena->compiled_tu_objs.size()) {
-            vram_arena->compiled_tu_objs.resize(orig_idx + 1);
-        }
-        VramObjDesc& desc = vram_arena->compiled_tu_objs[orig_idx];
-        desc.tu_index     = orig_idx;
-        desc.origin       = hit->origin;
-        desc.size         = hit->elf_size;
-        desc.d_ptr        = hit->d_ptr;
-        desc.h_ptr        = hit->h_ptr;
-        desc.name         = opt.inputs[orig_idx];
-        desc.obj_basename = fast_stem(desc.name) + ".o";
-        if (hit->origin == 0u) vram_arena->pure_gpu_tus++;
-        else vram_arena->hybrid_tus++;
-        return true;
-    };
-
-    auto write_disk_hits = [&](const std::vector<const gpucc::tucache::TuCacheEntry*>& hits,
-                               const std::vector<std::string>& paths,
-                               const std::vector<std::string>& rels,
-                               bool append_ar, bool precreated_flag) -> bool {
-        const size_t nh = hits.size();
-        if (nh == 0u) return true;
-        WriteJob job;
-        job.tu_off.resize(nh);
-        job.tu_size.resize(nh);
-        job.sink.dir_fd = (!opt.batch_out_files.empty() || (total_tus == 1 && !opt.out_file.empty())) ? -1 : out_dir_fd;
-        job.sink.archive_path = opt.emit_archive;
-        job.sink.paths = paths;
-        job.sink.rel_names = rels;
-        job.append_archive = append_ar;
-        job.precreated = precreated_flag;
-
-        // Zero-copy if all hit h_ptr slices reside within a single monotonic <=256MB host slab!
-        const uint8_t* base0 = nullptr;
-        for (size_t i = 0; i < nh; i++) {
-            if (hits[i]->elf_size > 0u && hits[i]->h_ptr) { base0 = hits[i]->h_ptr; break; }
-        }
-        bool single_slab = (base0 != nullptr);
-        if (single_slab) {
-            uintptr_t p0 = reinterpret_cast<uintptr_t>(base0);
-            for (size_t i = 0; i < nh; i++) {
-                if (hits[i]->elf_size == 0u) { job.tu_off[i] = 0u; job.tu_size[i] = 0u; continue; }
-                uintptr_t pi = reinterpret_cast<uintptr_t>(hits[i]->h_ptr);
-                if (!hits[i]->h_ptr || pi < p0 || (pi - p0) > (256ULL << 20)) {
-                    single_slab = false;
-                    break;
-                }
-                job.tu_off[i]  = (uint32_t)(pi - p0);
-                job.tu_size[i] = hits[i]->elf_size;
-            }
-        }
-        if (single_slab) {
-            job.base_ptr = const_cast<uint8_t*>(base0);
-        } else {
-            size_t tot_b = 0;
-            for (size_t i = 0; i < nh; i++) tot_b += hits[i]->elf_size;
-            job.fallback_buf.resize(tot_b);
-            size_t cur = 0;
-            for (size_t i = 0; i < nh; i++) {
-                job.tu_off[i]  = (uint32_t)cur;
-                job.tu_size[i] = hits[i]->elf_size;
-                if (hits[i]->elf_size > 0u && hits[i]->h_ptr) {
-                    std::memcpy(job.fallback_buf.data() + cur, hits[i]->h_ptr, hits[i]->elf_size);
-                }
-                cur += hits[i]->elf_size;
-            }
-            job.base_ptr = job.fallback_buf.data();
-        }
-        if (do_verify_elf) {
-            for (size_t i = 0; i < nh; i++) {
-                std::string err;
-                if (!verify_elf64_obj(job.base_ptr + job.tu_off[i], job.tu_size[i], err)) {
-                    fprintf(stderr, "[GPUCC_VERIFY_FAIL] ELF verification failed for '%s': %s\n",
-                            job.sink.paths[i].c_str(), err.c_str());
-                    return false;
-                }
-            }
-        }
-        bool werr = false;
-        write_all_parallel(job, werr);
-        return !werr;
+    auto record_manifest_tu = [&](uint32_t orig_idx, const gpucc::tucache::TuDigest256& dig,
+                                  uint32_t tok_c, uint32_t fn_c, uint32_t txt_sz, uint8_t orig_kind) {
+        if (!daemon || !manifest_enabled || orig_idx >= manifest_records.size()) return;
+        auto& mr = manifest_records[orig_idx];
+        mr.orig_idx   = orig_idx;
+        mr.input_path = opt.inputs[orig_idx];
+        int8_t pid    = (orig_idx < vfs_res.pch_plan.tu_pch_id.size()) ? vfs_res.pch_plan.tu_pch_id[orig_idx] : int8_t(-1);
+        mr.pch_id     = pid;
+        mr.pch_sig    = (pid >= 0 && (size_t)pid < vfs_res.pch_closure_sigs.size())
+                            ? vfs_res.pch_closure_sigs[(size_t)pid]
+                            : PchClosureSig{};
+        mr.dep        = (orig_idx < vfs_res.tu_deps.size()) ? vfs_res.tu_deps[orig_idx] : TuDepInfo{};
+        mr.digest     = dig;
+        mr.tok_count  = tok_c;
+        mr.func_count = fn_c;
+        mr.text_size  = txt_sz;
+        mr.origin     = orig_kind;
+        manifest_rec_valid[orig_idx] = 1u;
     };
 
     for (uint32_t w = 0; w < num_waves; w++) {
         auto tw_s0 = Clock::now();
         uint32_t w_start = w * eff_batch_size;
-        uint32_t w_count = (w_start + eff_batch_size <= total_tus) ? eff_batch_size : (total_tus - w_start);
+        uint32_t w_count = (w_start + eff_batch_size <= work_tus) ? eff_batch_size : (work_tus - w_start);
         int slot = (int)(w & 1);
 
         std::vector<uint32_t> wave_orig_idx(w_count);
@@ -1438,13 +1731,20 @@ int run_compile_impl(
                                  d_tu_pch_id, &diag_arena, opt.compile_flags);
             path_stats.preprocessed += w_count;
             path_stats.pp_visits    += w_count;
+            if (manifest_enabled) {
+                manifest_cnt.preprocessed += w_count;
+                manifest_cnt.pp_visits    += w_count;
+            }
             wp.total_pp_bytes = ts.src_size;
             uint32_t h_pp_cnt = read_diag_cnt();
             if (h_pp_cnt == 0u) {
                 auto th0 = Clock::now();
                 gpucc::tucache::compute_wave_tu_digests(
                     ts.d_src, d_tus, d_tu_pch_id, w_count, opt.compile_flags,
-                    vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi, wave_digests);
+                    vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi, wave_digests,
+                    per_pch_sigs_vec.empty() ? nullptr : per_pch_sigs_vec.data(),
+                    (uint32_t)per_pch_sigs_vec.size(),
+                    manifest_extra_wave_salt);
                 std::vector<const gpucc::tucache::TuCacheEntry*> wave_hits;
                 uint32_t wave_restored_disk = 0u;
                 uint32_t n_hits = gpucc::tucache::lookup_wave_tu_cache(wave_digests, wave_hits, &wave_restored_disk);
@@ -1456,6 +1756,29 @@ int run_compile_impl(
                     fflush(stderr);
                 }
 
+                // Stage 1 Shadow Validation: verify zero false hit predictions against actual GPU PP + Merkle-SHA256!
+                if (daemon && manifest_mode == gpucc::manifest::ManifestMode::Shadow &&
+                    !manifest_plan.shadow_pred_hit.empty())
+                {
+                    for (uint32_t i = 0; i < w_count; i++) {
+                        uint32_t oi = wave_orig_idx[i];
+                        if (oi < manifest_plan.shadow_pred_hit.size() && manifest_plan.shadow_pred_hit[oi]) {
+                            manifest_cnt.shadow_checked++;
+                            bool digest_ok = (wave_digests[i] == manifest_plan.shadow_pred_digest[oi]);
+                            bool entry_ok  = (wave_hits[i] != nullptr);
+                            if (!digest_ok || !entry_ok) {
+                                manifest_cnt.shadow_false_hits++;
+                                daemon->compile_manifest.total_shadow_false_hits++;
+                                fprintf(stderr, "[MANIFEST-SHADOW-ERROR] false hit predicted for TU %u (%s): digest_ok=%d entry_ok=%d\n",
+                                        oi, opt.inputs[oi].c_str(), (int)digest_ok, (int)entry_ok);
+                                fflush(stderr);
+                            }
+                        } else if (wave_hits[i] != nullptr) {
+                            manifest_cnt.shadow_missed_opps++;
+                        }
+                    }
+                }
+
                 // 100% GPU Merkle-SHA256 Preprocessed-TU Cache Hit!
                 if (n_hits == w_count) {
                     path_stats.reused += w_count;
@@ -1463,7 +1786,11 @@ int run_compile_impl(
                         wp.total_tokens     += wave_hits[i]->tok_count;
                         wp.total_funcs      += wave_hits[i]->func_count;
                         wp.total_code_bytes += wave_hits[i]->text_size;
+                        record_manifest_tu(wave_orig_idx[i], wave_digests[i],
+                                           wave_hits[i]->tok_count, wave_hits[i]->func_count,
+                                           wave_hits[i]->text_size, wave_hits[i]->origin);
                     }
+                    if (manifest_enabled) manifest_cnt.reused += w_count;
                     auto tw0 = Clock::now();
                     if (in_vram_mode) {
                         for (uint32_t i = 0; i < w_count; i++) {
@@ -1495,7 +1822,12 @@ int run_compile_impl(
                 }
 
                 // Partial Incremental Hit (1..75% modified files): install hits immediately and compile ONLY misses!
-                if (n_hits > 0u && opt.emit_archive.empty() && (w_count - n_hits) * 4u <= w_count * 3u) {
+                // Disable partial wave repacking when cross-TU optimization (-O2/-O3) is active under manifest mode!
+                const bool allow_wave_repack =
+                    !(manifest_enabled && manifest_plan.cross_tu_opt_active);
+                if (allow_wave_repack && n_hits > 0u && opt.emit_archive.empty() &&
+                    (w_count - n_hits) * 4u <= w_count * 3u)
+                {
                     bool wave_precreated = need_disk_outputs ? precreator.wait_wave(w) : false;
                     std::vector<const gpucc::tucache::TuCacheEntry*> hit_entries;
                     std::vector<std::string> hit_paths, hit_rels;
@@ -1515,6 +1847,9 @@ int run_compile_impl(
                             wp.total_tokens     += wave_hits[i]->tok_count;
                             wp.total_funcs      += wave_hits[i]->func_count;
                             wp.total_code_bytes += wave_hits[i]->text_size;
+                            record_manifest_tu(wave_orig_idx[i], wave_digests[i],
+                                               wave_hits[i]->tok_count, wave_hits[i]->func_count,
+                                               wave_hits[i]->text_size, wave_hits[i]->origin);
                             if (in_vram_mode) {
                                 if (!install_vram_hit(wave_orig_idx[i], wave_hits[i])) {
                                     return finish_and_return(1);
@@ -1533,6 +1868,7 @@ int run_compile_impl(
                             }
                         }
                     }
+                    if (manifest_enabled) manifest_cnt.reused += n_hits;
                     if (!in_vram_mode && !hit_entries.empty()) {
                         if (writer_thr.joinable()) {
                             auto twj0 = Clock::now();
@@ -1569,6 +1905,7 @@ int run_compile_impl(
                     double sub_pp_ms = 0.0;
                     run_gpu_preprocessor(vfs_res.vfs, d_tus, w_count, ts, sub_pp_ms, false,
                                          d_tu_pch_id, &diag_arena, opt.compile_flags);
+                    if (manifest_enabled) manifest_cnt.pp_visits += w_count;
                     wp.gpu_preprocess_ms += sub_pp_ms;
                     run_gpu_data_parallel_lexer(ts, d_tus, w_count, wp.gpu_lex_dfa_ms, wp.gpu_lex_tok_ms,
                                                 &diag_arena, opt.compile_flags);
@@ -1588,6 +1925,7 @@ int run_compile_impl(
             } else {
                 // Preprocessor emitted diagnostics -> run Lexer + Indexer and skip cache storage
                 path_stats.dirty += w_count;
+                any_wave_had_diag = true;
                 run_gpu_data_parallel_lexer(ts, d_tus, w_count, wp.gpu_lex_dfa_ms, wp.gpu_lex_tok_ms,
                                             &diag_arena, opt.compile_flags);
                 run_gpu_structural_indexer(ts, d_tus, w_count, wp.gpu_struct_idx_ms, &diag_arena);
@@ -1598,6 +1936,10 @@ int run_compile_impl(
             path_stats.pp_visits    += w_count;
             path_stats.dirty        += w_count;
             gpu_run_frontend(vfs_res.vfs, d_tus, w_count, ts, wp, d_tu_pch_id, &diag_arena, opt.compile_flags);
+            if (manifest_enabled) {
+                manifest_cnt.preprocessed += w_count;
+                manifest_cnt.pp_visits    += w_count;
+            }
         }
         auto tw_s2 = Clock::now();
         ensure_active_pch();
@@ -1754,6 +2096,9 @@ int run_compile_impl(
         const bool can_store_cache =
             wave_allow_cache_store && !had_error && !wave_has_err && !writer_err &&
             (h_fe_cnt == 0u) && (h_be_cnt == 0u) && (wave_digests.size() == w_count);
+        if (h_fe_cnt > 0u || h_be_cnt > 0u) any_wave_had_diag = true;
+        if (manifest_enabled) manifest_cnt.compiled += w_count;
+        const bool persist_wave_pack = !wave_is_partial_subwave && !use_manifest_partial;
         const uint32_t avg_tok = w_count ? (ts.total_tokens / w_count) : 0u;
         const uint32_t rem_tok = w_count ? (ts.total_tokens - avg_tok * (w_count - 1u)) : 0u;
         const uint32_t avg_fn  = w_count ? (wp.total_funcs / w_count) : 0u;
@@ -1821,19 +2166,22 @@ int run_compile_impl(
                 }
                 if (all_valid) {
                     std::vector<const gpucc::tucache::TuCacheEntry*> stored;
-                    if (gpucc::tucache::store_wave_tu_cache(store_in, !wave_is_partial_subwave, stored) &&
+                    if (gpucc::tucache::store_wave_tu_cache(store_in, persist_wave_pack, stored) &&
                         stored.size() == w_count) {
                         for (uint32_t i = 0; i < w_count; i++) {
                             if (!stored[i]) continue;
                             VramObjDesc& d = vram_arena->compiled_tu_objs[wave_orig_idx[i]];
                             d.d_ptr = stored[i]->d_ptr;
                             d.h_ptr = stored[i]->h_ptr;
+                            record_manifest_tu(wave_orig_idx[i], wave_digests[i],
+                                               stored[i]->tok_count, stored[i]->func_count,
+                                               stored[i]->text_size, stored[i]->origin);
                         }
                     }
                 }
             }
         } else {
-        bool wave_precreated = wave_is_partial_subwave ? true : precreator.wait_wave(w);
+        bool wave_precreated = (wave_is_partial_subwave || use_manifest_partial) ? true : precreator.wait_wave(w);
         OutputSink sink;
         sink.dir_fd = (!opt.batch_out_files.empty() || (total_tus == 1 && !opt.out_file.empty())) ? -1 : out_dir_fd;
         sink.archive_path = opt.emit_archive;
@@ -1879,7 +2227,15 @@ int run_compile_impl(
                     }
                     if (ok_rd) {
                         std::vector<const gpucc::tucache::TuCacheEntry*> stored;
-                        gpucc::tucache::store_wave_tu_cache(store_in, !wave_is_partial_subwave, stored);
+                        if (gpucc::tucache::store_wave_tu_cache(store_in, persist_wave_pack, stored) &&
+                            stored.size() == w_count) {
+                            for (uint32_t i = 0; i < w_count; i++) {
+                                if (!stored[i]) continue;
+                                record_manifest_tu(wave_orig_idx[i], wave_digests[i],
+                                                   stored[i]->tok_count, stored[i]->func_count,
+                                                   stored[i]->text_size, stored[i]->origin);
+                            }
+                        }
                     }
                 }
             }
@@ -1929,7 +2285,15 @@ int run_compile_impl(
                     store_in[i].origin     = 0u;
                 }
                 std::vector<const gpucc::tucache::TuCacheEntry*> stored;
-                gpucc::tucache::store_wave_tu_cache(store_in, !wave_is_partial_subwave, stored);
+                if (gpucc::tucache::store_wave_tu_cache(store_in, persist_wave_pack, stored) &&
+                    stored.size() == w_count) {
+                    for (uint32_t i = 0; i < w_count; i++) {
+                        if (!stored[i]) continue;
+                        record_manifest_tu(wave_orig_idx[i], wave_digests[i],
+                                           stored[i]->tok_count, stored[i]->func_count,
+                                           stored[i]->text_size, stored[i]->origin);
+                    }
+                }
             }
 
             if (num_waves > 1) {
@@ -1982,6 +2346,46 @@ int run_compile_impl(
     if (in_vram_mode) {
         CUDA_CHECK(cudaStreamSynchronize(0));
     }
+
+    // Publish updated CompileManifest & ValidatedCompileResult ONLY after 100% successful compile!
+    if (daemon && manifest_enabled) {
+        if (manifest_mode == gpucc::manifest::ManifestMode::Shadow) {
+            daemon->compile_manifest.total_shadow_runs++;
+        } else if (manifest_cnt.partial_hit) {
+            daemon->compile_manifest.total_partial_hits++;
+        } else if (manifest_cnt.fallback != gpucc::manifest::ManifestFallbackReason::None) {
+            daemon->compile_manifest.record_fallback(manifest_cnt.fallback);
+        }
+
+        bool all_recs_ready = use_tu_cache && !any_wave_had_diag && (manifest_rec_valid.size() == total_tus);
+        if (all_recs_ready) {
+            for (uint32_t i = 0; i < total_tus; i++) {
+                if (!manifest_rec_valid[i]) { all_recs_ready = false; break; }
+            }
+        }
+        if (all_recs_ready && total_tus > 0u) {
+            std::vector<gpucc::tucache::TuDigest256> all_digs(total_tus);
+            for (uint32_t i = 0; i < total_tus; i++) all_digs[i] = manifest_records[i].digest;
+            gpucc::tucache::TuCacheLease pub_lease;
+            uint32_t nh = gpucc::tucache::acquire_tu_cache_lease(all_digs, /*allow_persistent_load=*/false, pub_lease);
+            if (in_vram_mode && nh == total_tus) {
+                vram_arena->pinned_tu_slabs = pub_lease.pinned_slabs;
+            }
+            gpucc::manifest::publish_compile_manifest(
+                daemon->compile_manifest, daemon->last_validated_compile,
+                cur_manifest_env_key, cur_manifest_req_key, cur_manifest_req_hash,
+                vfs_res.vfs_stat_hash, vfs_res.vfs_generation,
+                /*exact_manifest_hit=*/false, /*had_any_diagnostics=*/false,
+                manifest_plan.dirty_tu_indices, manifest_records, vfs_res.pch_closure_sigs,
+                (nh == total_tus) ? &pub_lease : nullptr);
+        } else if (any_wave_had_diag) {
+            daemon->compile_manifest.had_any_diagnostics = true;
+            daemon->compile_manifest.valid = false;
+            daemon->last_validated_compile.invalidate();
+        }
+        if (do_trace) print_manifest_summary(manifest_mode, manifest_cnt, true);
+    }
+
     uint32_t npchs = active_pch ? active_pch->num_pchs : (pp_pch_ready ? planned_npchs : 0u);
     if (!vfs_res.vfs_tier1_hit && npchs > 0u &&
         vfs_res.have_tracking && vfs_res.vfs.num_files >= 64u) {
@@ -1993,13 +2397,16 @@ int run_compile_impl(
     auto wall_t1 = Clock::now();
     tot.total_wall_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
     if (summary_out) {
-        summary_out->prof         = tot;
-        summary_out->path_stats   = path_stats;
-        summary_out->num_waves    = num_waves;
-        summary_out->pch_build_ms = pch_build_ms;
-        summary_out->npchs        = npchs;
+        summary_out->prof          = tot;
+        summary_out->path_stats    = path_stats;
+        summary_out->num_waves     = num_waves;
+        summary_out->pch_build_ms  = pch_build_ms;
+        summary_out->npchs         = npchs;
+        summary_out->manifest_mode = manifest_mode;
+        summary_out->manifest_cnt  = manifest_cnt;
     } else if (opt.profile) {
         print_compile_profile(tot, num_waves, pch_build_ms, npchs, daemon != nullptr, nullptr, &path_stats);
+        print_manifest_summary(manifest_mode, manifest_cnt, false);
     }
 
     return finish_and_return(0);
@@ -2116,6 +2523,7 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         if (rc == 0 && opt.profile) {
             csum.prof.total_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - wall_t0).count();
             print_compile_profile(csum.prof, csum.num_waves, csum.pch_build_ms, csum.npchs, daemon != nullptr, &link_prof, &csum.path_stats);
+            print_manifest_summary(csum.manifest_mode, csum.manifest_cnt, false);
         }
         fflush(stdout);
         fflush(stderr);

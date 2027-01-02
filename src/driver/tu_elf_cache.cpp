@@ -150,7 +150,7 @@ const CompilerSaltBase& get_salt_base() {
     return sb;
 }
 
-void compute_env_salt(uint32_t compile_flags, uint64_t out_salt[4]) {
+void compute_env_salt(uint32_t compile_flags, uint64_t extra_wave_salt, uint64_t out_salt[4]) {
     const auto& sb = get_salt_base();
     gpucc::cache::Sha256 ctx;
     ctx.init();
@@ -180,6 +180,11 @@ void compute_env_salt(uint32_t compile_flags, uint64_t out_salt[4]) {
     const std::string exp_str = gpucc::experiments::current_config().to_canonical_string();
     ctx.update_u32((uint32_t)exp_str.size());
     ctx.update(exp_str.data(), exp_str.size());
+    if (extra_wave_salt != 0ULL) {
+        static const char kWaveDom[] = "WAVE_OPT_SALT";
+        ctx.update(kWaveDom, sizeof(kWaveDom) - 1);
+        ctx.update_u64(extra_wave_salt);
+    }
     auto dig = ctx.final();
     for (int i = 0; i < 4; i++) {
         uint64_t v = 0;
@@ -200,24 +205,38 @@ std::string make_pack_hex_key(const std::vector<TuDigest256>& digests) {
     return gpucc::cache::to_hex(ctx.final());
 }
 
+struct TuCacheRecord {
+    TuCacheEntry              entry{};
+    std::shared_ptr<DualSlab> owner;
+};
+
 struct TuElfCacheState {
-    std::mutex                                                       mtx;
-    std::vector<std::unique_ptr<DualSlab>>                           slabs;
-    std::unordered_map<TuDigest256, std::unique_ptr<TuCacheEntry>, TuDigestHash> map;
-    std::unordered_set<std::string>                                  loaded_pack_files;
-    size_t                                                           total_slab_bytes = 0;
-    TuDigest256*                                                     d_digest_buf = nullptr;
-    size_t                                                           d_digest_cap = 0;
+    std::mutex                                                                       mtx;
+    uint64_t                                                                         generation = 1ULL;
+    std::vector<std::shared_ptr<DualSlab>>                                           slabs;
+    std::unordered_map<TuDigest256, std::unique_ptr<TuCacheRecord>, TuDigestHash>    map;
+    std::unordered_set<std::string>                                                  loaded_pack_files;
+    size_t                                                                           total_slab_bytes = 0;
+    TuDigest256*                                                                     d_digest_buf = nullptr;
+    size_t                                                                           d_digest_cap = 0;
+    uint64_t*                                                                        d_pch_sigs_buf = nullptr;
+    size_t                                                                           d_pch_sigs_cap = 0;
 
     void clear_unlocked() {
         map.clear();
         slabs.clear();
         loaded_pack_files.clear();
         total_slab_bytes = 0;
+        generation++;
         if (d_digest_buf) {
             cudaFree(d_digest_buf);
             d_digest_buf = nullptr;
             d_digest_cap = 0;
+        }
+        if (d_pch_sigs_buf) {
+            cudaFree(d_pch_sigs_buf);
+            d_pch_sigs_buf = nullptr;
+            d_pch_sigs_cap = 0;
         }
     }
 
@@ -231,21 +250,33 @@ struct TuElfCacheState {
         return d_digest_buf;
     }
 
-    DualSlab* alloc_slab_unlocked(size_t min_bytes) {
+    uint64_t* ensure_pch_sigs_buf_unlocked(size_t n_u64) {
+        if (n_u64 > d_pch_sigs_cap) {
+            if (d_pch_sigs_buf) cudaFree(d_pch_sigs_buf);
+            size_t cap = std::max<size_t>(n_u64 + 32u, 256u);
+            CUDA_CHECK(cudaMalloc(&d_pch_sigs_buf, sizeof(uint64_t) * cap));
+            d_pch_sigs_cap = cap;
+        }
+        return d_pch_sigs_buf;
+    }
+
+    std::shared_ptr<DualSlab> alloc_slab_unlocked(size_t min_bytes) {
         size_t need = align16(min_bytes);
         if (!slabs.empty() && slabs.back()->used + need <= slabs.back()->cap) {
-            return slabs.back().get();
+            return slabs.back();
         }
         size_t cap = std::max<size_t>(DEFAULT_SLAB_BYTES, need + (4ULL << 20));
         cap = (cap + 4095ULL) & ~size_t(4095ULL);
         if (total_slab_bytes + cap > MAX_VRAM_CACHE_BYTES) {
-            // Reset cleanly when exceeding 384 MiB VRAM cache budget
+            // Reset cleanly when exceeding 384 MiB VRAM cache budget.
+            // Any active TuCacheLease still holds shared_ptr<DualSlab> until its consumer finishes!
             map.clear();
             slabs.clear();
             loaded_pack_files.clear();
             total_slab_bytes = 0;
+            generation++;
         }
-        auto sl = std::make_unique<DualSlab>();
+        auto sl = std::make_shared<DualSlab>();
         if (cudaMalloc(&sl->d_base, cap) != cudaSuccess) {
             return nullptr;
         }
@@ -254,8 +285,8 @@ struct TuElfCacheState {
         sl->used    = 0;
         sl->slab_id = g_next_tu_slab_id.fetch_add(1u, std::memory_order_relaxed);
         total_slab_bytes += cap;
-        slabs.push_back(std::move(sl));
-        return slabs.back().get();
+        slabs.push_back(sl);
+        return sl;
     }
 
     bool load_pack_fd_unlocked(
@@ -307,7 +338,7 @@ struct TuElfCacheState {
             return false;
         }
 
-        DualSlab* sl = alloc_slab_unlocked((size_t)hdr.data_bytes);
+        std::shared_ptr<DualSlab> sl = alloc_slab_unlocked((size_t)hdr.data_bytes);
         if (!sl) return false;
         size_t base_off = align16(sl->used);
         uint8_t* h_dst  = sl->h_base.get() + base_off;
@@ -324,16 +355,17 @@ struct TuElfCacheState {
 
         for (const auto& r : recs) {
             if (map.find(r.digest) != map.end()) continue;
-            auto ent = std::make_unique<TuCacheEntry>();
-            ent->digest     = r.digest;
-            ent->d_ptr      = (r.elf_size > 0u) ? (d_dst + r.slab_off) : nullptr;
-            ent->h_ptr      = (r.elf_size > 0u) ? (h_dst + r.slab_off) : nullptr;
-            ent->elf_size   = r.elf_size;
-            ent->text_size  = r.text_size;
-            ent->tok_count  = r.tok_count;
-            ent->func_count = r.func_count;
-            ent->origin     = r.origin;
-            map.emplace(r.digest, std::move(ent));
+            auto rec = std::make_unique<TuCacheRecord>();
+            rec->entry.digest     = r.digest;
+            rec->entry.d_ptr      = (r.elf_size > 0u) ? (d_dst + r.slab_off) : nullptr;
+            rec->entry.h_ptr      = (r.elf_size > 0u) ? (h_dst + r.slab_off) : nullptr;
+            rec->entry.elf_size   = r.elf_size;
+            rec->entry.text_size  = r.text_size;
+            rec->entry.tok_count  = r.tok_count;
+            rec->entry.func_count = r.func_count;
+            rec->entry.origin     = r.origin;
+            rec->owner            = sl;
+            map.emplace(r.digest, std::move(rec));
         }
         loaded_pack_files.insert(fname);
         if (from_l2) {
@@ -485,26 +517,93 @@ void compute_wave_tu_digests(
     uint32_t compile_flags,
     uint64_t pch_sig_lo,
     uint64_t pch_sig_hi,
-    std::vector<TuDigest256>& out_digests)
+    std::vector<TuDigest256>& out_digests,
+    const std::pair<uint64_t, uint64_t>* per_pch_sigs,
+    uint32_t num_pch_sigs,
+    uint64_t extra_wave_salt)
 {
     out_digests.resize(num_tus);
     if (num_tus == 0u) return;
 
     uint64_t salt[4] = {};
-    compute_env_salt(compile_flags, salt);
+    compute_env_salt(compile_flags, extra_wave_salt, salt);
 
     TuElfCacheState& st = global_tu_cache();
     TuDigest256* d_out = nullptr;
+    uint64_t* d_pch_sigs = nullptr;
     {
         std::lock_guard<std::mutex> lk(st.mtx);
         d_out = st.ensure_digest_buf_unlocked(num_tus);
+        if (per_pch_sigs != nullptr && num_pch_sigs > 0u) {
+            d_pch_sigs = st.ensure_pch_sigs_buf_unlocked((size_t)num_pch_sigs * 2u);
+        }
+    }
+
+    if (d_pch_sigs != nullptr && num_pch_sigs > 0u) {
+        std::vector<uint64_t> h_sigs((size_t)num_pch_sigs * 2u);
+        for (uint32_t k = 0; k < num_pch_sigs; k++) {
+            h_sigs[(size_t)k * 2u + 0u] = per_pch_sigs[k].first;
+            h_sigs[(size_t)k * 2u + 1u] = per_pch_sigs[k].second;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_pch_sigs, h_sigs.data(), sizeof(uint64_t) * h_sigs.size(),
+                                   cudaMemcpyHostToDevice, 0));
     }
 
     launch_merkle_sha256_pp_tus(
         d_src, d_tus, d_tu_pch_id, num_tus,
         salt[0], salt[1], salt[2], salt[3],
-        pch_sig_lo, pch_sig_hi, d_out);
+        pch_sig_lo, pch_sig_hi, d_out,
+        d_pch_sigs, d_pch_sigs ? num_pch_sigs : 0u);
     CUDA_CHECK(cudaMemcpy(out_digests.data(), d_out, sizeof(TuDigest256) * num_tus, cudaMemcpyDeviceToHost));
+}
+
+uint64_t current_tu_cache_generation() {
+    TuElfCacheState& st = global_tu_cache();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    return st.generation;
+}
+
+uint32_t acquire_tu_cache_lease(
+    const std::vector<TuDigest256>& digests,
+    bool allow_persistent_load,
+    TuCacheLease& out_lease,
+    std::vector<uint8_t>* out_hit_mask)
+{
+    out_lease.reset();
+    const size_t n = digests.size();
+    if (out_hit_mask) out_hit_mask->assign(n, 0u);
+    if (n == 0u) return 0u;
+
+    TuElfCacheState& st = global_tu_cache();
+    std::lock_guard<std::mutex> lk(st.mtx);
+
+    uint32_t hits = 0u;
+    for (size_t i = 0; i < n; i++) {
+        if (st.map.find(digests[i]) != st.map.end()) hits++;
+    }
+    if (hits < n && allow_persistent_load) {
+        st.try_load_persistent_packs_unlocked(digests);
+    }
+
+    out_lease.generation = st.generation;
+    out_lease.entries.resize(n);
+    std::unordered_set<const DualSlab*> seen_slabs;
+    seen_slabs.reserve(8u);
+
+    hits = 0u;
+    for (size_t i = 0; i < n; i++) {
+        auto it = st.map.find(digests[i]);
+        if (it != st.map.end()) {
+            const TuCacheRecord& rec = *it->second;
+            out_lease.entries[i] = rec.entry;
+            if (rec.owner && seen_slabs.insert(rec.owner.get()).second) {
+                out_lease.pinned_slabs.push_back(rec.owner);
+            }
+            if (out_hit_mask) (*out_hit_mask)[i] = 1u;
+            hits++;
+        }
+    }
+    return hits;
 }
 
 uint32_t lookup_wave_tu_cache(
@@ -524,7 +623,7 @@ uint32_t lookup_wave_tu_cache(
     for (size_t i = 0; i < n; i++) {
         auto it = st.map.find(digests[i]);
         if (it != st.map.end()) {
-            out_hits[i] = it->second.get();
+            out_hits[i] = &it->second->entry;
             mem_hits++;
         }
     }
@@ -537,7 +636,7 @@ uint32_t lookup_wave_tu_cache(
     for (size_t i = 0; i < n; i++) {
         auto it = st.map.find(digests[i]);
         if (it != st.map.end()) {
-            out_hits[i] = it->second.get();
+            out_hits[i] = &it->second->entry;
             hits++;
         }
     }
@@ -567,7 +666,7 @@ bool store_wave_tu_cache(
     TuElfCacheState& st = global_tu_cache();
     std::lock_guard<std::mutex> lk(st.mtx);
 
-    DualSlab* sl = st.alloc_slab_unlocked(total_packed);
+    std::shared_ptr<DualSlab> sl = st.alloc_slab_unlocked(total_packed);
     if (!sl) return false;
 
     const size_t slab_base_off = align16(sl->used);
@@ -725,19 +824,20 @@ bool store_wave_tu_cache(
         const auto& r = recs[i];
         auto it = st.map.find(r.digest);
         if (it == st.map.end()) {
-            auto ent = std::make_unique<TuCacheEntry>();
-            ent->digest     = r.digest;
-            ent->d_ptr      = (r.elf_size > 0u) ? (d_pack + r.slab_off) : nullptr;
-            ent->h_ptr      = (r.elf_size > 0u) ? (h_pack + r.slab_off) : nullptr;
-            ent->elf_size   = r.elf_size;
-            ent->text_size  = r.text_size;
-            ent->tok_count  = r.tok_count;
-            ent->func_count = r.func_count;
-            ent->origin     = r.origin;
-            auto ins = st.map.emplace(r.digest, std::move(ent));
-            out_entries[i] = ins.first->second.get();
+            auto rec = std::make_unique<TuCacheRecord>();
+            rec->entry.digest     = r.digest;
+            rec->entry.d_ptr      = (r.elf_size > 0u) ? (d_pack + r.slab_off) : nullptr;
+            rec->entry.h_ptr      = (r.elf_size > 0u) ? (h_pack + r.slab_off) : nullptr;
+            rec->entry.elf_size   = r.elf_size;
+            rec->entry.text_size  = r.text_size;
+            rec->entry.tok_count  = r.tok_count;
+            rec->entry.func_count = r.func_count;
+            rec->entry.origin     = r.origin;
+            rec->owner            = sl;
+            auto ins = st.map.emplace(r.digest, std::move(rec));
+            out_entries[i] = &ins.first->second->entry;
         } else {
-            out_entries[i] = it->second.get();
+            out_entries[i] = &it->second->entry;
         }
     }
 
@@ -803,6 +903,22 @@ uint64_t immutable_id_for_hptr(const uint8_t* h_ptr) {
         }
     }
     return 0u;
+}
+
+std::vector<TuSlabRange> snapshot_slab_ranges() {
+    std::vector<TuSlabRange> out;
+    TuElfCacheState& st = global_tu_cache();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    out.reserve(st.slabs.size());
+    for (const auto& sl : st.slabs) {
+        if (!sl || !sl->h_base || sl->used == 0) continue;
+        out.push_back(TuSlabRange{
+            reinterpret_cast<uintptr_t>(sl->h_base.get()),
+            sl->used,
+            sl->slab_id
+        });
+    }
+    return out;
 }
 
 } // namespace tucache

@@ -64,6 +64,7 @@ struct VramLinkArena {
     std::vector<VramSlab>                           slabs;
     std::vector<std::vector<uint8_t>>               host_slabs;        // Retains packed host mirrors for zero-copy kernel link
     std::vector<std::vector<uint8_t>>               hybrid_owned_objs; // Zero-copy moved HybridRamObj buffers in kernel link mode
+    std::vector<std::shared_ptr<void>>              pinned_tu_slabs;   // Owning leases keeping TuCache DualSlabs alive through link!
     std::vector<std::unique_ptr<VramViewWaveSlab>>  view_slabs;        // Per-wave VramObjView host metadata slabs (stable across waves!)
     std::vector<void*>                              view_ready_events; // Reusable cudaEvent_t pool for wave completion events
     size_t                                          view_ready_used = 0;

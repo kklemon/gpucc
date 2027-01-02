@@ -1,9 +1,12 @@
 #include "host/vfs/vfs_cache.hpp"
 #include "core/dev_utils.cuh"
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/inotify.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -63,6 +66,12 @@ void DaemonVfsCache::put_file(const std::string& np, std::shared_ptr<DaemonCache
     auto& sh = fshards[shard_of(np)];
     std::lock_guard<std::mutex> lk(sh.mtx);
     sh.map[np] = std::move(cf);
+}
+
+void DaemonVfsCache::erase_file(const std::string& np) {
+    auto& sh = fshards[shard_of(np)];
+    std::lock_guard<std::mutex> lk(sh.mtx);
+    sh.map.erase(np);
 }
 
 bool DaemonVfsCache::find_missing(const std::string& np, DaemonMissingEntry& out) {
@@ -317,6 +326,7 @@ void DaemonVfsSnapshot::close_inotify() const {
         inotify_fd = -1;
     }
     inotify_armed = false;
+    inotify_wd_to_dir.clear();
 }
 
 void DaemonVfsSnapshot::arm_inotify() {
@@ -364,12 +374,16 @@ void DaemonVfsSnapshot::arm_inotify() {
         }
     }
 
+    std::unordered_map<int, std::string> wd_map;
+    wd_map.reserve(watch_dirs.size() * 2u + 16u);
     bool all_ok = true;
     for (const auto& d : watch_dirs) {
-        if (::inotify_add_watch(ifd, d.c_str(), mask) < 0) {
+        int wd = ::inotify_add_watch(ifd, d.c_str(), mask);
+        if (wd < 0) {
             all_ok = false;
             break;
         }
+        wd_map[wd] = d;
     }
     if (!all_ok) {
         ::close(ifd);
@@ -378,6 +392,7 @@ void DaemonVfsSnapshot::arm_inotify() {
 
     inotify_fd = ifd;
     inotify_armed = true;
+    inotify_wd_to_dir = std::move(wd_map);
 }
 
 void DaemonVfsSnapshot::build_validation_plan() {
@@ -390,6 +405,7 @@ void DaemonVfsSnapshot::invalidate(bool release_slab) {
     valid = false;
     req_key_hash = 0;
     vfs_stat_hash = 0;
+    vfs_generation = 0;
     req_key.clear();
     tracked_files.clear();
     tracked_dirs.clear();
@@ -397,7 +413,9 @@ void DaemonVfsSnapshot::invalidate(bool release_slab) {
     val_units.clear();
     cached_tu_fids.clear();
     cached_tu_weights.clear();
+    cached_tu_deps.clear();
     cached_pch_plan = {};
+    pch_closure_sigs.clear();
     memset(&cached_vfs, 0, sizeof(cached_vfs));
     pch_sig_lo = 0;
     pch_sig_hi = 0;
@@ -429,4 +447,211 @@ bool DaemonVfsSnapshot::validate_disk_unchanged() const {
         // An event occurred (possibly an edit or an unrelated file in the dir): verify with full parallel stat!
     }
     return validate_tracked_disk_unchanged(tracked_files, tracked_dirs, dir_file_order, val_units);
+}
+
+bool DaemonVfsSnapshot::validate_disk_detailed(VfsValidationReport& out_report) const {
+    out_report = VfsValidationReport{};
+    if (!valid || !cached_vfs.d_data) {
+        out_report.uncertain_coverage = true;
+        return false;
+    }
+
+    const char* force_unc = std::getenv("GPUCC_MANIFEST_FORCE_UNCERTAIN");
+    if (force_unc && force_unc[0] && std::strcmp(force_unc, "0") != 0) {
+        out_report.uncertain_coverage = true;
+    }
+
+    std::unordered_set<std::string> touched_set;
+    if (inotify_armed && inotify_fd >= 0) {
+        alignas(struct inotify_event) char evbuf[4096];
+        ssize_t r = ::read(inotify_fd, evbuf, sizeof(evbuf));
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!out_report.uncertain_coverage) {
+                // Zero kernel filesystem events on any watched directory -> 100% unchanged (~1 us)!
+                out_report.unchanged = true;
+                return true;
+            }
+        } else {
+            bool need_disarm = (r <= 0 && errno != EINTR);
+            if (need_disarm) out_report.uncertain_coverage = true;
+            while (r > 0) {
+                ssize_t pos = 0;
+                while (pos + (ssize_t)sizeof(struct inotify_event) <= r) {
+                    const auto* ev = reinterpret_cast<const struct inotify_event*>(evbuf + pos);
+                    if (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) {
+                        need_disarm = true;
+                        out_report.uncertain_coverage = true;
+                    }
+                    if (ev->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) {
+                        // A directory entry was created/deleted/renamed: could shadow an earlier -I header
+                        out_report.uncertain_coverage = true;
+                    }
+                    auto wit = inotify_wd_to_dir.find(ev->wd);
+                    if (wit != inotify_wd_to_dir.end() && ev->len > 0 && ev->name[0] != '\0') {
+                        std::string full = (wit->second == "/")
+                                               ? ("/" + std::string(ev->name))
+                                               : (wit->second + "/" + std::string(ev->name));
+                        touched_set.insert(std::move(full));
+                    }
+                    pos += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+                }
+                r = ::read(inotify_fd, evbuf, sizeof(evbuf));
+            }
+            if (need_disarm) close_inotify();
+        }
+    } else if (!tracked_dirs.empty() || !tracked_files.empty()) {
+        // Watcher not armed -> rely on full stat below (still exact for tracked files & dir mtimes)
+    }
+
+    if (!touched_set.empty()) {
+        out_report.inotify_touched_paths.assign(touched_set.begin(), touched_set.end());
+        std::sort(out_report.inotify_touched_paths.begin(), out_report.inotify_touched_paths.end());
+    }
+
+    // Full stat sweep collecting EVERY changed file and directory index (never short-circuiting!)
+    std::mutex out_mtx;
+    auto record_file = [&](uint32_t fi) {
+        std::lock_guard<std::mutex> lk(out_mtx);
+        out_report.changed_file_indices.push_back(fi);
+    };
+    auto record_dir = [&](uint32_t di) {
+        std::lock_guard<std::mutex> lk(out_mtx);
+        out_report.changed_dir_indices.push_back(di);
+    };
+
+    auto stat_matches_file = [&](const VfsTrackedFile& tf, const struct stat& st) -> bool {
+        if (!S_ISREG(st.st_mode) ||
+            st.st_dev != tf.st_dev || st.st_ino != tf.st_ino ||
+            st.st_size != tf.st_size ||
+            st.st_mtim.tv_sec != tf.mtime_sec || st.st_mtim.tv_nsec != tf.mtime_nsec) {
+            return false;
+        }
+        // Catch sub-millisecond same-size in-place edits signaled by inotify even when coarse mtime matches!
+        if (!touched_set.empty() && touched_set.count(tf.path) != 0) {
+            return false;
+        }
+        return true;
+    };
+
+    if (val_units.empty()) {
+        for (uint32_t i = 0; i < (uint32_t)tracked_files.size(); i++) {
+            const auto& tf = tracked_files[i];
+            struct stat st{};
+            if (::stat(tf.path.c_str(), &st) != 0 || !stat_matches_file(tf, st)) {
+                record_file(i);
+            }
+        }
+        for (uint32_t d = 0; d < (uint32_t)tracked_dirs.size(); d++) {
+            const auto& td = tracked_dirs[d];
+            struct stat st{};
+            bool ex = (::stat(td.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+            if (ex != td.exists ||
+                (ex && (st.st_dev != td.st_dev || st.st_ino != td.st_ino ||
+                        st.st_mtim.tv_sec != td.mtime_sec || st.st_mtim.tv_nsec != td.mtime_nsec))) {
+                record_dir(d);
+            }
+        }
+    } else {
+        auto scan_unit = [&](const VfsValWorkUnit& u) {
+            if (u.dir_idx < 0) {
+                for (uint32_t p = u.file_lo; p < u.file_hi; p++) {
+                    uint32_t fi = dir_file_order[p];
+                    const auto& tf = tracked_files[fi];
+                    struct stat st{};
+                    if (::stat(tf.path.c_str(), &st) != 0 || !stat_matches_file(tf, st)) {
+                        record_file(fi);
+                    }
+                }
+                return;
+            }
+            const uint32_t di = (uint32_t)u.dir_idx;
+            const auto& td = tracked_dirs[di];
+            const uint32_t nfiles = u.file_hi - u.file_lo;
+            if (!td.exists) {
+                struct stat st{};
+                bool ex = (::stat(td.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+                if (ex) record_dir(di);
+                return;
+            }
+            if (nfiles == 0u) {
+                struct stat st{};
+                if (::stat(td.path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+                    (td.st_ino != 0 && (st.st_dev != td.st_dev || st.st_ino != td.st_ino)) ||
+                    st.st_mtim.tv_sec != td.mtime_sec || st.st_mtim.tv_nsec != td.mtime_nsec) {
+                    record_dir(di);
+                }
+                return;
+            }
+            if (nfiles == 1u) {
+                if (u.check_dir) {
+                    struct stat dst{};
+                    if (::stat(td.path.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) ||
+                        (td.st_ino != 0 && (dst.st_dev != td.st_dev || dst.st_ino != td.st_ino)) ||
+                        dst.st_mtim.tv_sec != td.mtime_sec || dst.st_mtim.tv_nsec != td.mtime_nsec) {
+                        record_dir(di);
+                    }
+                }
+                uint32_t fi = dir_file_order[u.file_lo];
+                const auto& tf = tracked_files[fi];
+                struct stat fst{};
+                if (::stat(tf.path.c_str(), &fst) != 0 || !stat_matches_file(tf, fst)) {
+                    record_file(fi);
+                }
+                return;
+            }
+
+            int dfd = ::open(td.path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (dfd < 0) {
+                if (u.check_dir) record_dir(di);
+                for (uint32_t p = u.file_lo; p < u.file_hi; p++) record_file(dir_file_order[p]);
+                return;
+            }
+            if (u.check_dir) {
+                struct stat dst{};
+                if (::fstat(dfd, &dst) != 0 || !S_ISDIR(dst.st_mode) ||
+                    (td.st_ino != 0 && (dst.st_dev != td.st_dev || dst.st_ino != td.st_ino)) ||
+                    dst.st_mtim.tv_sec != td.mtime_sec || dst.st_mtim.tv_nsec != td.mtime_nsec) {
+                    record_dir(di);
+                }
+            }
+            for (uint32_t p = u.file_lo; p < u.file_hi; p++) {
+                uint32_t fi = dir_file_order[p];
+                const auto& tf = tracked_files[fi];
+                struct stat fst{};
+                if (::fstatat(dfd, tf.basename.c_str(), &fst, 0) != 0 || !stat_matches_file(tf, fst)) {
+                    record_file(fi);
+                }
+            }
+            ::close(dfd);
+        };
+
+        const size_t nu = val_units.size();
+        if (nu <= 8 && tracked_files.size() <= 32) {
+            for (size_t i = 0; i < nu; i++) scan_unit(val_units[i]);
+        } else {
+            size_t chunk = (nu >= 256) ? 4u : 1u;
+            global_vfs_pool().parallel_for_chunks(nu, chunk, [&](size_t lo, size_t hi) {
+                for (size_t i = lo; i < hi; i++) scan_unit(val_units[i]);
+            }, 4);
+        }
+    }
+
+    std::sort(out_report.changed_file_indices.begin(), out_report.changed_file_indices.end());
+    out_report.changed_file_indices.erase(
+        std::unique(out_report.changed_file_indices.begin(), out_report.changed_file_indices.end()),
+        out_report.changed_file_indices.end());
+    std::sort(out_report.changed_dir_indices.begin(), out_report.changed_dir_indices.end());
+    out_report.changed_dir_indices.erase(
+        std::unique(out_report.changed_dir_indices.begin(), out_report.changed_dir_indices.end()),
+        out_report.changed_dir_indices.end());
+
+    if (!out_report.changed_dir_indices.empty()) {
+        out_report.uncertain_coverage = true;
+    }
+
+    out_report.unchanged =
+        !out_report.uncertain_coverage &&
+        out_report.changed_file_indices.empty() &&
+        out_report.changed_dir_indices.empty();
+    return out_report.unchanged;
 }

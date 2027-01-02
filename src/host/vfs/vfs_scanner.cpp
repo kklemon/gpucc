@@ -132,9 +132,46 @@ std::string HostVfsBuilder::make_abs(const std::string& p) const {
     return r;
 }
 
+// Fast 64-bit word-wise content hash for sound same-size/same-tick edit detection
+static inline uint64_t fast_content_hash64(const char* data, size_t len) {
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t)len;
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        memcpy(&w, data + i, 8);
+        h ^= w;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= (h >> 31);
+    }
+    for (; i < len; i++) {
+        h ^= (uint8_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static inline bool detect_volatile_builtins(const char* data, size_t len) {
+    if (len < 8) return false;
+    if (::memmem(data, len, "__DATE__", 8) != nullptr) return true;
+    const char* p = static_cast<const char*>(::memmem(data, len, "__TIME", 6));
+    while (p != nullptr) {
+        size_t rem = (size_t)((data + len) - p);
+        if (rem >= 8 && memcmp(p, "__TIME__", 8) == 0) return true;
+        if (rem >= 13 && memcmp(p, "__TIMESTAMP__", 13) == 0) return true;
+        p += 6;
+        rem = (size_t)((data + len) - p);
+        p = (rem >= 6) ? static_cast<const char*>(::memmem(p, rem, "__TIME", 6)) : nullptr;
+    }
+    return false;
+}
+
 // Fast Single-Pass AVX2 Scanner: '\r' -> ' ' AND extract #include/#define
-void HostVfsBuilder::scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector<VfsIncReq>& reqs) {
+void HostVfsBuilder::scan_cr_and_includes_avx2(
+    char* buf, size_t rd, std::vector<VfsIncReq>& reqs,
+    bool* out_has_dynamic_include)
+{
     reqs.clear();
+    if (out_has_dynamic_include) *out_has_dynamic_include = false;
     char* const base = buf;
     char* const end = buf + rd;
     bool seen_def = false;
@@ -182,7 +219,10 @@ void HostVfsBuilder::scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector
         if (p >= le) return;
         char open_ch = *p;
         char close_ch = (open_ch == '"') ? '"' : (open_ch == '<' ? '>' : 0);
-        if (!close_ch) return;
+        if (!close_ch) {
+            if (out_has_dynamic_include) *out_has_dynamic_include = true;
+            return;
+        }
         p++;
         const char* ns = p;
         const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
@@ -445,7 +485,10 @@ HostVfsBuilder::RawFileBuf HostVfsBuilder::read_and_guard_file(
     buf.data()[rd + 1] = '\0';
 
     std::vector<VfsIncReq> incs;
-    scan_cr_and_includes_avx2(buf.data(), rd, incs);
+    bool has_dyn_inc = false;
+    scan_cr_and_includes_avx2(buf.data(), rd, incs, &has_dyn_inc);
+    uint64_t chash = fast_content_hash64(buf.data(), rd);
+    bool has_vol = detect_volatile_builtins(buf.data(), rd);
 
     uint64_t g_hash = 0;
     std::string g_name;
@@ -460,6 +503,9 @@ HostVfsBuilder::RawFileBuf HostVfsBuilder::read_and_guard_file(
         cf->st_size = st.st_size;
         cf->mtime_sec = st.st_mtim.tv_sec;
         cf->mtime_nsec = st.st_mtim.tv_nsec;
+        cf->content_hash = chash;
+        cf->has_volatile_builtin = has_vol;
+        cf->has_dynamic_include = has_dyn_inc;
         cf->data = std::move(buf);
         cf->rd_len = (uint32_t)rd;
         cf->g_hash = g_hash;
@@ -479,6 +525,9 @@ HostVfsBuilder::RawFileBuf HostVfsBuilder::read_and_guard_file(
         rf.st_size = st.st_size;
         rf.mtime_sec = st.st_mtim.tv_sec;
         rf.mtime_nsec = st.st_mtim.tv_nsec;
+        rf.content_hash = chash;
+        rf.has_volatile_builtin = has_vol;
+        rf.has_dynamic_include = has_dyn_inc;
         rf.has_stat = true;
     }
     rf.ok = true;
@@ -540,6 +589,9 @@ int32_t HostVfsBuilder::commit_raw_file(RawFileBuf& rf, std::queue<int32_t>& bfs
         pl.st_size = pl.cached->st_size;
         pl.mtime_sec = pl.cached->mtime_sec;
         pl.mtime_nsec = pl.cached->mtime_nsec;
+        pl.content_hash = pl.cached->content_hash;
+        pl.has_volatile_builtin = pl.cached->has_volatile_builtin;
+        pl.has_dynamic_include = pl.cached->has_dynamic_include;
         pl.has_stat = true;
     } else {
         pl.owned_bytes = std::move(rf.data);
@@ -552,6 +604,9 @@ int32_t HostVfsBuilder::commit_raw_file(RawFileBuf& rf, std::queue<int32_t>& bfs
         pl.st_size = rf.st_size;
         pl.mtime_sec = rf.mtime_sec;
         pl.mtime_nsec = rf.mtime_nsec;
+        pl.content_hash = rf.content_hash;
+        pl.has_volatile_builtin = rf.has_volatile_builtin;
+        pl.has_dynamic_include = rf.has_dynamic_include;
         pl.has_stat = rf.has_stat;
     }
     payloads.push_back(std::move(pl));

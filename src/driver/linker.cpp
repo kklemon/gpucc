@@ -202,6 +202,7 @@ void VramLinkArena::reset(size_t num_compiled_tus) {
     for (auto& s : slabs) s.used = 0;
     host_slabs.clear();
     hybrid_owned_objs.clear();
+    pinned_tu_slabs.clear();
     view_slabs.clear();
     view_ready_used = 0;
     view_pinned_host_used = 0;
@@ -270,6 +271,7 @@ void VramLinkArena::release_all() {
     view_slabs.clear();
     host_slabs.clear();
     hybrid_owned_objs.clear();
+    pinned_tu_slabs.clear();
     compiled_tu_objs.clear();
 }
 
@@ -965,6 +967,9 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         else { b2_host_only_n++; b2_host_only_b += d.size; }
     };
 
+    const std::vector<gpucc::tucache::TuSlabRange> tu_slab_ranges =
+        views_on ? gpucc::tucache::snapshot_slab_ranges() : std::vector<gpucc::tucache::TuSlabRange>{};
+
     auto push_vram_mem_obj = [&](const VramObjDesc& d, bool whole_ar, int grp_id) {
         if (views_on && !verify_views && d.view && d.view->valid) {
             note_b2(d, true);
@@ -980,7 +985,7 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         bool is_trans = false;
         if (views_on) {
             if (d.origin <= 2u) {
-                imm_id = gpucc::tucache::immutable_id_for_hptr(hp);
+                imm_id = gpucc::tucache::lookup_immutable_id(tu_slab_ranges, hp);
                 if (imm_id == 0u) is_trans = true;
             }
         }

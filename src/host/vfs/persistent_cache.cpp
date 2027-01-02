@@ -43,7 +43,7 @@ static constexpr uint32_t SHA256_K[64] = {
 inline uint32_t sha_rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
 
 static constexpr uint32_t VFS_CACHE_MAGIC   = 0x53465647u; // "GVFS"
-static constexpr uint32_t VFS_CACHE_VERSION = 2u;
+static constexpr uint32_t VFS_CACHE_VERSION = 3u;
 static constexpr uint32_t PCH_CACHE_MAGIC   = 0x48435047u; // "GPCH"
 static constexpr uint32_t PCH_CACHE_VERSION = 2u;
 static constexpr size_t   CACHE_MAX_ENTRIES = 128u;
@@ -847,11 +847,15 @@ bool try_open_and_validate_persistent_vfs(
     out_handle.tracked_files.resize(nf);
     for (uint32_t i = 0; i < nf; i++) {
         auto& tf = out_handle.tracked_files[i];
+        uint8_t flags = 0;
         if (!br.str(tf.path) || !br.pod(tf.st_dev) || !br.pod(tf.st_ino) ||
-            !br.pod(tf.st_size) || !br.pod(tf.mtime_sec) || !br.pod(tf.mtime_nsec)) {
+            !br.pod(tf.st_size) || !br.pod(tf.mtime_sec) || !br.pod(tf.mtime_nsec) ||
+            !br.pod(tf.content_hash) || !br.pod(flags)) {
             ::close(fd);
             return false;
         }
+        tf.has_volatile_builtin = (flags & 1u) != 0u;
+        tf.has_dynamic_include  = (flags & 2u) != 0u;
     }
     out_handle.tracked_dirs.resize(nd);
     for (uint32_t i = 0; i < nd; i++) {
@@ -904,6 +908,22 @@ bool try_open_and_validate_persistent_vfs(
     out_handle.pch_plan.tu_pch_id.resize(npid);
     for (uint32_t i = 0; i < npid; i++) {
         if (!br.pod(out_handle.pch_plan.tu_pch_id[i])) { ::close(fd); return false; }
+    }
+    uint32_t npcs = 0, ntud = 0;
+    if (!br.pod(npcs) || !br.pod(ntud)) { ::close(fd); return false; }
+    out_handle.pch_closure_sigs.resize(npcs);
+    for (uint32_t i = 0; i < npcs; i++) {
+        if (!br.pod(out_handle.pch_closure_sigs[i].lo) ||
+            !br.pod(out_handle.pch_closure_sigs[i].hi)) { ::close(fd); return false; }
+    }
+    out_handle.tu_deps.resize(ntud);
+    for (uint32_t i = 0; i < ntud; i++) {
+        uint8_t dflags = 0;
+        if (!br.pod(out_handle.tu_deps[i].hash_lo) ||
+            !br.pod(out_handle.tu_deps[i].hash_hi) ||
+            !br.pod(dflags)) { ::close(fd); return false; }
+        out_handle.tu_deps[i].has_volatile_builtin = (dflags & 1u) != 0u;
+        out_handle.tu_deps[i].has_dynamic_include  = (dflags & 2u) != 0u;
     }
 
     out_handle.fd                 = fd;
@@ -994,7 +1014,9 @@ void save_persistent_vfs(
     const std::vector<uint64_t>&       tu_tail_weights,
     const MultiPchPlan&                pch_plan,
     uint64_t pch_sig_lo,
-    uint64_t pch_sig_hi)
+    uint64_t pch_sig_hi,
+    const std::vector<PchClosureSig>* pch_closure_sigs,
+    const std::vector<TuDepInfo>* tu_deps)
 {
     if (!is_cache_enabled() || req_key.empty() || !vfs_b.upload_ptr || vfs_b.upload_total_bytes == 0) return;
     // Only persist substantial multi-file VFS trees (>= 64 files or >= 2 MiB) so tiny single-file compiles stay lean
@@ -1006,7 +1028,7 @@ void save_persistent_vfs(
     std::string l2_dir = get_l2_cache_dir();
 
     BinWriter bw;
-    bw.buf.reserve(tracked_files.size() * 64u + tracked_dirs.size() * 48u + 4096u);
+    bw.buf.reserve(tracked_files.size() * 72u + tracked_dirs.size() * 48u + 4096u);
     bw.pod((uint32_t)tracked_files.size());
     bw.pod((uint32_t)tracked_dirs.size());
     bw.pod((uint32_t)all_tu_fids.size());
@@ -1020,6 +1042,9 @@ void save_persistent_vfs(
         bw.str(tf.path);
         bw.pod(tf.st_dev); bw.pod(tf.st_ino); bw.pod(tf.st_size);
         bw.pod(tf.mtime_sec); bw.pod(tf.mtime_nsec);
+        bw.pod(tf.content_hash);
+        uint8_t flags = (tf.has_volatile_builtin ? 1u : 0u) | (tf.has_dynamic_include ? 2u : 0u);
+        bw.pod(flags);
     }
     for (const auto& td : tracked_dirs) {
         bw.str(td.path);
@@ -1037,6 +1062,21 @@ void save_persistent_vfs(
     }
     for (int32_t v : pch_plan.synth_fids) bw.pod(v);
     for (int8_t v : pch_plan.tu_pch_id) bw.pod(v);
+    uint32_t npcs = pch_closure_sigs ? (uint32_t)pch_closure_sigs->size() : 0u;
+    uint32_t ntud = tu_deps ? (uint32_t)tu_deps->size() : 0u;
+    bw.pod(npcs);
+    bw.pod(ntud);
+    for (uint32_t i = 0; i < npcs; i++) {
+        bw.pod((*pch_closure_sigs)[i].lo);
+        bw.pod((*pch_closure_sigs)[i].hi);
+    }
+    for (uint32_t i = 0; i < ntud; i++) {
+        bw.pod((*tu_deps)[i].hash_lo);
+        bw.pod((*tu_deps)[i].hash_hi);
+        uint8_t dflags = ((*tu_deps)[i].has_volatile_builtin ? 1u : 0u) |
+                         ((*tu_deps)[i].has_dynamic_include  ? 2u : 0u);
+        bw.pod(dflags);
+    }
 
     VfsCacheFileHeader hdr{};
     hdr.magic              = VFS_CACHE_MAGIC;

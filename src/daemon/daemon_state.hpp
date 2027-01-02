@@ -1,5 +1,6 @@
 #pragma once
 #include "core/compiler_api.hpp"
+#include "daemon/compile_manifest.hpp"
 #include "daemon/daemon_link_cache.hpp"
 #include "driver/gpu_link_bridge.hpp"
 #include "host/vfs/vfs_cache.hpp"
@@ -35,6 +36,7 @@ struct DaemonState {
     DaemonVfsSnapshot vfs_snaps[VFS_LRU_SLOTS];
     DaemonPchSlot     pch_slots[PCH_LRU_SLOTS];
     uint64_t          lru_clock = 0;
+    uint64_t          vfs_gen_clock = 0;
 
     // Tracks which VFS + Multi-PCH states currently reside inside global g_pp_cache
     const char*       active_pp_vfs_data  = nullptr;
@@ -58,6 +60,10 @@ struct DaemonState {
     // Persistent In-VRAM Compile->Link Arena & External Object/Archive VRAM Cache
     VramLinkArena     link_arena;
     DaemonLinkCache   link_cache;
+
+    // Pre-PP Compile Manifest & Validated Request Generation (consumed by incremental link / replay)
+    gpucc::manifest::CompileManifest        compile_manifest;
+    gpucc::manifest::ValidatedCompileResult last_validated_compile;
 
     void clear_active_pp();
     bool active_pp_pch_matches(const char* vfs_data, uint32_t npchs, uint32_t cflags, uint64_t lo, uint64_t hi) const;
