@@ -108,6 +108,7 @@ static int g_arr[] = { [2] = 30, [0] = 10, [1] = 20, [3] = 40 };
 static const char *g_str = "hello_gpucc";
 static int *g_ptr = &g_arr[2];
 static binop_fn g_ops[2] = { op_add, op_mul };
+static size_t (*g_ext_strlen)(const char *) = strlen;
 
 // 6. Many arguments (>6 int regs + >8 float regs -> stack args!)
 static long sum_10_ints(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j) {
@@ -181,6 +182,7 @@ int main(void) {
     CHECK(fib(12) == 144, "recursion fib(12)");
     CHECK(apply_op(op_add, 7, 8) == 15 && apply_op(op_mul, 7, 8) == 56, "fn ptr");
     CHECK(g_ops[0](3, 4) == 7 && g_ops[1](3, 4) == 12, "global fn ptr table");
+    CHECK(g_ext_strlen(g_str) == 11, "global extern fn ptr reloc");
     CHECK(g_arr[0] == 10 && g_arr[2] == 30 && *g_ptr == 30, "global designated init + ptr reloc");
     CHECK(strcmp(g_str, "hello_gpucc") == 0, "global string reloc + glibc strcmp");
 
