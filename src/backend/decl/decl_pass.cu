@@ -259,7 +259,9 @@ __global__ __launch_bounds__(32, 10) void k_arch_d_decl_prescan_giant(
     uint32_t max_giant,
     const uint32_t* __restrict__ d_n_giant,
     PreDeclItem* __restrict__ d_pre_items,
-    uint32_t* __restrict__ d_pre_cnts)
+    uint32_t* __restrict__ d_pre_cnts,
+    uint32_t pre_stride = MAX_PRE_PER_CHUNK,
+    uint32_t decl_exp_flags = 0u)
 {
     uint32_t ng = d_n_giant ? *d_n_giant : max_giant;
     if (ng > max_giant) ng = max_giant;
@@ -281,8 +283,8 @@ __global__ __launch_bounds__(32, 10) void k_arch_d_decl_prescan_giant(
     }
     uint32_t cnt = 0u;
     if (cs < ce) {
-        PreDeclItem* my_out = d_pre_items + (size_t)(g * GIANT_W + w) * MAX_PRE_PER_CHUNK;
-        run_giant_tu_prescan_warp(ts, cs, ce, my_out, MAX_PRE_PER_CHUNK, cnt, lane);
+        PreDeclItem* my_out = d_pre_items + (size_t)(g * GIANT_W + w) * pre_stride;
+        run_giant_tu_prescan_warp(ts, cs, ce, my_out, pre_stride, cnt, lane, (decl_exp_flags & 1u) != 0u);
     }
     if (lane == 0) d_pre_cnts[g * GIANT_W + w] = cnt;
 }
@@ -312,7 +314,10 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
     uint32_t max_def_inits = 0,
     const int32_t* __restrict__ d_tu_giant_idx = nullptr,
     const PreDeclItem* __restrict__ d_pre_items = nullptr,
-    const uint32_t* __restrict__ d_pre_cnts = nullptr)
+    const uint32_t* __restrict__ d_pre_cnts = nullptr,
+    uint32_t* __restrict__ d_tu_prof = nullptr,
+    uint32_t pre_stride = MAX_PRE_PER_CHUNK,
+    uint32_t decl_exp_flags = 0u)
 {
     __shared__ DeclHotCache s_hot;
     __shared__ WarpDeclSmem s_ws;
@@ -320,13 +325,15 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
     uint32_t wid  = blockIdx.x;
     uint32_t lane = threadIdx.x;
     DeclScratch* my_dscr = &d_decl_scratches[wid];
+    bool exp_decl = (decl_exp_flags & 1u) != 0u;
     while (true) {
         if (lane == 0) s_slot = atomicAdd(d_next_tu, 1u);
         __syncwarp();
         uint32_t slot = s_slot;
         if (slot >= num_tus) break;
         uint32_t tu = d_tu_order ? d_tu_order[slot] : slot;
-        uint64_t t0 = (lane == 0 && d_trace) ? clock64() : 0ULL;
+        bool want_prof = (d_trace != nullptr || d_tu_prof != nullptr);
+        uint64_t t0 = (lane == 0 && want_prof) ? clock64() : 0ULL;
         // 32-lane parallel SMEM hot-cache clear (~12 cycles!)
         for (uint32_t i = lane; i < DHC_SYM_CAP; i += 32u) s_hot.sym_meta[i] = 0u;
         for (uint32_t i = lane; i < DHC_TAG_CAP; i += 32u) s_hot.tag_len[i]  = 0u;
@@ -339,7 +346,7 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
             cnt = init_jobs;
         }
         int32_t gidx = (d_tu_giant_idx && d_pre_items && d_pre_cnts) ? d_tu_giant_idx[tu] : -1;
-        const PreDeclItem* my_pre = (gidx >= 0) ? (d_pre_items + (size_t)gidx * GIANT_W * MAX_PRE_PER_CHUNK) : nullptr;
+        const PreDeclItem* my_pre = (gidx >= 0) ? (d_pre_items + (size_t)gidx * GIANT_W * pre_stride) : nullptr;
         const uint32_t*    my_pc  = (gidx >= 0) ? (d_pre_cnts  + (size_t)gidx * GIANT_W) : nullptr;
         uint32_t stats3a[13] = {};
         run_tu_decl_pass_dev_warp(
@@ -348,22 +355,32 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_pass(
             d_deferred, d_deferred_cnt, max_deferred,
             d_def_structs, d_def_struct_cnt, max_def_structs,
             d_def_inits, d_def_init_cnt, max_def_inits,
-            d_trace ? stats3a : nullptr, my_pre, my_pc);
+            want_prof ? stats3a : nullptr, my_pre, my_pc, pre_stride, exp_decl);
         if (lane == 0) {
             d_envs[tu].hot_cache = nullptr;
             d_tu_func_counts[tu] = cnt;
             d_tus[tu].func_count = cnt;
-            if (d_trace) {
+            if (want_prof) {
                 uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
-                if (kclk > atomicMax(d_trace + 0, kclk)) {
+                if (d_trace && kclk > atomicMax(d_trace + 0, kclk)) {
                     d_trace[1] = tu;
                     d_trace[2] = d_tus[tu].tok_count;
                     d_trace[3] = stats3a[0];
                     d_trace[4] = stats3a[1];
                     d_trace[5] = stats3a[2];
                 }
-                if (tu == 0u) {
-                    for (int pi = 0; pi < 10; pi++) d_trace[24 + pi] = stats3a[3 + pi];
+                if (d_tu_prof) {
+                    uint32_t* tp = d_tu_prof + (size_t)tu * 16u;
+                    tp[0]  = kclk;
+                    tp[1]  = d_tus[tu].tok_count;
+                    tp[2]  = (gidx >= 0) ? (uint32_t)(gidx + 1) : 0u;
+                    tp[3]  = stats3a[0];
+                    tp[4]  = stats3a[1];
+                    tp[5]  = stats3a[2];
+                    for (int pi = 0; pi < 7; pi++) tp[6 + pi] = stats3a[3 + pi];
+                    tp[13] = stats3a[10];
+                    tp[14] = stats3a[11];
+                    tp[15] = stats3a[12];
                 }
             }
         }
@@ -603,6 +620,179 @@ __global__ void k_arch_d_layout_deferred_structs_list(
     }
 }
 
+// Fast O(N)-diag Compact Pass 0 & Active-List Passes 1..31 (512-bit bloom + has_anon_agg guard!)
+__global__ void k_arch_d_layout_deferred_structs_pass0_fast(
+    DeferredStructDef* __restrict__ d_def_structs,
+    const uint32_t* __restrict__ d_pend_in,
+    uint32_t n_in,
+    uint32_t orig_n,
+    const uint32_t* __restrict__ d_def_struct_cnt,
+    uint32_t max_def_structs,
+    TuEnv* __restrict__ d_envs,
+    uint32_t* __restrict__ d_pend_out,
+    uint32_t* __restrict__ d_pend_cnt)
+{
+    uint32_t cur_tot = *d_def_struct_cnt;
+    if (cur_tot > max_def_structs) cur_tot = max_def_structs;
+    uint32_t extra = (cur_tot > orig_n) ? (cur_tot - orig_n) : 0u;
+    uint32_t total = n_in + extra;
+    uint32_t lane = threadIdx.x & 31u;
+    for (uint32_t base = (blockIdx.x * blockDim.x) + (threadIdx.x & ~31u); base < total; base += gridDim.x * blockDim.x) {
+        uint32_t slot = base + lane;
+        uint32_t idx = (slot < n_in) ? d_pend_in[slot] : ((slot < total) ? (orig_n + (slot - n_in)) : 0u);
+        bool still_pend = false;
+        if (slot < total) {
+            DeferredStructDef& def = d_def_structs[idx];
+            if (!def.done) {
+                run_deferred_struct_layout_fast_dev(def, d_envs[def.tu_id], false, d_def_structs, 2u);
+                if (!def.done) still_pend = true;
+            }
+        }
+        uint32_t pm = __ballot_sync(0xFFFFFFFFu, still_pend);
+        if (pm != 0u) {
+            uint32_t wbase = 0u;
+            if (lane == 0u) wbase = atomicAdd(d_pend_cnt, (uint32_t)__popc(pm));
+            wbase = __shfl_sync(0xFFFFFFFFu, wbase, 0);
+            if (still_pend) {
+                uint32_t off = (uint32_t)__popc(pm & ((1u << lane) - 1u));
+                if (wbase + off < max_def_structs) d_pend_out[wbase + off] = idx;
+            }
+        }
+    }
+}
+
+__global__ void k_arch_d_layout_deferred_structs_list_fast(
+    DeferredStructDef* __restrict__ d_def_structs,
+    const uint32_t* __restrict__ d_pend_in,
+    uint32_t n_in,
+    uint32_t max_def_structs,
+    TuEnv* __restrict__ d_envs,
+    uint32_t pass_tag,
+    uint32_t force_complete,
+    uint32_t* __restrict__ d_pend_out,
+    uint32_t* __restrict__ d_pend_cnt)
+{
+    uint32_t lane = threadIdx.x & 31u;
+    for (uint32_t base = (blockIdx.x * blockDim.x) + (threadIdx.x & ~31u); base < n_in; base += gridDim.x * blockDim.x) {
+        uint32_t slot = base + lane;
+        uint32_t idx = (slot < n_in) ? d_pend_in[slot] : 0u;
+        bool still_pend = false;
+        if (slot < n_in) {
+            DeferredStructDef& def = d_def_structs[idx];
+            if (!def.done) {
+                run_deferred_struct_layout_fast_dev(def, d_envs[def.tu_id], force_complete != 0u, d_def_structs, (uint8_t)pass_tag);
+                if (!def.done) still_pend = true;
+            }
+        }
+        if (d_pend_out && d_pend_cnt) {
+            uint32_t pm = __ballot_sync(0xFFFFFFFFu, still_pend);
+            if (pm != 0u) {
+                uint32_t wbase = 0u;
+                if (lane == 0u) wbase = atomicAdd(d_pend_cnt, (uint32_t)__popc(pm));
+                wbase = __shfl_sync(0xFFFFFFFFu, wbase, 0);
+                if (still_pend) {
+                    uint32_t off = (uint32_t)__popc(pm & ((1u << lane) - 1u));
+                    if (wbase + off < max_def_structs) d_pend_out[wbase + off] = idx;
+                }
+            }
+        }
+    }
+}
+
+// Post-3Bs Lock-Free Allocator for deferred-struct .bss (pad[0]==251) & braced .data (pad[0]==252) variables!
+__global__ void k_finalize_deferred_var_allocs(
+    TokenStreamSoA ts,
+    DeferredGlobalInit* __restrict__ d_inits,
+    uint32_t n_inits,
+    TuEnv* __restrict__ d_envs)
+{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_inits) return;
+    DeferredGlobalInit di = d_inits[i];
+    if (di.pad[0] != 251u && di.pad[0] != 252u) return;
+
+    TuEnv& env = d_envs[di.tu_id];
+    if (di.decl_tid >= env.max_types || di.sid >= env.max_syms) {
+        d_inits[i].pad[0] = 255u;
+        return;
+    }
+    TypeRec& vt = env.types[di.decl_tid];
+    if (vt.kind == TY_ARRAY && vt.is_complete && vt.base < env.max_types) {
+        const TypeRec& et = env.types[vt.base];
+        uint16_t eal = et.align ? et.align : 1u;
+        if (eal > vt.align) vt.align = eal;
+        vt.size = et.size * vt.array_len;
+    }
+    uint32_t al = (di.al > vt.align) ? di.al : (vt.align ? vt.align : 1u);
+    uint32_t sz = vt.size ? vt.size : 8u;
+    uint32_t cdata_idx = di.doff;
+
+    if (di.pad[0] == 251u) {
+        // Guard against a later initialized definition superseding this tentative definition!
+        if (env.syms[di.sid].val != -1LL) {
+            d_inits[i].pad[0] = 255u;
+            return;
+        }
+        if (di.vsec >= SEC_FIRST_CUSTOM) {
+            uint32_t cs_i = (uint32_t)(di.vsec - SEC_FIRST_CUSTOM);
+            if (env.custom_secs && cs_i < env.max_custom_secs) atomicMax(&env.custom_secs[cs_i].align, al);
+            if (env.cdata_items && cdata_idx != UINT32_MAX && cdata_idx < env.max_cdata_items) {
+                env.cdata_items[cdata_idx].data_off = UINT32_MAX;
+                env.cdata_items[cdata_idx].size     = sz;
+                env.cdata_items[cdata_idx].align    = al;
+            }
+            env.syms[di.sid].val = 0;
+        } else if (di.vsec == SEC_DATA) {
+            uint32_t doff = tu_alloc_aligned_atomic(&env.data_size, env.data_cap, sz, al, env.data);
+            if (doff == UINT32_MAX) doff = 0u;
+            env.syms[di.sid].val = (int64_t)doff;
+        } else if (di.vsec == SEC_RODATA) {
+            uint32_t roff = tu_alloc_aligned_atomic(&env.rodata_size, env.rodata_cap, sz, al, env.rodata);
+            if (roff == UINT32_MAX) roff = 0u;
+            env.syms[di.sid].val = (int64_t)roff;
+        } else {
+            uint32_t boff = tu_alloc_aligned_atomic(&env.bss_size, 0x7FFFFFFFu, sz, al, nullptr);
+            if (boff == UINT32_MAX) boff = 0u;
+            env.syms[di.sid].val = (int64_t)boff;
+        }
+        d_inits[i].pad[0] = 255u;
+        return;
+    }
+
+    // pad[0] == 252u: braced .data initializer -> compute flex size if needed, allocate .data, hand off to Phase 3B-Init!
+    bool need_exact_struct_init = false;
+    if (vt.kind == TY_STRUCT) {
+        if (vt.members_count > 0u) {
+            TokCursor fc{&ts, di.lbrace, di.rbrace + 1u, nullptr};
+            sz += struct_flex_extra_bytes(fc, env, di.decl_tid);
+        }
+        if (di.rbrace <= di.lbrace + 64u) {
+            need_exact_struct_init = true;
+        } else {
+            for (uint32_t m = 0u; m < vt.members_count && vt.members_start + m < env.max_fields; m++) {
+                const FieldRec& f = env.fields[vt.members_start + m];
+                if (f.bit_width > 0u || f.is_anon) { need_exact_struct_init = true; break; }
+            }
+        }
+    }
+    uint32_t doff = tu_alloc_aligned_atomic(&env.data_size, env.data_cap, sz, al, env.data);
+    if (doff == UINT32_MAX) doff = 0u;
+    env.syms[di.sid].val = (int64_t)doff;
+    if (di.vsec >= SEC_FIRST_CUSTOM) {
+        uint32_t cs_i = (uint32_t)(di.vsec - SEC_FIRST_CUSTOM);
+        if (env.custom_secs && cs_i < env.max_custom_secs) atomicMax(&env.custom_secs[cs_i].align, al);
+        if (env.cdata_items && cdata_idx != UINT32_MAX && cdata_idx < env.max_cdata_items) {
+            env.cdata_items[cdata_idx].data_off = doff;
+            env.cdata_items[cdata_idx].size     = sz;
+            env.cdata_items[cdata_idx].align    = al;
+        }
+    }
+    d_inits[i].doff   = doff;
+    d_inits[i].sz     = sz;
+    d_inits[i].al     = al;
+    d_inits[i].pad[0] = need_exact_struct_init ? 2u : 0u;
+}
+
 // Phase 3B (PCH eager): Massively parallel high-occupancy TU-chunked deferred function signature parser across ALL 82 SMs!
 __global__ __launch_bounds__(32, 10) void k_arch_d_decl_deferred_funcs(
     TokenStreamSoA ts,
@@ -670,6 +860,24 @@ __global__ __launch_bounds__(32, 10) void k_arch_d_check_func_redecls(
         const DeferredFuncDecl df = d_deferred[i];
         if (df.prev_ref == UINT32_MAX) continue;
         check_deferred_func_redecl_dev(ts, df, d_envs[df.tu_id], my_pbuf, 8u, d_deferred);
+    }
+}
+
+__global__ __launch_bounds__(32, 10) void k_arch_d_check_func_redecls_fast(
+    TokenStreamSoA ts,
+    DeferredFuncDecl* __restrict__ d_deferred,
+    uint32_t n_def,
+    TuEnv* __restrict__ d_envs)
+{
+    __shared__ FuncParamRec s_pbuf[32 * 8];
+    uint32_t n_chunks = (n_def + 31u) >> 5;
+    FuncParamRec* my_pbuf = s_pbuf + threadIdx.x * 8u;
+    for (uint32_t c = blockIdx.x; c < n_chunks; c += gridDim.x) {
+        uint32_t i = (c << 5) + threadIdx.x;
+        if (i >= n_def) continue;
+        if (__ldg(&d_deferred[i].prev_ref) == UINT32_MAX) continue;
+        const DeferredFuncDecl df = d_deferred[i];
+        check_deferred_func_redecl_fast_dev(ts, df, d_envs[df.tu_id], my_pbuf, 8u, d_deferred);
     }
 }
 
@@ -959,6 +1167,20 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_deferred_inits(
             __syncwarp();
             continue;
         }
+        if (di.pad[0] == 2u) {
+            // Exact full-struct emit_global_init (preserves bitfields, anon structs/unions, flex arrays!)
+            if (lane == 0) {
+                DeclScratchHdr dsh{};
+                dsh.deferred_arr = d_deferred;
+                dsh.is_hdr_only  = 1u;
+                TokCursor ec{&ts, di.lbrace, di.rbrace + 1u, &dsh};
+                emit_global_init(ec, d_envs[di.tu_id], di.doff, di.decl_tid, 0, di.vsec);
+                s_ws.p0 = di.lbrace; s_ws.p1 = di.rbrace + 1u;
+            }
+            __syncwarp();
+            warp_exec_ref_scan(ts, d_envs[di.tu_id], s_ws, lane);
+            continue;
+        }
         uint64_t t0 = (lane == 0 && d_init_trace) ? clock64() : 0ULL;
         uint32_t mode_fb = 0u;
         run_deferred_global_init_warp(ts, di, d_envs[di.tu_id], s_ws, lane, d_deferred,
@@ -1051,11 +1273,12 @@ void launch_decl_prescan_giant(
     TokenStreamSoA ts, const TuDesc* d_tus,
     const uint32_t* d_giant_tus, uint32_t max_giant,
     const uint32_t* d_n_giant,
-    PreDeclItem* d_pre_items, uint32_t* d_pre_cnts)
+    PreDeclItem* d_pre_items, uint32_t* d_pre_cnts,
+    uint32_t pre_stride, uint32_t decl_exp_flags)
 {
     if (max_giant == 0u) return;
     k_arch_d_decl_prescan_giant<<<max_giant * GIANT_W, 32>>>(
-        ts, d_tus, d_giant_tus, max_giant, d_n_giant, d_pre_items, d_pre_cnts);
+        ts, d_tus, d_giant_tus, max_giant, d_n_giant, d_pre_items, d_pre_cnts, pre_stride, decl_exp_flags);
 }
 
 void launch_decl_pass(
@@ -1069,7 +1292,9 @@ void launch_decl_pass(
     uint32_t* d_trace,
     DeferredGlobalInit* d_def_inits, uint32_t* d_def_init_cnt, uint32_t max_def_inits,
     const int32_t* d_tu_giant_idx, const PreDeclItem* d_pre_items,
-    const uint32_t* d_pre_cnts)
+    const uint32_t* d_pre_cnts,
+    uint32_t* d_tu_prof,
+    uint32_t pre_stride, uint32_t decl_exp_flags)
 {
     ensure_decl_kernel_attrs();
     // Small-wave (1..4 TUs, >= 2048 tokens) 16-warp parallel read-only pre-scan acceleration!
@@ -1091,16 +1316,18 @@ void launch_decl_pass(
             CUDA_CHECK(cudaMemcpy(s_small_gidx, h_ix, sizeof(h_ix), cudaMemcpyHostToDevice));
         });
         k_arch_d_decl_prescan_giant<<<num_tus * GIANT_W, 32>>>(
-            ts, d_tus, s_small_gtus, num_tus, nullptr, s_small_items, s_small_cnts);
+            ts, d_tus, s_small_gtus, num_tus, nullptr, s_small_items, s_small_cnts, MAX_PRE_PER_CHUNK, decl_exp_flags);
         d_tu_giant_idx = s_small_gidx;
         d_pre_items    = s_small_items;
         d_pre_cnts     = s_small_cnts;
+        pre_stride     = MAX_PRE_PER_CHUNK;
     }
     k_arch_d_decl_pass<<<workers, 32>>>(
         ts, d_tus, d_tu_order, num_tus, d_next_tu, d_envs, d_raw_jobs, max_jobs_per_tu,
         d_tu_func_counts, d_decl_scratches, d_deferred, d_deferred_cnt, max_deferred,
         d_def_structs, d_def_struct_cnt, max_def_structs, d_trace,
-        d_def_inits, d_def_init_cnt, max_def_inits, d_tu_giant_idx, d_pre_items, d_pre_cnts);
+        d_def_inits, d_def_init_cnt, max_def_inits, d_tu_giant_idx, d_pre_items, d_pre_cnts,
+        d_tu_prof, pre_stride, decl_exp_flags);
 }
 
 void launch_decl_deferred_structs_fast(
@@ -1188,6 +1415,43 @@ void launch_layout_deferred_structs_list(
         d_def_structs, d_pend_in, n_in, max_def_structs, d_envs, pass_tag, force_complete, d_pend_out, d_pend_cnt);
 }
 
+void launch_layout_deferred_structs_pass0_fast(
+    DeferredStructDef* d_def_structs,
+    const uint32_t* d_pend_in, uint32_t n_in,
+    uint32_t orig_n, const uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
+    TuEnv* d_envs, uint32_t* d_pend_out, uint32_t* d_pend_cnt)
+{
+    uint32_t est_tot = n_in + 4096u;
+    uint32_t blocks = (est_tot + 127u) / 128u;
+    if (blocks < 1u) blocks = 1u;
+    k_arch_d_layout_deferred_structs_pass0_fast<<<blocks, 128>>>(
+        d_def_structs, d_pend_in, n_in, orig_n, d_def_struct_cnt, max_def_structs,
+        d_envs, d_pend_out, d_pend_cnt);
+}
+
+void launch_layout_deferred_structs_list_fast(
+    uint32_t blocks,
+    DeferredStructDef* d_def_structs,
+    const uint32_t* d_pend_in, uint32_t n_in, uint32_t max_def_structs,
+    TuEnv* d_envs, uint32_t pass_tag, uint32_t force_complete,
+    uint32_t* d_pend_out, uint32_t* d_pend_cnt)
+{
+    if (n_in == 0u) return;
+    uint32_t need = (n_in + 127u) / 128u;
+    if (need < blocks) blocks = need;
+    if (blocks < 1u) blocks = 1u;
+    k_arch_d_layout_deferred_structs_list_fast<<<blocks, 128>>>(
+        d_def_structs, d_pend_in, n_in, max_def_structs, d_envs, pass_tag, force_complete, d_pend_out, d_pend_cnt);
+}
+
+void launch_finalize_deferred_var_allocs(
+    TokenStreamSoA ts, DeferredGlobalInit* d_inits,
+    uint32_t n_inits, TuEnv* d_envs)
+{
+    if (n_inits == 0u) return;
+    k_finalize_deferred_var_allocs<<<(n_inits + 127u) / 128u, 128>>>(ts, d_inits, n_inits, d_envs);
+}
+
 void launch_decl_deferred_funcs(
     uint32_t blocks,
     TokenStreamSoA ts, DeferredFuncDecl* d_deferred,
@@ -1222,6 +1486,18 @@ void launch_check_func_redecls(
     if (need < blocks) blocks = need;
     if (blocks < 1u) blocks = 1u;
     k_arch_d_check_func_redecls<<<blocks, 32>>>(ts, d_deferred, n_def, d_envs);
+}
+
+void launch_check_func_redecls_fast(
+    uint32_t blocks,
+    TokenStreamSoA ts, DeferredFuncDecl* d_deferred,
+    uint32_t n_def, TuEnv* d_envs)
+{
+    if (n_def == 0u) return;
+    uint32_t need = (n_def + 31u) / 32u;
+    if (need < blocks) blocks = need;
+    if (blocks < 1u) blocks = 1u;
+    k_arch_d_check_func_redecls_fast<<<blocks, 32>>>(ts, d_deferred, n_def, d_envs);
 }
 
 void launch_expand_big_inits(
