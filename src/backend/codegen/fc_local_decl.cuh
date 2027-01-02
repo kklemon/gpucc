@@ -908,8 +908,12 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     LocalTypedefTable lt_g = get_ltabs();
                     emit_global_init(cur, *env, doff, decl_tid, 0, SEC_DATA, &lt_g);
                     cur = saved_c;
+                    uint32_t prev_dv_s = sc->num_dbg_vars;
                     add_local(cur.vals[nt], cur.offs[nt], cur.lens[nt], decl_tid, (int32_t)sym_idx, 1);
                     if (num_locals > 0) sc->local_const_mask[num_locals - 1] = acm;
+                    if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > prev_dv_s) {
+                        sc->dbg_vars[sc->num_dbg_vars - 1u].const_mask = acm & 0x3Fu;
+                    }
                 } else {
                     bool is_esc_a = ty_is_agg(vt) || vt.kind == TY_ARRAY || vt.kind == TY_VA_LIST ||
                                     vt.size > 8u || vt.is_atomic ||
@@ -926,9 +930,13 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     } else if (is < ie && !ty_is_agg(vt) && !ty_is_float(vt) && is_range_pure_const(is, ie, l_kval)) {
                         l_kk = 1;
                     }
+                    uint32_t prev_dv_a = sc->num_dbg_vars;
                     add_local(cur.vals[nt], cur.offs[nt], cur.lens[nt], decl_tid, slot, 0, l_kval, l_kk, -1);
                     if (num_locals > 0) {
                         sc->local_const_mask[num_locals - 1] = acm;
+                        if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > prev_dv_a) {
+                            sc->dbg_vars[sc->num_dbg_vars - 1u].const_mask = acm & 0x3Fu;
+                        }
                         if (at_reg) sc->local_flags[num_locals - 1] |= LVF_REGISTER;
                         if (at_constexpr) {
                             sc->local_flags[num_locals - 1] |= LVF_CONSTEXPR;
@@ -973,9 +981,15 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 bool is_esc_fp = local_addr_taken_ahead(fp + 2u, __ldg(cur.vals + fp), __ldg(cur.lens + fp));
                 int32_t slot = is_esc_fp ? alloc_stack_escaped(vt.size ? vt.size : 8, vt.align ? vt.align : 8)
                                          : alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                uint32_t prev_dv_fp0 = sc->num_dbg_vars;
                 add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                 if (num_locals > 0) {
-                    if (fp_const) sc->local_const_mask[num_locals - 1] = 1u;
+                    if (fp_const) {
+                        sc->local_const_mask[num_locals - 1] = 1u;
+                        if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > prev_dv_fp0) {
+                            sc->dbg_vars[sc->num_dbg_vars - 1u].const_mask = 1u;
+                        }
+                    }
                     if (fp_is_long) sc->local_flags[num_locals - 1] |= LVF_LONG;
                 }
                 cur.pos = fp + 2u;
@@ -994,9 +1008,15 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     int32_t slot = is_esc_fp ? alloc_stack_escaped(vt.size ? vt.size : 8, vt.align ? vt.align : 8)
                                              : alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
                     uint8_t l_kk = (!ty_is_float(vt)) ? 1u : 0u;
+                    uint32_t prev_dv_fp1 = sc->num_dbg_vars;
                     add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, r_iv, l_kk, -1);
                     if (num_locals > 0) {
-                        if (fp_const) sc->local_const_mask[num_locals - 1] = 1u;
+                        if (fp_const) {
+                            sc->local_const_mask[num_locals - 1] = 1u;
+                            if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > prev_dv_fp1) {
+                                sc->dbg_vars[sc->num_dbg_vars - 1u].const_mask = 1u;
+                            }
+                        }
                         if (fp_is_long) sc->local_flags[num_locals - 1] |= LVF_LONG;
                     }
                     a.mov_ri64(RAX, (uint64_t)r_iv);
@@ -1016,9 +1036,15 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     bool is_esc_fp = local_addr_taken_ahead(r_next + 1u, __ldg(cur.vals + fp), __ldg(cur.lens + fp));
                     int32_t slot = is_esc_fp ? alloc_stack_escaped(vt.size ? vt.size : 8, vt.align ? vt.align : 8)
                                              : alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                    uint32_t prev_dv_fp2 = sc->num_dbg_vars;
                     add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                     if (num_locals > 0) {
-                        if (fp_const) sc->local_const_mask[num_locals - 1] = 1u;
+                        if (fp_const) {
+                            sc->local_const_mask[num_locals - 1] = 1u;
+                            if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > prev_dv_fp2) {
+                                sc->dbg_vars[sc->num_dbg_vars - 1u].const_mask = 1u;
+                            }
+                        }
                         if (fp_is_long) sc->local_flags[num_locals - 1] |= LVF_LONG;
                     }
                     emit_load(r_tid, RBP, r_slot);
@@ -1646,9 +1672,15 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     }
                     add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
                 }
+                uint32_t prev_dv_st = sc->num_dbg_vars;
                 if (num_locals > 0) {
                     uint8_t scm = compute_decl_const_mask(cur.kinds, spec_start, decl_tok_end, base_td_cm);
                     sc->local_const_mask[num_locals - 1] = scm & 0x3Fu;
+                    if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > 0u &&
+                        sc->dbg_vars[sc->num_dbg_vars - 1u].kind == (uint8_t)DBG_VAR_STATIC_SYM &&
+                        sc->num_dbg_vars >= prev_dv_st) {
+                        sc->dbg_vars[sc->num_dbg_vars - 1u].const_mask = scm & 0x3Fu;
+                    }
                 }
             } else {
                 // Normal stack local variable
@@ -1839,6 +1871,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     }
                     }
                 }
+                uint32_t prev_dv_loc = sc->num_dbg_vars;
                 add_local(nh, no, nl, decl_tid, slot, 0, l_kval, l_kk, l_ksym);
                 // Record const qualifier mask, register flag, & char-signedness kind for C11 _Generic & diagnostics!
                 uint8_t local_cm = 0u;
@@ -1897,6 +1930,9 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     local_cm = (cm & 0x3Fu) | (is_constexpr ? 1u : 0u);
                     uint8_t ck = has_char ? (has_signed ? 1u : (has_unsigned ? 3u : 2u)) : 0u;
                     sc->local_const_mask[num_locals - 1] = (uint8_t)((ck << 6) | local_cm);
+                    if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > prev_dv_loc) {
+                        sc->dbg_vars[sc->num_dbg_vars - 1u].const_mask = local_cm & 0x3Fu;
+                    }
                     sc->local_vol_mask[num_locals - 1]   = (uint8_t)(vm & 0x3Fu);
                     if (vm != 0u || (dflags & SF_VOLATILE) != 0u) func_has_volatile = true;
                     if (dflags & SF_REGISTER) sc->local_flags[num_locals - 1] |= LVF_REGISTER;

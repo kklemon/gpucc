@@ -371,12 +371,12 @@ bool parse_linker_token(
     }
     if (a == "-s" || a == "--strip-all") {
         opt.strip_all = true;
-        opt.link_flags.push_back(from_wl ? ("-Wl," + a) : a);
+        opt.link_flags.push_back(from_wl ? ("-Wl," + a) : (a == "-s" ? "-s" : "-Wl,--strip-all"));
         return true;
     }
     if (a == "-S" || a == "--strip-debug") {
         opt.strip_debug = true;
-        opt.link_flags.push_back(from_wl ? ("-Wl," + a) : a);
+        opt.link_flags.push_back(from_wl ? ("-Wl," + a) : "-Wl,--strip-debug");
         return true;
     }
     if (from_wl) {

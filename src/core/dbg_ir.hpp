@@ -35,7 +35,8 @@ struct DbgLocalVar {
     uint32_t decl_loc;      // tagged_pp_off of declaration
     uint8_t  kind;          // DbgVarKind
     uint8_t  reg_dwarf;     // 0xFF = on stack [rbp + rbp_off]; < 64 = x86-64 DWARF register number!
-    uint16_t scope_depth;   // lexical scope depth (1 = function top-level)
+    uint8_t  const_mask;    // bits 0..5: const qualifier at ptr depth 0..5 (matches SymRec::const_mask)
+    uint8_t  scope_depth;   // lexical scope depth (1 = function top-level)
     int64_t  const_val;     // valid if kind == DBG_VAR_CONST_VAL or constant-rematerialized
 };
 

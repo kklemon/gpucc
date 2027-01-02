@@ -1,3 +1,5 @@
+#include "backend/dwarf/dwarf_builder.hpp"
+#include "core/dwarf_defs.hpp"
 #include "core/elf_format.hpp"
 #include "core/dbg_ir.hpp"
 #include "driver/cli.hpp"
@@ -1495,6 +1497,652 @@ static int test_avx2_fma3_and_jtable_encoding() {
     return 0;
 }
 
+static int run_cmd_capture(const std::string& cmd, std::string& out_stdout, std::string& out_stderr) {
+    std::string pid_s = std::to_string(getpid());
+    std::string out_p = "/tmp/gpucc_cmd_out_" + pid_s + ".txt";
+    std::string err_p = "/tmp/gpucc_cmd_err_" + pid_s + ".txt";
+    std::string full = cmd + " >" + out_p + " 2>" + err_p;
+    int rc = system(full.c_str());
+    auto slurp = [](const std::string& p) {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+    out_stdout = slurp(out_p);
+    out_stderr = slurp(err_p);
+    unlink(out_p.c_str());
+    unlink(err_p.c_str());
+    return rc;
+}
+
+static int test_dwarf_v4_builder_merge_and_gdb() {
+    using namespace host_mini_asm;
+
+    // 1. Build realistic ELF64 .o for TU A: compute_node(int a, int b) + leaf_double(int x) + globals
+    MiniElfBuilder elf_a;
+    uint32_t text_a = elf_a.get_or_add_sec(".text", elf64::SHF_ALLOC | elf64::SHF_EXECINSTR, 16);
+    uint32_t data_a = elf_a.get_or_add_sec(".data", elf64::SHF_ALLOC | elf64::SHF_WRITE, 4);
+    uint32_t bss_a  = elf_a.get_or_add_sec(".bss",  elf64::SHF_ALLOC | elf64::SHF_WRITE, 4);
+    elf_a.secs[bss_a].sh_type = elf64::SHT_NOBITS;
+
+    // .data: int g_offset = 10; static int s_calls = 5;
+    int32_t init_vals[2] = {10, 5};
+    elf_a.secs[data_a].data.resize(8);
+    memcpy(elf_a.secs[data_a].data.data(), init_vals, 8);
+    elf_a.secs[bss_a].data.resize(4, 0);
+
+    auto def_obj = [&](const char* nm, uint8_t bind, uint32_t sec, uint64_t val, uint64_t sz) {
+        int32_t id = elf_a.intern_sym(nm);
+        elf_a.syms[id].bind = bind;
+        elf_a.syms[id].type = elf64::STT_OBJECT;
+        elf_a.syms[id].sec_idx = (uint16_t)sec;
+        elf_a.syms[id].value = val;
+        elf_a.syms[id].size = sz;
+    };
+    def_obj("g_offset",  elf64::STB_GLOBAL, data_a, 0, 4);
+    def_obj("s_calls",   elf64::STB_LOCAL,  data_a, 4, 4);
+    def_obj("g_bss_var", elf64::STB_LOCAL,  bss_a,  0, 4);
+
+    // compute_node(int a [edi], int b [esi]):
+    //   push %rbp; mov %rsp, %rbp; sub $16, %rsp
+    //   mov %edi, -4(%rbp); mov %esi, -8(%rbp)
+    //   mov -4(%rbp), %eax; add -8(%rbp), %eax; mov %eax, -12(%rbp)
+    //   add $10, %eax  (return a + b + 10)
+    //   leave; ret
+    uint32_t fn1_off = 0;
+    uint32_t fn1_prol_end = 0;
+    uint32_t fn1_body2 = 0;
+    uint32_t fn1_ret = 0;
+    {
+        HostX64Enc enc(elf_a.secs[text_a].data, elf_a.secs[text_a].relocs);
+        fn1_off = (uint32_t)elf_a.secs[text_a].data.size();
+        enc.push(RBP);
+        enc.mov_rr64(RBP, RSP);
+        enc.sub_ri64(RSP, 16);
+        enc.mov_mr32(RBP, -4, RDI);
+        enc.mov_mr32(RBP, -8, RSI);
+        fn1_prol_end = (uint32_t)elf_a.secs[text_a].data.size() - fn1_off;
+        enc.mov_rm32(RAX, RBP, -4);
+        enc.add_rr32(RAX, RSI);
+        enc.mov_mr32(RBP, -12, RAX);
+        fn1_body2 = (uint32_t)elf_a.secs[text_a].data.size() - fn1_off;
+        enc.add_ri32(RAX, 10);
+        fn1_ret = (uint32_t)elf_a.secs[text_a].data.size() - fn1_off;
+        enc.leave();
+        enc.ret();
+    }
+    uint32_t fn1_len = (uint32_t)elf_a.secs[text_a].data.size() - fn1_off;
+    elf_a.define_func_sym("compute_node", LINK_GLOBAL, 0, text_a, fn1_off, fn1_len);
+
+    // Align next function to 16B
+    while ((elf_a.secs[text_a].data.size() & 15u) != 0u) elf_a.secs[text_a].data.push_back(0x90);
+    uint32_t fn2_off = (uint32_t)elf_a.secs[text_a].data.size();
+    {
+        HostX64Enc enc(elf_a.secs[text_a].data, elf_a.secs[text_a].relocs);
+        enc.mov_rr32(RAX, RDI);
+        enc.add_rr32(RAX, RDI);
+        enc.ret();
+    }
+    uint32_t fn2_len = (uint32_t)elf_a.secs[text_a].data.size() - fn2_off;
+    elf_a.define_func_sym("leaf_double", LINK_STATIC, 0, text_a, fn2_off, fn2_len);
+
+    std::vector<uint8_t> raw_obj_a;
+    elf_a.emit_elf(raw_obj_a);
+
+    // 2. Construct mock host GpuVfs + PpSourceMapSnapshot + WaveDebugSnapshot for TU A
+    std::string demo_src =
+        "/* line 1 */\n"
+        "int compute_node(int a, int b) {\n"
+        "    int sum = a + b;\n"
+        "    sum += 10;\n"
+        "    return sum;\n"
+        "}\n"
+        "static int leaf_double(int x) {\n"
+        "    return x + x;\n"
+        "}\n";
+    std::string helper_src =
+        "/* helper.h line 1 */\n"
+        "/* helper.h line 2 */\n"
+        "static inline int helper_add(int a, int b) { return a + b; }\n";
+    std::string vfs_data_str = demo_src + helper_src;
+    std::string p0 = "/tmp/dwarf_demo/demo.c";
+    std::string p1 = "/tmp/dwarf_demo/inc/helper.h";
+    std::string vfs_paths_str = p0 + '\0' + p1 + '\0';
+
+    std::vector<VfsFileEntry> vfs_files(2);
+    memset(vfs_files.data(), 0, sizeof(VfsFileEntry) * 2);
+    vfs_files[0].path_off = 0;
+    vfs_files[0].path_len = (uint32_t)p0.size();
+    vfs_files[0].data_off = 0;
+    vfs_files[0].data_len = (uint32_t)demo_src.size();
+    vfs_files[1].path_off = (uint32_t)(p0.size() + 1);
+    vfs_files[1].path_len = (uint32_t)p1.size();
+    vfs_files[1].data_off = (uint32_t)demo_src.size();
+    vfs_files[1].data_len = (uint32_t)helper_src.size();
+
+    GpuVfs host_vfs{};
+    host_vfs.d_data     = vfs_data_str.data();
+    host_vfs.data_size  = (uint32_t)vfs_data_str.size();
+    host_vfs.d_paths    = vfs_paths_str.data();
+    host_vfs.paths_size = (uint32_t)vfs_paths_str.size();
+    host_vfs.d_files    = vfs_files.data();
+    host_vfs.num_files  = 2;
+
+    // Preprocessed source for TU A has 3 chunks: demo.c, helper.h, and #line virtual file gen_macros.inc
+    std::string vfile_name = "gen_macros.inc";
+    PpSourceMapSnapshot smap;
+    smap.num_tus = 1;
+    smap.total_chunks = 3;
+    smap.tu_coff = {0u, 3u};
+    smap.vfile_text.assign(vfile_name.begin(), vfile_name.end());
+    smap.vfiles.push_back(PpVFileEntry{0u, (uint32_t)vfile_name.size()});
+
+    PpChunk c0{0u, 0, 0u, (uint32_t)demo_src.size(), 1u, 0u, CHK_RAW_COPY_SAFE, UINT32_MAX};
+    PpChunk c1{0u, 1, (uint32_t)demo_src.size(), (uint32_t)helper_src.size(), 1u, 0u, CHK_RAW_COPY_SAFE, UINT32_MAX};
+    PpChunk c2{0u, -2, (uint32_t)demo_src.size(), (uint32_t)helper_src.size(), 100u, 0u, CHK_RAW_COPY_SAFE, UINT32_MAX};
+    smap.flat_chunks = {c0, c1, c2};
+    uint32_t off0 = 0u;
+    uint32_t off1 = (uint32_t)demo_src.size();
+    uint32_t off2 = off1 + (uint32_t)helper_src.size();
+    uint32_t off3 = off2 + (uint32_t)helper_src.size();
+    smap.cout_off = {off0, off1, off2, off3};
+    smap.cout_len = {(uint32_t)demo_src.size(), (uint32_t)helper_src.size(), (uint32_t)helper_src.size()};
+
+    WaveDebugSnapshot wave;
+    std::string pp_full = demo_src + helper_src + helper_src;
+    wave.wave_src.assign(pp_full.begin(), pp_full.end());
+
+    TuDebugSnapshot tu_a;
+    tu_a.tu_id         = 0;
+    tu_a.vfs_file_id   = 0;
+    tu_a.compile_flags = CF_STD_C11 | dwarf4::kCfDebugInfo;
+    tu_a.pp_off        = 0;
+    tu_a.pp_len        = (uint32_t)pp_full.size();
+    tu_a.text_size     = (uint32_t)elf_a.secs[text_a].data.size();
+    tu_a.primary_file  = p0;
+    tu_a.comp_dir      = "/tmp/dwarf_demo";
+
+    auto add_synth = [&](const char* s, uint32_t& out_off, uint32_t& out_len) {
+        out_off = 0x80000000u | (uint32_t)tu_a.synth_names.size();
+        out_len = (uint32_t)strlen(s);
+        tu_a.synth_names.insert(tu_a.synth_names.end(), s, s + out_len);
+    };
+
+    // Builtin types 0..18
+    tu_a.types.resize(TID_FIRST_CUSTOM);
+    memset(tu_a.types.data(), 0, sizeof(TypeRec) * TID_FIRST_CUSTOM);
+    tu_a.types[TID_VOID].kind = TY_VOID;
+    tu_a.types[TID_BOOL] = {TY_BOOL, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_I8]   = {TY_I8,   0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_U8]   = {TY_U8,   1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_I16]  = {TY_I16,  0, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_U16]  = {TY_U16,  1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_I32]  = {TY_I32,  0, 0, 1, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_U32]  = {TY_U32,  1, 0, 1, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_I64]  = {TY_I64,  0, 0, 1, 0, 0, 0, 0, 0, 8, 8, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_U64]  = {TY_U64,  1, 0, 1, 0, 0, 0, 0, 0, 8, 8, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_F32]  = {TY_F32,  0, 0, 1, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_F64]  = {TY_F64,  0, 0, 1, 0, 0, 0, 0, 0, 8, 8, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_F80]  = {TY_F80,  0, 0, 1, 0, 0, 0, 0, 0, 16, 16, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_VOIDPTR] = {TY_PTR, 0, 0, 1, 0, 0, 0, 0, 0, 8, 8, TID_VOID, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_CHARPTR] = {TY_PTR, 0, 0, 1, 0, 0, 0, 0, 0, 8, 8, TID_I8,   0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_I128] = {TY_I128, 0, 0, 1, 0, 0, 0, 0, 0, 16, 16, 0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_U128] = {TY_U128, 1, 0, 1, 0, 0, 0, 0, 0, 16, 16, 0, 0, 0, 0, UINT32_MAX};
+
+    // Custom types:
+    // 19: struct Node { int val; unsigned flags:3; unsigned mode:5; struct Node *next; } (recursive + bitfields!)
+    // 20: struct Node*
+    // 21: union Payload { int i; double d; }
+    // 22: int[4]
+    // 23: enum Color { RED=0, BLUE=42 }
+    // 24: int(int, int)
+    // 25: int(int)
+    // 26: void*(int, ...)  (variadic func ptr test)
+    const uint32_t TID_NODE      = 19;
+    const uint32_t TID_NODE_PTR  = 20;
+    const uint32_t TID_PAYLOAD   = 21;
+    const uint32_t TID_ARR4      = 22;
+    const uint32_t TID_COLOR     = 23;
+    const uint32_t TID_FN_II     = 24;
+    const uint32_t TID_FN_I      = 25;
+    const uint32_t TID_FN_VAR    = 26;
+    const uint32_t TID_FN_VAR_P  = 27;
+    tu_a.types.resize(28);
+    memset(&tu_a.types[19], 0, sizeof(TypeRec) * 9);
+
+    auto add_field = [&](const char* nm, uint32_t tid, uint32_t off, uint8_t boff, uint8_t bw) {
+        FieldRec fr{};
+        add_synth(nm, fr.name_off, fr.name_len);
+        fr.type_id    = tid;
+        fr.offset     = off;
+        fr.bit_offset = boff;
+        fr.bit_width  = bw;
+        tu_a.fields.push_back(fr);
+    };
+    add_field("val",   TID_I32,      0, 0, 0);
+    add_field("flags", TID_U32,      4, 0, 3);
+    add_field("mode",  TID_U32,      4, 3, 5);
+    add_field("next",  TID_NODE_PTR, 8, 0, 0);
+    tu_a.types[TID_NODE]     = {TY_STRUCT, 0, 0, 1, 0, 0, 0, 0, 0, 8, 16, 0, 0, 0, 4, TID_NODE_PTR};
+    tu_a.types[TID_NODE_PTR] = {TY_PTR,    0, 0, 1, 0, 0, 0, 0, 0, 8, 8,  TID_NODE, 0, 0, 0, UINT32_MAX};
+
+    uint32_t u_fstart = (uint32_t)tu_a.fields.size();
+    add_field("i", TID_I32, 0, 0, 0);
+    add_field("d", TID_F64, 0, 0, 0);
+    tu_a.types[TID_PAYLOAD]  = {TY_UNION,  0, 0, 1, 0, 0, 0, 0, 0, 8, 8, 0, 0, u_fstart, 2, UINT32_MAX};
+    tu_a.types[TID_ARR4]     = {TY_ARRAY,  0, 0, 1, 0, 0, 0, 0, 0, 4, 16, TID_I32, 4, 0, 0, UINT32_MAX};
+    tu_a.types[TID_COLOR]    = {TY_ENUM,   0, 0, 1, 0, 0, 0, 0, 0, 4, 4,  0, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_FN_II]    = {TY_FUNC,   0, 0, 1, 0, 0, 0, 0, 0, 1, 0,  TID_I32, 0, 0, 0, UINT32_MAX};
+    tu_a.types[TID_FN_I]     = {TY_FUNC,   0, 0, 1, 0, 0, 0, 0, 0, 1, 0,  TID_I32, 0, 0, 0, UINT32_MAX};
+
+    FuncParamRec vp{};
+    add_synth("fmt", vp.name_off, vp.name_len);
+    vp.type_id = TID_CHARPTR;
+    tu_a.params.push_back(vp);
+    tu_a.types[TID_FN_VAR]   = {TY_FUNC,   0, 1, 1, 0, 0, 0, 0, 0, 1, 0, TID_VOIDPTR, 0, 0, 1, UINT32_MAX};
+    tu_a.types[TID_FN_VAR_P] = {TY_PTR,    0, 0, 1, 0, 0, 0, 0, 0, 8, 8, TID_FN_VAR,  0, 0, 0, UINT32_MAX};
+
+    auto add_sym = [&](const char* nm, uint32_t tid, uint8_t kind, uint8_t link, uint8_t sec, uint8_t def, int64_t val) -> uint32_t {
+        SymRec s{};
+        add_synth(nm, s.name_off, s.name_len);
+        s.type_id    = tid;
+        s.kind       = kind;
+        s.linkage    = link;
+        s.section    = sec;
+        s.is_defined = def;
+        s.val        = val;
+        uint32_t id = (uint32_t)tu_a.syms.size();
+        tu_a.syms.push_back(s);
+        return id;
+    };
+
+    uint32_t sid_fn1      = add_sym("compute_node", TID_FN_II,    SYM_FUNC,    LINK_GLOBAL, SEC_TEXT,  1, fn1_off);
+    uint32_t sid_fn2      = add_sym("leaf_double",  TID_FN_I,     SYM_FUNC,    LINK_STATIC, SEC_TEXT,  1, fn2_off);
+    uint32_t sid_goff     = add_sym("g_offset",     TID_I32,      SYM_VAR,     LINK_GLOBAL, SEC_DATA,  1, 0);
+    uint32_t sid_scalls   = add_sym("s_calls",      TID_I32,      SYM_VAR,     LINK_STATIC, SEC_DATA,  1, 4);
+    uint32_t sid_gbss     = add_sym("g_bss_var",    TID_I32,      SYM_VAR,     LINK_STATIC, SEC_BSS,   1, 0);
+    (void)sid_goff; (void)sid_gbss;
+    add_sym("Node",    TID_NODE,    SYM_TAG,     LINK_LOCAL, SEC_UNDEF, 1, 0);
+    add_sym("Payload", TID_PAYLOAD, SYM_TAG,     LINK_LOCAL, SEC_UNDEF, 1, 0);
+    add_sym("Color",   TID_COLOR,   SYM_TAG,     LINK_LOCAL, SEC_UNDEF, 1, 0);
+    add_sym("RED",     TID_COLOR,   SYM_ENUMVAL, LINK_LOCAL, SEC_UNDEF, 1, 0);
+    add_sym("BLUE",    TID_COLOR,   SYM_ENUMVAL, LINK_LOCAL, SEC_UNDEF, 1, 42);
+    add_sym("Node_t",  TID_NODE,    SYM_TYPEDEF, LINK_LOCAL, SEC_UNDEF, 1, 0);
+    add_sym("Pay_t",   TID_PAYLOAD, SYM_TYPEDEF, LINK_LOCAL, SEC_UNDEF, 1, 0);
+    add_sym("Arr4_t",  TID_ARR4,    SYM_TYPEDEF, LINK_LOCAL, SEC_UNDEF, 1, 0);
+    add_sym("Color_t", TID_COLOR,   SYM_TYPEDEF, LINK_LOCAL, SEC_UNDEF, 1, 0);
+    add_sym("VarFn_t", TID_FN_VAR_P,SYM_TYPEDEF, LINK_LOCAL, SEC_UNDEF, 1, 0);
+
+    // Source byte offsets inside demo_src / helper_src / vfile chunk
+    auto find_off = [&](const std::string& needle, size_t start = 0) -> uint32_t {
+        size_t pos = pp_full.find(needle, start);
+        return (pos == std::string::npos) ? 1u : (uint32_t)pos;
+    };
+    uint32_t loc_fn1_decl = find_off("int compute_node");
+    uint32_t loc_fn1_s1   = find_off("int sum = a + b;");
+    uint32_t loc_fn1_s2   = find_off("sum += 10;");
+    uint32_t loc_fn1_ret  = find_off("return sum;");
+    uint32_t loc_helper   = off1 + (uint32_t)helper_src.find("static inline int helper_add");
+    uint32_t loc_vfile    = off2 + (uint32_t)helper_src.find("static inline int helper_add");
+    uint32_t loc_fn2_decl = find_off("static int leaf_double");
+    uint32_t loc_fn2_ret  = find_off("return x + x;");
+
+    // Line samples
+    uint32_t ls1_start = (uint32_t)tu_a.line_samples.size();
+    tu_a.line_samples.push_back({0u,           loc_fn1_decl});
+    tu_a.line_samples.push_back({fn1_prol_end, loc_fn1_s1 | DBG_LOC_PROLOGUE_END});
+    tu_a.line_samples.push_back({fn1_body2,    loc_helper});
+    tu_a.line_samples.push_back({fn1_body2 + 1u, loc_vfile});
+    tu_a.line_samples.push_back({fn1_ret,      loc_fn1_ret});
+    uint32_t ls1_cnt = (uint32_t)tu_a.line_samples.size() - ls1_start;
+
+    uint32_t ls2_start = (uint32_t)tu_a.line_samples.size();
+    tu_a.line_samples.push_back({0u, loc_fn2_ret | DBG_LOC_PROLOGUE_END});
+    uint32_t ls2_cnt = (uint32_t)tu_a.line_samples.size() - ls2_start;
+
+    // Local vars for compute_node
+    auto add_lvar = [&](const char* nm, uint32_t tid, int32_t rbp_off, uint32_t dloc, uint8_t kind, uint8_t rdwarf, int64_t cval) {
+        DbgLocalVar v{};
+        add_synth(nm, v.name_off, v.name_len);
+        v.type_id     = tid;
+        v.rbp_off     = rbp_off;
+        v.decl_loc    = dloc;
+        v.kind        = kind;
+        v.reg_dwarf   = rdwarf;
+        v.scope_depth = 1;
+        v.const_val   = cval;
+        tu_a.local_vars.push_back(v);
+    };
+    uint32_t v1_start = (uint32_t)tu_a.local_vars.size();
+    add_lvar("a",       TID_I32,  -4, loc_fn1_decl, DBG_VAR_PARAM,       0xFFu, 0);
+    add_lvar("b",       TID_I32,  -8, loc_fn1_decl, DBG_VAR_PARAM,       0xFFu, 0);
+    add_lvar("sum",     TID_I32, -12, loc_fn1_s1,   DBG_VAR_STACK_LOCAL, 0xFFu, 0);
+    add_lvar("reg_acc", TID_I32,   0, loc_fn1_s2,   DBG_VAR_STACK_LOCAL, x86_reg_to_dwarf_reg(RAX), 0);
+    add_lvar("s_calls", TID_I32, (int32_t)sid_scalls, loc_fn1_s1, DBG_VAR_STATIC_SYM, 0xFFu, 0);
+    add_lvar("k_magic", TID_I32,   0, loc_fn1_s1,   DBG_VAR_CONST_VAL,   0xFFu, 1337);
+    uint32_t v1_cnt = (uint32_t)tu_a.local_vars.size() - v1_start;
+
+    uint32_t v2_start = (uint32_t)tu_a.local_vars.size();
+    add_lvar("x", TID_I32, 0, loc_fn2_decl, DBG_VAR_PARAM, x86_reg_to_dwarf_reg(RDI), 0);
+    uint32_t v2_cnt = (uint32_t)tu_a.local_vars.size() - v2_start;
+
+    tu_a.funcs.push_back({sid_fn1, fn1_off, fn1_len, loc_fn1_decl, ls1_start, ls1_cnt, v1_start, v1_cnt, 1u, {0, 0, 0}});
+    tu_a.funcs.push_back({sid_fn2, fn2_off, fn2_len, loc_fn2_decl, ls2_start, ls2_cnt, v2_start, v2_cnt, 0u, {0, 0, 0}});
+
+    // 3. Inject full -g DWARF v4 into raw_obj_a and verify via verify_elf64_obj + readelf
+    std::vector<uint8_t> dwarf_obj_a;
+    std::string derr;
+    CHECK(gpucc::dwarf::inject_dwarf_into_elf64_obj(
+        tu_a, wave, &smap, &host_vfs, -1, raw_obj_a.data(), raw_obj_a.size(), dwarf_obj_a, &derr));
+    CHECK(verify_elf64_obj(dwarf_obj_a.data(), dwarf_obj_a.size(), derr));
+
+    std::string pid_s = std::to_string(getpid());
+    std::string obj_a_path = "/tmp/gpucc_test_dwarf_a_" + pid_s + ".o";
+    {
+        std::ofstream ofs(obj_a_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(dwarf_obj_a.data()), (std::streamsize)dwarf_obj_a.size());
+    }
+
+    std::string re_out, re_err;
+    int re_rc = run_cmd_capture("/usr/bin/readelf --debug-dump=info,abbrev,decodedline,aranges,frames " + obj_a_path, re_out, re_err);
+    unlink(obj_a_path.c_str());
+    if (re_rc != 0 || re_err.find("Warning") != std::string::npos || re_err.find("Error") != std::string::npos) {
+        fprintf(stderr, "readelf failed (rc=%d)\nstderr:\n%s\nstdout:\n%s\n", re_rc, re_err.c_str(), re_out.c_str());
+        return 1;
+    }
+    CHECK(re_out.find("DW_TAG_compile_unit") != std::string::npos);
+    CHECK(re_out.find("gpucc DWARF-4") != std::string::npos);
+    CHECK(re_out.find("DW_TAG_subprogram") != std::string::npos);
+    CHECK(re_out.find("compute_node") != std::string::npos);
+    CHECK(re_out.find("leaf_double") != std::string::npos);
+    CHECK(re_out.find("DW_TAG_structure_type") != std::string::npos);
+    CHECK(re_out.find("DW_AT_bit_size") != std::string::npos);
+    CHECK(re_out.find("DW_AT_data_bit_offset") != std::string::npos);
+    CHECK(re_out.find("DW_TAG_union_type") != std::string::npos);
+    CHECK(re_out.find("Payload") != std::string::npos);
+    CHECK(re_out.find("DW_TAG_array_type") != std::string::npos);
+    CHECK(re_out.find("DW_TAG_enumeration_type") != std::string::npos);
+    CHECK(re_out.find("BLUE") != std::string::npos);
+    CHECK(re_out.find("DW_TAG_typedef") != std::string::npos);
+    CHECK(re_out.find("Node_t") != std::string::npos);
+    CHECK(re_out.find("g_offset") != std::string::npos);
+    CHECK(re_out.find("s_calls") != std::string::npos);
+    CHECK(re_out.find("k_magic") != std::string::npos);
+    CHECK(re_out.find("helper.h") != std::string::npos);
+    CHECK(re_out.find("gen_macros.inc") != std::string::npos);
+    CHECK(re_out.find("CIE") != std::string::npos);
+    CHECK(re_out.find("FDE") != std::string::npos);
+
+    // 4. Test -g1 (CF_DEBUG_LINE_ONLY) mode
+    {
+        TuDebugSnapshot tu_g1 = tu_a;
+        tu_g1.compile_flags |= dwarf4::kCfDebugLineOnly;
+        std::vector<uint8_t> g1_obj;
+        CHECK(gpucc::dwarf::inject_dwarf_into_elf64_obj(
+            tu_g1, wave, &smap, &host_vfs, -1, raw_obj_a.data(), raw_obj_a.size(), g1_obj, &derr));
+        CHECK(verify_elf64_obj(g1_obj.data(), g1_obj.size(), derr));
+        std::string g1_path = "/tmp/gpucc_test_dwarf_g1_" + pid_s + ".o";
+        {
+            std::ofstream ofs(g1_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(g1_obj.data()), (std::streamsize)g1_obj.size());
+        }
+        std::string g1_out, g1_err;
+        int g1_rc = run_cmd_capture("/usr/bin/readelf --debug-dump=info,decodedline,frames " + g1_path, g1_out, g1_err);
+        unlink(g1_path.c_str());
+        CHECK(g1_rc == 0);
+        CHECK(g1_err.find("Warning") == std::string::npos && g1_err.find("Error") == std::string::npos);
+        CHECK(g1_out.find("compute_node") != std::string::npos);
+        CHECK(g1_out.find("DW_TAG_formal_parameter") == std::string::npos);
+    }
+
+    // 5. Build TU B (`main` calling `compute_node(17, 25)` and returning `result - 52`) + parallel wave injection + elf_merge!
+    MiniElfBuilder elf_b;
+    uint32_t text_b = elf_b.get_or_add_sec(".text", elf64::SHF_ALLOC | elf64::SHF_EXECINSTR, 16);
+    {
+        HostX64Enc enc(elf_b.secs[text_b].data, elf_b.secs[text_b].relocs);
+        enc.push(RBP);
+        enc.mov_rr64(RBP, RSP);
+        enc.mov_ri32(RDI, 17);
+        enc.mov_ri32(RSI, 25);
+        // call compute_node (R_X86_64_PLT32)
+        int32_t c_sym = elf_b.intern_sym("compute_node");
+        enc.call_sym(c_sym);
+        // return eax - 52 (17 + 25 + 10 - 52 = 0)
+        enc.sub_ri32(RAX, 52);
+        enc.pop(RBP);
+        enc.ret();
+    }
+    uint32_t main_len = (uint32_t)elf_b.secs[text_b].data.size();
+    elf_b.define_func_sym("main", LINK_GLOBAL, 0, text_b, 0, main_len);
+    std::vector<uint8_t> raw_obj_b;
+    elf_b.emit_elf(raw_obj_b);
+
+    std::string main_src = "int main(void) {\n    return compute_node(17, 25) - 52;\n}\n";
+    WaveDebugSnapshot par_wave;
+    uint32_t b_pp_off = (uint32_t)pp_full.size();
+    std::string combined_pp = pp_full + main_src;
+    par_wave.wave_src.assign(combined_pp.begin(), combined_pp.end());
+
+    TuDebugSnapshot tu_b;
+    tu_b.tu_id         = 1;
+    tu_b.compile_flags = CF_STD_C11 | dwarf4::kCfDebugInfo;
+    tu_b.pp_off        = b_pp_off;
+    tu_b.pp_len        = (uint32_t)main_src.size();
+    tu_b.text_size     = main_len;
+    tu_b.primary_file  = "/tmp/dwarf_demo/main.c";
+    tu_b.comp_dir      = "/tmp/dwarf_demo";
+    tu_b.types         = tu_a.types;
+    {
+        SymRec ms{};
+        ms.name_off   = 0x80000000u;
+        ms.name_len   = 4;
+        tu_b.synth_names.assign({'m', 'a', 'i', 'n'});
+        ms.type_id    = TID_FN_I;
+        ms.kind       = SYM_FUNC;
+        ms.linkage    = LINK_GLOBAL;
+        ms.section    = SEC_TEXT;
+        ms.is_defined = 1;
+        tu_b.syms.push_back(ms);
+        tu_b.line_samples.push_back({0u, b_pp_off + 1u});
+        tu_b.line_samples.push_back({4u, (b_pp_off + (uint32_t)main_src.find("return")) | DBG_LOC_PROLOGUE_END});
+        tu_b.funcs.push_back({0u, 0u, main_len, b_pp_off + 1u, 0u, 2u, 0u, 0u, 1u, {0, 0, 0}});
+    }
+
+    par_wave.tus = {tu_a, tu_b};
+    std::vector<const uint8_t*> in_ptrs = {raw_obj_a.data(), raw_obj_b.data()};
+    std::vector<uint32_t> in_sizes      = {(uint32_t)raw_obj_a.size(), (uint32_t)raw_obj_b.size()};
+    std::vector<std::vector<uint8_t>> par_outs;
+    CHECK(gpucc::dwarf::inject_dwarf_wave_parallel(
+        par_wave, nullptr, nullptr, nullptr, in_ptrs, in_sizes, par_outs, &derr));
+    CHECK(par_outs.size() == 2);
+    CHECK(verify_elf64_obj(par_outs[0].data(), par_outs[0].size(), derr));
+    CHECK(verify_elf64_obj(par_outs[1].data(), par_outs[1].size(), derr));
+
+    // Merge the two DWARF-enabled .o objects with host_elf::merge_elf64_objs!
+    std::vector<uint8_t> merged_dwarf;
+    CHECK(host_elf::merge_elf64_objs(
+        par_outs[0].data(), par_outs[0].size(),
+        par_outs[1].data(), par_outs[1].size(),
+        merged_dwarf));
+    CHECK(verify_elf64_obj(merged_dwarf.data(), merged_dwarf.size(), derr));
+
+    std::string merged_path = "/tmp/gpucc_test_dwarf_merged_" + pid_s + ".o";
+    {
+        std::ofstream ofs(merged_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(merged_dwarf.data()), (std::streamsize)merged_dwarf.size());
+    }
+    std::string m_out, m_err;
+    int m_rc = run_cmd_capture("/usr/bin/readelf --debug-dump=info,abbrev,decodedline,aranges,frames " + merged_path, m_out, m_err);
+    if (m_rc != 0 || m_err.find("Warning") != std::string::npos || m_err.find("Error") != std::string::npos) {
+        fprintf(stderr, "readelf on merged DWARF .o failed (rc=%d)\nstderr:\n%s\n", m_rc, m_err.c_str());
+        unlink(merged_path.c_str());
+        return 1;
+    }
+    CHECK(m_out.find("compute_node") != std::string::npos);
+    CHECK(m_out.find("main") != std::string::npos);
+
+    // 6. Link merged DWARF .o into a real executable with /usr/bin/gcc and test addr2line + live gdb!
+    std::string exe_path = "/tmp/gpucc_test_dwarf_exe_" + pid_s;
+    std::string gcc_out, gcc_err;
+    int gcc_rc = run_cmd_capture("/usr/bin/gcc -no-pie " + merged_path + " -o " + exe_path, gcc_out, gcc_err);
+    unlink(merged_path.c_str());
+    if (gcc_rc != 0) {
+        fprintf(stderr, "gcc link of DWARF .o failed (rc=%d)\n%s\n", gcc_rc, gcc_err.c_str());
+        return 1;
+    }
+
+    // Run linked executable (must exit 0!)
+    int run_rc = system(exe_path.c_str());
+    CHECK(run_rc == 0);
+
+    // Verify addr2line resolves compute_node + demo.c line!
+    std::string nm_out, nm_err;
+    CHECK(run_cmd_capture("/usr/bin/nm -n " + exe_path + " | grep ' T compute_node$'", nm_out, nm_err) == 0);
+    std::string fn_addr = nm_out.substr(0, nm_out.find(' '));
+    CHECK(!fn_addr.empty());
+    std::string a2l_out, a2l_err;
+    CHECK(run_cmd_capture("/usr/bin/addr2line -f -e " + exe_path + " 0x" + fn_addr, a2l_out, a2l_err) == 0);
+    CHECK(a2l_out.find("compute_node") != std::string::npos);
+    CHECK(a2l_out.find("demo.c:2") != std::string::npos);
+
+    // Verify GDB inspects struct Node, breaks at compute_node, evaluates a=17, b=25, g_offset=10, s_calls=5, k_magic=1337, and backtraces!
+    std::string gdb_out, gdb_err;
+    std::string gdb_cmd =
+        "/usr/bin/gdb -batch -nx "
+        "-ex \"ptype struct Node\" "
+        "-ex \"ptype enum Color\" "
+        "-ex \"ptype union Payload\" "
+        "-ex \"b compute_node\" "
+        "-ex \"run\" "
+        "-ex \"bt\" "
+        "-ex \"print a\" "
+        "-ex \"print b\" "
+        "-ex \"print g_offset\" "
+        "-ex \"print k_magic\" "
+        "-ex \"print s_calls\" "
+        "-ex \"continue\" " + exe_path;
+    int gdb_rc = run_cmd_capture(gdb_cmd, gdb_out, gdb_err);
+    unlink(exe_path.c_str());
+    if (gdb_rc != 0) {
+        fprintf(stderr, "gdb batch failed (rc=%d)\nstdout:\n%s\nstderr:\n%s\n", gdb_rc, gdb_out.c_str(), gdb_err.c_str());
+        return 1;
+    }
+    CHECK(gdb_out.find("struct Node *next") != std::string::npos);
+    CHECK(gdb_out.find("flags : 3") != std::string::npos);
+    CHECK(gdb_out.find("mode : 5") != std::string::npos);
+    CHECK(gdb_out.find("BLUE = 42") != std::string::npos);
+    CHECK(gdb_out.find("double d;") != std::string::npos);
+    CHECK(gdb_out.find("compute_node") != std::string::npos);
+    CHECK(gdb_out.find("main") != std::string::npos);
+    CHECK(gdb_out.find("$1 = 17") != std::string::npos);
+    CHECK(gdb_out.find("$2 = 25") != std::string::npos);
+    CHECK(gdb_out.find("$3 = 10") != std::string::npos);
+    CHECK(gdb_out.find("$4 = 1337") != std::string::npos);
+    CHECK(gdb_out.find("$5 = 5") != std::string::npos);
+
+    // 7. Also verify objdump --dwarf, shifted-.text merge->inject, DWARF+non-DWARF merge, PCH bit, data-only TU, and verifier bounds!
+    {
+        // 7a. Merge(raw_B, raw_A) shifts compute_node to non-zero .text offset; inject_dwarf must resolve shifted symtab offset!
+        std::vector<uint8_t> shifted_raw, shifted_dwarf;
+        CHECK(host_elf::merge_elf64_objs(raw_obj_b.data(), raw_obj_b.size(), raw_obj_a.data(), raw_obj_a.size(), shifted_raw));
+        // Add a PCH line sample to exercise DBG_LOC_PCH_BIT resolution
+        WaveDebugSnapshot pch_wave = wave;
+        std::string pch_text = "/* pch line 1 */\nstatic inline int pch_fn(void) { return 1; }\n";
+        pch_wave.pch_src.assign(pch_text.begin(), pch_text.end());
+        TuDebugSnapshot tu_pch = tu_a;
+        tu_pch.line_samples.push_back({fn1_body2, ((uint32_t)pch_text.find("static inline")) | DBG_LOC_PCH_BIT});
+        tu_pch.funcs[0].line_count++;
+        CHECK(gpucc::dwarf::inject_dwarf_into_elf64_obj(
+            tu_pch, pch_wave, &smap, &host_vfs, 0, shifted_raw.data(), shifted_raw.size(), shifted_dwarf, &derr));
+        CHECK(verify_elf64_obj(shifted_dwarf.data(), shifted_dwarf.size(), derr));
+
+        std::string spath = "/tmp/gpucc_test_dwarf_shifted_" + pid_s + ".o";
+        {
+            std::ofstream ofs(spath, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(shifted_dwarf.data()), (std::streamsize)shifted_dwarf.size());
+        }
+        std::string od_out, od_err;
+        int od_rc = run_cmd_capture("/usr/bin/objdump --dwarf=info,abbrev,decodedline,aranges,frames " + spath, od_out, od_err);
+        unlink(spath.c_str());
+        if (od_rc != 0 || od_err.find("Warning") != std::string::npos || od_err.find("Error") != std::string::npos) {
+            fprintf(stderr, "objdump --dwarf failed (rc=%d)\nstderr:\n%s\n", od_rc, od_err.c_str());
+            return 1;
+        }
+        CHECK(od_out.find("compute_node") != std::string::npos);
+
+        // 7b. Merge(dwarf_A, raw_B) (only one object has DWARF)
+        std::vector<uint8_t> half_merged;
+        CHECK(host_elf::merge_elf64_objs(dwarf_obj_a.data(), dwarf_obj_a.size(), raw_obj_b.data(), raw_obj_b.size(), half_merged));
+        CHECK(verify_elf64_obj(half_merged.data(), half_merged.size(), derr));
+
+        // 7c. Data-only TU (0 functions, empty .text)
+        MiniElfBuilder elf_data;
+        uint32_t dsec = elf_data.get_or_add_sec(".data", elf64::SHF_ALLOC | elf64::SHF_WRITE, 4);
+        elf_data.secs[dsec].data.resize(4, 0x2A);
+        int32_t g_id = elf_data.intern_sym("only_global");
+        elf_data.syms[g_id].bind = elf64::STB_GLOBAL;
+        elf_data.syms[g_id].type = elf64::STT_OBJECT;
+        elf_data.syms[g_id].sec_idx = (uint16_t)dsec;
+        elf_data.syms[g_id].value = 0;
+        elf_data.syms[g_id].size = 4;
+        std::vector<uint8_t> raw_data_obj, dwarf_data_obj;
+        elf_data.emit_elf(raw_data_obj);
+
+        TuDebugSnapshot tu_data;
+        tu_data.primary_file = "data_only.c";
+        tu_data.comp_dir     = "/tmp/dwarf_demo";
+        tu_data.types        = tu_a.types;
+        SymRec gs{};
+        gs.name_off = 0x80000000u;
+        gs.name_len = 11;
+        const char* gn = "only_global";
+        tu_data.synth_names.assign(gn, gn + 11);
+        gs.type_id = TID_I32; gs.kind = SYM_VAR; gs.linkage = LINK_GLOBAL;
+        gs.section = SEC_DATA; gs.is_defined = 1; gs.val = 0;
+        tu_data.syms.push_back(gs);
+        WaveDebugSnapshot empty_wave;
+        CHECK(gpucc::dwarf::inject_dwarf_into_elf64_obj(
+            tu_data, empty_wave, nullptr, nullptr, -1, raw_data_obj.data(), raw_data_obj.size(), dwarf_data_obj, &derr));
+        CHECK(verify_elf64_obj(dwarf_data_obj.data(), dwarf_data_obj.size(), derr));
+        std::string dpath = "/tmp/gpucc_test_dwarf_data_" + pid_s + ".o";
+        {
+            std::ofstream ofs(dpath, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(dwarf_data_obj.data()), (std::streamsize)dwarf_data_obj.size());
+        }
+        std::string dr_out, dr_err;
+        int dr_rc = run_cmd_capture("/usr/bin/readelf --debug-dump=info,abbrev,decodedline,aranges,frames " + dpath, dr_out, dr_err);
+        unlink(dpath.c_str());
+        CHECK(dr_rc == 0);
+        CHECK(dr_err.find("Warning") == std::string::npos && dr_err.find("Error") == std::string::npos);
+        CHECK(dr_out.find("only_global") != std::string::npos);
+
+        // 7d. Negative verify_elf64_obj check: corrupt a R_X86_64_64 relocation in .rela.debug_info to overflow target section
+        std::vector<uint8_t> bad_dwarf = dwarf_obj_a;
+        const auto* beh = reinterpret_cast<const elf64::Ehdr*>(bad_dwarf.data());
+        const auto* bsh = reinterpret_cast<const elf64::Shdr*>(bad_dwarf.data() + beh->e_shoff);
+        const char* bshstr = reinterpret_cast<const char*>(bad_dwarf.data() + bsh[beh->e_shstrndx].sh_offset);
+        bool corrupted = false;
+        for (uint16_t i = 1; i < beh->e_shnum; i++) {
+            if (bsh[i].sh_type == elf64::SHT_RELA && strcmp(bshstr + bsh[i].sh_name, ".rela.debug_info") == 0) {
+                auto* relas = reinterpret_cast<elf64::Rela*>(bad_dwarf.data() + bsh[i].sh_offset);
+                size_t nr = bsh[i].sh_size / sizeof(elf64::Rela);
+                for (size_t r = 0; r < nr; r++) {
+                    if ((relas[r].r_info & 0xFFFFFFFFULL) == R_X86_64_64) {
+                        relas[r].r_offset = bsh[bsh[i].sh_info].sh_size - 4;
+                        corrupted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(corrupted);
+        std::string bad_err;
+        CHECK(!verify_elf64_obj(bad_dwarf.data(), bad_dwarf.size(), bad_err));
+        CHECK(bad_err.find("R_X86_64_64") != std::string::npos);
+    }
+
+    return 0;
+}
+
 int main() {
     if (test_mini_elf_and_att_encoder() != 0) return 1;
     if (test_elf_merge() != 0) return 1;
@@ -1506,6 +2154,7 @@ int main() {
     if (test_elf_verifier() != 0) return 1;
     if (test_o2_x64_encoding_and_gas_serialize() != 0) return 1;
     if (test_avx2_fma3_and_jtable_encoding() != 0) return 1;
+    if (test_dwarf_v4_builder_merge_and_gdb() != 0) return 1;
     printf("ALL HOST MODULE UNIT TESTS PASSED!\n");
     return 0;
 }

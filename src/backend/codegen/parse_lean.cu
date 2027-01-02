@@ -1328,15 +1328,19 @@ struct LeanCompiler {
     __device__ __noinline__ void gen_local_decl(int depth) {
         if (bail || depth > 24) { fail(8u); return; }
         if (pos < end) a.set_loc(tag_off(__ldg(offs + pos)));
+        uint32_t spec_pos = pos;
         LeanType base_ty = parse_base_type(false);
+        uint32_t spec_end = pos;
         if (bail) return;
         while (!bail && pos < end) {
+            uint32_t star_pos = pos;
             LeanType dty = base_ty;
             while (kind() == TK_STAR) {
                 pos++; dty.ptr++;
                 while (kind() == TK_CONST || kind() == TK_VOLATILE || kind() == TK_RESTRICT) pos++;
             }
             if (dty.ptr > 4u || kind() != TK_IDENT) { fail(6u); return; }
+            uint32_t name_pos = pos;
             uint64_t nh = __ldg(vals + pos);
             uint32_t no = __ldg(offs + pos);
             uint32_t nl = __ldg(lens + pos);
@@ -1383,6 +1387,30 @@ struct LeanCompiler {
                         at.align = (uint16_t)alloc_al; at.base = full_tid; at.array_len = arr_len_val;
                         full_tid = tu_alloc_type(*env, at);
                     }
+                    uint8_t l_cm = 0u;
+                    bool base_c = false;
+                    uint8_t td_cm = 0u;
+                    for (uint32_t qp = spec_pos; qp < spec_end; qp++) {
+                        uint8_t qk = __ldg(kinds + qp);
+                        if (qk == TK_CONST) base_c = true;
+                        else if (qk == TK_IDENT) {
+                            int32_t tsid = find_sym_cached(__ldg(vals + qp), src + __ldg(offs + qp), __ldg(lens + qp));
+                            if (tsid >= 0 && env->syms[tsid].kind == SYM_TYPEDEF) td_cm = env->syms[tsid].const_mask & 0x3Fu;
+                        }
+                    }
+                    uint8_t p_const[6] = {0, 0, 0, 0, 0, 0};
+                    int nstars = 0;
+                    for (uint32_t qp = star_pos; qp < name_pos; qp++) {
+                        uint8_t qk = __ldg(kinds + qp);
+                        if (qk == TK_STAR) { if (nstars < 6) nstars++; }
+                        else if (qk == TK_CONST && nstars > 0 && nstars <= 6) p_const[nstars - 1] = 1u;
+                    }
+                    l_cm = (nstars < 6) ? (uint8_t)((td_cm << nstars) & 0x3Fu) : 0u;
+                    if (base_c && nstars < 6) l_cm |= (uint8_t)(1u << nstars);
+                    for (int si = 0; si < nstars && si < 6; si++) {
+                        int dft = nstars - 1 - si;
+                        if (p_const[si] && dft >= 0 && dft < 6) l_cm |= (uint8_t)(1u << dft);
+                    }
                     uint32_t tno = tag_off(no);
                     DbgLocalVar& dv = wb->dbg_vars[n_dbg_vars++];
                     dv.name_off    = tno;
@@ -1392,7 +1420,8 @@ struct LeanCompiler {
                     dv.decl_loc    = tno;
                     dv.kind        = (uint8_t)DBG_VAR_STACK_LOCAL;
                     dv.reg_dwarf   = 0xFFu;
-                    dv.scope_depth = (uint16_t)(sdep > 0u ? sdep : 1u);
+                    dv.const_mask  = (uint8_t)(l_cm & 0x3Fu);
+                    dv.scope_depth = (uint8_t)(sdep > 255u ? 255u : (sdep > 0u ? sdep : 1u));
                     dv.const_val   = 0LL;
                 }
             }
@@ -1805,6 +1834,7 @@ struct LeanCompiler {
                         dv.decl_loc    = (tno & 0x80000000u) ? dbg_decl_loc : tno;
                         dv.kind        = (uint8_t)DBG_VAR_PARAM;
                         dv.reg_dwarf   = 0xFFu;
+                        dv.const_mask  = pr.const_mask & 0x3Fu;
                         dv.scope_depth = 1u;
                         dv.const_val   = 0LL;
                     }

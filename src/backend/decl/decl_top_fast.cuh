@@ -1664,6 +1664,7 @@ __device__ inline void exec_fast_enum_warp_dev(
             tu_add_sym(env, env.tag_hash, sr);
         }
     }
+    enum_tid = __shfl_sync(0xFFFFFFFFu, enum_tid, 0);
     int64_t next_val = 0;
     bool has_neg = false;
     int64_t min_val = 0;
@@ -1742,6 +1743,7 @@ __device__ inline void exec_fast_enum_warp_dev(
                 sr.name_off   = my_o;
                 sr.name_len   = my_l;
                 sr.type_id    = TID_I32;
+                sr.body_start = enum_tid;
                 sr.kind       = SYM_ENUMVAL;
                 sr.val        = my_val;
                 sr.is_defined = 1;
@@ -1941,7 +1943,7 @@ __device__ inline void exec_fast_enum_warp_dev(
                 if (is_id && my_sid < env.max_syms) {
                     SymRec sr{};
                     sr.name_hash  = my_h; sr.name_off = my_o; sr.name_len = my_l;
-                    sr.type_id    = TID_I32; sr.kind = SYM_ENUMVAL; sr.val = my_val;
+                    sr.type_id    = TID_I32; sr.body_start = enum_tid; sr.kind = SYM_ENUMVAL; sr.val = my_val;
                     sr.is_defined = 1; sr.next_hash = -1;
                     env.syms[my_sid] = sr;
                 }
@@ -2030,7 +2032,7 @@ __device__ inline void exec_fast_enum_warp_dev(
                         }
                         SymRec es{};
                         es.name_hash = h; es.name_off = o; es.name_len = l;
-                        es.type_id = TID_I32; es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
+                        es.type_id = TID_I32; es.body_start = enum_tid; es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
                         tu_add_sym(env, env.sym_hash, es);
                         next_val++;
                     }

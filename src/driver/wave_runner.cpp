@@ -1,5 +1,7 @@
 #include "driver/wave_runner.hpp"
+#include "backend/dwarf/dwarf_builder.hpp"
 #include "core/compiler_api.hpp"
+#include "core/dbg_ir.hpp"
 #include "core/dev_utils.cuh"
 #include "daemon/daemon_state.hpp"
 #include "driver/linker.hpp"
@@ -805,7 +807,7 @@ int run_compile_impl(
     CompileProfile tot{};
     tot.total_tus = (uint32_t)opt.inputs.size();
 
-    bool enable_pch = !opt.dump_pp && !opt.dump_tokens &&
+    bool enable_pch = !opt.dump_pp && !opt.dump_tokens && !cf_has_debug(opt.compile_flags) &&
                       (opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = compute_max_pchs(opt, daemon, enable_pch);
 
@@ -1187,6 +1189,43 @@ int run_compile_impl(
     double async_wait_ms = 0.0;
     bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
 
+    // Lazy host mirror of GpuVfs (downloaded at most once per build ONLY when -g emits DWARF!)
+    std::vector<VfsFileEntry> dbg_vfs_files;
+    std::vector<char>         dbg_vfs_paths;
+    std::vector<char>         dbg_vfs_data;
+    GpuVfs                    dbg_host_vfs{};
+    bool                      dbg_vfs_ready = false;
+    auto ensure_dbg_host_vfs = [&]() -> const GpuVfs* {
+        if (dbg_vfs_ready) return &dbg_host_vfs;
+        dbg_vfs_ready = true;
+        dbg_host_vfs = vfs_res.vfs;
+        if (vfs_res.vfs.num_files > 0u && vfs_res.vfs.d_files) {
+            dbg_vfs_files.resize(vfs_res.vfs.num_files);
+            CUDA_CHECK(cudaMemcpy(dbg_vfs_files.data(), vfs_res.vfs.d_files,
+                                  sizeof(VfsFileEntry) * vfs_res.vfs.num_files, cudaMemcpyDeviceToHost));
+            dbg_host_vfs.d_files = dbg_vfs_files.data();
+        } else {
+            dbg_host_vfs.d_files = nullptr;
+        }
+        if (vfs_res.vfs.paths_size > 0u && vfs_res.vfs.d_paths) {
+            dbg_vfs_paths.resize(vfs_res.vfs.paths_size);
+            CUDA_CHECK(cudaMemcpy(dbg_vfs_paths.data(), vfs_res.vfs.d_paths,
+                                  vfs_res.vfs.paths_size, cudaMemcpyDeviceToHost));
+            dbg_host_vfs.d_paths = dbg_vfs_paths.data();
+        } else {
+            dbg_host_vfs.d_paths = nullptr;
+        }
+        if (vfs_res.vfs.data_size > 0u && vfs_res.vfs.d_data) {
+            dbg_vfs_data.resize(vfs_res.vfs.data_size);
+            CUDA_CHECK(cudaMemcpy(dbg_vfs_data.data(), vfs_res.vfs.d_data,
+                                  vfs_res.vfs.data_size, cudaMemcpyDeviceToHost));
+            dbg_host_vfs.d_data = dbg_vfs_data.data();
+        } else {
+            dbg_host_vfs.d_data = nullptr;
+        }
+        return &dbg_host_vfs;
+    };
+
     auto flush_pending_hybrid = [&]() -> bool {
         if (writer_thr.joinable()) {
             auto twj0 = Clock::now();
@@ -1555,11 +1594,11 @@ int run_compile_impl(
         }
 
         CompiledObjResult obj_out;
-        if (need_disk_outputs && !had_error) {
+        if ((need_disk_outputs || (need_outputs && cf_has_debug(opt.compile_flags))) && !had_error) {
             if (daemon) {
                 obj_out.pinned_buf = pin_mgr.h_pinned[slot];
                 obj_out.pinned_cap = pin_mgr.h_pinned_cap;
-            } else {
+            } else if (need_disk_outputs) {
                 obj_out.start_bg_pin = [&]() { pin_mgr.launch_bg_reg(); };
                 obj_out.ensure_pinned_ready = [&, slot](uint8_t*& pbuf, size_t& pcap) {
                     pin_mgr.join();
@@ -1654,7 +1693,167 @@ int run_compile_impl(
         const uint32_t rem_fn  = w_count ? (wp.total_funcs - avg_fn * (w_count - 1u)) : 0u;
 
         auto tw0 = Clock::now();
-        if (in_vram_mode) {
+        if (bopt.debug_snap) {
+            // Unified DWARF v4 Section & Relocation Injection Path (covers pure-GPU, Mini-GAS, Full-GAS,
+            // -c / --outdir / --emit-archive disk outputs, VramLinkArena in-VRAM linking, and .gtup TU cache!):
+            bool used_pinned = (obj_out.pinned_buf && obj_out.total_bytes > 0u &&
+                                obj_out.total_bytes <= obj_out.pinned_cap && obj_out.elf_buf.empty());
+            const uint8_t* raw_base = used_pinned ? obj_out.pinned_buf : obj_out.elf_buf.data();
+
+            std::vector<CompiledObjResult::HybridRamObj> hyb_objs;
+            if (obj_out.async_finalize_hybrid_to_ram) {
+                if (!obj_out.async_finalize_hybrid_to_ram(hyb_objs)) {
+                    precreator.join_all();
+                    pin_mgr.join();
+                    return finish_and_return(1);
+                }
+            }
+
+            std::vector<const uint8_t*> in_ptrs(w_count, nullptr);
+            std::vector<uint32_t>       in_sizes(w_count, 0u);
+            std::vector<uint8_t>        tu_origins(w_count, 0u);
+            for (uint32_t i = 0; i < w_count; i++) {
+                in_ptrs[i]  = raw_base + obj_out.tu_off[i];
+                in_sizes[i] = obj_out.tu_size[i];
+            }
+            for (const auto& ho : hyb_objs) {
+                if (ho.tu_id < w_count) {
+                    in_ptrs[ho.tu_id]    = ho.elf_bytes.data();
+                    in_sizes[ho.tu_id]   = (uint32_t)ho.elf_bytes.size();
+                    tu_origins[ho.tu_id] = ho.origin;
+                }
+            }
+
+            PpSourceMapSnapshot pp_smap;
+            const bool have_smap = pp_fetch_source_map_snapshot(pp_smap);
+            const GpuVfs* host_vfs_ptr = have_smap ? ensure_dbg_host_vfs() : nullptr;
+
+            std::vector<std::vector<uint8_t>> dwarf_elfs;
+            std::string dwarf_err;
+            if (!gpucc::dwarf::inject_dwarf_wave_parallel(
+                    *bopt.debug_snap,
+                    have_smap ? &pp_smap : nullptr,
+                    host_vfs_ptr,
+                    nullptr,
+                    in_ptrs,
+                    in_sizes,
+                    dwarf_elfs,
+                    &dwarf_err) || dwarf_elfs.size() != w_count) {
+                fprintf(stderr, "gpucc: error: DWARF v4 generation failed: %s\n",
+                        dwarf_err.empty() ? "unknown error" : dwarf_err.c_str());
+                precreator.join_all();
+                pin_mgr.join();
+                return finish_and_return(1);
+            }
+
+            if (do_verify_elf) {
+                bool elf_fail = false;
+                for (uint32_t i = 0; i < w_count; i++) {
+                    std::string verr;
+                    if (!verify_elf64_obj(dwarf_elfs[i].data(), dwarf_elfs[i].size(), verr)) {
+                        const char* nm = (wave_orig_idx[i] < opt.inputs.size())
+                                             ? opt.inputs[wave_orig_idx[i]].c_str()
+                                             : "<tu>";
+                        fprintf(stderr, "[GPUCC_VERIFY_FAIL] DWARF ELF verification failed for '%s': %s\n",
+                                nm, verr.c_str());
+                        elf_fail = true;
+                    }
+                }
+                if (elf_fail) {
+                    precreator.join_all();
+                    pin_mgr.join();
+                    return finish_and_return(1);
+                }
+            }
+
+            std::vector<const gpucc::tucache::TuCacheEntry*> stored_entries;
+            if (can_store_cache) {
+                std::vector<gpucc::tucache::TuStoreInput> store_in(w_count);
+                for (uint32_t i = 0; i < w_count; i++) {
+                    store_in[i].digest     = wave_digests[i];
+                    store_in[i].h_ptr      = dwarf_elfs[i].data();
+                    store_in[i].d_ptr      = nullptr;
+                    store_in[i].elf_size   = (uint32_t)dwarf_elfs[i].size();
+                    store_in[i].text_size  = (i < obj_out.tu_text_size.size()) ? obj_out.tu_text_size[i] : 0u;
+                    store_in[i].tok_count  = (i == 0u) ? rem_tok : avg_tok;
+                    store_in[i].func_count = (i == 0u) ? rem_fn  : avg_fn;
+                    store_in[i].origin     = tu_origins[i];
+                }
+                gpucc::tucache::store_wave_tu_cache(store_in, !wave_is_partial_subwave, stored_entries);
+            }
+
+            if (in_vram_mode) {
+                if (!pending_hybrid_objs.empty()) {
+                    if (!upload_hybrid_ram_objs_to_arena(pending_hybrid_objs, opt.inputs, false, *vram_arena)) {
+                        return finish_and_return(1);
+                    }
+                    pending_hybrid_objs.clear();
+                }
+                if (stored_entries.size() == w_count) {
+                    bool all_stored = true;
+                    for (uint32_t i = 0; i < w_count; i++) if (!stored_entries[i]) { all_stored = false; break; }
+                    if (all_stored) {
+                        for (uint32_t i = 0; i < w_count; i++) {
+                            if (!install_vram_hit(wave_orig_idx[i], stored_entries[i])) {
+                                return finish_and_return(1);
+                            }
+                        }
+                    } else {
+                        stored_entries.clear();
+                    }
+                }
+                if (stored_entries.size() != w_count) {
+                    std::vector<CompiledObjResult::HybridRamObj> all_ram_objs(w_count);
+                    for (uint32_t i = 0; i < w_count; i++) {
+                        all_ram_objs[i].tu_id     = i;
+                        all_ram_objs[i].orig_idx  = wave_orig_idx[i];
+                        all_ram_objs[i].origin    = tu_origins[i];
+                        all_ram_objs[i].elf_bytes = std::move(dwarf_elfs[i]);
+                    }
+                    if (!upload_hybrid_ram_objs_to_arena(all_ram_objs, opt.inputs, false, *vram_arena)) {
+                        return finish_and_return(1);
+                    }
+                }
+            } else {
+                bool wave_precreated = wave_is_partial_subwave ? true : precreator.wait_wave(w);
+                WriteJob job;
+                job.tu_off.resize(w_count);
+                job.tu_size.resize(w_count);
+                size_t tot_dwarf_b = 0;
+                for (uint32_t i = 0; i < w_count; i++) tot_dwarf_b += dwarf_elfs[i].size();
+                job.fallback_buf.resize(tot_dwarf_b);
+                size_t cur_b = 0;
+                for (uint32_t i = 0; i < w_count; i++) {
+                    job.tu_off[i]  = (uint32_t)cur_b;
+                    job.tu_size[i] = (uint32_t)dwarf_elfs[i].size();
+                    if (!dwarf_elfs[i].empty()) {
+                        std::memcpy(job.fallback_buf.data() + cur_b, dwarf_elfs[i].data(), dwarf_elfs[i].size());
+                    }
+                    cur_b += dwarf_elfs[i].size();
+                }
+                job.base_ptr = job.fallback_buf.data();
+                job.sink.dir_fd = (!opt.batch_out_files.empty() || (total_tus == 1 && !opt.out_file.empty())) ? -1 : out_dir_fd;
+                job.sink.archive_path = opt.emit_archive;
+                job.sink.paths = wave_out_paths;
+                job.sink.rel_names = wave_rel_names;
+                job.append_archive = (w > 0);
+                job.precreated = wave_precreated;
+
+                if (num_waves > 1) {
+                    writer_thr = std::thread([j = std::move(job), &writer_err]() {
+                        write_all_parallel(j, writer_err);
+                    });
+                } else {
+                    bool e1 = false;
+                    write_all_parallel(job, e1);
+                    if (e1) {
+                        precreator.join_all();
+                        pin_mgr.join();
+                        return finish_and_return(1);
+                    }
+                }
+            }
+        } else if (in_vram_mode) {
             // Upload previous wave's finalized hybrid objects into VramLinkArena (1 packed H2D!)
             if (!pending_hybrid_objs.empty()) {
                 if (!upload_hybrid_ram_objs_to_arena(pending_hybrid_objs, opt.inputs, do_verify_elf, *vram_arena)) {

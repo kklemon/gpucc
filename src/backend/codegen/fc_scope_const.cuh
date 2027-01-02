@@ -1375,7 +1375,8 @@ __device__ inline void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::add
                     : lv.name_off;
                 dv.kind        = (kind == 1u) ? (uint8_t)DBG_VAR_STATIC_SYM : (uint8_t)DBG_VAR_STACK_LOCAL;
                 dv.reg_dwarf   = 0xFFu;
-                dv.scope_depth = (uint16_t)(scope_depth > 0u ? scope_depth : 1u);
+                dv.const_mask  = 0u;
+                dv.scope_depth = (uint8_t)(scope_depth > 255u ? 255u : (scope_depth > 0u ? scope_depth : 1u));
                 dv.const_val   = (known_kind == 1u) ? eval : 0LL;
             }
         }

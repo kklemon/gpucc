@@ -1692,7 +1692,9 @@ def main() -> int:
         prof_cases = [c for c in cases if c.category == "profiling"]
         other_cases = [c for c in cases if c.category != "profiling"]
 
-        max_workers = max(1, min(args.jobs, max(len(other_cases), 1)))
+        # Cap standalone `gpucc` concurrency to 2 (each process creates its own CUDA context + VRAM pool)
+        eff_jobs = min(args.jobs, 2) if args.compiler == "gpucc" else args.jobs
+        max_workers = max(1, min(eff_jobs, max(len(other_cases), 1)))
         if other_cases:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
                 futs = [ex.submit(execute_case, c, args.keep_tmp) for c in other_cases]
@@ -1700,7 +1702,7 @@ def main() -> int:
                     results.append(fut.result())
 
         if prof_cases:
-            prof_workers = max(1, min(2, args.jobs, len(prof_cases)))
+            prof_workers = max(1, min(2, eff_jobs, len(prof_cases)))
             with concurrent.futures.ThreadPoolExecutor(max_workers=prof_workers) as ex:
                 futs = [ex.submit(execute_case, c, args.keep_tmp) for c in prof_cases]
                 for fut in concurrent.futures.as_completed(futs):

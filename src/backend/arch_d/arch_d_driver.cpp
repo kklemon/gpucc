@@ -1933,10 +1933,10 @@ static void run_d4_emit_elf_and_d2h(
     }
     prof.total_code_bytes = code_sum;
 
-    // Zero-D2H In-VRAM Compile->Link fast path:
+    // Zero-D2H In-VRAM Compile->Link fast path (used when !cf_has_debug(S.compile_flags)):
     // Pure-GPU TUs NEVER get copied D2H! Copy their d_elf_buf slice D2D into VramLinkArena,
     // and D2H ONLY the Mini-GAS TU slices (into reusable pinned host memory) for parallel RAM finalization.
-    if (bopt && bopt->vram_link_arena) {
+    if (bopt && bopt->vram_link_arena && !cf_has_debug(S.compile_flags)) {
         VramLinkArena* arena = bopt->vram_link_arena;
         const auto& mp_ref = pre_asm ? arch_d::get_preassembled_mini_pack(*pre_asm) : mini_pack;
         std::vector<uint8_t> tu_mode(S.num_tus, 0u);
@@ -2135,9 +2135,22 @@ static void run_d4_emit_elf_and_d2h(
     prof.d2h_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
 
     if (pre_asm || !mini_pack.tus.empty() || !full_asm_inputs.empty()) {
-        arch_d::attach_hybrid_finalizer(
-            out, S.num_tus, used_pinned,
-            std::move(mini_pack), std::move(full_asm_inputs), std::move(lazy_pch_src), std::move(pre_asm));
+        if (cf_has_debug(S.compile_flags)) {
+            const uint8_t* host_base = used_pinned ? out.pinned_buf
+                                                   : (out.elf_buf.empty() ? nullptr : out.elf_buf.data());
+            std::vector<uint8_t> empty_mini_buf;
+            std::vector<uint32_t> tu_off_copy = out.tu_off;
+            arch_d::attach_hybrid_ram_finalizer(
+                out, S.num_tus,
+                host_base, std::move(empty_mini_buf), std::move(tu_off_copy), out.tu_size,
+                bopt ? bopt->wave_orig_indices : nullptr,
+                std::move(mini_pack), std::move(full_asm_inputs), std::move(lazy_pch_src),
+                std::move(pre_asm));
+        } else {
+            arch_d::attach_hybrid_finalizer(
+                out, S.num_tus, used_pinned,
+                std::move(mini_pack), std::move(full_asm_inputs), std::move(lazy_pch_src), std::move(pre_asm));
+        }
     }
 }
 

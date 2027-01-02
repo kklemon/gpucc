@@ -1564,6 +1564,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             }
             if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > prev_dv) {
                 sc->dbg_vars[sc->num_dbg_vars - 1u].kind        = (uint8_t)DBG_VAR_PARAM;
+                sc->dbg_vars[sc->num_dbg_vars - 1u].const_mask  = pr.const_mask & 0x3Fu;
                 sc->dbg_vars[sc->num_dbg_vars - 1u].scope_depth = 1u;
             }
         }
@@ -1621,7 +1622,11 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                             if (pli >= 0) {
                                 if ((sc->local_const_mask[pli] & 0x3Fu) == 0u) {
                                     uint8_t btd = find_typedef_const_mask(ps, q);
-                                    sc->local_const_mask[pli] = compute_decl_const_mask(cur.kinds, ps, q, btd);
+                                    uint8_t pcm = compute_decl_const_mask(cur.kinds, ps, q, btd);
+                                    sc->local_const_mask[pli] = pcm;
+                                    if (cf_has_full_debug(env->compile_flags) && (uint32_t)pli < sc->num_dbg_vars) {
+                                        sc->dbg_vars[pli].const_mask = pcm & 0x3Fu;
+                                    }
                                 }
                                 int rpd = 0;
                                 for (uint32_t rq = ps; rq < q; rq++) {

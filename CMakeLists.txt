@@ -66,6 +66,7 @@ add_library(gpucc_host OBJECT
     src/backend/arch_d/hybrid_finalize.cpp
     src/backend/arch_d/multi_pch.cpp
     src/backend/arch_d/arch_d_driver.cpp
+    src/backend/dwarf/dwarf_builder.cpp
     src/daemon/daemon_link_cache.cpp
     src/daemon/daemon_state.cpp
     src/daemon/daemon_ipc.cpp
@@ -202,6 +203,7 @@ add_executable(test_host_modules
     src/host/elf/ar_writer.cpp
     src/host/elf/elf_merge.cpp
     src/host/verify/ir_elf_verify.cpp
+    src/backend/dwarf/dwarf_builder.cpp
     src/host/asm/mini_elf_builder.cpp
     src/host/asm/att_expr.cpp
     src/host/asm/att_parser.cpp
@@ -209,6 +211,7 @@ add_executable(test_host_modules
     src/driver/cli.cpp
 )
 target_include_directories(test_host_modules PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_host_modules PRIVATE Threads::Threads)
 target_compile_options(test_host_modules PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
 # GPU VRAM Link Arena + Daemon Link Cache unit test suite
@@ -284,6 +287,11 @@ add_test(NAME gpu_linker_conformance
         --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
         --verify-elf --jobs 8
 )
+add_test(NAME dwarf_debug_info
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_dwarf_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --opt-levels O0,O1,O2,O3,Os --jobs 8 --verify
+)
 add_test(NAME opt_torture_matrix
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_opt_tests.py
         --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
@@ -296,7 +304,7 @@ add_test(NAME opt_microbenchmarks_smoke
 )
 
 set_tests_properties(
-    c99_torture kernel_features asm_torture regressions snapshots preprocessor c_testsuite c11_c23_conformance abi_static_suite diagnostics_source_mapped gpu_linker_conformance opt_torture_matrix opt_microbenchmarks_smoke
+    c99_torture kernel_features asm_torture regressions snapshots preprocessor c_testsuite c11_c23_conformance abi_static_suite diagnostics_source_mapped gpu_linker_conformance dwarf_debug_info opt_torture_matrix opt_microbenchmarks_smoke
     PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 180
 )
 

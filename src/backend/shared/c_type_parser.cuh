@@ -696,6 +696,11 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
 
     if (pos < end && __ldg(kinds + pos) == TK_LBRACE) {
         pos++;
+        if (!has_fixed_base && enum_tid < TID_FIRST_CUSTOM) {
+            TypeRec tr{};
+            tr.kind = TY_ENUM; tr.is_complete = 1; tr.size = 4; tr.align = 4;
+            enum_tid = tu_alloc_type(env, tr);
+        }
         int64_t next_val = 0;
         uint8_t next_ct  = 0;
         bool has_neg = false;
@@ -795,6 +800,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                 SymRec es{};
                 es.name_hash = h; es.name_off = off; es.name_len = len;
                 es.type_id = has_fixed_base ? enum_tid : TID_I32;
+                es.body_start = enum_tid;
                 es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
                 tu_add_sym(env, env.sym_hash, es);
                 next_val++;

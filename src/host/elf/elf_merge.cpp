@@ -223,7 +223,13 @@ static void merge_content_sections(const ParsedElf& A, const ParsedElf& B, Merge
         if (found != 0) {
             MergedSec& ms = ctx.msecs[found];
             uint64_t bal = B.sh[i].sh_addralign ? B.sh[i].sh_addralign : 1;
-            if ((ms.sh_flags & SHF_EXECINSTR) && bal < 16) bal = 16;
+            const bool is_dwarf = (ms.name.size() >= 7 && memcmp(ms.name.data(), ".debug_", 7) == 0);
+            if (is_dwarf) {
+                // DWARF CUs must concatenate with zero interior gap bytes (except .debug_frame CIE/FDE 8B alignment)
+                bal = (ms.name == ".debug_frame") ? 8 : 1;
+            } else if ((ms.sh_flags & SHF_EXECINSTR) && bal < 16) {
+                bal = 16;
+            }
             if (bal > ms.sh_addralign) ms.sh_addralign = bal;
             ms.sh_flags |= B.sh[i].sh_flags;
             if (ms.sh_type == SHT_NOBITS) {
