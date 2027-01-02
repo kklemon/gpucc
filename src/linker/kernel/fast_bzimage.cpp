@@ -14,7 +14,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -183,11 +186,6 @@ static const Crc32BlockMatrices& crc32_block_mats() {
     return m;
 }
 
-static bool file_exists(const std::string& p) {
-    struct stat st{};
-    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
-}
-
 static bool write_all_file(const std::string& path, const uint8_t* data, size_t len, std::string& err) {
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { err = "Failed to open output file for writing: " + path; return false; }
@@ -202,7 +200,10 @@ static bool write_all_file(const std::string& path, const uint8_t* data, size_t 
         }
         written += (size_t)n;
     }
-    ::close(fd);
+    if (::close(fd) != 0) {
+        err = "Close failed on: " + path;
+        return false;
+    }
     return true;
 }
 
@@ -322,43 +323,202 @@ static std::vector<uint8_t> build_piggy_stub_obj(size_t gz_size, size_t vmlinux_
     return buf;
 }
 
-// Persistent cache for compressed/*.o + setup.bin + compressed/vmlinux link + bzImage output buffer
+// Fast 128-bit content hash (non-cryptographic mixing with full avalanche)
+static void hash_bytes_128(const uint8_t* p, size_t sz, uint64_t& lo, uint64_t& hi) {
+    static constexpr uint64_t P0 = 0x9e3779b97f4a7c15ULL;
+    static constexpr uint64_t P1 = 0xbf58476d1ce4e5b9ULL;
+    static constexpr uint64_t P2 = 0x94d049bb133111ebULL;
+    static constexpr uint64_t P3 = 0x517cc1b727220a95ULL;
+    uint64_t a0 = 14695981039346656037ULL ^ sz;
+    uint64_t a1 = P0 ^ (sz << 1);
+    uint64_t a2 = P1 ^ (sz * P3);
+    uint64_t a3 = P2 ^ (sz >> 1);
+    size_t k = 0;
+    for (; k + 32u <= sz; k += 32u) {
+        uint64_t v0, v1, v2, v3;
+        std::memcpy(&v0, p + k, 8u);
+        std::memcpy(&v1, p + k + 8u, 8u);
+        std::memcpy(&v2, p + k + 16u, 8u);
+        std::memcpy(&v3, p + k + 24u, 8u);
+        a0 = (a0 ^ v0) * P0;
+        a1 = (a1 ^ v1) * P1;
+        a2 = (a2 ^ v2) * P2;
+        a3 = (a3 ^ v3) * P3;
+    }
+    uint64_t h0 = a0 ^ ((a2 << 13) | (a2 >> 51));
+    uint64_t h1 = a1 ^ ((a3 << 17) | (a3 >> 47));
+    for (; k < sz; k += 8u) {
+        uint64_t v = 0;
+        size_t rem = std::min<size_t>(8u, sz - k);
+        std::memcpy(&v, p + k, rem);
+        h0 = (h0 ^ v) * P0;
+        h1 = (h1 ^ (v + P3)) * P1;
+    }
+    h0 ^= (h0 >> 33); h0 *= P1; h0 ^= (h0 >> 29);
+    h1 ^= (h1 >> 33); h1 *= P2; h1 ^= (h1 >> 29);
+    lo = h0 ^ h1;
+    hi = h1 + (h0 * P3);
+}
+
+static bool read_file_vec_raw(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { err = "Failed to open: " + path; return false; }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        err = "Failed to stat regular file: " + path;
+        return false;
+    }
+    out.resize((size_t)st.st_size);
+    size_t got = 0;
+    while (got < out.size()) {
+        ssize_t r = ::read(fd, out.data() + got, out.size() - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            err = "Failed to read: " + path;
+            return false;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    ::close(fd);
+    if (got != out.size()) {
+        out.resize(got);
+    }
+    return true;
+}
+
+static std::string canonicalize_tree_dir(const std::string& tree) {
+    std::error_code ec;
+    auto c = std::filesystem::canonical(tree, ec);
+    if (!ec) return c.string();
+    auto w = std::filesystem::weakly_canonical(tree, ec);
+    if (!ec) return w.string();
+    return tree;
+}
+
+// Persistent cache for compressed/*.o + setup.bin + compressed/vmlinux link + bzImage output buffer.
+// Soundly validated on EVERY call by re-statting all boot inputs (including absence/presence of
+// optional compressed/*.o) plus racy-clean content hashing for recently modified files!
 struct BzImageCache {
+    struct BootFileTrack {
+        std::string path;
+        std::string logical_name;
+        bool required = false;
+        bool existed = false;
+        dev_t st_dev = 0;
+        ino_t st_ino = 0;
+        off_t st_size = 0;
+        time_t mtime_sec = 0;
+        long mtime_nsec = 0;
+        time_t ctime_sec = 0;
+        long ctime_nsec = 0;
+        uint64_t hash_lo = 0;
+        uint64_t hash_hi = 0;
+    };
+
+    std::mutex mu;
     std::string cached_tree;
+    BootTreeStamp cached_stamp;
+    std::vector<BootFileTrack> tracked_files;
     std::string comp_lds_text;
     std::vector<std::vector<uint8_t>> comp_obj_bufs;
     std::vector<std::string> comp_obj_names;
     std::vector<uint8_t> setup_bin;
     std::vector<uint8_t> bzimage_buf;
 
-    // Cached compressed/vmlinux link result keyed by (cached_tree, cached_vmlinux_sz)
+    // Cached compressed/vmlinux link result keyed by (cached_tree, cached_stamp, cached_vmlinux_sz)
     size_t cached_comp_vmlinux_sz = SIZE_MAX;
     KernelLinkResult cached_cres;
 
+    bool validate_tracked_unchanged() const {
+        if (cached_tree.empty() || tracked_files.empty() || setup_bin.empty() || comp_lds_text.empty()) {
+            return false;
+        }
+        struct timespec now_ts{};
+        ::clock_gettime(CLOCK_REALTIME, &now_ts);
+        std::vector<uint8_t> racy_buf;
+        std::string dummy_err;
+        for (const auto& tf : tracked_files) {
+            struct stat st{};
+            bool now_exists = (::stat(tf.path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+            if (now_exists != tf.existed) return false;
+            if (!now_exists) continue;
+            if (st.st_dev != tf.st_dev ||
+                st.st_ino != tf.st_ino ||
+                st.st_size != tf.st_size ||
+                st.st_mtim.tv_sec != tf.mtime_sec ||
+                st.st_mtim.tv_nsec != tf.mtime_nsec ||
+                st.st_ctim.tv_sec != tf.ctime_sec ||
+                st.st_ctim.tv_nsec != tf.ctime_nsec) {
+                return false;
+            }
+            // Git-style racy-clean check: if file was modified within 2s of now, verify exact bytes
+            // so same-jiffy same-size overwrites are ALWAYS detected!
+            int64_t age = (int64_t)now_ts.tv_sec - (int64_t)st.st_mtim.tv_sec;
+            if (age >= -2 && age <= 2) {
+                if (!read_file_vec_raw(tf.path, racy_buf, dummy_err)) return false;
+                uint64_t lo = 0, hi = 0;
+                hash_bytes_128(racy_buf.data(), racy_buf.size(), lo, hi);
+                if (lo != tf.hash_lo || hi != tf.hash_hi) return false;
+            }
+        }
+        return true;
+    }
+
     bool load_tree(const std::string& tree, std::string& err) {
-        if (cached_tree == tree && !setup_bin.empty() && !comp_lds_text.empty()) return true;
+        std::string ctree = canonicalize_tree_dir(tree);
+        if (cached_tree == ctree && validate_tracked_unchanged()) {
+            return true;
+        }
+
+        // Invalidate stale cache before reloading
         cached_tree.clear();
+        cached_stamp = BootTreeStamp{};
+        tracked_files.clear();
         cached_comp_vmlinux_sz = SIZE_MAX;
+        cached_cres = KernelLinkResult{};
+        comp_lds_text.clear();
         comp_obj_bufs.clear();
         comp_obj_names.clear();
         setup_bin.clear();
 
-        auto read_file_vec = [&](const std::string& path, std::vector<uint8_t>& out) -> bool {
-            std::ifstream f(path, std::ios::binary | std::ios::ate);
-            if (!f) { err = "Failed to open: " + path; return false; }
-            size_t sz = (size_t)f.tellg();
-            out.resize(sz);
-            f.seekg(0, std::ios::beg);
-            f.read(reinterpret_cast<char*>(out.data()), (std::streamsize)sz);
-            return true;
+        auto capture_stat = [](const std::string& path, BootFileTrack& tr) {
+            struct stat st{};
+            if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                tr.existed = true;
+                tr.st_dev = st.st_dev;
+                tr.st_ino = st.st_ino;
+                tr.st_size = st.st_size;
+                tr.mtime_sec = st.st_mtim.tv_sec;
+                tr.mtime_nsec = st.st_mtim.tv_nsec;
+                tr.ctime_sec = st.st_ctim.tv_sec;
+                tr.ctime_nsec = st.st_ctim.tv_nsec;
+            } else {
+                tr.existed = false;
+            }
         };
 
-        std::string comp_dir = tree + "/arch/x86/boot/compressed";
+        std::string comp_dir = ctree + "/arch/x86/boot/compressed";
+        // 1. compressed/vmlinux.lds (required)
         {
+            BootFileTrack tr;
+            tr.path = comp_dir + "/vmlinux.lds";
+            tr.logical_name = "compressed/vmlinux.lds";
+            tr.required = true;
+            capture_stat(tr.path, tr);
             std::vector<uint8_t> lds_b;
-            if (!read_file_vec(comp_dir + "/vmlinux.lds", lds_b)) return false;
+            if (!tr.existed || !read_file_vec_raw(tr.path, lds_b, err)) {
+                if (err.empty()) err = "Failed to open: " + tr.path;
+                return false;
+            }
+            hash_bytes_128(lds_b.data(), lds_b.size(), tr.hash_lo, tr.hash_hi);
             comp_lds_text.assign(reinterpret_cast<const char*>(lds_b.data()), lds_b.size());
+            tracked_files.push_back(std::move(tr));
         }
+
+        // 2. All candidate compressed/*.o (track both present and absent!)
         static const char* kCompObjs[] = {
             "kernel_info.o", "head_64.o", "misc.o", "string.o",
             "cmdline.o", "error.o", "cpuflags.o", "early_serial_console.o",
@@ -366,15 +526,54 @@ struct BzImageCache {
             "acpi.o"
         };
         for (const char* fn : kCompObjs) {
-            std::string p = comp_dir + "/" + fn;
-            if (!file_exists(p)) continue;
-            std::vector<uint8_t> b;
-            if (!read_file_vec(p, b)) return false;
-            comp_obj_bufs.push_back(std::move(b));
-            comp_obj_names.push_back(fn);
+            BootFileTrack tr;
+            tr.path = comp_dir + "/" + fn;
+            tr.logical_name = std::string("compressed/") + fn;
+            tr.required = false;
+            capture_stat(tr.path, tr);
+            if (tr.existed) {
+                std::vector<uint8_t> b;
+                if (!read_file_vec_raw(tr.path, b, err)) return false;
+                hash_bytes_128(b.data(), b.size(), tr.hash_lo, tr.hash_hi);
+                comp_obj_bufs.push_back(std::move(b));
+                comp_obj_names.push_back(fn);
+            }
+            tracked_files.push_back(std::move(tr));
         }
-        if (!read_file_vec(tree + "/arch/x86/boot/setup.bin", setup_bin)) return false;
-        cached_tree = tree;
+
+        // 3. setup.bin (required)
+        {
+            BootFileTrack tr;
+            tr.path = ctree + "/arch/x86/boot/setup.bin";
+            tr.logical_name = "setup.bin";
+            tr.required = true;
+            capture_stat(tr.path, tr);
+            if (!tr.existed || !read_file_vec_raw(tr.path, setup_bin, err)) {
+                if (err.empty()) err = "Failed to open: " + tr.path;
+                return false;
+            }
+            hash_bytes_128(setup_bin.data(), setup_bin.size(), tr.hash_lo, tr.hash_hi);
+            tracked_files.push_back(std::move(tr));
+        }
+
+        // Compute aggregate 128-bit boot tree digest over all tracked names, existence flags, sizes, and content hashes
+        std::vector<uint8_t> meta;
+        meta.reserve(tracked_files.size() * 48);
+        auto push_u64 = [&](uint64_t v) {
+            for (int i = 0; i < 8; ++i) meta.push_back((uint8_t)((v >> (i * 8)) & 0xFFu));
+        };
+        for (const auto& tr : tracked_files) {
+            meta.insert(meta.end(), tr.logical_name.begin(), tr.logical_name.end());
+            meta.push_back(0);
+            meta.push_back(tr.existed ? 1u : 0u);
+            push_u64((uint64_t)tr.st_size);
+            push_u64(tr.hash_lo);
+            push_u64(tr.hash_hi);
+        }
+        cached_stamp.canonical_tree = ctree;
+        hash_bytes_128(meta.data(), meta.size(), cached_stamp.digest_lo, cached_stamp.digest_hi);
+        cached_stamp.valid = true;
+        cached_tree = ctree;
         return true;
     }
 
@@ -385,6 +584,21 @@ struct BzImageCache {
 };
 
 } // namespace
+
+bool validate_and_stamp_boot_tree(
+    const std::string& linux_tree_dir,
+    BootTreeStamp& out_stamp,
+    std::string& err)
+{
+    auto& cache = BzImageCache::instance();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (!cache.load_tree(linux_tree_dir, err)) {
+        out_stamp = BootTreeStamp{};
+        return false;
+    }
+    out_stamp = cache.cached_stamp;
+    return true;
+}
 
 uint32_t crc32_combine_gf2(uint32_t crc1, uint32_t crc2, size_t len2) {
     if (len2 == 0) return crc1;
@@ -440,14 +654,17 @@ bool build_linux_bzimage(
     const std::string& out_bzimage_path,
     BzImageTimings* timings_out,
     std::string& err,
-    int num_threads)
+    int num_threads,
+    BzImagePackedLayout* layout_out,
+    bool capture_bz_bytes)
 {
     auto t_all = Clock::now();
     auto t0 = t_all;
     BzImageTimings tm{};
 
-    // 1. Load & cache tiny compressed/*.o (60 KB total) + setup.bin (14 KB)
+    // 1. Load & validate tiny compressed/*.o (60 KB total) + setup.bin (14 KB)
     auto& cache = BzImageCache::instance();
+    std::lock_guard<std::mutex> cache_lk(cache.mu);
     if (!cache.load_tree(linux_tree_dir, err)) return false;
 
     static constexpr size_t kBlockMax = 65535;
@@ -585,6 +802,8 @@ bool build_linux_bzimage(
     std::vector<size_t>   gz_len_part(nt, 0);
     std::vector<uint32_t> bz_crc_part(nt, 0);
     std::vector<size_t>   bz_len_part(nt, 0);
+    std::vector<GpuBzBlockCrc> captured_blk_crcs;
+    if (layout_out) captured_blk_crcs.resize(num_blocks);
 
     const auto& bmats = crc32_block_mats();
     tp.parallel_for(num_blocks, nt, [&](size_t b0, size_t b1, int t) {
@@ -609,6 +828,7 @@ bool build_linux_bzimage(
             }
             if (blen == kBlockMax) {
                 uint32_t blk_bc = gf2_matrix_times(bmats.m_65535, hdr_crc) ^ pay_crc;
+                if (layout_out) captured_blk_crcs[b] = GpuBzBlockCrc{pay_crc, blk_bc};
                 if (!started) {
                     gc_acc = pay_crc;
                     bc_acc = blk_bc;
@@ -619,6 +839,7 @@ bool build_linux_bzimage(
                 }
             } else {
                 uint32_t blk_bc = crc32_combine_gf2(hdr_crc, pay_crc, blen);
+                if (layout_out) captured_blk_crcs[b] = GpuBzBlockCrc{pay_crc, blk_bc};
                 if (!started) {
                     gc_acc = pay_crc;
                     bc_acc = blk_bc;
@@ -654,7 +875,8 @@ bool build_linux_bzimage(
     size_t body_end   = setup_padded_sz + zo_input_data + gz_size - 8;
     size_t crc_end    = total_bz_sz - 4;
 
-    uint32_t std_bz_crc = crc32_slice8(bz, body_start);
+    uint32_t prefix_crc = crc32_slice8(bz, body_start);
+    uint32_t std_bz_crc = prefix_crc;
     for (int t = 0; t < nt; ++t) {
         if (bz_len_part[t] > 0) {
             std_bz_crc = crc32_combine_gf2(std_bz_crc, bz_crc_part[t], bz_len_part[t]);
@@ -665,6 +887,26 @@ bool build_linux_bzimage(
         std_bz_crc = crc32_combine_gf2(std_bz_crc, tail_crc, crc_end - body_end);
     }
     put_le32(bz + crc_end, ~std_bz_crc);
+
+    if (layout_out) {
+        layout_out->vmlinux_sz = vmlinux_sz;
+        layout_out->total_bz_sz = total_bz_sz;
+        layout_out->setup_padded_sz = setup_padded_sz;
+        layout_out->body_start = body_start;
+        layout_out->body_end = body_end;
+        layout_out->gz_trailer_off = body_end;
+        layout_out->crc_end = crc_end;
+        layout_out->num_blocks = num_blocks;
+        layout_out->prefix_crc = prefix_crc;
+        size_t after_tr = body_end + 8;
+        layout_out->suffix_len = (crc_end > after_tr) ? (crc_end - after_tr) : 0;
+        layout_out->suffix_crc = (layout_out->suffix_len > 0) ? crc32_slice8(bz + after_tr, layout_out->suffix_len) : 0;
+        layout_out->boot_stamp = cache.cached_stamp;
+        layout_out->blk_crcs = std::move(captured_blk_crcs);
+        if (capture_bz_bytes) {
+            layout_out->bz_bytes.assign(bz, bz + total_bz_sz);
+        }
+    }
 
     tm.gzip_ms = ms_since(t0);
     t0 = Clock::now();
@@ -691,7 +933,9 @@ bool build_linux_bzimage_from_vram(
     std::string& err,
     int num_threads,
     const std::string& out_vmlinux_writev_path,
-    bool* gpu_fallback_recommended)
+    bool* gpu_fallback_recommended,
+    BzImagePackedLayout* layout_out,
+    bool capture_bz_bytes)
 {
     auto t_all = Clock::now();
     auto t0 = t_all;
@@ -705,6 +949,7 @@ bool build_linux_bzimage_from_vram(
     }
 
     auto& cache = BzImageCache::instance();
+    std::lock_guard<std::mutex> cache_lk(cache.mu);
     if (!cache.load_tree(linux_tree_dir, err)) return false;
 
     static constexpr size_t kBlockMax = 65535;
@@ -967,7 +1212,8 @@ bool build_linux_bzimage_from_vram(
     std::memcpy(gz, kGzHdr, 10);
 
     // Compute prefix CRC (~16 KB -> 5 us) while GPU & DMA run!
-    uint32_t std_bz_crc = crc32_slice8(h_bz, body_start);
+    uint32_t prefix_crc = crc32_slice8(h_bz, body_start);
+    uint32_t std_bz_crc = prefix_crc;
 
     // Pre-open output file descriptors while GPU kernel & chunk 0 DMA are in flight!
     if (!out_bzimage_path.empty()) {
@@ -998,7 +1244,10 @@ bool build_linux_bzimage_from_vram(
     // and patch the 8-byte gzip trailer + 4-byte wrapper CRC at the tail of h_bz.
     // In pipelined_writev mode, this is deferred until right before writing chunk kChunks-1 so
     // chunks 0..2 can start streaming to disk immediately without waiting for chunk 3 GPU compute!
+    bool crc_patched = false;
     auto patch_crc_trailer = [&]() {
+        if (crc_patched) return;
+        crc_patched = true;
         cudaEventSynchronize(pool.ev_bz_crcs);
         if (pipelined_writev) io_guard.aux_synced = true;
         const auto& bmats = crc32_block_mats();
@@ -1171,6 +1420,29 @@ bool build_linux_bzimage_from_vram(
     } else {
         cudaStreamSynchronize(pool.stream_bzimage);
         io_guard.stream_synced = true;
+    }
+    if (!crc_patched) {
+        patch_crc_trailer();
+    }
+
+    if (layout_out && bz_write_ok && vml_ok) {
+        layout_out->vmlinux_sz = vmlinux_sz;
+        layout_out->total_bz_sz = total_bz_sz;
+        layout_out->setup_padded_sz = setup_padded_sz;
+        layout_out->body_start = body_start;
+        layout_out->body_end = body_end;
+        layout_out->gz_trailer_off = body_end;
+        layout_out->crc_end = crc_end;
+        layout_out->num_blocks = num_blocks;
+        layout_out->prefix_crc = prefix_crc;
+        size_t after_tr = body_end + 8;
+        layout_out->suffix_len = (crc_end > after_tr) ? (crc_end - after_tr) : 0;
+        layout_out->suffix_crc = (layout_out->suffix_len > 0) ? crc32_slice8(h_bz + after_tr, layout_out->suffix_len) : 0;
+        layout_out->boot_stamp = cache.cached_stamp;
+        layout_out->blk_crcs.assign(h_crcs, h_crcs + num_blocks);
+        if (capture_bz_bytes) {
+            layout_out->bz_bytes.assign(h_bz, h_bz + total_bz_sz);
+        }
     }
 
     tm.vmlinux_write_ms = vml_write_ms;

@@ -146,6 +146,40 @@ inline bool build_stored_deflate_iovecs(
     return true;
 }
 
+// Validated content fingerprint of arch/x86/boot inputs for a Linux tree
+// (setup.bin, compressed/vmlinux.lds, and all present/absent compressed/*.o).
+struct BootTreeStamp {
+    std::string canonical_tree;
+    uint64_t digest_lo = 0;
+    uint64_t digest_hi = 0;
+    bool valid = false;
+};
+
+// Optional metadata captured during build_linux_bzimage* for incremental stored-block patching
+struct BzImagePackedLayout {
+    size_t vmlinux_sz = 0;
+    size_t total_bz_sz = 0;
+    size_t setup_padded_sz = 0;
+    size_t body_start = 0;
+    size_t body_end = 0;
+    size_t gz_trailer_off = 0;
+    size_t crc_end = 0;
+    size_t num_blocks = 0;
+    uint32_t prefix_crc = 0; // CRC32(bz[0 .. body_start))
+    uint32_t suffix_crc = 0; // CRC32(bz[gz_trailer_off + 8 .. crc_end))
+    size_t suffix_len = 0;   // crc_end - (gz_trailer_off + 8)
+    BootTreeStamp boot_stamp;
+    std::vector<GpuBzBlockCrc> blk_crcs; // size == num_blocks
+    std::vector<uint8_t> bz_bytes;       // Optional full bzImage copy when requested
+};
+
+// Validate arch/x86/boot inputs on disk (stat + existence + racy-clean content hash),
+// refreshing BzImageCache automatically if any boot input changed, appeared, or disappeared.
+bool validate_and_stamp_boot_tree(
+    const std::string& linux_tree_dir,
+    BootTreeStamp& out_stamp,
+    std::string& err);
+
 // GPU kernel launcher (defined in gpu_kernel_link.cu):
 // Formats d_vmlinux[0..vmlinux_sz) into RFC 1952 65,535-byte stored gzip blocks in d_bz_body
 // and computes per-block payload & header+payload IEEE 802.3 CRC32 directly in VRAM.
@@ -178,7 +212,9 @@ bool build_linux_bzimage(
     const std::string& out_bzimage_path,
     BzImageTimings* timings_out,
     std::string& err,
-    int num_threads = 0);
+    int num_threads = 0,
+    BzImagePackedLayout* layout_out = nullptr,
+    bool capture_bz_bytes = false);
 
 // GPU-native VRAM-direct bzImage builder:
 // Reads complete vmlinux ELF directly from d_vmlinux in VRAM (0 host CPU gzip/CRC32 pass!).
@@ -197,7 +233,9 @@ bool build_linux_bzimage_from_vram(
     std::string& err,
     int num_threads = 0,
     const std::string& out_vmlinux_writev_path = std::string(),
-    bool* gpu_fallback_recommended = nullptr);
+    bool* gpu_fallback_recommended = nullptr,
+    BzImagePackedLayout* layout_out = nullptr,
+    bool capture_bz_bytes = false);
 
 // Fast parallel IEEE 802.3 CRC32 (standard init=0xffffffff, final=^0xffffffff)
 uint32_t fast_crc32_parallel(const uint8_t* data, size_t len, int num_threads = 0);

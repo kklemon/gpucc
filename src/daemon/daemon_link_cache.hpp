@@ -23,6 +23,8 @@ struct CachedLinkInput {
     bool                              is_archive      = false;
     bool                              is_thin_archive = false;
     bool                              is_elf64        = false;
+    uint64_t                          content_hash_lo = 0;
+    uint64_t                          content_hash_hi = 0;
     uint8_t*                          d_slab          = nullptr;
     size_t                            slab_bytes      = 0;
     std::vector<uint8_t>              h_slab;         // Host mirror for zero-D2H / zero-disk kernel linking
