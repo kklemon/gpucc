@@ -69,31 +69,41 @@ struct ArchDPool {
                ir_loc.cap + dbg_func_meta.cap + dbg_vars.cap + line_samples.cap;
     }
 
+    static void release_pooled_buf(DevBuf& b) {
+        if (b.ptr) {
+            cudaFreeAsync(b.ptr, 0);
+            b.ptr = nullptr;
+            b.cap = 0;
+        }
+    }
+
     void release_all() {
-        types.release(); fields.release(); params.release(); syms.release();
-        shash.release(); thash.release(); rodata.release(); data.release();
-        drelocs.release(); synth.release(); envs.release();
-        csecs.release(); cdata.release(); asm_text.release();
-        raw_jobs.release(); fcnt.release(); foff.release(); decl_scratches.release();
-        deferred_decls.release(); deferred_structs.release(); deferred_inits.release();
-        def_claimed.release(); live_def_idx.release(); slow_structs.release(); pend_a.release(); pend_b.release();
-        giant_tus.release(); tu_giant_idx.release(); pre_items.release(); pre_cnts.release();
-        jobs.release(); raw_flat_jobs.release(); job_alive.release();
-        front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
-        keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
-        ir_arena.release(); meta.release(); bumps.release(); scratches.release();
-        ir_to_byte.release(); code_arena.release(); reloc_arena.release();
-        elf_out.release(); elf_szs.release(); elf_offs.release();
-        sym_map.release(); elf_buf.release(); cub_tmp.release(); opt_scratch.release();
-        mini_cnts.release(); mini_offs.release(); mini_funcs.release();
-        mini_aliases.release(); mini_ops.release(); mini_strs.release(); mini_asms.release();
-        parse_trace.release(); opt_trace.release(); sm_heavy.release(); pch_memo.release();
-        par_funcs.release(); par_chunks.release(); job_par_id.release();
-        par_ctrl.release(); par_fallback.release(); par_sched.release();
-        icf_ht.release(); icf_keys.release(); icf_canon.release();
-        icf_has_dup.release(); icf_ok.release(); icf_fb.release(); icf_stats.release();
-        lean_buf.release(); lean_stats.release();
-        ir_loc.release(); dbg_func_meta.release(); dbg_vars.release(); line_samples.release();
+        CUDA_CHECK(cudaStreamSynchronize(0));
+        release_pooled_buf(types); release_pooled_buf(fields); release_pooled_buf(params); release_pooled_buf(syms);
+        release_pooled_buf(shash); release_pooled_buf(thash); release_pooled_buf(rodata); release_pooled_buf(data);
+        release_pooled_buf(drelocs); release_pooled_buf(synth); release_pooled_buf(envs);
+        release_pooled_buf(csecs); release_pooled_buf(cdata); release_pooled_buf(asm_text);
+        release_pooled_buf(raw_jobs); release_pooled_buf(fcnt); release_pooled_buf(foff); release_pooled_buf(decl_scratches);
+        release_pooled_buf(deferred_decls); release_pooled_buf(deferred_structs); release_pooled_buf(deferred_inits);
+        release_pooled_buf(def_claimed); release_pooled_buf(live_def_idx); release_pooled_buf(slow_structs); release_pooled_buf(pend_a); release_pooled_buf(pend_b);
+        release_pooled_buf(giant_tus); release_pooled_buf(tu_giant_idx); release_pooled_buf(pre_items); release_pooled_buf(pre_cnts);
+        release_pooled_buf(jobs); release_pooled_buf(raw_flat_jobs); release_pooled_buf(job_alive);
+        release_pooled_buf(front_a); release_pooled_buf(front_b); release_pooled_buf(live_cnt); release_pooled_buf(live_off);
+        release_pooled_buf(keys_in); release_pooled_buf(keys_out); release_pooled_buf(vals_in); release_pooled_buf(vals_out);
+        release_pooled_buf(ir_arena); release_pooled_buf(meta); release_pooled_buf(bumps); release_pooled_buf(scratches);
+        release_pooled_buf(ir_to_byte); release_pooled_buf(code_arena); release_pooled_buf(reloc_arena);
+        release_pooled_buf(elf_out); release_pooled_buf(elf_szs); release_pooled_buf(elf_offs);
+        release_pooled_buf(sym_map); release_pooled_buf(elf_buf); release_pooled_buf(cub_tmp); release_pooled_buf(opt_scratch);
+        release_pooled_buf(mini_cnts); release_pooled_buf(mini_offs); release_pooled_buf(mini_funcs);
+        release_pooled_buf(mini_aliases); release_pooled_buf(mini_ops); release_pooled_buf(mini_strs); release_pooled_buf(mini_asms);
+        release_pooled_buf(parse_trace); release_pooled_buf(opt_trace); release_pooled_buf(sm_heavy); release_pooled_buf(pch_memo);
+        release_pooled_buf(par_funcs); release_pooled_buf(par_chunks); release_pooled_buf(job_par_id);
+        release_pooled_buf(par_ctrl); release_pooled_buf(par_fallback); release_pooled_buf(par_sched);
+        release_pooled_buf(icf_ht); release_pooled_buf(icf_keys); release_pooled_buf(icf_canon);
+        release_pooled_buf(icf_has_dup); release_pooled_buf(icf_ok); release_pooled_buf(icf_fb); release_pooled_buf(icf_stats);
+        release_pooled_buf(lean_buf); release_pooled_buf(lean_stats);
+        release_pooled_buf(ir_loc); release_pooled_buf(dbg_func_meta); release_pooled_buf(dbg_vars); release_pooled_buf(line_samples);
+        CUDA_CHECK(cudaStreamSynchronize(0));
         if (ev0) { cudaEventDestroy(ev0); ev0 = nullptr; }
         if (ev1) { cudaEventDestroy(ev1); ev1 = nullptr; }
     }
