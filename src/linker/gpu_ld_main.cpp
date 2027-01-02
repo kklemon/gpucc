@@ -15,6 +15,15 @@ void print_usage() {
         "  -L <dir> / -L<dir>     Add library search directory\n"
         "  -l <lib> / -l<lib>     Link library (lib<lib>.so or lib<lib>.a)\n"
         "  -e <sym>               Entry symbol (default: _start)\n"
+        "  -shared                Produce shared library (ET_DYN .so)\n"
+        "  -pie / -no-pie         Produce position-independent executable (ET_DYN) or ET_EXEC\n"
+        "  -r / --relocatable     Produce relocatable partial-link object (ET_REL)\n"
+        "  -rdynamic / -E         Export all defined dynamic symbols (--export-dynamic)\n"
+        "  -soname <name>         Set DT_SONAME\n"
+        "  -rpath <dir>           Set DT_RUNPATH (or DT_RPATH with --disable-new-dtags)\n"
+        "  -rpath-link <dir>      Add transitive shared-library search directory\n"
+        "  -Bsymbolic             Bind references to global symbols locally within -shared\n"
+        "  --no-undefined / -z defs  Disallow undefined symbols in -shared\n"
         "  -static                Produce static executable\n"
         "  -nostdlib              Do not link standard CRT startup files or default libs\n"
         "  -nostartfiles          Do not link standard CRT startup files\n"
@@ -77,7 +86,7 @@ int main(int argc, char** argv) {
 
     for (size_t i = 0; i < tokens.size(); i++) {
         const std::string& a = tokens[i];
-        if (a == "-h" || a == "--help") {
+        if (a == "--help" || (a == "-h" && tokens.size() == 1)) {
             print_usage();
             return 0;
         } else if (a == "-o" && i + 1 < tokens.size()) {
@@ -93,9 +102,47 @@ int main(int argc, char** argv) {
         } else if (a.size() > 2 && a[0] == '-' && a[1] == 'l') {
             req.args.push_back({GpuLinkArg::LIB_NAME, a.substr(2), 0});
         } else if ((a == "-e" || a == "--entry") && i + 1 < tokens.size()) {
-            req.entry_symbol = tokens[++i];
+            req.entry_symbol   = tokens[++i];
+            req.entry_explicit = true;
         } else if (a.size() > 8 && a.compare(0, 8, "--entry=") == 0) {
-            req.entry_symbol = a.substr(8);
+            req.entry_symbol   = a.substr(8);
+            req.entry_explicit = true;
+        } else if (a == "-shared" || a == "-Bshareable") {
+            req.is_shared = true;
+        } else if (a == "-pie") {
+            req.is_pie = true;
+        } else if (a == "-no-pie" || a == "-nopie") {
+            req.is_pie = false;
+        } else if (a == "-r" || a == "--relocatable") {
+            req.relocatable = true;
+        } else if (a == "-rdynamic" || a == "-E" || a == "--export-dynamic" || a == "-export-dynamic") {
+            req.export_dynamic = true;
+        } else if (a == "-Bsymbolic") {
+            req.bsymbolic = true;
+        } else if (a == "-Bsymbolic-functions") {
+            req.bsymbolic_functions = true;
+        } else if (a == "--enable-new-dtags") {
+            req.use_dt_rpath = false;
+        } else if (a == "--disable-new-dtags") {
+            req.use_dt_rpath = true;
+        } else if (a == "--no-undefined") {
+            req.no_undefined = true;
+        } else if (a == "--allow-shlib-undefined") {
+            req.no_undefined = false;
+        } else if ((a == "-soname" || a == "--soname" || a == "-h") && i + 1 < tokens.size()) {
+            req.soname = tokens[++i];
+        } else if (a.compare(0, 8, "-soname=") == 0) {
+            req.soname = a.substr(8);
+        } else if (a.compare(0, 9, "--soname=") == 0) {
+            req.soname = a.substr(9);
+        } else if (a.size() > 2 && a[0] == '-' && a[1] == 'h') {
+            req.soname = a.substr(2);
+        } else if ((a == "-rpath-link" || a == "--rpath-link") && i + 1 < tokens.size()) {
+            req.rpath_links.push_back(tokens[++i]);
+        } else if (a.compare(0, 12, "-rpath-link=") == 0) {
+            req.rpath_links.push_back(a.substr(12));
+        } else if (a.compare(0, 13, "--rpath-link=") == 0) {
+            req.rpath_links.push_back(a.substr(13));
         } else if (a == "-static" || a == "-Bstatic" || a == "-dn" || a == "-non_shared") {
             req.is_static = true;
         } else if (a == "-nostdlib") {
@@ -118,16 +165,22 @@ int main(int argc, char** argv) {
             req.args.push_back({GpuLinkArg::AS_NEEDED_ON, "", 0});
         } else if (a == "--no-as-needed") {
             req.args.push_back({GpuLinkArg::AS_NEEDED_OFF, "", 0});
-        } else if ((a == "-rpath" || a == "-R") && i + 1 < tokens.size()) {
+        } else if ((a == "-rpath" || a == "--rpath" || a == "-R") && i + 1 < tokens.size()) {
             req.rpaths.push_back(tokens[++i]);
-        } else if (a.size() > 7 && a.compare(0, 7, "-rpath=") == 0) {
+        } else if (a.compare(0, 7, "-rpath=") == 0) {
             req.rpaths.push_back(a.substr(7));
+        } else if (a.compare(0, 8, "--rpath=") == 0) {
+            req.rpaths.push_back(a.substr(8));
+        } else if (a.size() > 2 && a[0] == '-' && a[1] == 'R') {
+            req.rpaths.push_back(a.substr(2));
         } else if ((a == "-dynamic-linker" || a == "--dynamic-linker") && i + 1 < tokens.size()) {
             req.dynamic_linker = tokens[++i];
         } else if (a.size() > 17 && a.compare(0, 17, "--dynamic-linker=") == 0) {
             req.dynamic_linker = a.substr(17);
-        } else if (a == "-u" && i + 1 < tokens.size()) {
+        } else if ((a == "-u" || a == "--undefined") && i + 1 < tokens.size()) {
             req.undef_syms.push_back(tokens[++i]);
+        } else if (a.compare(0, 12, "--undefined=") == 0) {
+            req.undef_syms.push_back(a.substr(12));
         } else if (a == "-s" || a == "--strip-all") {
             req.strip_all   = true;
             req.emit_symtab = false;
@@ -140,23 +193,36 @@ int main(int argc, char** argv) {
         } else if (a == "-v" || a == "--verbose") {
             req.verbose = true;
             show_stats  = true;
-        } else if (a == "-no-pie" || a == "-nopie" || a == "-rdynamic" ||
-                   a == "--gc-sections" || a == "--no-gc-sections" ||
+        } else if (a == "-z" && i + 1 < tokens.size()) {
+            const std::string& zopt = tokens[++i];
+            if (zopt == "defs") req.no_undefined = true;
+            else if (zopt == "undefs") req.no_undefined = false;
+        } else if (a.compare(0, 2, "-z") == 0 && a.size() > 2) {
+            std::string zopt = a.substr(2);
+            if (zopt == "defs") req.no_undefined = true;
+            else if (zopt == "undefs") req.no_undefined = false;
+        } else if (a == "--gc-sections" || a == "--no-gc-sections" ||
                    a == "--eh-frame-hdr" ||
                    a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" ||
                    a == "-g" || a == "-Wall" || a == "-Wextra") {
             // Accepted / ignored compatibility flags
-        } else if (a == "-z" || a == "-m" || a == "--hash-style" || a == "--build-id") {
+        } else if (a == "-m" || a == "--hash-style" || a == "--build-id") {
             if (i + 1 < tokens.size()) i++;
         } else if (a.compare(0, 13, "--hash-style=") == 0 ||
-                   a.compare(0, 11, "--build-id=") == 0 ||
-                   a.compare(0, 2, "-z") == 0) {
+                   a.compare(0, 11, "--build-id=") == 0) {
             // Accepted compatibility flags
         } else if (!a.empty() && a[0] == '-') {
             fprintf(stderr, "gpucc-ld: warning: ignoring unrecognized option '%s'\n", a.c_str());
         } else {
             req.args.push_back({GpuLinkArg::FILE_PATH, a, 0});
         }
+    }
+
+    if (req.relocatable) {
+        req.is_shared = false;
+        req.is_pie    = false;
+    } else if (req.is_shared || req.is_static) {
+        req.is_pie = false;
     }
 
     GpuLinkResult res;

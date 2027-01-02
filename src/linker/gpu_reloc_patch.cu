@@ -248,7 +248,7 @@ __global__ void k_patch_relocs(
             // SYM_STRONG_DEF, SYM_WEAK_DEF, SYM_COMMON, SYM_SYNTHETIC
             S = (is_ifunc && g.plt_vaddr != 0) ? g.plt_vaddr : g.resolved_vaddr;
             L = (g.plt_vaddr != 0) ? g.plt_vaddr : S;
-            is_static_def = !is_tls && !is_ifunc;
+            is_static_def = !is_tls && !is_ifunc && (g.is_preemptible == 0);
         }
     }
 
@@ -306,6 +306,12 @@ __global__ void k_patch_relocs(
         case R_X86_64_64: {
             if (check_oob(8)) return;
             uint64_t val = (uint64_t)((int64_t)S + A);
+            if (params.is_et_dyn && !is_non_alloc && sym.global_sym_idx >= 0) {
+                const GpuGlobalSym& g = d_gsyms[sym.global_sym_idx];
+                if ((g.state == SYM_DYNAMIC && g.copy_vaddr == 0) || g.is_preemptible != 0) {
+                    val = 0ULL;
+                }
+            }
             dev_store_u64(dst, val);
             break;
         }
@@ -660,7 +666,7 @@ bool gpu_scatter_and_patch(
     if ((ce = cudaMemset(d_err_cnt,     0, sizeof(uint32_t))) != cudaSuccess) return fail("memset d_err_cnt");
     if ((ce = cudaMemset(d_errs,        0, MAX_RELOC_ERRS * sizeof(GpuRelocErr))) != cudaSuccess) return fail("memset d_errs");
 
-    if (idx.total_relocs > 0) {
+    if (!params.skip_relocs && idx.total_relocs > 0) {
         k_patch_relocs<<<(idx.total_relocs + 255u) / 256u, 256>>>(
             idx.d_objs, idx.d_in_secs, idx.d_in_syms, symres.d_global_syms,
             idx.d_relocs, idx.total_relocs, params, d_out,

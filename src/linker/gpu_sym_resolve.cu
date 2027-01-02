@@ -114,6 +114,21 @@ __global__ void k_ht_compact_slots(
     }
 }
 
+__device__ __forceinline__ uint32_t dev_vis_constrain_rank(uint8_t st_other) {
+    uint8_t v = st_other & 3u;
+    if (v == 0u) return 0u; // STV_DEFAULT
+    if (v == 3u) return 1u; // STV_PROTECTED
+    if (v == 2u) return 2u; // STV_HIDDEN
+    return 3u;              // STV_INTERNAL
+}
+
+__device__ __forceinline__ uint8_t dev_rank_to_vis(uint32_t r) {
+    if (r == 3u) return STV_INTERNAL;
+    if (r == 2u) return STV_HIDDEN;
+    if (r == 1u) return STV_PROTECTED;
+    return STV_DEFAULT;
+}
+
 // Kernel 3: Write back global_sym_idx to d_in_syms[] and compute per-global winning priority key!
 __global__ void k_resolve_priority(
     const GpuObjMeta* d_objs,
@@ -124,7 +139,8 @@ __global__ void k_resolve_priority(
     const uint8_t*    d_sec_live,
     unsigned long long* d_best_key,
     unsigned long long* d_common_size,
-    unsigned long long* d_common_align)
+    unsigned long long* d_common_align,
+    uint32_t*           d_vis_rank)
 {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total_syms) return;
@@ -138,6 +154,9 @@ __global__ void k_resolve_priority(
     d_in_syms[i].global_sym_idx = (int32_t)gid;
 
     const GpuInSym& s = d_in_syms[i];
+    uint32_t vrank = dev_vis_constrain_rank(s.st_other);
+    if (vrank != 0u) atomicMax(&d_vis_rank[gid], vrank);
+
     uint32_t rank = dev_sym_rank(s, d_objs[s.obj_idx], d_sec_live);
     // Higher rank wins; among equal rank, smaller flat sym index (earlier object in link order) wins!
     unsigned long long key = ((unsigned long long)rank << 32) | (unsigned long long)(0xFFFFFFFFu - i);
@@ -308,17 +327,19 @@ __global__ void k_classify_reloc_refs(
     atomicMin(&d_gsym_first_ref[gid], r);
 }
 
-// Kernel 7: Merge atomic flag bits into GpuGlobalSym and GpuInSym cleanly
+// Kernel 7: Merge atomic flag bits & merged visibility into GpuGlobalSym and GpuInSym cleanly
 __global__ void k_apply_ref_flags(
     GpuGlobalSym*   d_gsyms,
     const uint32_t* d_gsym_flag_bits,
     const uint32_t* d_gsym_first_ref,
+    const uint32_t* d_vis_rank,
     uint32_t        num_gsyms)
 {
     uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= num_gsyms) return;
     d_gsyms[g].flags |= (uint8_t)(d_gsym_flag_bits[g] & 0xFFu);
     d_gsyms[g].first_ref_reloc_idx = d_gsym_first_ref[g];
+    d_gsyms[g].st_other = dev_rank_to_vis(d_vis_rank[g]);
 }
 
 __global__ void k_apply_local_flags(
@@ -370,6 +391,7 @@ bool gpu_sym_resolve_all(
     unsigned long long* d_best_key       = nullptr;
     unsigned long long* d_common_size    = nullptr;
     unsigned long long* d_common_align   = nullptr;
+    uint32_t*           d_vis_rank       = nullptr;
     uint32_t*           d_gsym_flag_bits = nullptr;
     uint32_t*           d_gsym_first_ref = nullptr;
     uint32_t*           d_local_flags    = nullptr;
@@ -384,6 +406,7 @@ bool gpu_sym_resolve_all(
         if (d_best_key)       cudaFree(d_best_key);
         if (d_common_size)    cudaFree(d_common_size);
         if (d_common_align)   cudaFree(d_common_align);
+        if (d_vis_rank)       cudaFree(d_vis_rank);
         if (d_gsym_flag_bits) cudaFree(d_gsym_flag_bits);
         if (d_gsym_first_ref) cudaFree(d_gsym_first_ref);
         if (d_local_flags)    cudaFree(d_local_flags);
@@ -428,6 +451,7 @@ bool gpu_sym_resolve_all(
         if ((ce = cudaMalloc(&d_best_key,        num_gsyms * sizeof(unsigned long long))) != cudaSuccess) return fail("malloc d_best_key");
         if ((ce = cudaMalloc(&d_common_size,     num_gsyms * sizeof(unsigned long long))) != cudaSuccess) return fail("malloc d_common_size");
         if ((ce = cudaMalloc(&d_common_align,    num_gsyms * sizeof(unsigned long long))) != cudaSuccess) return fail("malloc d_common_align");
+        if ((ce = cudaMalloc(&d_vis_rank,        num_gsyms * sizeof(uint32_t))) != cudaSuccess) return fail("malloc d_vis_rank");
         if ((ce = cudaMalloc(&d_gsym_flag_bits,  num_gsyms * sizeof(uint32_t))) != cudaSuccess) return fail("malloc d_gsym_flag_bits");
         if ((ce = cudaMalloc(&d_gsym_first_ref,  num_gsyms * sizeof(uint32_t))) != cudaSuccess) return fail("malloc d_gsym_first_ref");
         if ((ce = cudaMalloc(&d_local_flags,     total_syms * sizeof(uint32_t))) != cudaSuccess) return fail("malloc d_local_flags");
@@ -435,14 +459,15 @@ bool gpu_sym_resolve_all(
         if ((ce = cudaMemset(d_best_key,       0, num_gsyms * sizeof(unsigned long long))) != cudaSuccess) return fail("memset d_best_key");
         if ((ce = cudaMemset(d_common_size,    0, num_gsyms * sizeof(unsigned long long))) != cudaSuccess) return fail("memset d_common_size");
         if ((ce = cudaMemset(d_common_align,   0, num_gsyms * sizeof(unsigned long long))) != cudaSuccess) return fail("memset d_common_align");
+        if ((ce = cudaMemset(d_vis_rank,       0, num_gsyms * sizeof(uint32_t))) != cudaSuccess) return fail("memset d_vis_rank");
         if ((ce = cudaMemset(d_gsym_flag_bits, 0, num_gsyms * sizeof(uint32_t))) != cudaSuccess) return fail("memset d_gsym_flag_bits");
         if ((ce = cudaMemset(d_gsym_first_ref, 0xFF, num_gsyms * sizeof(uint32_t))) != cudaSuccess) return fail("memset d_gsym_first_ref");
         if ((ce = cudaMemset(d_local_flags,    0, total_syms * sizeof(uint32_t))) != cudaSuccess) return fail("memset d_local_flags");
 
-        // 3. Priority resolution (Strong > Weak > COMMON > StrongUndef > WeakUndef)
+        // 3. Priority resolution (Strong > Weak > COMMON > StrongUndef > WeakUndef) + visibility merge
         k_resolve_priority<<<(total_syms + 255u) / 256u, 256>>>(
             idx.d_objs, idx.d_in_syms, total_syms, d_sym_to_slot, d_slot_to_gid,
-            d_sec_live, d_best_key, d_common_size, d_common_align);
+            d_sec_live, d_best_key, d_common_size, d_common_align, d_vis_rank);
         if ((ce = cudaGetLastError()) != cudaSuccess) return fail("k_resolve_priority");
 
         // 4. Initialize & commit winners + flag duplicates
@@ -468,7 +493,7 @@ bool gpu_sym_resolve_all(
         }
 
         k_apply_ref_flags<<<(num_gsyms + 255u) / 256u, 256>>>(
-            out.d_global_syms, d_gsym_flag_bits, d_gsym_first_ref, num_gsyms);
+            out.d_global_syms, d_gsym_flag_bits, d_gsym_first_ref, d_vis_rank, num_gsyms);
         if ((ce = cudaGetLastError()) != cudaSuccess) return fail("k_apply_ref_flags");
 
         k_apply_local_flags<<<(total_syms + 255u) / 256u, 256>>>(
