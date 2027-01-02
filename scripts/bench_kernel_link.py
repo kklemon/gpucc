@@ -1502,7 +1502,8 @@ def _bench_kernel_inner(
             )
             rest_stats = parse_gpu_stats(rout) or {}
             rest_compiled = rest_stats.get("compiled")
-            require_exact_restore = strict_determinism or ("patch" in expected_experiments) or ("replay" in expected_experiments)
+            rest_link_mode = rest_stats.get("link_mode")
+            require_exact_restore = strict_determinism or (rest_link_mode in ("patch", "replay"))
             restore_ok = restore_exact or (
                 not require_exact_restore
                 and not rto

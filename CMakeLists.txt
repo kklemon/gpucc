@@ -310,6 +310,27 @@ set_tests_properties(compile_manifest PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK
 add_test(NAME replay_patch COMMAND $<TARGET_FILE:test_replay_patch> $<TARGET_FILE:gpucc> $<TARGET_FILE:gpucc-client>)
 set_tests_properties(replay_patch PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
 
+add_test(NAME headers_sharing
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_headers_sharing.py
+        --gpucc-bin $<TARGET_FILE:gpucc>
+        --client-bin $<TARGET_FILE:gpucc-client>
+)
+set_tests_properties(headers_sharing PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
+add_test(NAME decl_bfs_torture
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_decl_bfs_torture.py
+        --gpucc-bin $<TARGET_FILE:gpucc>
+)
+set_tests_properties(decl_bfs_torture PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
+add_test(NAME startup_pipeline
+    COMMAND ${CMAKE_COMMAND} -E env
+        GPUCC_BIN=$<TARGET_FILE:gpucc>
+        GPUCC_CLIENT_BIN=$<TARGET_FILE:gpucc-client>
+        ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_startup_pipeline.py
+)
+set_tests_properties(startup_pipeline PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 120)
+
 add_test(NAME c99_torture
     COMMAND sh -c "$<TARGET_FILE:gpucc> --verify ${CMAKE_SOURCE_DIR}/tests/c99_torture.c -lm -o ${CMAKE_BINARY_DIR}/test_c99_torture && ${CMAKE_BINARY_DIR}/test_c99_torture"
 )
