@@ -8286,6 +8286,11 @@ struct FuncCompilerT {
             }
         }
 
+        // C99 §5.1.2.2.3: reaching the closing `}` of `int main(...)` returns 0.
+        if (tu_is_c99_main(*env, cur.ts->d_src, func_sym_id, ret_tid)) {
+            a.xor_rr32(RAX, RAX);
+        }
+
         // Epilogue (all return statements jump here!)
         uint32_t epi_pos = a.pos;
         for (uint32_t r = 0; r < num_rets; r++) a.patch_branch(sc->ret_patches[r], epi_pos);

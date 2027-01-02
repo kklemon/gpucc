@@ -461,6 +461,18 @@ __device__ __forceinline__ const char* tu_str_ptr(const TuEnv& env, const char* 
     return (env.wave_src ? env.wave_src : d_src) + off;
 }
 
+// C99 §5.1.2.2.3: reaching the closing `}` of global `int main(...)` returns 0.
+__device__ __forceinline__ bool tu_is_c99_main(
+    const TuEnv& env, const char* d_src, uint32_t func_sym_id, uint32_t ret_tid)
+{
+    if (func_sym_id >= env.num_syms || ret_tid >= env.max_types) return false;
+    const SymRec& fs = env.syms[func_sym_id];
+    if (fs.kind != SYM_FUNC || fs.linkage != LINK_GLOBAL) return false;
+    if (env.types[ret_tid].kind != TY_I32) return false;
+    if (fs.name_len != 4u) return false;
+    return dev_streq_cstr(tu_str_ptr(env, d_src, fs.name_off), 4u, "main");
+}
+
 __device__ inline bool tu_find_field(
     const TuEnv& env, const char* src, uint32_t agg_tid,
     uint64_t name_hash, const char* name, uint32_t name_len,

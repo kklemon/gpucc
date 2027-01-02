@@ -35,6 +35,9 @@ test: all
 	./build/gpucc -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features && ./build/test_kernel_features
 	@echo "==> Running inline asm torture suite..."
 	./build/gpucc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
+	@echo "==> Running C99 main() implicit return 0 tests (Lean & Full)..."
+	./build/gpucc tests/main_implicit_return_test.c -o build/test_main_ret0_lean && ./build/test_main_ret0_lean && (./build/test_main_ret0_lean 1; test $$? -eq 42)
+	./build/gpucc -DUSE_FULL_CODEGEN tests/main_implicit_return_test.c -o build/test_main_ret0_full && ./build/test_main_ret0_full && (./build/test_main_ret0_full 1; test $$? -eq 42)
 	@echo "==> All test suites passed!"
 
 clean:
