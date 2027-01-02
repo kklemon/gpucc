@@ -94,16 +94,17 @@ Orchestrated by pure-host `src/backend/arch_d/` (`arch_d_driver.cpp`, `multi_pch
 4. **D3 — Parallel GPU x86-64 / SSE2 / AVX2 / FMA3 Lowering (`src/backend/ir/ir_lower_x86.cu`)**:
    - Two-pass exact-offset encoder (`X64EncoderBase` CRTP in `src/core/x86_defs.hpp`) supporting baseline x86-64, C11 atomics (`LOCK CMPXCHG`/`XADD`/`XCHG`, `MFENCE`), TLS (`%fs:0`, `R_X86_64_TPOFF32`/`GOTTPOFF`), SSE2, 256-bit VEX/VEX-SIB `AVX2` + `FMA3`, zero-relocation PIC jump tables (`leaq table(%rip), r_base; movslq (r_base, r_idx, 4), r_idx; addq r_base, r_idx; jmp *r_idx`), and strict `-mno-sse` / `-mcmodel=kernel` kernel mode.
 
-5. **D4 — Warp-Parallel GPU ELF64 Emission & Zero-D2H In-VRAM Arena (`src/backend/elf/elf_emit.cu`)**:
+5. **D4 — Warp-Parallel GPU ELF64 Emission, Zero-Overhead DWARF v4 (`-g`) Injection & Zero-D2H In-VRAM Arena (`src/backend/elf/elf_emit.cu`, `src/backend/dwarf/dwarf_builder.cpp`)**:
    - 32-lane warp-cooperative layout and ELF64 emitter generating complete relocatable `.o` images in VRAM in **`1.98–2.80 ms`** across `1,473` Linux kernel TUs (`4.5×` faster than single-thread-per-TU emission). When linking on GPU (`--gpu-ld`), object slices remain directly in VRAM (`VramLinkArena`) with selective pinned D2H only for the ~8% hybrid inline-`asm` TUs (`hybrid_finalize.cpp`).
+   - **Zero-Divergence DWARF v4 Debug Pipeline (`-g`, `-g1`/`-gline-tables-only`, `-ggdb`, `-gdwarf-4`)**: When `CF_DEBUG_INFO` is inactive, all debug sidecar pointers (`d_ir_loc`, `d_ir_to_byte`, `d_dbg_vars`, `d_dbg_func_meta`) remain `nullptr` (0 bytes VRAM, 0 extra IR ops). When enabled, `IrRec` records out-of-band `tagged_pp_off` source offsets (`DBG_LOC_PROLOGUE_END`) without inserting pseudo-ops into the `IrOp` stream — guaranteeing **bit-identical `.text` machine code** with vs. without `-g` (`-fcompare-debug`) across `-O0..-O3,-Os`. All 8 `-O2`/`-O3` IR passes propagate `d_ir_loc` (`ir_loc_util.cuh`), `ir_opt_regalloc.cu` updates `DbgLocalVar::reg_dwarf` / `DBG_VAR_CONST_VAL` for register-promoted locals and parameters, `k_compact_func_line_samples` (`ir_lower_x86.cu`) compacts monotonic `(code_off, tagged_pp_off)` samples on GPU, and `dwarf_builder.cpp` synthesizes DWARF v4 `.debug_str`, `.debug_abbrev`, `.debug_line`, `.debug_info` (covering full C types, `const_mask` `DW_TAG_const_type` chains, bitfields, enums, functions, parameters, locals, and globals), `.debug_aranges`, `.debug_frame` (CIE v4 + FDEs for framed and frameless leaf functions), and `.rela.debug_*` in parallel across host worker threads before `.gtup` TU ELF caching.
 
 ---
 
 ## 4. GPU-Native ELF64 Linkers (`src/linker/`)
 
 `gpucc` includes both a general-purpose userspace ELF64 linker (`gpucc-ld` / `--gpu-ld`) and a dedicated Linux kernel linker (`gpucc-kernel-ld`):
-- **Userspace Linker (`src/linker/userspace_linker.cpp`, `gpu_elf_index.cu`, `gpu_sym_resolve.cu`, `gpu_reloc_patch.cu`, `elf_archive_loader.cpp`)**: Supports static (`-static`), dynamic (`libc.so.6`, `libm`, `libpthread`, `.plt`/`.got`/`.dynsym`/`.rela.dyn`, `R_X86_64_COPY`), freestanding (`-nostdlib`), `_Thread_local` `PT_TLS`, GNU `ar` & thin archives (`--whole-archive`, `--start-group`/`--end-group`), and custom `.lds` linker scripts (`AT(...)`, `PROVIDE`, `__start_<sec>`/`__stop_<sec>`, `/DISCARD/`). In daemon mode, `UserspaceLinkerCache` (`src/daemon/daemon_link_cache.cpp`) caches parsed CRT startup objects and system DSO exports across builds, linking warm executables in **`0.37–0.60 ms`**.
-- **In-VRAM Linux Kernel Linker & GPU `bzImage` Emitter (`src/linker/kernel/`)**: Evaluates `arch/x86/kernel/vmlinux.lds` (`lds_parser.cpp`), caches parsed object headers/relocations via a 32-shard 4-lane full-content 128-bit `ParsedObj` cache, scatters `1,496` kernel objects directly from VRAM / 2 MB THP-pinned buffers (`gpu_kernel_link.cu`), synthesizes `kallsyms` (`gpu_kallsyms.cu`) and sorts `__ex_table` (`gpu_sorttable.cu`) on GPU without 3-pass GNU `ld` relinking, and emits a bit-exact bootable x86 `bzImage` on GPU via a **512-block RFC-1952 stored-deflate + warp-shuffle GF(2) CRC32 kernel** streamed across dual `vmlinux`/`bzImage` CUDA streams (`15.1–30.6 ms` link+`bzImage`; **`27.46 ms` UP / `48.82 ms` SMP total cached compile+link**, **`267.74 ms` UP / `435.29 ms` SMP uncached**).
+- **Userspace Linker (`src/linker/userspace_linker.cpp`, `gpu_elf_index.cu`, `gpu_sym_resolve.cu`, `gpu_reloc_patch.cu`, `elf_archive_loader.cpp`)**: Supports static (`-static`), dynamic (`libc.so.6`, `libm`, `libpthread`, `.plt`/`.got`/`.dynsym`/`.rela.dyn`, `R_X86_64_COPY`), freestanding (`-nostdlib`), `_Thread_local` `PT_TLS`, GNU `ar` & thin archives (`--whole-archive`, `--start-group`/`--end-group`), custom `.lds` linker scripts (`AT(...)`, `PROVIDE`, `__start_<sec>`/`__stop_<sec>`, `/DISCARD/`), and full DWARF v4 non-`SHF_ALLOC` `.debug_*` concatenation & cross-CU relocation patching (`R_X86_64_64` / `R_X86_64_32` on both host fast-path and 82-SM `k_patch_relocs`, plus `.symtab`/`.strtab` emission and `-Wl,-S`/`--strip-debug`/`-s`/`--strip-all`). In daemon mode, `UserspaceLinkerCache` (`src/daemon/daemon_link_cache.cpp`) caches parsed CRT startup objects and system DSO exports across builds, linking warm executables in **`0.37–0.60 ms`**.
+- **In-VRAM Linux Kernel Linker & GPU `bzImage` Emitter (`src/linker/kernel/`)**: Evaluates `arch/x86/kernel/vmlinux.lds` (`lds_parser.cpp`, preserving non-`SHF_ALLOC` `.debug_*` sections and relocating them into `vmlinux` unless `--strip-debug`/`-s` is requested), caches parsed object headers/relocations via a 32-shard 4-lane full-content 128-bit `ParsedObj` cache, scatters `1,496` kernel objects directly from VRAM / 2 MB THP-pinned buffers (`gpu_kernel_link.cu`), synthesizes `kallsyms` (`gpu_kallsyms.cu`) and sorts `__ex_table` (`gpu_sorttable.cu`) on GPU without 3-pass GNU `ld` relinking, and emits a bit-exact bootable x86 `bzImage` on GPU via a **512-block RFC-1952 stored-deflate + warp-shuffle GF(2) CRC32 kernel** streamed across dual `vmlinux`/`bzImage` CUDA streams (`15.1–30.6 ms` link+`bzImage`; **`27.46 ms` UP / `48.82 ms` SMP total cached compile+link**, **`267.74 ms` UP / `435.29 ms` SMP uncached**).
 
 ---
 
@@ -111,8 +112,8 @@ Orchestrated by pure-host `src/backend/arch_d/` (`arch_d_driver.cpp`, `multi_pch
 
 ```text
 src/
-├── core/                         # POD types, IR opcodes (~228 ops), x86-64/AVX2/ELF64 defs, diagnostics, CUB
-│   ├── macros.hpp, types.hpp, c_types.hpp, ir_op.hpp, diag.hpp
+├── core/                         # POD types, IR opcodes (~228 ops), x86-64/AVX2/ELF64/DWARF4 defs, diagnostics, CUB
+│   ├── macros.hpp, types.hpp, c_types.hpp, ir_op.hpp, diag.hpp, dbg_ir.hpp, dwarf_defs.hpp
 │   ├── elf_format.hpp, x86_defs.hpp, compiler_api.hpp
 │   └── dev_utils.cuh, gpu_primitives.{hpp,cu}
 ├── frontend/                     # GPU preprocessor, 9-state DFA monoid lexer, vectorized brace indexer
@@ -126,10 +127,11 @@ src/
 │   ├── codegen/                  # parse_ir.{hpp,cu}, parse_lean.{hpp,cu}, mini_gas_pack.{hpp,cu},
 │   │                             # func_compiler.cuh + fc_{builtins,emit_helpers,expr_binop,expr_primary,
 │   │                             #   inline_asm,local_decl,opt_arith,scope_const,stmt}.cuh
-│   ├── ir/                       # ir_passes.hpp, ir_opt_inline_sroa.{hpp,cu}, ir_opt_loop_tco.{hpp,cu},
+│   ├── ir/                       # ir_passes.hpp, ir_loc_util.cuh, ir_opt_inline_sroa.{hpp,cu}, ir_opt_loop_tco.{hpp,cu},
 │   │                             # ir_opt_unroll.{hpp,cu}, ir_opt_cfg.{hpp,cu}, ir_opt_o3_select.{hpp,cu},
 │   │                             # ir_opt_regalloc.cu, ir_opt_simd.{hpp,cu}, ir_lower_x86.cu
 │   ├── elf/                      # elf_emit.{hpp,cu}
+│   ├── dwarf/                    # dwarf_builder.{hpp,cpp} (parallel DWARF v4 .debug_* builder & ET_REL injector)
 │   └── arch_d/                   # arch_d_pool.hpp, multi_pch.cpp, arch_d_driver.cpp, hybrid_finalize.{hpp,cpp}
 ├── linker/                       # GPU-native ELF64 userspace & full-kernel linkers
 │   ├── gpu_linker.hpp, gpu_linker_types.hpp, elf_archive_loader.{hpp,cpp}, userspace_linker.cpp

@@ -21,7 +21,7 @@
 
 ---
 
-**`gpucc`** is an end-to-end C compiler and ELF64 linker written in CUDA where **preprocessing, 9-state DFA lexing, structural brace indexing, C99–C23 type/declaration analysis, source-mapped `file:line:col` diagnostics, IR parsing, 8-stage `-O2`/`-O3` IR optimization, linear-scan register allocation, 256-bit `AVX2`/`FMA3` auto-vectorization, $O(1)$ PIC switch jump tables, x86-64 lowering, ELF64 `.o` emission, and ELF64 executable / Linux `vmlinux` linking** all execute directly on the GPU.
+**`gpucc`** is an end-to-end C compiler and ELF64 linker written in CUDA where **preprocessing, 9-state DFA lexing, structural brace indexing, C99–C23 type/declaration analysis, source-mapped `file:line:col` diagnostics, IR parsing, 8-stage `-O2`/`-O3` IR optimization, linear-scan register allocation, 256-bit `AVX2`/`FMA3` auto-vectorization, $O(1)$ PIC switch jump tables, x86-64 lowering, ELF64 `.o` + DWARF v4 (`-g`) debug emission, and ELF64 executable / Linux `vmlinux` linking** all execute directly on the GPU.
 
 ---
 
@@ -50,11 +50,11 @@ See [docs/benchmarks.md](docs/benchmarks.md) and [docs/optimizations.md](docs/op
 # Configure and build gpucc, gpucc-client, gpucc-ld, gpucc-kernel-ld, and unit tests
 cmake -B build && cmake --build build -j$(nproc)
 
-# Run all 15 CTest targets (~42s: C99/C11/C23 conformance, Cross-ABI, diagnostics, GPU linker, -O0..-Ofast matrix)
+# Run all 16 CTest targets (~49s: C99/C11/C23 conformance, Cross-ABI, diagnostics, GPU linker, DWARF -g/gdb, -O0..-Ofast matrix)
 ctest --test-dir build --output-on-failure
 
-# Compile and link an optimized C program (-std=gnu17 default, 256-bit AVX2 at -O3)
-./build/gpucc -O3 hello.c -o hello && ./hello
+# Compile and link an optimized C program (-std=gnu17 default, 256-bit AVX2 at -O3; add -g for DWARF v4 debug info)
+./build/gpucc -O3 -g hello.c -o hello && ./hello
 
 # Sub-25ms incremental compile+link via the resident GPU daemon & zero-CUDA thin client
 ./build/gpucc-client -O3 --profile hello.c -o hello
@@ -89,8 +89,8 @@ flowchart LR
 - [x] **Source-mapped `file:line:col` diagnostics** — Lock-free `GpuDiagArena` rejecting invalid syntax/types/constraints with exact include/macro source mapping (`159` negative tests + adversarial mutation fuzzer)
 - [x] **GPU-parallel `-O2` / `-O3` / `-Os` / `-Ofast` optimizations** — 8-stage in-VRAM optimizer, 27-reg GP+XMM linear-scan allocator with computed-goto diamond splitting, 32-opcode 256-bit `AVX2`/`FMA3` auto-vectorization, and $O(1)$ PIC jump tables (`92.0%` microbench / `63.3%–64.2%` real-world parity vs `gcc -O2`)
 - [x] **GPU-native ELF64 linking (`< 50 ms` warm / `< 440 ms` uncached Linux SMP kernel)** — `gpucc-ld` userspace linker + `gpucc-kernel-ld` single-command in-VRAM `vmlinux` + `kallsyms` + `sorttable` + GPU Gzip/CRC32 `bzImage` pipeline (`27.5 ms` UP / `48.8 ms` SMP cached; `267.7 ms` UP / `435.3 ms` SMP uncached)
-- [x] **9-layer automated test, fuzzing & real-world benchmark suite** — CTest, ASan/UBSan host tests, `--verify-ir`/`--verify-elf`, Cross-ABI, Csmith, `compute-sanitizer`, 100 multi-opt torture tests, 16 microbenchmarks, and 16 real-world pure-C workloads
-- [ ] **Debug symbols** — DWARF (`-g`) emission for `gdb` / `perf` source-line profiling
+- [x] **10-layer automated test, fuzzing & real-world benchmark suite** — 16 CTest targets, ASan/UBSan host tests, `--verify-ir`/`--verify-elf`, Cross-ABI, Csmith, `compute-sanitizer`, 48 GPU linker tests, 61 DWARF v4 `gdb`/`addr2line`/profiler tests, 100 multi-opt torture tests, 16 microbenchmarks, and 16 real-world pure-C workloads
+- [x] **Debug symbols** — Full DWARF v4 (`-g`, `-g1`/`-gline-tables-only`, `-ggdb`, `-gdwarf-4`, `-Wl,-S`, `-s`) emission across GPU compiler & GPU ELF64 linkers for `gdb`, `addr2line`, `objdump -d -S`, and `perf` / `ITIMER_PROF` source-line profiling (bit-identical `.text` under `-fcompare-debug`; `Lua 5.4 -O3 -g` in `10.2 ms` cached / `217.7 ms` uncached)
 - [ ] **Deeper interprocedural & loop transformations** — Cross-wave whole-program LTO, polyhedral/outer-loop tiling, and SLP superword vectorization to close the remaining real-world gap on complex codecs (`zstd`, `yyjson`)
 - [ ] **Wider GPU & target architecture support** — AMD GPU port (HIP / ROCm) and `aarch64` codegen backend
 - [ ] **C++ frontend & IR extensions** — Practical C++20 subset on GPU
@@ -103,7 +103,7 @@ flowchart LR
 - [docs/optimizations.md](docs/optimizations.md) — Deep dive into the 8-stage `-O2`/`-O3`/`-Os`/`-Ofast` GPU optimizer, $O(1)$-SMEM register allocator, 256-bit AVX2 vectorizer, and PIC jump tables
 - [docs/benchmarks.md](docs/benchmarks.md) — Round 1–3 progression, warm-daemon stage profiles, 16-microbenchmark suite, and 16-workload real-world evaluation
 - [docs/linux-kernel.md](docs/linux-kernel.md) — Single-command `< 50 ms` warm (`< 440 ms` uncached) Linux 6.12.6 UP & SMP compile + in-VRAM GPU link + GPU `bzImage` + live QEMU boot
-- [docs/testing.md](docs/testing.md) — 9-layer conformance, Cross-ABI, Csmith, negative diagnostics, GPU linker, multi-opt torture, and PC-sampling gap profiler
+- [docs/testing.md](docs/testing.md) — 10-layer conformance, Cross-ABI, Csmith, negative diagnostics, GPU linker, DWARF v4 (`gdb`/`addr2line`/profiling), multi-opt torture, and PC-sampling gap profiler
 - [docs/daemon.md](docs/daemon.md) — Resident GPU daemon, `gpucc-client`, `inotify` VFS, `/dev/shm` WC-DMA persistent cache, GPU Merkle-SHA256 TU cache, `-c` micro-batcher, and environment variables
 
 ## License

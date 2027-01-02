@@ -1,15 +1,16 @@
 # Testing, Fuzzing & Conformance Verification
 
-`gpucc` uses a 9-layer testing and performance-evaluation architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, GPU-native ELF64 linking, Multi-Optimization (`-O0`..`-O3`/`-Os`/`-Ofast`) Verification, and Real-World Code-Quality Profiling**:
+`gpucc` uses a 10-layer testing and performance-evaluation architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, GPU-native ELF64 linking, DWARF v4 (`-g`) Debugging & Source-Line Profiling, Multi-Optimization (`-O0`..`-O3`/`-Os`/`-Ofast`) Verification, and Real-World Code-Quality Profiling**:
 1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard & `-O*`/`-f*` optimization flag matrix, optimizer-grade IR verifier covering ~228 scalar/SSE2/AVX2/FMA3/JTABLE opcodes and callee-saved clobber/register/branch invariants, C11 atomics & TLS opcodes, GNU `as` & in-process assembler AVX2/FMA3 byte-parity checks, ELF64 verifier, Mini-GAS `MiniPinnedVec` encoder, archive writer),
 2. Stage-isolated IR/token/preprocessor/objdump FileCheck-lite snapshots (`14` snapshots),
 3. Multi-standard ISO C99/C11/C17/C23 conformance, multi-opt matrix (`--opt-matrix`), & 5-mode equivalence (`1,823` total tests across `existing`, `snapshots`, `44` preprocessor tests, `219` `c-testsuite` tests, `64` dedicated C11/C17/C23 feature tests in `tests/c11_c23/`, and `1,479` curated UB-free GCC `gcc.c-torture/execute` tests),
 4. Bidirectional System V AMD64 cross-compiler & mixed-optimization (`-O0` <-> `-O3`) ABI fuzzing (`36` curated static triplets = `72` base links / `288` multi-opt & mixed-opt links covering C99 + C11 `_Alignas(16)`/`_Alignas(32)`, nested anonymous structs/unions + bitfields, C23 fixed-underlying-type enums, and cross-TU `_Atomic` scalars/8B-structs/`bool`/`nullptr_t`, plus random `--std {c99,c11,c17,c2x}` generation),
 5. Multi-standard, multi-optimization (`--opt-levels O0,O1,O2,O3,Os`) UB-free Csmith + Clang UBSan/ASan differential fuzzing + `-O0`-guarded `cvise` reducer (`--std {c99,c11,c17,c23,gnu99,gnu11,gnu17,gnu23}`),
 6. Source-mapped `file:line:col` negative diagnostics (`159` negative C99/C11/C23 tests + `8` zero-false-positive valid guards + `159` multi-TU batch isolation pairs), `16`-strategy C99/C11/C23 adversarial malformed-input mutation fuzzing, CUDA `compute-sanitizer` kernel audits, and `5` real-world upstream benchmark test suites,
-7. **GPU-Native ELF64 Linker Conformance & `< 50 ms` Warm / `< 440 ms` Uncached Full-Kernel Compile+Link Verification** (`42` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness in both cached and `GPUCC_NO_TU_CACHE=1` uncached modes),
+7. **GPU-Native ELF64 Linker Conformance & `< 50 ms` Warm / `< 450 ms` Uncached Full-Kernel Compile+Link Verification** (`48` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, DWARF `.debug_*` concatenation/relocation/stripping, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness in both cached and `GPUCC_NO_TU_CACHE=1` uncached modes),
 8. **Compiler Optimization Torture, Multi-Opt Differential Equivalence, Strict White-Box IR/ASM Transformation Scorer & 4D Microbenchmark Suite** (`100` UB-free adversarial optimizer torture & transformation tests in `tests/opt/` run across `-O0,-O1,-O2,-O3,-Os,-Ofast`, mixed-TU `-O0` <-> `-O3` linking, `196` multi-TU GPU batch wave compiles, and strict white-box `--dump-ir`/`objdump` pass enforcement via `scripts/run_opt_tests.py --strict-target-transforms`, plus `16` self-verifying compute microbenchmarks in `tests/opt_benchmarks/` benchmarked via `scripts/bench_opt_quality.py`),
-9. **16-Workload Real-World Pure-C Software Evaluation Suite & Statistical PC-Sampling Disassembly X-Ray Profiler** (`16` deterministic real-world workloads across `11` unmodified upstream packages and `5` domains in `tests/realworld_eval/` evaluated via `scripts/eval_realworld_suite.py`, paired with `LD_PRELOAD` function-level statistical PC sampling and side-by-side `gpucc` vs `gcc` disassembly gap attribution via `scripts/eval_codegen_gaps.py` and `scripts/prof_pc_sampler.c`).
+9. **16-Workload Real-World Pure-C Software Evaluation Suite & Statistical PC-Sampling Disassembly X-Ray Profiler** (`16` deterministic real-world workloads across `11` unmodified upstream packages and `5` domains in `tests/realworld_eval/` evaluated via `scripts/eval_realworld_suite.py`, paired with `LD_PRELOAD` function-level statistical PC sampling and side-by-side `gpucc` vs `gcc` disassembly gap attribution via `scripts/eval_codegen_gaps.py` and `scripts/prof_pc_sampler.c`),
+10. **End-to-End DWARF v4 (`-g`) Conformance, `-fcompare-debug`, Headless `gdb`, `addr2line` & Source-Line Profiling Suite** (`61` automated tests in `tests/dwarf/` via `scripts/run_dwarf_tests.py` verifying `readelf --debug-dump`, bit-identical `.text` across `-O0..-O3,-Os`, `-g0`/`-g1`/`-gline-tables-only`/`.gtup` cache isolation/`-Wl,-S`/`-s`, multi-TU `addr2line -f -e`, interactive `gdb -batch` breakpoints/6-frame backtraces/locals/args/enums/`ptype`/`next`/`step`/`finish`, `objdump -d -S`, and `ITIMER_PROF` + `LD_PRELOAD` statistical source-line attribution).
 
 ---
 
@@ -40,6 +41,9 @@ cmake --build build --target check-thorough
 | `-std=gnu89` / `gnu99` / `gnu11` / `gnu17` / `gnu23` | GNU-extended C standard mode (`-std=gnu17` is the default) |
 | `-O0` / `-O` / `-O1` / `-Og` / `-O2` / `-O3` / `-Os` / `-Oz` / `-Ofast` | Optimization level selection (`-O0` skips IR peephole & register promotion; `-O1+` defines `__OPTIMIZE__`; `-Os`/`-Oz` defines `__OPTIMIZE_SIZE__`; `-O0`/`-fno-inline` defines `__NO_INLINE__`; `-Ofast`/`-ffast-math` defines `__FAST_MATH__`) |
 | `-fwrapv`, `-fno-strict-aliasing`, `-fno-inline`, `-fno-unroll-loops`, `-fno-tree-vectorize`, `-fomit-frame-pointer` | Fine-grained codegen & optimizer control flags (with positive/negative last-flag-wins overrides) |
+| `-g`, `-g2`, `-g3`, `-ggdb`, `-gdwarf-4`, `-gdwarf` | Emit full DWARF v4 debug sections (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`, `.debug_aranges`, `.debug_frame`) with zero `.text` divergence |
+| `-g1`, `-gline-tables-only`, `-g0` | Emit minimal line-table/subprogram DWARF v4 (`-g1` / `-gline-tables-only`) or disable debug emission (`-g0`, last `-g*` flag wins) |
+| `-Wl,-S`, `-Wl,--strip-debug`, `-s`, `-Wl,--strip-all` | Strip `.debug_*` sections while keeping `.symtab` (`-Wl,-S`) or strip both `.debug_*` and `.symtab`/`.strtab` (`-s`) in GPU and host linkers |
 | `-pthread` | Define `_REENTRANT=1` during preprocessing and link `-pthread` (for C11 `_Atomic` / `_Thread_local` multi-threaded tests) |
 | `-E`, `--dump-pp` | Run GPU preprocessor only and print preprocessed C source (`stdout` or `-o <file>`) |
 | `--dump-tokens` | Dump GPU lexer token stream and structural brace-match invariants |
@@ -123,7 +127,7 @@ Layer 7 validates both **ELF64 linker correctness** (`tests/linker/`, `scripts/r
 
 ### 1. GPU Linker Conformance, Relocation, Linker-Script & Diagnostic Suite (`scripts/run_linker_tests.py`)
 
-`tests/linker/` contains **42 self-contained multi-file linker test cases** organized into 5 categories, 100% golden-verified against `gcc` + GNU `ld` and `clang` + GNU `ld`:
+`tests/linker/` contains **48 self-contained multi-file linker test cases** (including 6 DWARF `.debug_*` concatenation, multi-CU relocation, and `-s`/`-Wl,-S` stripping tests) organized into 6 categories, 100% golden-verified against `gcc` + GNU `ld` and `clang` + GNU `ld`:
 
 | Category | Count | Coverage |
 |---|---|---|
@@ -229,3 +233,28 @@ python3 scripts/eval_codegen_gaps.py --workloads xxhash_xxh64_xxh3,zlib_deflate_
 ```
 
 See [docs/optimizations.md](optimizations.md) and [docs/benchmarks.md](benchmarks.md) for detailed optimization pass documentation and measured results.
+
+---
+
+## Layer 10: DWARF v4 (`-g`) Debug Info, Headless `gdb`, `addr2line` & Source-Line Profiling Suite
+
+`tests/dwarf/` and `scripts/run_dwarf_tests.py` (`dwarf_debug_info` CTest target) validate end-to-end DWARF v4 emission across the GPU compiler, `.gtup` persistent TU ELF cache, Mini-GAS/Full-GAS hybrid merger, and GPU ELF64 linkers (`--gpu-ld` on both `host_fast` and 82-SM `GPUCC_FORCE_GPU_USER_LD=1`):
+
+| Category | Count | Verification Scope |
+|---|---:|---|
+| `structural/` | 16 | `readelf --debug-dump=info,abbrev,line,decodedline,frames,aranges,str` across single-TU `.o` & multi-TU executables (`-O0..-Os`, `-g1`, `-ggdb`, `-gdwarf-4`) with zero `readelf` warnings/errors |
+| `compare_debug/` | 15 | Strict `-fcompare-debug` bit-identical `.text` machine-code invariance with vs. without `-g` across `O0`, `O1`, `O2`, `O3`, and `Os` |
+| `flags_strip_cache/` | 9 | `-g0`, `-g -g0` last-flag-wins, `-g1` / `-gline-tables-only` size & `addr2line` check, `.gtup` Merkle-SHA256 cache key isolation across non-`-g` / `-g` / `-g1`, `-Wl,-S`, `--strip-debug`, `-s`, `--strip-all` |
+| `addr2line/` | 7 | 11 multi-TU function/callsite probes (including header `static inline`, `#line` overrides, and file-scope `static` collisions) across `-O0..-Os` and `GPUCC_FORCE_GPU_USER_LD=1` |
+| `gdb/` | 6 | Headless `gdb -batch`: function & `file:line` breakpoints, 6-frame multi-TU `bt` across `-O0/-O1/-O2`, `info args`/`info locals`/`print` on scalars, structs, pointers, nested aggregates, unions, bitfields, symbolic `enum` constants, globals & statics, and `next`/`step`/`finish` execution |
+| `types/` | 1 | All 11 DWARF type tags (`base`, `pointer`, `const`, `typedef`, `array`, `structure`, `union`, `enumeration`, `subroutine`, `member` bitfields, `enumerator`) + live `gdb ptype` & `sizeof` checks |
+| `profiling/` | 7 | `ITIMER_PROF` `SA_SIGINFO` `REG_RIP` + `LD_PRELOAD` statistical PC-sampling source-line attribution (`100%` exact loop lines at `-O0/-O2/-O3`) and `objdump -d -S` C source interleaving |
+
+```bash
+# Run all 61 DWARF v4 tests across -O0,-O1,-O2,-O3,-Os via gpucc-client (~3.1s)
+python3 scripts/run_dwarf_tests.py --compiler gpucc-client --opt-levels O0,O1,O2,O3,Os --jobs 8 --verify --verbose
+
+# Golden reference verification against gcc and clang
+python3 scripts/run_dwarf_tests.py --compiler gcc --opt-levels O0,O1,O2,O3,Os --jobs 8
+python3 scripts/run_dwarf_tests.py --compiler clang --opt-levels O0,O1,O2,O3,Os --jobs 8
+```

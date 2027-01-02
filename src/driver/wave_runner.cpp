@@ -807,7 +807,7 @@ int run_compile_impl(
     CompileProfile tot{};
     tot.total_tus = (uint32_t)opt.inputs.size();
 
-    bool enable_pch = !opt.dump_pp && !opt.dump_tokens && !cf_has_debug(opt.compile_flags) &&
+    bool enable_pch = !opt.dump_pp && !opt.dump_tokens &&
                       (opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = compute_max_pchs(opt, daemon, enable_pch);
 
@@ -895,7 +895,12 @@ int run_compile_impl(
 
     uint32_t total_tus = (uint32_t)vfs_res.all_tu_fids.size();
     uint32_t eff_batch_size = opt.batch_size;
-    if (!likely_tu_cache_hit && total_tus >= 650u && eff_batch_size > 256u && getenv("GPUCC_NO_ELASTIC_BATCH") == nullptr) {
+    if (cf_has_debug(opt.compile_flags) && total_tus >= 650u && eff_batch_size > 768u &&
+        getenv("GPUCC_NO_ELASTIC_BATCH") == nullptr) {
+        eff_batch_size = 768u;
+    }
+    if ((!likely_tu_cache_hit || cf_has_debug(opt.compile_flags)) &&
+        total_tus >= 650u && eff_batch_size > 256u && getenv("GPUCC_NO_ELASTIC_BATCH") == nullptr) {
         size_t mfree = 0, mtotal = 0;
         if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess) {
             size_t own_reusable = gpu_arch_d_reusable_vram_bytes();

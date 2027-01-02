@@ -63,6 +63,17 @@ Building on the initial 3-round optimizer blitz (`92ca710` -> `26db8d3`), the **
 
 Key kernel pipeline optimizations driving the **>10× warm compile+link push** (`27.46 ms` UP / `48.82 ms` SMP) and `< 440 ms` uncached full-pipeline builds include the 56-PCH critical-path tail-shaving planner (`102.96M -> 62.29M` tokens, `-39.5%`), Linux `inotify` + parallel `O_PATH`/`fstatat` VFS validation (`0.11 ms`) + `/dev/shm` WC-pinned DMA persistent VFS/Pass-0/Multi-PCH caches, warp-cooperative `k_pp_expand_misses<<<W,32>>>`, lazy-zero `uint4` CoW `TuEnv` cloning, 2-stage Cross-PCH ICF (`47.4%`) + SIMT `parse_lean` (`20.6%`), a 256-thread bank-conflict-free SMEM-coalesced GPU Merkle-SHA256 post-Preprocessor TU ELF cache, warp-parallel ELF64 emission (`1.98–2.80 ms`), 4-lane full-content 128-bit `ParsedObj` metadata caching, and a 512-block GPU RFC-1952 stored-deflate + warp-shuffle GF(2) CRC32 `bzImage` kernel.
 
+### DWARF v4 (`-g` / `-g1`) Debug Symbol Emission Throughput & Zero Non-`-g` Overhead
+
+Because debug location sidecars (`d_ir_loc`, `d_ir_to_byte`, `d_dbg_vars`, `d_dbg_func_meta`) remain `nullptr` when `-g` is not passed and never inject pseudo-ops into the `IrOp` stream (`-fcompare-debug` bit-identical `.text`), non-`-g` kernel and userspace throughput has **zero regression** (**28.95 ms** UP / **50.78 ms** SMP cached; **273.81 ms** UP / **449.77 ms** SMP uncached `< 500 ms` PASS + live QEMU boot), while full DWARF v4 (`-g`) and line-table (`-g1`) builds compile and GPU-link at GPU speed:
+
+| Target & Debug Mode (`gpucc-client --gpu-ld`) | TUs / Funcs | **Warm Cached** | **Uncached (`GPUCC_NO_TU_CACHE=1`)** | `gcc` Baseline | DWARF v4 Verification Highlight |
+|---|---:|---:|---:|---:|---|
+| **`Lua 5.4.7` (`-O3 -g`)** | 33 / ~1,100 | **10.22 ms** | **217.74 ms** | 9,525.6 ms (`gcc -O3 -g`) | All 6 `.debug_*` sections; `addr2line` resolves `luaV_execute` -> `lvm.c:1151` |
+| **`SQLite 3.47` (`-O3 -g`)** | 2 / 2,489 | **28.71 ms** | **755.41 ms** | >30,900 ms (`gcc -O3 -g`) | `+6.0%` uncached overhead over non-`-g`; resolves `sqlite3VdbeExec` -> `sqlite3.c:94216` |
+| **Linux 6.12.6 UP (`-g1` + `bzImage`)** | 680 C + 22 `.o` | **34.74 ms** | — | ~29,000+ ms (`make -j32`) | Full `vmlinux` `.debug_line`/`.debug_info`/`.debug_frame` GPU-linked in `< 35 ms` warm |
+| **61-Test DWARF v4 Suite (`-O0..-O3,-Os`)** | 61 builds + `gdb` | **3,090 ms total** | — | — | **61/61 PASS**: `readelf`, `-fcompare-debug`, `addr2line`, `gdb -batch`, `ITIMER_PROF` (`100%` loop lines) |
+
 ---
 
 ## 3. 16-Target 4D Optimization Microbenchmark Suite (`scripts/bench_opt_quality.py`)
