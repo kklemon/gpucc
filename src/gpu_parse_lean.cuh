@@ -1605,6 +1605,10 @@ struct LeanCompiler {
             a.patch_branch(wb->goto_ir[g], tgt);
         }
 
+        if (tu_is_c99_main(*env, wave_src, func_sym_id, ft.base)) {
+            a.xor_rr32(RAX, RAX);
+        }
+
         uint32_t epil = a.pos;
         for (uint32_t i = 0; i < nret; i++) a.patch_branch(wb->ret_p[i], epil);
         a.leave();
