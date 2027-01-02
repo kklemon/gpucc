@@ -1,0 +1,4 @@
+#ifndef COMPUTED_ANGLE_H
+#define COMPUTED_ANGLE_H
+#define COMPUTED_ANGLE_VAL 66
+#endif

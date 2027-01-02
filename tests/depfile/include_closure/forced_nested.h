@@ -1,0 +1,4 @@
+#ifndef FORCED_NESTED_H
+#define FORCED_NESTED_H
+#define FORCED_NESTED_VAL 19
+#endif

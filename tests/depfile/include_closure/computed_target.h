@@ -1,0 +1,4 @@
+#ifndef COMPUTED_TARGET_H
+#define COMPUTED_TARGET_H
+#define COMPUTED_QUOTE_VAL 55
+#endif

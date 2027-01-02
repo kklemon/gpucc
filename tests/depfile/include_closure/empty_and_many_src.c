@@ -1,0 +1,13 @@
+#include "empty.h"
+#include "many/h01.h"
+#include "many/h02.h"
+#include "many/h03.h"
+#include "many/h04.h"
+#include "many/h05.h"
+#include "many/h06.h"
+#include "many/h07.h"
+#include "many/h08.h"
+#include "many/h09.h"
+#include "many/h10.h"
+#include "many/h11.h"
+int many_sum(void) { return MANY_V01 + MANY_V02 + MANY_V03 + MANY_V04 + MANY_V05 + MANY_V06 + MANY_V07 + MANY_V08 + MANY_V09 + MANY_V10 + MANY_V11; }
