@@ -1,5 +1,6 @@
 #include "host/vfs/vfs_cache.hpp"
 #include "core/dev_utils.cuh"
+#include "driver/experiments_i.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,23 +32,57 @@ bool is_immutable_sys_path(const std::string& p, const std::string& builtin_inc_
 
 DaemonVfsCache::~DaemonVfsCache() {
     if (pinned_upload_ptr) {
-        cudaFreeHost(pinned_upload_ptr);
+        if (pinned_upload_thp) {
+            cudaHostUnregister(pinned_upload_ptr);
+            std::free(pinned_upload_ptr);
+        } else {
+            cudaFreeHost(pinned_upload_ptr);
+        }
         pinned_upload_ptr = nullptr;
+        pinned_upload_thp = false;
     }
 }
 
 char* DaemonVfsCache::ensure_pinned_upload(size_t bytes) {
     if (bytes > pinned_upload_cap) {
-        if (pinned_upload_ptr) cudaFreeHost(pinned_upload_ptr);
+        if (pinned_upload_ptr) {
+            if (pinned_upload_thp) {
+                cudaHostUnregister(pinned_upload_ptr);
+                std::free(pinned_upload_ptr);
+            } else {
+                cudaFreeHost(pinned_upload_ptr);
+            }
+            pinned_upload_ptr = nullptr;
+            pinned_upload_cap = 0;
+            pinned_upload_thp = false;
+        }
         size_t nc = (bytes < 64ULL * 1024 * 1024)
                         ? (64ULL * 1024 * 1024)
                         : ((bytes + (bytes >> 2) + 4095u) & ~size_t(4095u));
+        if (gpucc::exp_i::startup_enabled() && nc >= (2ULL << 20)) {
+            size_t thp_sz = (nc + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+            void* p = nullptr;
+            if (::posix_memalign(&p, 2ULL << 20, thp_sz) == 0 && p) {
+                ::madvise(p, thp_sz, MADV_HUGEPAGE);
+                volatile char* vp = static_cast<volatile char*>(p);
+                for (size_t off = 0; off < thp_sz; off += (2ULL << 20)) vp[off] = 0;
+                if (cudaHostRegister(p, thp_sz, cudaHostRegisterDefault) == cudaSuccess) {
+                    pinned_upload_ptr = static_cast<char*>(p);
+                    pinned_upload_cap = thp_sz;
+                    pinned_upload_thp = true;
+                    return pinned_upload_ptr;
+                }
+                std::free(p);
+            }
+        }
         if (cudaMallocHost(&pinned_upload_ptr, nc) != cudaSuccess) {
             pinned_upload_ptr = nullptr;
             pinned_upload_cap = 0;
+            pinned_upload_thp = false;
             return nullptr;
         }
         pinned_upload_cap = nc;
+        pinned_upload_thp = false;
     }
     return pinned_upload_ptr;
 }

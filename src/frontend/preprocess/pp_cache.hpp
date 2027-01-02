@@ -44,6 +44,9 @@ struct GpuPpCache {
     uint32_t hcache_buckets  = 0;
     uint32_t hcache_deps_cap = 0;
     uint32_t hcache_buf_cap  = 0;
+    bool     pphc_loaded_from_disk  = false;
+    uint32_t pphc_loaded_hc_buf     = 0;
+    uint32_t pphc_loaded_p1_acts    = 0;
 
     // Incremental Header-Suffix Pass-0 + p1_hdr + hcache Snapshot (keeps fid=1..N-1 across different fid=0 TUs!)
     bool     hdr_snap_valid      = false;

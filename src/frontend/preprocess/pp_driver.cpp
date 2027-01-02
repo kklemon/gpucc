@@ -2,6 +2,8 @@
 #include "frontend/preprocess/pp_cache.hpp"
 #include "frontend/preprocess/pp_stages.hpp"
 #include "core/gpu_primitives.hpp"
+#include "driver/experiments_i.hpp"
+#include "driver/startup_trace.hpp"
 #include "host/vfs/persistent_cache.hpp"
 #include <chrono>
 #include <cstdio>
@@ -516,7 +518,7 @@ void run_pass0_template_and_fold(
     }
 }
 
-void init_pass0_caches(GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs) {
+void init_pass0_caches(GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs, bool skip_zero_for_pphc = false) {
     bool big_vram = (gpu_dev_info().vram_bytes >= (16ULL << 30));
     C.hcache_buckets  = heavy_hdrs ? (big_vram ? 524288u : 262144u) : (big_vram ? 65536u : 16384u);
     C.hcache_deps_cap = heavy_hdrs ? 4500000u : (big_vram ? 1500000u : 500000u);
@@ -527,8 +529,10 @@ void init_pass0_caches(GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs) {
     C.hcache_deps.ensure<HdrCacheDep>(C.hcache_deps_cap);
     C.hcache_buf.ensure<char>(C.hcache_buf_cap);
     uint32_t* d_hcb = C.hcache_bumps.ensure<uint32_t>(16);
-    CUDA_CHECK(cudaMemsetAsync(d_hcs, 0, sizeof(uint32_t) * hc_slots, 0));
-    CUDA_CHECK(cudaMemsetAsync(d_hcb, 0, sizeof(uint32_t) * 16, 0));
+    if (!skip_zero_for_pphc) {
+        CUDA_CHECK(cudaMemsetAsync(d_hcs, 0, sizeof(uint32_t) * hc_slots, 0));
+        CUDA_CHECK(cudaMemsetAsync(d_hcb, 0, sizeof(uint32_t) * 16, 0));
+    }
 
     C.p1_hdr_acts_cap = heavy_hdrs ? 1572864u : 262144u;
     C.p1_hdr_deps_cap = heavy_hdrs ? 262144u  : 32768u;
@@ -538,8 +542,10 @@ void init_pass0_caches(GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs) {
     C.p1_hdr_acts.ensure<PpP1Act>(C.p1_hdr_acts_cap);
     C.p1_hdr_deps.ensure<HdrCacheDep>(C.p1_hdr_deps_cap);
     uint32_t* d_p1b = C.p1_hdr_bumps.ensure<uint32_t>(8);
-    CUDA_CHECK(cudaMemsetAsync(d_p1s, 0, sizeof(uint32_t) * p1_slots, 0));
-    CUDA_CHECK(cudaMemsetAsync(d_p1b, 0, sizeof(uint32_t) * 8, 0));
+    if (!skip_zero_for_pphc) {
+        CUDA_CHECK(cudaMemsetAsync(d_p1s, 0, sizeof(uint32_t) * p1_slots, 0));
+        CUDA_CHECK(cudaMemsetAsync(d_p1b, 0, sizeof(uint32_t) * 8, 0));
+    }
 
     C.if_fb_deps_cap = heavy_hdrs ? 32768u : 8192u;
     size_t iffb_slots = ((size_t)C.total_dirs + 1u) * 2u;
@@ -547,8 +553,10 @@ void init_pass0_caches(GpuPpCache& C, const GpuVfs& vfs, bool heavy_hdrs) {
     C.if_fb_meta.ensure<PpIfFbMeta>(iffb_slots);
     C.if_fb_deps.ensure<HdrCacheDep>(C.if_fb_deps_cap);
     uint32_t* d_iffbb = C.if_fb_bump.ensure<uint32_t>(4);
-    CUDA_CHECK(cudaMemsetAsync(d_iffbs, 0, sizeof(uint32_t) * iffb_slots, 0));
-    CUDA_CHECK(cudaMemsetAsync(d_iffbb, 0, sizeof(uint32_t) * 4, 0));
+    if (!skip_zero_for_pphc) {
+        CUDA_CHECK(cudaMemsetAsync(d_iffbs, 0, sizeof(uint32_t) * iffb_slots, 0));
+        CUDA_CHECK(cudaMemsetAsync(d_iffbb, 0, sizeof(uint32_t) * 4, 0));
+    }
 
     C.hcache_gen++;
     C.vfiles.ensure<PpVFileEntry>(4096u);
@@ -848,6 +856,9 @@ void pp_invalidate_cache() {
     g_pp_cache.cached_predefs_len = 0;
     g_pp_cache.num_pch_states = 0;
     g_pp_cache.hcache_gen++;
+    g_pp_cache.pphc_loaded_from_disk = false;
+    g_pp_cache.pphc_loaded_hc_buf = 0;
+    g_pp_cache.pphc_loaded_p1_acts = 0;
 }
 
 void pp_release_cache() {
@@ -855,6 +866,9 @@ void pp_release_cache() {
     g_pp_cache.last_total_chunks = 0;
     g_pp_cache.stage_off_deferred_release = false;
     g_pp_cache.hcache_gen++;
+    g_pp_cache.pphc_loaded_from_disk = false;
+    g_pp_cache.pphc_loaded_hc_buf = 0;
+    g_pp_cache.pphc_loaded_p1_acts = 0;
     g_pp_max_seen_tus = 0;
     g_pp_cache.release_all();
 }
@@ -1078,12 +1092,12 @@ void run_gpu_preprocessor(
     // Pass 1.5: Compact raw chunks & O(1) lookup pre-split VfsSubChunks
     uint32_t raw_total = 0;
     if (num_tus == 1u) {
-        CUDA_CHECK(cudaMemcpy(&raw_total, d_tu_ccnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        GPUCC_TIMED_SYNC("pp.p15_raw_total", 4, "D2H", CUDA_CHECK(cudaMemcpy(&raw_total, d_tu_ccnt, sizeof(uint32_t), cudaMemcpyDeviceToHost)));
         uint32_t h_off2[2] = {0u, raw_total};
         CUDA_CHECK(cudaMemcpyAsync(d_tu_coff, h_off2, sizeof(h_off2), cudaMemcpyHostToDevice, 0));
     } else {
         gpu_prim::exclusive_sum(C.cub_tmp, d_tu_ccnt, d_tu_coff, num_tus + 1);
-        CUDA_CHECK(cudaMemcpy(&raw_total, d_tu_coff + num_tus, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        GPUCC_TIMED_SYNC("pp.p15_raw_total", 4, "D2H", CUDA_CHECK(cudaMemcpy(&raw_total, d_tu_coff + num_tus, sizeof(uint32_t), cudaMemcpyDeviceToHost)));
     }
 
     PpChunk*  d_raw_flat  = pp_ensure_pooled<PpChunk>(C.raw_flat_chunks, raw_total + 1);
@@ -1100,7 +1114,7 @@ void run_gpu_preprocessor(
         pp::launch_pp_presplit_count(raw_total, d_raw_flat, (const uint32_t*)C.gap_sub_cnt.ptr, C.num_vfs_gaps, d_split_cnt);
         gpu_prim::exclusive_sum(C.cub_tmp, d_split_cnt, d_split_off, raw_total + 1);
 
-        CUDA_CHECK(cudaMemcpy(&total_chunks, d_split_off + raw_total, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        GPUCC_TIMED_SYNC("pp.p15_total_chunks", 4, "D2H", CUDA_CHECK(cudaMemcpy(&total_chunks, d_split_off + raw_total, sizeof(uint32_t), cudaMemcpyDeviceToHost)));
         PpChunk* d_fc_tmp = C.flat_chunks.ensure<PpChunk>(total_chunks + 1);
         pp::launch_pp_presplit_emit(
             raw_total, d_raw_flat, (const uint32_t*)C.gap_sub_off.ptr, (const uint32_t*)C.gap_sub_cnt.ptr,
@@ -1171,7 +1185,7 @@ void run_gpu_preprocessor(
             wblocks, sh, hc, d_states, d_flat_chunks, d_tiles, 0u, d_cnts + 18, d_cnts + 6,
             d_cout_len, d_stage_off, d_miss_cids, d_cnts + 7, tr ? (d_hcb + 2) : nullptr);
         if (tr) cudaEventRecord(et_fr);
-        CUDA_CHECK(cudaMemcpy(&num_misses, d_cnts + 7, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        GPUCC_TIMED_SYNC("pp.p2_num_misses", 4, "D2H", CUDA_CHECK(cudaMemcpy(&num_misses, d_cnts + 7, sizeof(uint32_t), cudaMemcpyDeviceToHost)));
         if (num_misses > 0) {
             uint64_t stage_cap = (uint64_t)num_misses * 8192ULL + (64ULL * 1024 * 1024);
             if (stage_cap < 128ULL * 1024 * 1024) stage_cap = 128ULL * 1024 * 1024;
@@ -1242,7 +1256,7 @@ void run_gpu_preprocessor(
                     d_flat_chunks, d_miss_cids, d_dht,
                     d_heavy, d_cnts + 15, d_uniq, d_cnts + 11, d_dup, d_cnts + 12);
                 uint32_t h_ud[5] = {};
-                CUDA_CHECK(cudaMemcpy(h_ud, d_cnts + 11, sizeof(uint32_t) * 5, cudaMemcpyDeviceToHost));
+                GPUCC_TIMED_SYNC("pp.p2_dedup_cnts", 20, "D2H", CUDA_CHECK(cudaMemcpy(h_ud, d_cnts + 11, sizeof(uint32_t) * 5, cudaMemcpyDeviceToHost)));
                 uint32_t n_uniq = h_ud[0], n_dup = h_ud[1], n_heavy = h_ud[4];
                 tr_nh = n_heavy; tr_nu = n_uniq; tr_nd = n_dup;
 
@@ -1276,7 +1290,7 @@ void run_gpu_preprocessor(
     gpu_prim::exclusive_sum(C.cub_tmp, d_cout_len, d_cout_off, total_chunks + 1);
     if (obs) cudaEventRecord(eo_sc);
     uint32_t total_pp_bytes = 0;
-    CUDA_CHECK(cudaMemcpy(&total_pp_bytes, d_cout_off + total_chunks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    GPUCC_TIMED_SYNC("pp.gather_total_bytes", 4, "D2H", CUDA_CHECK(cudaMemcpy(&total_pp_bytes, d_cout_off + total_chunks, sizeof(uint32_t), cudaMemcpyDeviceToHost)));
 
     if (total_pp_bytes + 64u > ts.src_cap) {
         if (ts.d_src) cudaFree(ts.d_src);
@@ -1294,7 +1308,7 @@ void run_gpu_preprocessor(
     pp::launch_pp_fill_tu_offsets(num_tus, d_tu_coff, d_tu_ccnt, d_cout_off, d_tus);
 
     CUDA_CHECK(cudaEventRecord(C.e1));
-    CUDA_CHECK(cudaEventSynchronize(C.e1));
+    GPUCC_TIMED_SYNC("pp.end_ev_sync", 0, "EvSync", CUDA_CHECK(cudaEventSynchronize(C.e1)));
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, C.e0, C.e1));
     if (obs) {
@@ -1493,7 +1507,7 @@ void run_gpu_pp_refresh_pch_states(
     save_pch_tu_states(C, d_states, num_pchs, hash_cap_per_tu, max_macros_per_tu, once_words);
 
     CUDA_CHECK(cudaEventRecord(C.e1));
-    CUDA_CHECK(cudaEventSynchronize(C.e1));
+    GPUCC_TIMED_SYNC("pp.end_ev_sync", 0, "EvSync", CUDA_CHECK(cudaEventSynchronize(C.e1)));
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, C.e0, C.e1));
     out_ms = ms;
@@ -1717,13 +1731,55 @@ bool pp_try_load_persistent_pass0_and_pchs(
         h_pch_st[k].pragma_once = dp_once   + (size_t)k * hdr.tmpl_once_words;
     }
 
-    init_pass0_caches(C, vfs, heavy_hdrs);
+    const bool fast_startup = gpucc::exp_i::startup_enabled();
+    C.pphc_loaded_from_disk = false;
+    C.pphc_loaded_hc_buf = 0;
+    C.pphc_loaded_p1_acts = 0;
+
+    // Pre-probe pphc_*.gphc header under startup mode so we skip redundant 136MB memset + stream sync
+    std::string hc_fname = "pphc_" + hex + ".gphc";
+    bool hc_l2 = false;
+    std::string hc_l2_path;
+    int hfd = fast_startup ? gpucc::cache::open_two_tier_read(hc_fname, hc_l2, hc_l2_path) : -1;
+    PphcCacheHeader hhdr{};
+    bool pre_valid_hc = false;
+    if (hfd >= 0) {
+        init_pass0_caches(C, vfs, heavy_hdrs, true);
+        struct stat hst{};
+        const size_t exp_p1_slots = ((size_t)vfs.num_files + 1u) * 2u;
+        pre_valid_hc =
+            (::fstat(hfd, &hst) == 0 && S_ISREG(hst.st_mode) &&
+             (uint64_t)hst.st_size >= sizeof(hhdr) &&
+             gpucc::cache::pread_exact(hfd, &hhdr, sizeof(hhdr), 0) &&
+             hhdr.magic == PPHC_CACHE_MAGIC &&
+             hhdr.version == PPHC_CACHE_VERSION &&
+             hhdr.total_file_size == (uint64_t)hst.st_size &&
+             hhdr.num_files == vfs.num_files &&
+             hhdr.total_dirs == C.total_dirs &&
+             hhdr.hcache_buckets == C.hcache_buckets &&
+             hhdr.ext_lens[4] == exp_p1_slots * sizeof(uint32_t) &&
+             hhdr.ext_lens[5] == exp_p1_slots * sizeof(PpP1HdrMeta) &&
+             hhdr.hcache_buf_used <= C.hcache_buf_cap &&
+             hhdr.hcache_deps_used <= C.hcache_deps_cap &&
+             hhdr.p1_acts_used <= C.p1_hdr_acts_cap &&
+             hhdr.p1_deps_used <= C.p1_hdr_deps_cap &&
+             hhdr.iffb_deps_used <= C.if_fb_deps_cap);
+        if (!pre_valid_hc) {
+            ::close(hfd);
+            hfd = -1;
+            init_pass0_caches(C, vfs, heavy_hdrs, false);
+        }
+    } else {
+        init_pass0_caches(C, vfs, heavy_hdrs, false);
+    }
+
     CUDA_CHECK(cudaMemcpyAsync(d_tstate, &h_tmpl_st, sizeof(PpTuState), cudaMemcpyHostToDevice, 0));
     CUDA_CHECK(cudaMemcpyAsync(dp_states, h_pch_st.data(), sizeof(PpTuState) * num_pchs, cudaMemcpyHostToDevice, 0));
 
     bool ok = gpucc::cache::pread_to_vram_parallel(fd, exts, hdr.total_file_size);
     ::close(fd);
     if (!ok) {
+        if (hfd >= 0) ::close(hfd);
         pp_invalidate_cache();
         return false;
     }
@@ -1731,31 +1787,32 @@ bool pp_try_load_persistent_pass0_and_pchs(
 
     // Opportunistically load warm Pass-1/Pass-2 header caches (p1_hdr + hcache + if_fb) if persisted!
     {
-        std::string hc_fname = "pphc_" + hex + ".gphc";
-        bool hc_l2 = false;
-        std::string hc_l2_path;
-        int hfd = gpucc::cache::open_two_tier_read(hc_fname, hc_l2, hc_l2_path);
+        if (!fast_startup) {
+            hfd = gpucc::cache::open_two_tier_read(hc_fname, hc_l2, hc_l2_path);
+        }
         if (hfd >= 0) {
-            struct stat hst{};
-            PphcCacheHeader hhdr{};
-            const size_t exp_p1_slots = ((size_t)vfs.num_files + 1u) * 2u;
-            bool valid_hc =
-                (::fstat(hfd, &hst) == 0 && S_ISREG(hst.st_mode) &&
-                 (uint64_t)hst.st_size >= sizeof(hhdr) &&
-                 gpucc::cache::pread_exact(hfd, &hhdr, sizeof(hhdr), 0) &&
-                 hhdr.magic == PPHC_CACHE_MAGIC &&
-                 hhdr.version == PPHC_CACHE_VERSION &&
-                 hhdr.total_file_size == (uint64_t)hst.st_size &&
-                 hhdr.num_files == vfs.num_files &&
-                 hhdr.total_dirs == C.total_dirs &&
-                 hhdr.hcache_buckets == C.hcache_buckets &&
-                 hhdr.ext_lens[4] == exp_p1_slots * sizeof(uint32_t) &&
-                 hhdr.ext_lens[5] == exp_p1_slots * sizeof(PpP1HdrMeta) &&
-                 hhdr.hcache_buf_used <= C.hcache_buf_cap &&
-                 hhdr.hcache_deps_used <= C.hcache_deps_cap &&
-                 hhdr.p1_acts_used <= C.p1_hdr_acts_cap &&
-                 hhdr.p1_deps_used <= C.p1_hdr_deps_cap &&
-                 hhdr.iffb_deps_used <= C.if_fb_deps_cap);
+            bool valid_hc = pre_valid_hc;
+            if (!fast_startup) {
+                struct stat hst{};
+                const size_t exp_p1_slots = ((size_t)vfs.num_files + 1u) * 2u;
+                valid_hc =
+                    (::fstat(hfd, &hst) == 0 && S_ISREG(hst.st_mode) &&
+                     (uint64_t)hst.st_size >= sizeof(hhdr) &&
+                     gpucc::cache::pread_exact(hfd, &hhdr, sizeof(hhdr), 0) &&
+                     hhdr.magic == PPHC_CACHE_MAGIC &&
+                     hhdr.version == PPHC_CACHE_VERSION &&
+                     hhdr.total_file_size == (uint64_t)hst.st_size &&
+                     hhdr.num_files == vfs.num_files &&
+                     hhdr.total_dirs == C.total_dirs &&
+                     hhdr.hcache_buckets == C.hcache_buckets &&
+                     hhdr.ext_lens[4] == exp_p1_slots * sizeof(uint32_t) &&
+                     hhdr.ext_lens[5] == exp_p1_slots * sizeof(PpP1HdrMeta) &&
+                     hhdr.hcache_buf_used <= C.hcache_buf_cap &&
+                     hhdr.hcache_deps_used <= C.hcache_deps_cap &&
+                     hhdr.p1_acts_used <= C.p1_hdr_acts_cap &&
+                     hhdr.p1_deps_used <= C.p1_hdr_deps_cap &&
+                     hhdr.iffb_deps_used <= C.if_fb_deps_cap);
+            }
             if (valid_hc) {
                 uint8_t* ptrs[11] = {
                     (uint8_t*)C.hcache_state.ptr,
@@ -1777,8 +1834,10 @@ bool pp_try_load_persistent_pass0_and_pchs(
                         hc_exts.push_back({hhdr.ext_offs[i], ptrs[i], (size_t)hhdr.ext_lens[i]});
                     }
                 }
-                // Wait for init_pass0_caches async memsets before overwriting via non-blocking copy streams
-                CUDA_CHECK(cudaStreamSynchronize(0));
+                if (!pre_valid_hc) {
+                    // Wait for init_pass0_caches async memsets before overwriting via non-blocking copy streams
+                    CUDA_CHECK(cudaStreamSynchronize(0));
+                }
                 if (gpucc::cache::pread_to_vram_parallel(hfd, hc_exts, hhdr.total_file_size)) {
                     uint32_t hcb[16] = {};
                     hcb[0] = hhdr.hcache_buf_used;
@@ -1791,10 +1850,13 @@ bool pp_try_load_persistent_pass0_and_pchs(
                     CUDA_CHECK(cudaMemcpyAsync(C.hcache_bumps.ptr, hcb, sizeof(hcb), cudaMemcpyHostToDevice, 0));
                     CUDA_CHECK(cudaMemcpyAsync(C.p1_hdr_bumps.ptr, p1b, sizeof(p1b), cudaMemcpyHostToDevice, 0));
                     CUDA_CHECK(cudaMemcpyAsync(C.if_fb_bump.ptr,   ifb, sizeof(ifb), cudaMemcpyHostToDevice, 0));
+                    C.pphc_loaded_from_disk = true;
+                    C.pphc_loaded_hc_buf    = hhdr.hcache_buf_used;
+                    C.pphc_loaded_p1_acts   = hhdr.p1_acts_used;
                     if (hc_l2) gpucc::cache::promote_l2_to_l1(hc_l2_path, hc_fname);
                 } else {
                     // Clean reset on partial failure
-                    init_pass0_caches(C, vfs, heavy_hdrs);
+                    init_pass0_caches(C, vfs, heavy_hdrs, false);
                 }
             }
             ::close(hfd);
@@ -1946,6 +2008,13 @@ void pp_save_persistent_hdr_caches(
     uint32_t p1_deps_used = (p1b[1] <= C.p1_hdr_deps_cap) ? p1b[1] : C.p1_hdr_deps_cap;
     uint32_t if_deps_used = (ifb[0] <= C.if_fb_deps_cap)  ? ifb[0] : C.if_fb_deps_cap;
     if (hc_buf_used < (1u << 20)) return; // Only persist substantial warm header caches (>= 1 MiB)
+    if (gpucc::exp_i::startup_enabled() && C.pphc_loaded_from_disk) {
+        // Warm cache hit: skip re-downloading & rewriting 136MB pphc unless header caches grew substantially
+        if (hc_buf_used <= C.pphc_loaded_hc_buf + (512u << 10) &&
+            p1_acts_used <= C.pphc_loaded_p1_acts + 4096u) {
+            return;
+        }
+    }
 
     std::string hex = gpucc::cache::make_pp0_hex_key(
         compile_flags, num_pchs, vfs.num_files, vfs.data_size, vfs.predefs_len,

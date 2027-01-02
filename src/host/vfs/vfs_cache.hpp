@@ -91,6 +91,7 @@ struct DaemonVfsCache {
     // Persistent PINNED pre-faulted host staging buffer for zero-page-fault assembly + 24 GB/s H2D
     char*  pinned_upload_ptr = nullptr;
     size_t pinned_upload_cap = 0;
+    bool   pinned_upload_thp = false;
 
     ~DaemonVfsCache();
 

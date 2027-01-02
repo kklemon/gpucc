@@ -7,6 +7,7 @@
 #include "host/vfs/vfs_cache.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 
 struct DaemonPchSlot {
     bool          valid         = false;
@@ -53,6 +54,10 @@ struct DaemonState {
     size_t            d_pch_id_cap = 0;
     uint8_t*          h_pinned[2] = {nullptr, nullptr};
     size_t            h_pinned_cap = 0;
+    bool              h_pinned_thp = false;
+    size_t            stack_prepaid_vram = 0;
+    std::thread       bg_init_thr;
+    bool              cuda_ready = false;
     size_t            last_big_tus = 0;
     uint64_t          last_req_key_hash = 0;
     GpuDiagRec*       d_diag_recs = nullptr;
@@ -99,6 +104,9 @@ struct DaemonState {
 
     void invalidate_vram_caches();
     void init_once();
+    void start_init_async();
+    void ensure_cuda_ready();
+    void ensure_h_pinned();
     void release_big_gpu_pools_if_low_vram(size_t num_tus, uint64_t req_key_hash = 0);
     TuDesc* ensure_d_tus(size_t n);
     int8_t* ensure_d_pch_id(size_t n);

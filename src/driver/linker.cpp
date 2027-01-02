@@ -1,4 +1,6 @@
 #include "driver/linker.hpp"
+#include "driver/experiments_i.hpp"
+#include "driver/startup_trace.hpp"
 #include "core/dev_utils.cuh"
 #include "core/experiments.hpp"
 #include "daemon/daemon_link_cache.hpp"
@@ -742,15 +744,43 @@ bool write_output_file_0755(const std::string& path, const uint8_t* data, size_t
 struct PinnedArenaMirror {
     uint8_t* ptr = nullptr;
     size_t   cap = 0;
-    ~PinnedArenaMirror() {
-        if (ptr) cudaFreeHost(ptr);
+    bool     is_thp = false;
+    void release() {
+        if (!ptr) return;
+        if (is_thp) {
+            cudaHostUnregister(ptr);
+            std::free(ptr);
+        } else {
+            cudaFreeHost(ptr);
+        }
+        ptr = nullptr;
+        cap = 0;
+        is_thp = false;
     }
+    ~PinnedArenaMirror() { release(); }
     uint8_t* ensure(size_t need) {
-        if (need <= cap) return ptr;
-        if (ptr) { cudaFreeHost(ptr); ptr = nullptr; cap = 0; }
+        if (need <= cap && ptr) return ptr;
+        release();
         size_t alloc_sz = (need + (4ULL << 20) - 1) & ~((4ULL << 20) - 1);
+        if (gpucc::exp_i::startup_enabled() && alloc_sz >= (2ULL << 20)) {
+            size_t thp_sz = (alloc_sz + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+            void* p = nullptr;
+            if (::posix_memalign(&p, 2ULL << 20, thp_sz) == 0 && p) {
+                ::madvise(p, thp_sz, MADV_HUGEPAGE);
+                volatile char* vp = static_cast<volatile char*>(p);
+                for (size_t off = 0; off < thp_sz; off += (2ULL << 20)) vp[off] = 0;
+                if (cudaHostRegister(p, thp_sz, cudaHostRegisterDefault) == cudaSuccess) {
+                    ptr = static_cast<uint8_t*>(p);
+                    cap = thp_sz;
+                    is_thp = true;
+                    return ptr;
+                }
+                std::free(p);
+            }
+        }
         if (cudaMallocHost(&ptr, alloc_sz) == cudaSuccess) {
             cap = alloc_sz;
+            is_thp = false;
             return ptr;
         }
         return nullptr;
@@ -921,7 +951,13 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         for (size_t si = 0; si < spec.arena->slabs.size(); ++si) {
             if (need_slab[si]) tot_used += align_up(spec.arena->slabs[si].used, 16);
         }
+        auto t_pin0 = Clock::now();
         uint8_t* pin_base = (tot_used > 0) ? s_pin_mirror.ensure(tot_used) : nullptr;
+        if (gpucc::strace::enabled() && tot_used > 0) {
+            gpucc::strace::log("klink.s_pin_mirror_ensure",
+                std::chrono::duration<double, std::milli>(Clock::now() - t_pin0).count(),
+                "mb=%.2f", tot_used / 1048576.0);
+        }
         size_t cur_off = 0;
         slab_maps.reserve(spec.arena->slabs.size());
         for (size_t si = 0; si < spec.arena->slabs.size(); ++si) {
@@ -1029,6 +1065,11 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
     }
 
     auto tk1 = Clock::now();
+    if (gpucc::strace::enabled()) {
+        gpucc::strace::log("klink.prep_done",
+            std::chrono::duration<double, std::milli>(tk1 - tk0).count(),
+            "objs=%zu", opts.memory_objects.size());
+    }
     if (tr_g) {
         double slab_ms = std::chrono::duration<double, std::milli>(tslab1 - tslab0).count();
         double prep_ms = std::chrono::duration<double, std::milli>(tk1 - tk0).count();
@@ -1160,6 +1201,13 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         return 1;
     }
     auto tk2 = Clock::now();
+    if (gpucc::strace::enabled()) {
+        gpucc::strace::log("klink.gpu_kernel_link_done",
+            std::chrono::duration<double, std::milli>(tk2 - tk1).count(),
+            "parse=%.2f layout=%.2f h2d=%.2f gpu=%.2f ks=%.2f sort=%.2f",
+            res.timings.parse_ms, res.timings.layout_ms, res.timings.stage_h2d_ms,
+            res.timings.gpu_reloc_ms, res.timings.gpu_kallsyms_ms, res.timings.gpu_sorttable_ms);
+    }
 
     std::thread vmlinux_write_thr;
     bool vmlinux_write_ok = true;
@@ -1305,6 +1353,11 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         }
     }
     auto tk3 = Clock::now();
+    if (gpucc::strace::enabled()) {
+        gpucc::strace::log("klink.write_and_bzimage_done",
+            std::chrono::duration<double, std::milli>(tk3 - tk2).count(),
+            "bz=%.2f", prof.bzimage_ms);
+    }
     if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
         double prep_ms = std::chrono::duration<double, std::milli>(tk1 - tk0).count();
         double kld_ms  = std::chrono::duration<double, std::milli>(tk2 - tk1).count();

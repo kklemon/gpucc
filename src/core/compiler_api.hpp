@@ -62,6 +62,7 @@ struct GpuPchContext {
 };
 
 void gpu_arch_d_release_pool();
+void gpu_arch_d_preload_parse_ir();
 void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
@@ -111,6 +112,9 @@ struct BackendOpts {
     VramLinkArena*                  vram_link_arena   = nullptr;
     const uint32_t*                 wave_orig_indices = nullptr;
     const std::vector<std::string>* input_names       = nullptr;
+    const int8_t*                   wave_pch_ids      = nullptr;
+    uint32_t                        diag_cnt_out      = 0;
+    bool                            diag_cnt_valid    = false;
 };
 
 void gpu_run_backend_arch_d(

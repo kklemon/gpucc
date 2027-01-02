@@ -3,6 +3,7 @@
 #include "daemon/daemon_state.hpp"
 #include "daemon/protocol.h"
 #include "driver/cli.hpp"
+#include "driver/experiments_i.hpp"
 #include "driver/wave_runner.hpp"
 #include <algorithm>
 #include <chrono>
@@ -313,8 +314,11 @@ int run_daemon_server(const std::string& sock_path) {
     signal(SIGPIPE, SIG_IGN);
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
 
+    const bool fast_startup = gpucc::exp_i::startup_enabled();
     DaemonState daemon;
-    daemon.init_once();
+    if (!fast_startup) {
+        daemon.init_once();
+    }
 
     std::string pid_path = sock_path + ".pid";
     ::unlink(sock_path.c_str());
@@ -362,6 +366,11 @@ int run_daemon_server(const std::string& sock_path) {
     const bool daemon_debug = gpucc::experiments::env_flag_enabled("GPUCC_DAEMON_DEBUG");
     std::deque<DaemonReq> pending_reqs;
 
+    if (fast_startup && !poll_fd_readable_us(srv, 5000)) {
+        // Manual daemon launch (no immediate auto-spawn client): warm CUDA in background while idle
+        daemon.start_init_async();
+    }
+
     struct SavedEnvEntry {
         std::string key;
         bool        had_value = false;
@@ -373,9 +382,13 @@ int run_daemon_server(const std::string& sock_path) {
     // -> unset), and unconditionally restores the baseline environment on scope exit
     // (including error returns, invalid experiments, and micro-batched requests).
     struct ScopedRequestEnv {
+        DaemonState&               daemon_ref;
         std::vector<SavedEnvEntry> saved;
 
-        explicit ScopedRequestEnv(const DaemonReq& r) {
+        ScopedRequestEnv(const DaemonReq& r, DaemonState& d) : daemon_ref(d) {
+            // Never mutate process environ concurrently with bg_init_thr's cudaFree(0)/getenv()!
+            if (daemon_ref.bg_init_thr.joinable()) daemon_ref.ensure_cuda_ready();
+
             std::unordered_set<std::string> seen;
             seen.reserve(GPUCC_DAEMON_ENV_KEY_COUNT + r.envs.size() + 4);
             saved.reserve(GPUCC_DAEMON_ENV_KEY_COUNT + r.envs.size());
@@ -424,6 +437,8 @@ int run_daemon_server(const std::string& sock_path) {
         }
 
         ~ScopedRequestEnv() {
+            // Ensure background init thread finishes before restoring process environ
+            if (daemon_ref.bg_init_thr.joinable()) daemon_ref.ensure_cuda_ready();
             for (const auto& e : saved) {
                 if (e.had_value) {
                     ::setenv(e.key.c_str(), e.value.c_str(), 1);
@@ -479,6 +494,7 @@ int run_daemon_server(const std::string& sock_path) {
         out_s = read_memfd(mf_out, prev_out_dirty);
         err_s = read_memfd(mf_err, prev_err_dirty);
 
+        daemon.ensure_cuda_ready();
         cudaError_t cerr = cudaGetLastError();
         if (cerr == cudaSuccess) {
             cudaError_t qerr = cudaStreamQuery(0);
@@ -521,13 +537,19 @@ int run_daemon_server(const std::string& sock_path) {
         }
 
         if (first.cmd == GPUCC_DCMD_STOP) {
+            daemon.ensure_cuda_ready();
             uint8_t stop_resp[12] = {};
             gpucc_write_all_fd(first.cfd, stop_resp, sizeof(stop_resp));
             ::close(first.cfd);
             break;
         }
 
-        ScopedRequestEnv req_env_guard(first);
+        ScopedRequestEnv req_env_guard(first, daemon);
+        if (fast_startup && !daemon.cuda_ready && !daemon.bg_init_thr.joinable()) {
+            // Auto-spawned daemon: environ is now finalized for Request 1 -> overlap cudaFree(0)
+            // with CLI parse + VFS validation/build with zero setenv/getenv concurrency!
+            daemon.start_init_async();
+        }
         ensure_req_parsed(first);
 
         const bool allow_microbatch =
