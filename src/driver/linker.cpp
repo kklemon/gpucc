@@ -712,6 +712,18 @@ int run_gpu_userspace_link_impl(LinkInvocationSpec& spec, LinkProfile& /*prof*/)
         else if (z == "undefs") req.no_undefined = false;
     }
 
+    if (spec.opt) {
+        if (!spec.opt->soname.empty()) req.soname = spec.opt->soname;
+        for (const auto& rp : spec.opt->rpaths) req.rpaths.push_back(rp);
+        for (const auto& rpl : spec.opt->rpath_links) req.rpath_links.push_back(rpl);
+        if (spec.opt->bsymbolic) req.bsymbolic = true;
+        if (spec.opt->bsymbolic_functions) req.bsymbolic_functions = true;
+        if (spec.opt->no_undefined) req.no_undefined = true;
+        if (spec.opt->disable_new_dtags) req.use_dt_rpath = true;
+        if (spec.opt->strip_all) { req.strip_all = true; req.emit_symtab = false; }
+        if (spec.opt->strip_debug) req.strip_debug = true;
+    }
+
     // Parse extra -Wl,... linker flags (comma-split by cli.cpp)
     bool soname_stolen_as_shared_lib = false;
     for (size_t i = 0; i < spec.extra_wl_flags.size(); i++) {

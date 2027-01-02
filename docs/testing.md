@@ -1,16 +1,17 @@
 # Testing, Fuzzing & Conformance Verification
 
-`gpucc` uses a 10-layer testing and performance-evaluation architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, GPU-native ELF64 linking, DWARF v4 (`-g`) Debugging & Source-Line Profiling, Multi-Optimization (`-O0`..`-O3`/`-Os`/`-Ofast`) Verification, and Real-World Code-Quality Profiling**:
+`gpucc` uses an 11-layer testing and performance-evaluation architecture natively covering **C99, C11, C17 (default `-std=gnu17`), C23, GPU-driven `.d` Depfiles & Drop-in `CC=gpucc-client` CMake/Ninja/Make Integration, 100% GPU-native ELF64 Linking (`-shared` `.so`, `-pie`, `-r`, static/dynamic, & Linux `vmlinux`), DWARF v4 (`-g`) Debugging & Source-Line Profiling, Multi-Optimization (`-O0`..`-O3`/`-Os`/`-Ofast`) Verification, and Real-World Code-Quality Profiling**:
 1. Pure-host C++ unit tests compiled under ASan + UBSan (`test_host_modules`: CLI standard & `-O*`/`-f*` optimization flag matrix, optimizer-grade IR verifier covering ~228 scalar/SSE2/AVX2/FMA3/JTABLE opcodes and callee-saved clobber/register/branch invariants, C11 atomics & TLS opcodes, GNU `as` & in-process assembler AVX2/FMA3 byte-parity checks, ELF64 verifier, Mini-GAS `MiniPinnedVec` encoder, archive writer),
 2. Stage-isolated IR/token/preprocessor/objdump FileCheck-lite snapshots (`14` snapshots),
 3. Multi-standard ISO C99/C11/C17/C23 conformance, multi-opt matrix (`--opt-matrix`), & 5-mode equivalence (`1,823` total tests across `existing`, `snapshots`, `44` preprocessor tests, `219` `c-testsuite` tests, `64` dedicated C11/C17/C23 feature tests in `tests/c11_c23/`, and `1,479` curated UB-free GCC `gcc.c-torture/execute` tests),
 4. Bidirectional System V AMD64 cross-compiler & mixed-optimization (`-O0` <-> `-O3`) ABI fuzzing (`36` curated static triplets = `72` base links / `288` multi-opt & mixed-opt links covering C99 + C11 `_Alignas(16)`/`_Alignas(32)`, nested anonymous structs/unions + bitfields, C23 fixed-underlying-type enums, and cross-TU `_Atomic` scalars/8B-structs/`bool`/`nullptr_t`, plus random `--std {c99,c11,c17,c2x}` generation),
 5. Multi-standard, multi-optimization (`--opt-levels O0,O1,O2,O3,Os`) UB-free Csmith + Clang UBSan/ASan differential fuzzing + `-O0`-guarded `cvise` reducer (`--std {c99,c11,c17,c23,gnu99,gnu11,gnu17,gnu23}`),
 6. Source-mapped `file:line:col` negative diagnostics (`159` negative C99/C11/C23 tests + `8` zero-false-positive valid guards + `159` multi-TU batch isolation pairs), `16`-strategy C99/C11/C23 adversarial malformed-input mutation fuzzing, CUDA `compute-sanitizer` kernel audits, and `5` real-world upstream benchmark test suites,
-7. **GPU-Native ELF64 Linker Conformance & `< 50 ms` Warm / `< 450 ms` Uncached Full-Kernel Compile+Link Verification** (`48` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, linker scripts, DWARF `.debug_*` concatenation/relocation/stripping, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness in both cached and `GPUCC_NO_TU_CACHE=1` uncached modes),
+7. **GPU-Native ELF64 Linker Conformance (`-shared` `.so`, `-pie`, `-r`, Static/Dynamic & Linker Scripts) & `< 50 ms` Warm / `< 450 ms` Uncached Full-Kernel Compile+Link Verification** (`63` multi-file linker tests across relocations, symbols/archives, dynamic `libc`/`-lm`/`-pthread`/`-static`/`-nostdlib`, `15` `-shared`/`.gnu.hash`/visibility/soname/rpath/ctors/`--as-needed`/`-pie`/`-r` tests across `host_fast` and 82-SM `GPUCC_FORCE_GPU_USER_LD=1`, linker scripts, DWARF `.debug_*` concatenation/relocation/stripping, and negative linker diagnostics + end-to-end Linux 6.12.6 UP/SMP compile+link+QEMU boot benchmark harness in both cached and `GPUCC_NO_TU_CACHE=1` uncached modes),
 8. **Compiler Optimization Torture, Multi-Opt Differential Equivalence, Strict White-Box IR/ASM Transformation Scorer & 4D Microbenchmark Suite** (`100` UB-free adversarial optimizer torture & transformation tests in `tests/opt/` run across `-O0,-O1,-O2,-O3,-Os,-Ofast`, mixed-TU `-O0` <-> `-O3` linking, `196` multi-TU GPU batch wave compiles, and strict white-box `--dump-ir`/`objdump` pass enforcement via `scripts/run_opt_tests.py --strict-target-transforms`, plus `16` self-verifying compute microbenchmarks in `tests/opt_benchmarks/` benchmarked via `scripts/bench_opt_quality.py`),
 9. **16-Workload Real-World Pure-C Software Evaluation Suite & Statistical PC-Sampling Disassembly X-Ray Profiler** (`16` deterministic real-world workloads across `11` unmodified upstream packages and `5` domains in `tests/realworld_eval/` evaluated via `scripts/eval_realworld_suite.py`, paired with `LD_PRELOAD` function-level statistical PC sampling and side-by-side `gpucc` vs `gcc` disassembly gap attribution via `scripts/eval_codegen_gaps.py` and `scripts/prof_pc_sampler.c`),
-10. **End-to-End DWARF v4 (`-g`) Conformance, `-fcompare-debug`, Headless `gdb`, `addr2line` & Source-Line Profiling Suite** (`61` automated tests in `tests/dwarf/` via `scripts/run_dwarf_tests.py` verifying `readelf --debug-dump`, bit-identical `.text` across `-O0..-O3,-Os`, `-g0`/`-g1`/`-gline-tables-only`/`.gtup` cache isolation/`-Wl,-S`/`-s`, multi-TU `addr2line -f -e`, interactive `gdb -batch` breakpoints/6-frame backtraces/locals/args/enums/`ptype`/`next`/`step`/`finish`, `objdump -d -S`, and `ITIMER_PROF` + `LD_PRELOAD` statistical source-line attribution).
+10. **End-to-End DWARF v4 (`-g`) Conformance, `-fcompare-debug`, Headless `gdb`, `addr2line` & Source-Line Profiling Suite** (`61` automated tests in `tests/dwarf/` via `scripts/run_dwarf_tests.py` verifying `readelf --debug-dump`, bit-identical `.text` across `-O0..-O3,-Os`, `-g0`/`-g1`/`-gline-tables-only`/`.gtup` cache isolation/`-Wl,-S`/`-s`, multi-TU `addr2line -f -e`, interactive `gdb -batch` breakpoints/6-frame backtraces/locals/args/enums/`ptype`/`next`/`step`/`finish`, `objdump -d -S`, and `ITIMER_PROF` + `LD_PRELOAD` statistical source-line attribution),
+11. **GPU Depfile (`.d`), GCC Driver Compatibility & End-to-End `CC=gpucc-client` CMake / Ninja / Make Integration Suite** (`32` automated depfile & driver tests in `tests/depfile/` via `scripts/run_depfile_driver_tests.py` covering `-MD`/`-MMD`/`-M`/`-MM`/`-MG`/`-MP`/`-MF`/`-MT`/`-MQ`, `#if` branch pruning, computed `#include`, `-isystem`/`-iquote`/`-idirafter`, `.gtup` cache-hit `.d` emission, 16-TU parallel `-c -MD` micro-batching, and `--version`/`-v`/`-dump*`/`-print-*`/`-E -dM`, plus `8` end-to-end CMake/Ninja/Make suites via `scripts/run_cmake_ninja_tests.py` building `tests/cmake_integration/multi_pkg/` and `5` unmodified upstream C repositories under `GPUCC_STRICT_GPU_LD=1`).
 
 ---
 
@@ -127,14 +128,16 @@ Layer 7 validates both **ELF64 linker correctness** (`tests/linker/`, `scripts/r
 
 ### 1. GPU Linker Conformance, Relocation, Linker-Script & Diagnostic Suite (`scripts/run_linker_tests.py`)
 
-`tests/linker/` contains **48 self-contained multi-file linker test cases** (including 6 DWARF `.debug_*` concatenation, multi-CU relocation, and `-s`/`-Wl,-S` stripping tests) organized into 6 categories, 100% golden-verified against `gcc` + GNU `ld` and `clang` + GNU `ld`:
+`tests/linker/` contains **63 self-contained multi-file linker test cases** (`56` portable cases on `gcc`/`clang` + `7` additional 82-SM `GPUCC_FORCE_GPU_USER_LD=1` GPU verification variants on `gpucc`/`gpucc-client`) organized into 7 categories, 100% golden-verified against `gcc` + GNU `ld` and `clang` + GNU `ld`:
 
 | Category | Count | Coverage |
 |---|---|---|
 | `relocs/` | 9 | Cross-TU `R_X86_64_PC32`/`PLT32` (including `>512KB` large offsets), `R_X86_64_64` pointer tables & positive/negative addends, `R_X86_64_32`/`32S` (`-fno-pie` & `-mcmodel=kernel`), cross-compiler `GOTPCREL`/`GOTPCRELX`/`REX_GOTPCRELX` (`gcc -fPIC -fno-plt` + target `-c`), and `_Thread_local` `.tdata`/`.tbss` (single-thread & 4-thread `pthread_create`) |
 | `symbols_archives/` | 10 | `STB_WEAK` function & variable overrides, weak undefined symbols resolving to `0`, `SHN_COMMON` tentative merge + alignment upgrade (`-fcommon`), `STB_LOCAL` static isolation, `__attribute__((alias(...)))`, GNU `ar` lazy extraction (`!<arch>`), thin archives (`ar cDPrsT`, `!<thin>`), `--whole-archive`/`--no-whole-archive` constructors, and circular `--start-group`/`--end-group` archives |
 | `dynamic_libc/` | 6 | Dynamic `libc` (`printf`, `fprintf(stdout/stderr)` `R_X86_64_COPY`, `malloc`/`free`, `qsort` callback), `-lm`, `-pthread` + `<stdatomic.h>`, freestanding `-nostdlib` `_start` raw Linux `exit_group(42)` syscall, `-static` `libc.a` linking, and link-only `.o` mode (0 `.c` files) |
+| `shared_pie_reloc/` | 15 | 100% GPU-native `-shared` (`ET_DYN` `.so`, `.gnu.hash`, exported `.dynsym`, `DT_SONAME`, `DT_RUNPATH`/`DT_RPATH` `$ORIGIN`, `STV_DEFAULT`/`STV_HIDDEN`/`STV_PROTECTED`, `#pragma GCC visibility`, `-fvisibility=hidden`, priority `.init_array`/`.fini_array` constructors/destructors, `dlopen`/`dlsym` + `-rdynamic`, `R_X86_64_RELATIVE` & ELF symbol interposition, 3-tier `.so` DAG + `--as-needed`/`--no-as-needed`, bidirectional `gcc` <-> `gpucc` `.so` ABI), `-pie` ASLR + `_Thread_local` executables, and `-r` (`ET_REL`) partial linking + `-fcommon` `SHN_COMMON` + DWARF preservation (`10` base + `5` 82-SM `GPUCC_FORCE_GPU_USER_LD=1` variants) |
 | `scripts/` | 9 | Custom `.lds` (`ENTRY`, `SECTIONS`, `. = 0x400000`, `ALIGN`, boundary symbols), auto-synthesized `__start_<sec>`/`__stop_<sec>` across 3 TUs, `KEEP(*(SORT(___ksymtab+*)))`, `PROVIDE()`, `AT(...)` physical LMA != virtual VMA (`LOADADDR`/`ADDR`/`SIZEOF`/`ABSOLUTE` verified via `readelf -l`), `/DISCARD/` (verified via `readelf -S`), `_Alignas(64)`/`_Alignas(4096)` over-aligned sections, expression arithmetic/`DEFINED()`, and wildcard section ordering |
+| `dwarf/` | 6 | Multi-TU DWARF v4 `.debug_*` concatenation, cross-CU relocation patching (`host_fast` & 82-SM `GPUCC_FORCE_GPU_USER_LD=1`), `gdb` backtraces, and `-Wl,-S` / `-s` stripping |
 | `diagnostics/` | 8 | Negative linker error tests: undefined symbol, multiply-defined strong function/variable, linker script `ASSERT(0, ...)`, missing `-l` library, missing `.o` file, and truncated/corrupt `.o` & `.a` files (verifying clean non-zero exit with zero segfaults or CUDA crashes) |
 
 Passing `--verify-elf` enforces structural ELF64 invariants on every output binary: valid ELF64/x86-64 headers, `PT_LOAD` page alignment (`p_offset % p_align == p_vaddr % p_align`), non-overlapping `PT_LOAD` ranges, `e_entry` inside an executable `PT_LOAD` segment, non-executable `PT_GNU_STACK`, and zero unexpected leftover static `SHT_RELA` sections.
@@ -257,4 +260,33 @@ python3 scripts/run_dwarf_tests.py --compiler gpucc-client --opt-levels O0,O1,O2
 # Golden reference verification against gcc and clang
 python3 scripts/run_dwarf_tests.py --compiler gcc --opt-levels O0,O1,O2,O3,Os --jobs 8
 python3 scripts/run_dwarf_tests.py --compiler clang --opt-levels O0,O1,O2,O3,Os --jobs 8
+```
+
+---
+
+## Layer 11: GPU Depfile (`.d`), GCC Driver Compatibility & `CC=gpucc-client` CMake / Ninja / Make Integration
+
+Layer 11 validates drop-in `CC=gpucc-client` build-system compatibility across two complementary test suites (`depfile_driver_compat` and `cmake_ninja_integration` CTest targets):
+
+### 1. GPU Depfile (`.d`) & GCC Driver Introspection Suite (`tests/depfile/`, `scripts/run_depfile_driver_tests.py`)
+
+**32 automated tests** (`10` `depfile_flags`, `8` `include_closure`, `4` `cache_and_batch`, `10` `driver_compat`) golden-verified 32/32 against `gcc` and `clang`:
+- **Make/Ninja `.d` dependency generation**: `-MD`, `-MMD`, `-M`, `-MM`, `-MG`, `-MP` phony header rules, `-MF` (separate & joined), multiple `-MT` verbatim targets, `-MQ` Make-escaped targets (`$`, `#`, spaces), and Ninja `gcc`-style depfile parsing.
+- **Exact GPU `#include` closure accuracy**: Inactive `#if 0` / `#ifdef` branch pruning, nested transitive chains, `#pragma once` / `#ifndef` guard deduplication, macro-computed `#include HEADER_PATH`, `-include` forced headers, `-isystem` / `-iquote` / `-idirafter` system-vs-user classification, and spaces/`$`/`#` path escaping.
+- **Cache & parallel micro-batching**: `.gtup` Merkle-SHA256 TU cache-hit `.d` emission, Multi-PCH header dependency inheritance, and 16-way concurrent `-c -MD -MF <out>.d -MT <out>.o` daemon micro-batching with zero cross-TU bleed.
+- **GCC driver probes**: `--version`, `-v` (`Target: x86_64-linux-gnu` / `gcc version` for CMake compiler detection), `-dumpversion`, `-dumpmachine`, `-print-search-dirs`, `-print-file-name=crti.o`, `-print-prog-name=ld`, `-E -dM` macro dumps (`__PIC__`, `__PIE__`, `__OPTIMIZE__`, `__STDC_VERSION__`), ordered `-D`/`-U`, and `-x c` / `-x none`.
+
+```bash
+python3 scripts/run_depfile_driver_tests.py --compiler gpucc-client --jobs 8 --verify --verbose
+```
+
+### 2. End-to-End `CC=gpucc-client` CMake + Ninja + Make Suite (`tests/cmake_integration/`, `scripts/run_cmake_ninja_tests.py`)
+
+**8 end-to-end build-system integration tests** executed with `GPUCC_STRICT_GPU_LD=1` (guaranteeing 100% GPU-native `-shared` `.so`, `.a`, and executable linking with zero host-`ld` fallback):
+- **`synthetic/` (2 suites)**: Builds `tests/cmake_integration/multi_pkg/` (static `libcore_static.a` + shared `libmath_shared.so` with `SOVERSION` + runtime `dlopen` `plugin_mod.so` + `app_main` + `ctest`) under both `cmake -G Ninja` and `cmake -G "Unix Makefiles"`.
+- **`incremental/` (1 suite)**: Verifies Ninja `.ninja_deps` ingestion (0 rebuilds on second `ninja` run, selective 1-TU + `.so` rebuild when touching a transitive header, and zero-error `-MP` deleted-header refactoring).
+- **`realworld/` (5 upstream C repositories)**: Configures, builds (`-G Ninja`), verifies `ET_DYN` `.so` artifacts via `readelf`, and executes functional tests for unmodified **`xxHash 0.8.2`**, **`LZ4 1.10.0`**, **`yyjson 0.10.0`**, **`zlib 1.3.1`**, and **`mbedTLS 2.28.9`** (115-TU 3-tier `libmbedcrypto.so` -> `libmbedx509.so` -> `libmbedtls.so` DAG + `generic_sum` SHA-256 verification).
+
+```bash
+python3 scripts/run_cmake_ninja_tests.py --compiler gpucc-client --suite all --jobs 16 --verbose
 ```

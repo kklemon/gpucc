@@ -282,10 +282,20 @@ add_test(NAME abi_static_suite
 add_test(NAME diagnostics_source_mapped
     COMMAND sh -c "${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_diag_tests.py --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client> --level diagnostic --require-col --jobs 8 && ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_diag_tests.py --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client> --check-valid-guards --jobs 8 && ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_diag_tests.py --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client> --batch-check --batch-sample 24 --jobs 8"
 )
+add_test(NAME depfile_driver_compat
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_depfile_driver_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --jobs 8 --verify
+)
 add_test(NAME gpu_linker_conformance
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_linker_tests.py
         --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
-        --verify-elf --jobs 8
+        --linker-flag=--gpu-ld --verify-elf --jobs 8
+)
+add_test(NAME cmake_ninja_integration
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_cmake_ninja_tests.py
+        --compiler gpucc-client --compiler-bin $<TARGET_FILE:gpucc-client>
+        --suite all --jobs 16
 )
 add_test(NAME dwarf_debug_info
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/run_dwarf_tests.py
@@ -304,7 +314,7 @@ add_test(NAME opt_microbenchmarks_smoke
 )
 
 set_tests_properties(
-    c99_torture kernel_features asm_torture regressions snapshots preprocessor c_testsuite c11_c23_conformance abi_static_suite diagnostics_source_mapped gpu_linker_conformance dwarf_debug_info opt_torture_matrix opt_microbenchmarks_smoke
+    c99_torture kernel_features asm_torture regressions snapshots preprocessor c_testsuite c11_c23_conformance abi_static_suite diagnostics_source_mapped depfile_driver_compat gpu_linker_conformance cmake_ninja_integration dwarf_debug_info opt_torture_matrix opt_microbenchmarks_smoke
     PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 180
 )
 

@@ -599,19 +599,14 @@ def run_dwarf_linker_tests(
             direct_gpucc_bin = str(cand)
 
     def make_link_cmd(use_direct_gpu_env: bool = False) -> Tuple[List[str], Dict[str, str]]:
-        if use_direct_gpu_env and compiler in ("gpucc", "gpucc-client"):
-            env = os.environ.copy()
-            env["GPUCC_FORCE_GPU_USER_LD"] = "1"
-            env["GPUCC_STRICT_GPU_LD"] = "1"
-            cmd = [direct_gpucc_bin] + list(linker_flags)
-            if "--gpu-ld" not in cmd:
-                cmd.append("--gpu-ld")
-            return cmd, env
         cmd, env = build_compiler_prefix(compiler, compiler_bin, daemon_sock, timeout_s, linker_flags)
         cmd += list(linker_flags)
-        if compiler in ("gpucc", "gpucc-client") and "--gpu-ld" not in cmd and "--host-ld" not in cmd:
-            cmd.append("--gpu-ld")
+        if compiler in ("gpucc", "gpucc-client") and "--host-ld" not in cmd:
+            if "--gpu-ld" not in cmd:
+                cmd.append("--gpu-ld")
             env["GPUCC_STRICT_GPU_LD"] = "1"
+            if use_direct_gpu_env:
+                env["GPUCC_FORCE_GPU_USER_LD"] = "1"
         return cmd, env
 
     def _run_userspace_dwarf_case(
@@ -994,19 +989,15 @@ def run_shared_pie_reloc_tests(
     ) -> Tuple[List[str], Dict[str, str]]:
         if use_gcc:
             return [gcc_bin], os.environ.copy()
-        if force_gpu_82sm and compiler in ("gpucc", "gpucc-client"):
-            env = os.environ.copy()
-            env["GPUCC_FORCE_GPU_USER_LD"] = "1"
-            env["GPUCC_STRICT_GPU_LD"] = "1"
-            cmd = [direct_gpucc_bin]
-            if for_link:
-                cmd += list(linker_flags)
-                if "--gpu-ld" not in cmd:
-                    cmd.append("--gpu-ld")
-            return cmd, env
         cmd, env = build_compiler_prefix(compiler, compiler_bin, daemon_sock, timeout_s, linker_flags)
         if for_link:
             cmd += list(linker_flags)
+            if compiler in ("gpucc", "gpucc-client") and "--host-ld" not in cmd:
+                if "--gpu-ld" not in cmd:
+                    cmd.append("--gpu-ld")
+                env["GPUCC_STRICT_GPU_LD"] = "1"
+                if force_gpu_82sm:
+                    env["GPUCC_FORCE_GPU_USER_LD"] = "1"
         return cmd, env
 
     def step_cmd(
@@ -1601,7 +1592,8 @@ def run_shared_pie_reloc_tests(
         return []
 
     results: List[TestResult] = []
-    max_workers = max(1, min(jobs, len(cases)))
+    eff_jobs = min(jobs, 2) if compiler == "gpucc" else jobs
+    max_workers = max(1, min(eff_jobs, len(cases)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
         futs = [ex.submit(fn, cname, force_gpu) for cname, fn, force_gpu in cases]
         for fut in concurrent.futures.as_completed(futs):
@@ -1693,7 +1685,8 @@ def main() -> int:
                 run_cmd([compiler_bin, "--daemon-sock", daemon_sock, "-c", str(wc), "-o", str(wo)], wd, args.timeout)
 
         if test_dirs:
-            max_workers = max(1, min(args.jobs, len(test_dirs)))
+            eff_jobs = min(args.jobs, 2) if args.compiler == "gpucc" else args.jobs
+            max_workers = max(1, min(eff_jobs, len(test_dirs)))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
                 futs = [
                     ex.submit(

@@ -810,7 +810,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="CMake + Ninja + Make End-to-End Integration Test Suite")
     ap.add_argument("--compiler", choices=["gcc", "clang", "gpucc", "gpucc-client"], default="gcc")
     ap.add_argument("--compiler-bin", default=None, help="Explicit compiler binary path")
-    ap.add_argument("--suite", choices=["all", "synthetic", "incremental", "realworld"], default="all")
+    ap.add_argument("--suite", default="all", help="Suite(s) to run: all, or comma-separated synthetic,incremental,realworld")
     ap.add_argument("--target", action="append", default=[], help="Filter by target name substring (repeatable)")
     ap.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4), help="Total parallel build jobs")
     ap.add_argument("--timeout", type=float, default=120.0, help="Per-step timeout in seconds")
@@ -819,6 +819,12 @@ def main() -> int:
     ap.add_argument("--keep-tmp", action="store_true")
     ap.add_argument("--json-out", default=None, help="Write JSON results report to path")
     args = ap.parse_args()
+
+    valid_suites = {"all", "synthetic", "incremental", "realworld"}
+    suite_tokens = {s.strip() for s in args.suite.split(",") if s.strip()}
+    if not suite_tokens or not suite_tokens.issubset(valid_suites):
+        print(f"ERROR: invalid --suite '{args.suite}' (choose from all, synthetic, incremental, realworld)", file=sys.stderr)
+        return 2
 
     compiler_bin = args.compiler_bin or default_compiler_bin(args.compiler)
     if args.compiler_bin and (os.sep in compiler_bin or os.path.exists(compiler_bin)):
@@ -829,7 +835,7 @@ def main() -> int:
 
     selected = []
     for tname, tsuite, tfn in ALL_TESTS:
-        if args.suite != "all" and tsuite != args.suite:
+        if "all" not in suite_tokens and tsuite not in suite_tokens:
             continue
         if args.target and not any(tok in tname for tok in args.target):
             continue

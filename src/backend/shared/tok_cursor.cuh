@@ -290,7 +290,7 @@ __device__ inline uint8_t scan_type_top_quals(const TokCursor& cur, uint32_t ts,
 __device__ __forceinline__ void tu_upsert_cdata_item(
     TuEnv& env, uint32_t sid, uint32_t doff, uint32_t sz, uint32_t al, uint8_t vsec, bool is_new = false)
 {
-    if (vsec < SEC_FIRST_CUSTOM || !env.cdata_items) return;
+    if (!sec_is_custom(vsec) || !env.cdata_items) return;
     if (!is_new) {
         for (uint32_t ck = 0; ck < env.num_cdata_items; ck++) {
             if (env.cdata_items[ck].sym_id == sid) {

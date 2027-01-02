@@ -607,6 +607,19 @@ bool parse_linker_token(
         opt.link_flags.push_back("-Wl,--no-undefined");
         return true;
     }
+    if (a == "--allow-shlib-undefined") {
+        opt.no_undefined = false;
+        opt.link_flags.push_back("-Wl,--allow-shlib-undefined");
+        return true;
+    }
+    if (a == "--as-needed") {
+        opt.link_flags.push_back("-Wl,--as-needed");
+        return true;
+    }
+    if (a == "--no-as-needed") {
+        opt.link_flags.push_back("-Wl,--no-as-needed");
+        return true;
+    }
     if (a == "--disable-new-dtags") {
         opt.disable_new_dtags = true;
         opt.link_flags.push_back("-Wl,--disable-new-dtags");
@@ -844,6 +857,8 @@ bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-ftree-vectorize" || a == "-fvectorize") { opt.compile_flags &= ~CF_NO_VECTORIZE; }
         else if (a == "-fomit-frame-pointer") { opt.compile_flags |= CF_OMIT_FRAME_PTR; }
         else if (a == "-fno-omit-frame-pointer") { opt.compile_flags &= ~CF_OMIT_FRAME_PTR; }
+        else if (a == "-fcommon") { opt.compile_flags |= CF_COMMON; }
+        else if (a == "-fno-common") { opt.compile_flags &= ~CF_COMMON; }
         // Debug info flags (standard GCC/Clang last-flag-wins semantics)
         else if (a == "-g0" || a == "-ggdb0") {
             opt.compile_flags &= ~(CF_DEBUG_INFO | CF_DEBUG_LINE_ONLY);

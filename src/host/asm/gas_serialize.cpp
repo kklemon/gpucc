@@ -832,6 +832,20 @@ std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* h_src) {
         }
         return std::string(h_src + off, len);
     };
+    for (uint32_t i = 0; i < ti.syms.size(); i++) {
+        const SymRec& s = ti.syms[i];
+        if (s.kind == SYM_VAR && s.is_defined && !s.is_alias && s.linkage != LINK_LOCAL && s.section == SEC_COMMON) {
+            std::string nm = (s.asm_name_len > 0)
+                                 ? str_from_off(s.asm_name_off, s.asm_name_len)
+                                 : str_from_off(s.name_off, s.name_len);
+            if (nm.empty()) continue;
+            uint32_t sz = s.body_end ? s.body_end : 4u;
+            uint32_t al = (s.val > 0) ? (uint32_t)s.val : 1u;
+            char cbuf[128];
+            snprintf(cbuf, sizeof(cbuf), "\t.comm %s, %u, %u\n", nm.c_str(), sz, al);
+            out.append(cbuf);
+        }
+    }
     for (uint32_t c = 0; c < ti.custom_secs.size(); c++) {
         const CustomSecRec& cs = ti.custom_secs[c];
         if (cs.is_exec) continue;

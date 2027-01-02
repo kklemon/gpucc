@@ -960,11 +960,19 @@ static __global__ void k_elf_emit_tus(
                 uint16_t shndx = ELF_SHN_UNDEF;
                 if (is_def) {
                     if (sec >= 1u && sec <= 4u) shndx = sec;
+                    else if (sec == SEC_COMMON) shndx = 0xfff2u; // SHN_COMMON
                     else if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < nc) shndx = sec;
                 }
                 uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
-                uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
-                                  ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
+                uint64_t st_sz  = 0ULL;
+                if (is_def && kind == SYM_VAR && s.type_id < env.num_types) {
+                    uint32_t tsz = __ldg(&env.types[s.type_id].size);
+                    if (tsz == 0u && __ldg(&env.types[s.type_id].kind) == TY_ARRAY) {
+                        uint32_t btid = __ldg(&env.types[s.type_id].base);
+                        if (btid < env.num_types) tsz = __ldg(&env.types[btid].size);
+                    }
+                    st_sz = (uint64_t)tsz;
+                }
                 uint8_t st_other = is_local ? 0u : sym_vis_effective_stv(s, env.compile_flags);
 
                 elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), st_other, shndx, st_val, st_sz);
@@ -1035,11 +1043,19 @@ static __global__ void k_elf_emit_tus(
                     uint16_t shndx = ELF_SHN_UNDEF;
                     if (is_def) {
                         if (sec >= 1u && sec <= 4u) shndx = sec;
+                        else if (sec == SEC_COMMON) shndx = 0xfff2u; // SHN_COMMON
                         else if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < nc) shndx = sec;
                     }
                     uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
-                    uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
-                                      ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
+                    uint64_t st_sz  = 0ULL;
+                    if (is_def && kind == SYM_VAR && s.type_id < env.num_types) {
+                        uint32_t tsz = __ldg(&env.types[s.type_id].size);
+                        if (tsz == 0u && __ldg(&env.types[s.type_id].kind) == TY_ARRAY) {
+                            uint32_t btid = __ldg(&env.types[s.type_id].base);
+                            if (btid < env.num_types) tsz = __ldg(&env.types[btid].size);
+                        }
+                        st_sz = (uint64_t)tsz;
+                    }
                     uint8_t st_other = is_local ? 0u : sym_vis_effective_stv(s, env.compile_flags);
 
                     elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), st_other, shndx, st_val, st_sz);

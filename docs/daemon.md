@@ -15,6 +15,10 @@ Cold-starting a CUDA process incurs ~150–300 ms of driver/context initializati
 ./build/gpucc-client -O3 hello.c -o hello
 ./build/gpucc-client -O3 --profile --outdir /tmp/objs src/*.c
 
+# Drop-in CC=gpucc-client replacement for CMake + Ninja or Make (GPU .d depfiles + GPU -shared .so linking)
+CC="$PWD/build/gpucc-client" cmake -S /path/to/repo -B /tmp/build_repo -G Ninja -DBUILD_SHARED_LIBS=ON
+ninja -C /tmp/build_repo -j16
+
 # Stop the background daemon when done
 ./build/gpucc-client --daemon-stop
 ```
@@ -52,8 +56,8 @@ The resident daemon combines a multi-tier VRAM + `/dev/shm` persistent cache hie
    - Persists validated VFS snapshots (`.gvfs`), Pass-0 + `PpPchState` macro tables (`.gpp0`), 2-way `p1hdr` header expansion caches (`.gpphc`), and up to `56` critical-path & tail-shaving Multi-PCH `TuEnv` slabs (`.gpch`) in `/dev/shm/gpucc_cache` (L1 tmpfs, plus opt-in `/var/tmp/gpucc_cache` L2) via a 4-stream Write-Combined (`cudaHostAllocWriteCombined`) pinned GDDR6X DMA engine (`0.00 ms` warm daemon PCH cost; standalone cold `linux_boot_ext_1648` reduced from `1.95 s` to `0.64–0.87 s`).
 4. **Post-Preprocessor 256-Thread SMEM GPU Merkle-SHA256 TU ELF Cache (`src/driver/tu_elf_cache*`, `src/backend/arch_d/hybrid_finalize.cpp`)**:
    - Runs full VFS validation and full GPU preprocessing on every invocation, then hashes every preprocessed byte + compiler binary ABI salt + `compile_flags` + per-TU PCH signature on GPU (`~0.4 ms` across `1,473` TUs). Hits map zero-copy into VRAM + host slabs (backed by wanted-digest-filtered `/dev/shm` `.gtup` packs and 32-shard 128-bit Mini-GAS/Merged-ELF caches); partial incremental hits recompile only modified TUs in a compact sub-wave.
-5. **Concurrent `-c` IPC Micro-Batcher (`src/daemon/daemon_ipc.cpp`)**:
-   - Coalesces concurrent `gpucc-client -c` compile requests (e.g., `make -j33` or Ninja parallel object builds) arriving simultaneously over the Unix domain socket into unified multi-TU GPU waves (`make -j33` Lua 5.4.7 drops from `715.5 ms` to **`73.9 ms` cached / `193.2 ms` uncached**, **`9.7×`** faster).
+5. **Concurrent `-c` / `-c -MD` IPC Micro-Batcher (`src/daemon/daemon_ipc.cpp`)**:
+   - Coalesces up to 64 concurrent `gpucc-client -c` compile requests — including Ninja/CMake per-TU `-c -MD/-MMD -MF <out>.d -MT/-MQ <target> -o <out>.o` invocations — arriving simultaneously over the Unix domain socket into unified multi-TU GPU waves (`make -j33` Lua 5.4.7 drops from `715.5 ms` to **`73.9 ms` cached / `193.2 ms` uncached**, **`9.7×`** faster, and `ninja -j16` builds 115-TU `mbedTLS` and `yyjson` at up to **`162×`** `gcc` speed).
 6. **Userspace & Kernel Linker Caches (`src/daemon/daemon_link_cache.cpp`, `src/linker/kernel/gpu_kernel_link.cu`)**:
    - `UserspaceLinkerCache` caches parsed CRT startup objects and system DSO symbol exports (`0.37–0.60 ms` warm userspace links), while `DaemonLinkCache` and a 32-shard 4-lane full-content 128-bit `ParsedObj` cache keep external `.o`/`.a` inputs and parsed ELF metadata hot across kernel links (`27.5 ms` Linux UP / `48.8 ms` Linux SMP total compile+link+`bzImage`).
 
@@ -85,3 +89,5 @@ The resident daemon combines a multi-tier VRAM + `/dev/shm` persistent cache hie
 | `GPUCC_PAR_MIN_TOKS=<N>` | Minimum function token count for 32-warp `PAR_SWITCH`/`PAR_SEQ`/`PAR_IF` intra-function splitting |
 | `GPUCC_NO_INPROC_ASM=1` / `GPUCC_NO_MINIGAS_CACHE=1` | Force external GNU `as` (`NO_INPROC_ASM`) or bypass sharded 128-bit Mini-GAS `/dev/shm` cache |
 | `GPUCC_NO_GPU_BZIMAGE=1` / `GPUCC_NO_KLINK_PARSE_CACHE=1` | Use 32-thread CPU `bzImage` fallback or disable 4-lane 128-bit `ParsedObj` kernel-link cache |
+| `GPUCC_STRICT_GPU_LD=1` | Fail hard instead of falling back to host `cc`/`ld` if any userspace link request (`-shared`, `-pie`, `-r`, executable) cannot be linked natively by `gpucc-ld` |
+| `GPUCC_FORCE_GPU_USER_LD=1` | Force the 82-SM GPU relocation patching kernel (`k_patch_relocs`) in `userspace_linker.cpp` even on small userspace binaries/shared libraries |

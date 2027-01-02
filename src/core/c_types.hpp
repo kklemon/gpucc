@@ -125,11 +125,16 @@ enum SymSection : uint8_t {
     SEC_DATA   = 3,
     SEC_BSS    = 4,
     SEC_FIRST_CUSTOM = 5, // 5..68 map to env.custom_secs[sec - 5]
+    SEC_COMMON = 254,     // -fcommon tentative global definition (ELF SHN_COMMON = 0xfff2, val = alignment)
     SEC_REGVAR = 255      // global register variable (`register T x asm("rsp")`), no storage!
 };
 
 static constexpr uint32_t MAX_CUSTOM_SECS_TU = 64;
 static constexpr uint32_t MAX_CDATA_ITEMS_TU = 512;
+
+GPUCC_CF_HD constexpr inline bool sec_is_custom(uint8_t sec) {
+    return sec >= SEC_FIRST_CUSTOM && sec < (uint8_t)(SEC_FIRST_CUSTOM + MAX_CUSTOM_SECS_TU);
+}
 
 struct CustomSecRec {
     uint64_t name_hash;

@@ -1874,11 +1874,11 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     ? tu_get_or_add_tls_sec(env, ts.d_src, false, al)
                                     : ((dattr.sec_len > 0)
                                         ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
-                                        : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA));
+                                        : ((env.syms[sid].is_defined && sec_is_custom(env.syms[sid].section)) ? env.syms[sid].section : SEC_DATA));
 
                                 // Phase 3B-Init Deferral: offload braced struct/array inits (>64 tokens, or >8 tokens in custom sections!) across ALL 82 SMs!
                                 if (deferred_inits && deferred_init_cnt && rb != UINT32_MAX &&
-                                    (rb > lb + 64u || (vsec >= SEC_FIRST_CUSTOM && vt.kind == TY_STRUCT && vt.is_complete && rb > lb + 8u))) {
+                                    (rb > lb + 64u || (sec_is_custom(vsec) && vt.kind == TY_STRUCT && vt.is_complete && rb > lb + 8u))) {
                                     if (vt.kind == TY_STRUCT && vt.is_complete) {
                                         bool has_flex = (vt.members_count > 0 &&
                                                          env.types[env.fields[vt.members_start + vt.members_count - 1].type_id].kind == TY_ARRAY &&
@@ -2190,28 +2190,44 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.syms[sid].val = (int64_t)doff;
                                 env.syms[sid].is_defined = 1;
                                 tu_upsert_cdata_item(env, (uint32_t)sid, doff, sz, al, vsec, sym_is_new);
-                            } else if (!is_extern && !is_alias && sid >= 0 && !env.syms[sid].is_defined) {
+                            } else if (!is_extern && !is_alias && sid >= 0 &&
+                                       (!env.syms[sid].is_defined || env.syms[sid].section == SEC_COMMON)) {
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);
                                 const TypeRec& vt = env.types[decl_tid];
                                 uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
-                                uint32_t sz = vt.size ? vt.size : 8;
-                                uint8_t vsec = is_tls
-                                    ? tu_get_or_add_tls_sec(env, ts.d_src, true, al)
-                                    : ((dattr.sec_len > 0)
-                                        ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
-                                        : SEC_BSS);
-                                env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
-                                env.syms[sid].section = vsec;
-                                env.syms[sid].is_defined = 1;
-                                if (vsec >= SEC_FIRST_CUSTOM && env.cdata_items && env.num_cdata_items < env.max_cdata_items) {
-                                    env.syms[sid].val = 0;
-                                    env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
-                                } else if (vsec == SEC_DATA) {
-                                    env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
-                                } else if (vsec == SEC_RODATA) {
-                                    env.syms[sid].val = (int64_t)tu_alloc_rodata(env, sz, al);
-                                } else {
-                                    env.syms[sid].val = (int64_t)tu_alloc_bss(env, sz, al);
+                                uint32_t sz = vt.size ? vt.size
+                                                      : ((vt.kind == TY_ARRAY && vt.base < env.max_types && env.types[vt.base].size)
+                                                             ? env.types[vt.base].size : 8);
+                                bool use_common = ((env.compile_flags & CF_COMMON) != 0u) &&
+                                                  !(dflags & SF_STATIC) && !is_tls &&
+                                                  (dattr.sec_len == 0) && !(dflags & SF_CONST);
+                                if (use_common) {
+                                    uint32_t c_al = al;
+                                    if (vt.kind == TY_ARRAY && sz >= 16u && c_al < 16u) c_al = 16u;
+                                    env.syms[sid].linkage = LINK_GLOBAL;
+                                    env.syms[sid].section = SEC_COMMON;
+                                    env.syms[sid].is_defined = 1;
+                                    if (env.syms[sid].val < (int64_t)c_al) env.syms[sid].val = (int64_t)c_al;
+                                    if (env.syms[sid].body_end < sz) env.syms[sid].body_end = sz;
+                                } else if (!env.syms[sid].is_defined) {
+                                    uint8_t vsec = is_tls
+                                        ? tu_get_or_add_tls_sec(env, ts.d_src, true, al)
+                                        : ((dattr.sec_len > 0)
+                                            ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
+                                            : SEC_BSS);
+                                    env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
+                                    env.syms[sid].section = vsec;
+                                    env.syms[sid].is_defined = 1;
+                                    if (sec_is_custom(vsec) && env.cdata_items && env.num_cdata_items < env.max_cdata_items) {
+                                        env.syms[sid].val = 0;
+                                        env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+                                    } else if (vsec == SEC_DATA) {
+                                        env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
+                                    } else if (vsec == SEC_RODATA) {
+                                        env.syms[sid].val = (int64_t)tu_alloc_rodata(env, sz, al);
+                                    } else {
+                                        env.syms[sid].val = (int64_t)tu_alloc_bss(env, sz, al);
+                                    }
                                 }
                             }
                         }

@@ -49,8 +49,8 @@ Building on the initial 3-round optimizer blitz (`92ca710` -> `26db8d3`), the **
 | **`yyjson 0.10.0` (`-O3` / `-Os`)** | 2 / ~420 | **139.7 / 198.7 ms** *(508.6 / 198.7 ms)* | 8,626.2 ms | **61.7× / 43.4×** | `-Os` `.text = 164.7 KB` (**smaller than `gcc -O2` `172.8 KB`**) |
 | **`zstd 1.5.6` (`-O3` / `-Os`)** | 33 / 1,852 | **189.7 / 99.9 ms** *(524.6 / 236.3 ms)* | 7,862.9 ms | **41.4× / 78.7×** | **`30.9%` parity**, `-Os` `.text = 433.1 KB` (**`< gcc -O2` `586.0 KB`**) |
 | **All 16 Real-World Packages (`-O3` / `-Os`)** | 16 builds | **2,774.0 / 2,014.9 ms** *(6,086.2 / 3,519.4 ms)* | 107,757.8 ms | **38.8× / 53.5×** *(17.7× / 30.6×)* | `16/16` exact 64-bit golden digests across all 8 modes |
-| **Linux 6.12.6 UP (`--gpu-ld` + `bzImage`)** | 680 C + 22 `.o` | **27.5 ms** *(uncached **267.7 ms**)* | ~27,100 ms (`-j32`) | **~986.9×** *(~101.2×)* | **`10.75×` vs pre-push**, `< 500 ms` PASS, live QEMU UP boot (`3.28s`) |
-| **Linux 6.12.6 SMP (`--gpu-ld` + `bzImage`)** | 1,473 C + 23 `.o` | **48.8 ms** *(uncached **435.3 ms**)* | ~54,500 ms (`-j32`) | **~1,116.3×** *(~125.2×)* | **`10.21×` vs pre-push**, `< 500 ms` PASS, live QEMU `-smp 2` boot (`10.74s`) |
+| **Linux 6.12.6 UP (`--gpu-ld` + `bzImage`)** | 680 C + 22 `.o` | **25.5 ms** *(uncached **269.6 ms**)* | ~27,100 ms (`-j32`) | **~1,062.3×** *(~100.5×)* | **`11.57×` vs pre-push**, `< 500 ms` PASS, live QEMU UP boot (`3.23s`) |
+| **Linux 6.12.6 SMP (`--gpu-ld` + `bzImage`)** | 1,473 C + 23 `.o` | **46.2 ms** *(uncached **442.0 ms**)* | ~54,500 ms (`-j32`) | **~1,180.2×** *(~123.3×)* | **`10.79×` vs pre-push**, `< 500 ms` PASS, live QEMU `-smp 2` boot (`10.34s`) |
 
 ### Single-Command Linux 6.12.6 Kernel GPU Pipeline Breakdown (`scripts/bench_kernel_link.py`, 5 Repeats)
 
@@ -73,6 +73,19 @@ Because debug location sidecars (`d_ir_loc`, `d_ir_to_byte`, `d_dbg_vars`, `d_db
 | **`SQLite 3.47` (`-O3 -g`)** | 2 / 2,489 | **28.71 ms** | **755.41 ms** | >30,900 ms (`gcc -O3 -g`) | `+6.0%` uncached overhead over non-`-g`; resolves `sqlite3VdbeExec` -> `sqlite3.c:94216` |
 | **Linux 6.12.6 UP (`-g1` + `bzImage`)** | 680 C + 22 `.o` | **34.74 ms** | — | ~29,000+ ms (`make -j32`) | Full `vmlinux` `.debug_line`/`.debug_info`/`.debug_frame` GPU-linked in `< 35 ms` warm |
 | **61-Test DWARF v4 Suite (`-O0..-O3,-Os`)** | 61 builds + `gdb` | **3,090 ms total** | — | — | **61/61 PASS**: `readelf`, `-fcompare-debug`, `addr2line`, `gdb -batch`, `ITIMER_PROF` (`100%` loop lines) |
+
+### Drop-In `CC=gpucc-client` CMake + Ninja (`ninja -j16`) Upstream Build Speed vs `gcc`
+
+With GPU-driven `-MD`/`-MMD` `.d` depfile emission, 64-way `daemon_ipc.cpp` `-c -MD` micro-batching, and 100% GPU-native `-shared` (`ET_DYN` `.so`) + executable linking (`GPUCC_STRICT_GPU_LD=1`), unmodified upstream CMake projects build out of the box via `cmake -G Ninja -DCMAKE_C_COMPILER=gpucc-client` (`-DCMAKE_BUILD_TYPE=Release`, clean `ninja -j16` compile + link wall time):
+
+| Unmodified Upstream CMake Repository | Targets Built (`GPUCC_STRICT_GPU_LD=1`) | **`gpucc-client` Cached** | **`gpucc-client` Uncached** | `gcc` (`ninja -j16`) | **Speedup (Cached / Uncached)** |
+|---|---|---:|---:|---:|---:|
+| **`yyjson 0.10.0`** | `libyyjson.so` (`-O3 -fPIC -shared`) | **50.2 ms** | **449.6 ms** | 8,128.5 ms | **`161.98×` / `18.08×`** |
+| **`xxHash 0.8.2`** | `libxxhash.so.0.8.2` + `xxhsum` CLI | **73.9 ms** | **251.0 ms** | 1,137.0 ms | **`15.39×` / `4.53×`** |
+| **`LZ4 1.10.0`** | `liblz4.so.1.10.0` + `lz4` CLI | **997.2 ms** | **1,431.2 ms** | 3,499.9 ms | **`3.51×` / `2.45×`** |
+| **`zlib 1.3.1`** | `libz.so.1.3.1` + `libz.a` + `example` + `minigzip` | **449.4 ms** | **583.8 ms** | 764.4 ms | **`1.70×` / `1.31×`** |
+| **`mbedTLS 2.28.9` (Libraries)** | 115-TU 3-tier `libmbedcrypto.so` -> `libmbedx509.so` -> `libmbedtls.so` | **1,249.8 ms** | **1,318.5 ms** | 1,484.4 ms | **`1.19×` / `1.13×`** |
+| **`mbedTLS 2.28.9` (All 270 Targets)** | 3-tier `.so` DAG + all ~75 crypto/X.509/TLS executables | **1,602.9 ms** | **2,971.2 ms** | 2,017.9 ms | **`1.26×` cached** (100% GPU `.so` + exe link) |
 
 ---
 

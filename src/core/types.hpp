@@ -41,6 +41,7 @@ enum CompileFlags : uint32_t {
     CF_VISIBILITY_HIDDEN  = 1u << 26,// -fvisibility=hidden / -fvisibility=internal
     CF_VISIBILITY_PROTECTED = 1u << 27,// -fvisibility=protected
     CF_VISIBILITY_MASK    = CF_VISIBILITY_HIDDEN | CF_VISIBILITY_PROTECTED,
+    CF_COMMON             = 1u << 28,// -fcommon (emit tentative global definitions as SHN_COMMON; cleared by -fno-common)
 };
 
 #ifdef __CUDACC__
