@@ -53,10 +53,12 @@ CRASH_EXIT_CODES = {132, 134, 135, 136, 139}
 
 # ELF64 constants
 ELF_MAGIC = b"\x7fELF"
+ET_REL = 1
 ET_EXEC = 2
 ET_DYN = 3
 EM_X86_64 = 62
 PT_LOAD = 1
+PT_DYNAMIC = 2
 PT_INTERP = 3
 PT_GNU_STACK = 0x6474E551
 PF_X = 0x1
@@ -182,69 +184,93 @@ def verify_elf_binary(exe_path: Path, elf_checks: Dict[str, Any]) -> Tuple[bool,
 
     if e_machine != EM_X86_64:
         errors.append(f"e_machine={e_machine} (expected {EM_X86_64} = EM_X86_64)")
-    if e_type not in (ET_EXEC, ET_DYN):
-        errors.append(f"e_type={e_type} (expected ET_EXEC=2 or ET_DYN=3)")
-    if elf_checks.get("require_et_exec") and e_type != ET_EXEC:
-        errors.append(f"e_type={e_type} (expected ET_EXEC=2)")
+
+    expect_et_rel = bool(elf_checks.get("expect_et_rel"))
+    if expect_et_rel:
+        if e_type != ET_REL:
+            errors.append(f"e_type={e_type} (expected ET_REL=1)")
+        if e_phnum != 0:
+            errors.append(f"ET_REL object unexpectedly has e_phnum={e_phnum} program headers")
+    else:
+        if e_type not in (ET_EXEC, ET_DYN):
+            errors.append(f"e_type={e_type} (expected ET_EXEC=2 or ET_DYN=3)")
+        if elf_checks.get("require_et_exec") and e_type != ET_EXEC:
+            errors.append(f"e_type={e_type} (expected ET_EXEC=2)")
+        if elf_checks.get("require_et_dyn") and e_type != ET_DYN:
+            errors.append(f"e_type={e_type} (expected ET_DYN=3)")
 
     # Parse program headers
     pt_loads: List[Tuple[int, int, int, int, int, int]] = []
     has_interp = False
+    has_dynamic = False
     entry_in_exec_load = False
 
-    if e_phnum == 0 or e_phoff == 0:
-        errors.append("missing ELF program header table")
-    else:
-        for i in range(e_phnum):
-            off = e_phoff + i * e_phentsize
-            if off + 56 > len(data):
-                errors.append(f"program header {i} out of file bounds")
-                break
-            p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = (
-                struct.unpack_from("<IIQQQQQQ", data, off)
-            )
-            if p_type == PT_LOAD:
-                pt_loads.append((p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz))
-                if p_filesz > p_memsz:
-                    errors.append(
-                        f"PT_LOAD[{i}] p_filesz (0x{p_filesz:x}) > p_memsz (0x{p_memsz:x})"
-                    )
-                if p_offset + p_filesz > len(data):
-                    errors.append(
-                        f"PT_LOAD[{i}] extends beyond EOF (0x{p_offset + p_filesz:x} > 0x{len(data):x})"
-                    )
-                if p_align > 0:
-                    if (p_align & (p_align - 1)) != 0:
-                        errors.append(f"PT_LOAD[{i}] p_align=0x{p_align:x} is not power of 2")
-                    elif (p_offset % p_align) != (p_vaddr % p_align):
+    if not expect_et_rel:
+        if e_phnum == 0 or e_phoff == 0:
+            errors.append("missing ELF program header table")
+        else:
+            for i in range(e_phnum):
+                off = e_phoff + i * e_phentsize
+                if off + 56 > len(data):
+                    errors.append(f"program header {i} out of file bounds")
+                    break
+                p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = (
+                    struct.unpack_from("<IIQQQQQQ", data, off)
+                )
+                if p_type == PT_LOAD:
+                    pt_loads.append((p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz))
+                    if p_filesz > p_memsz:
                         errors.append(
-                            f"PT_LOAD[{i}] alignment mismatch: p_offset%p_align=0x{p_offset % p_align:x} "
-                            f"!= p_vaddr%p_align=0x{p_vaddr % p_align:x} (p_align=0x{p_align:x})"
+                            f"PT_LOAD[{i}] p_filesz (0x{p_filesz:x}) > p_memsz (0x{p_memsz:x})"
                         )
-                if (p_flags & PF_X) and (p_vaddr <= e_entry < p_vaddr + p_memsz):
-                    entry_in_exec_load = True
-            elif p_type == PT_INTERP:
-                has_interp = True
-            elif p_type == PT_GNU_STACK:
-                if p_flags & PF_X:
-                    errors.append(f"PT_GNU_STACK is executable (p_flags=0x{p_flags:x})")
+                    if p_offset + p_filesz > len(data):
+                        errors.append(
+                            f"PT_LOAD[{i}] extends beyond EOF (0x{p_offset + p_filesz:x} > 0x{len(data):x})"
+                        )
+                    if p_align > 0:
+                        if (p_align & (p_align - 1)) != 0:
+                            errors.append(f"PT_LOAD[{i}] p_align=0x{p_align:x} is not power of 2")
+                        elif (p_offset % p_align) != (p_vaddr % p_align):
+                            errors.append(
+                                f"PT_LOAD[{i}] alignment mismatch: p_offset%p_align=0x{p_offset % p_align:x} "
+                                f"!= p_vaddr%p_align=0x{p_vaddr % p_align:x} (p_align=0x{p_align:x})"
+                            )
+                    if (p_flags & PF_X) and (p_vaddr <= e_entry < p_vaddr + p_memsz):
+                        entry_in_exec_load = True
+                elif p_type == PT_INTERP:
+                    has_interp = True
+                elif p_type == PT_DYNAMIC:
+                    has_dynamic = True
+                elif p_type == PT_GNU_STACK:
+                    if p_flags & PF_X:
+                        errors.append(f"PT_GNU_STACK is executable (p_flags=0x{p_flags:x})")
 
-    if not pt_loads:
-        errors.append("no PT_LOAD segments found")
-    if not entry_in_exec_load:
-        errors.append(f"e_entry=0x{e_entry:x} is not inside any executable (PF_X) PT_LOAD segment")
-    if elf_checks.get("require_no_interp") and has_interp:
-        errors.append("PT_INTERP present in binary expected to be static/freestanding")
+        if not pt_loads:
+            errors.append("no PT_LOAD segments found")
+        is_shared_lib = bool(elf_checks.get("is_shared_lib")) or (e_type == ET_DYN and not has_interp)
+        if not entry_in_exec_load and not (is_shared_lib and e_entry == 0):
+            errors.append(f"e_entry=0x{e_entry:x} is not inside any executable (PF_X) PT_LOAD segment")
+        if elf_checks.get("require_no_interp") and has_interp:
+            errors.append("PT_INTERP present in binary expected to be static/freestanding/shared")
+        if elf_checks.get("require_interp") and not has_interp:
+            errors.append("PT_INTERP missing in binary expected to be a dynamic/PIE executable")
+        if elf_checks.get("require_dynamic") and not has_dynamic:
+            errors.append("PT_DYNAMIC missing in binary expected to be dynamically linked / shared")
 
-    # Check non-overlapping PT_LOAD virtual address ranges
-    sorted_loads = sorted(pt_loads, key=lambda s: s[2])
-    for idx in range(len(sorted_loads) - 1):
-        _, _, v0, _, _, m0 = sorted_loads[idx]
-        _, _, v1, _, _, _ = sorted_loads[idx + 1]
-        if v0 + m0 > v1:
-            errors.append(
-                f"overlapping PT_LOAD segments: [0x{v0:x}, 0x{v0 + m0:x}) overlaps 0x{v1:x}"
-            )
+        # Check non-overlapping PT_LOAD virtual address ranges
+        sorted_loads = sorted(pt_loads, key=lambda s: s[2])
+        if elf_checks.get("require_first_load_vaddr_zero") and sorted_loads:
+            if sorted_loads[0][2] != 0:
+                errors.append(
+                    f"first PT_LOAD p_vaddr=0x{sorted_loads[0][2]:x} (expected 0 for PIE/ET_DYN)"
+                )
+        for idx in range(len(sorted_loads) - 1):
+            _, _, v0, _, _, m0 = sorted_loads[idx]
+            _, _, v1, _, _, _ = sorted_loads[idx + 1]
+            if v0 + m0 > v1:
+                errors.append(
+                    f"overlapping PT_LOAD segments: [0x{v0:x}, 0x{v0 + m0:x}) overlaps 0x{v1:x}"
+                )
 
     if elf_checks.get("check_lma_neq_vma"):
         if not any(vaddr != paddr for _, _, vaddr, paddr, _, _ in pt_loads):
@@ -267,6 +293,7 @@ def verify_elf_binary(exe_path: Path, elf_checks: Dict[str, Any]) -> Tuple[bool,
     # Parse section headers if present
     sec_names: List[str] = []
     unexpected_rela: List[str] = []
+    rela_sections_found: List[str] = []
     if e_shnum > 0 and e_shoff > 0:
         shstr_off = 0
         shstr_sz = 0
@@ -292,11 +319,16 @@ def verify_elf_binary(exe_path: Path, elf_checks: Dict[str, Any]) -> Tuple[bool,
                 )
             sec_names.append(name)
             if sh_type in (SHT_RELA, SHT_REL):
+                rela_sections_found.append(name or f"sh[{i}]")
+                if expect_et_rel:
+                    continue
                 if elf_checks.get("forbid_static_rela"):
                     unexpected_rela.append(name or f"sh[{i}]")
                 elif name not in ALLOWED_EXEC_RELA_SECTIONS:
                     unexpected_rela.append(name or f"sh[{i}]")
 
+    if expect_et_rel and not rela_sections_found:
+        errors.append("ET_REL output missing expected SHT_RELA/SHT_REL relocation sections")
     if unexpected_rela:
         errors.append(f"unexpected leftover relocation sections: {unexpected_rela}")
 
@@ -328,18 +360,28 @@ def verify_elf_binary(exe_path: Path, elf_checks: Dict[str, Any]) -> Tuple[bool,
     return len(errors) == 0, errors
 
 
+def is_gpu_ld_active(compiler: str, linker_flags: List[str]) -> bool:
+    return compiler in ("gpucc", "gpucc-client") and any(
+        f == "--gpu-ld" or f.startswith("--gpu-ld=") for f in linker_flags
+    )
+
+
 def build_compiler_prefix(
     compiler: str,
     compiler_bin: str,
     daemon_sock: Optional[str],
     timeout_s: float,
+    linker_flags: Optional[List[str]] = None,
 ) -> Tuple[List[str], Dict[str, str]]:
     env = os.environ.copy()
     cmd = [compiler_bin]
     if compiler == "gpucc-client":
         if daemon_sock:
             cmd += ["--daemon-sock", daemon_sock]
+            env["GPUCC_DAEMON_SOCK"] = daemon_sock
         env["GPUCC_TIMEOUT_MS"] = str(max(2000, int(timeout_s * 1000)))
+    if linker_flags and is_gpu_ld_active(compiler, linker_flags):
+        env["GPUCC_STRICT_GPU_LD"] = "1"
     return cmd, env
 
 
@@ -461,7 +503,7 @@ def run_single_test(
         # Build final link command
         link_spec = manifest["link"]
         exe_out = tmp_root / "a.out"
-        cmd, env = build_compiler_prefix(compiler, compiler_bin, daemon_sock, timeout_s)
+        cmd, env = build_compiler_prefix(compiler, compiler_bin, daemon_sock, timeout_s, linker_flags)
         cmd += list(linker_flags) + list(cflags)
         for item in link_spec["args"]:
             cmd += expand_link_arg(item, compiler, linker_flags, tmp_root)
@@ -560,14 +602,16 @@ def run_dwarf_linker_tests(
         if use_direct_gpu_env and compiler in ("gpucc", "gpucc-client"):
             env = os.environ.copy()
             env["GPUCC_FORCE_GPU_USER_LD"] = "1"
+            env["GPUCC_STRICT_GPU_LD"] = "1"
             cmd = [direct_gpucc_bin] + list(linker_flags)
             if "--gpu-ld" not in cmd:
                 cmd.append("--gpu-ld")
             return cmd, env
-        cmd, env = build_compiler_prefix(compiler, compiler_bin, daemon_sock, timeout_s)
+        cmd, env = build_compiler_prefix(compiler, compiler_bin, daemon_sock, timeout_s, linker_flags)
         cmd += list(linker_flags)
         if compiler in ("gpucc", "gpucc-client") and "--gpu-ld" not in cmd and "--host-ld" not in cmd:
             cmd.append("--gpu-ld")
+            env["GPUCC_STRICT_GPU_LD"] = "1"
         return cmd, env
 
     def _run_userspace_dwarf_case(
@@ -890,6 +934,681 @@ def run_dwarf_linker_tests(
     return results
 
 
+def _parse_readelf_dynsyms(path: Path, timeout_s: float) -> Tuple[bool, Dict[str, Dict[str, str]], str]:
+    rc, out, err, to, _ = run_cmd(["readelf", "--dyn-syms", "-W", str(path)], str(path.parent), timeout_s)
+    if to or rc != 0:
+        return False, {}, f"readelf --dyn-syms failed (rc={rc}): {(err or out)[-300:]}"
+    syms: Dict[str, Dict[str, str]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        # Format: Num: Value Size Type Bind Vis Ndx Name
+        if len(parts) >= 8 and parts[0].endswith(":"):
+            raw_name = parts[7]
+            base_name = raw_name.split("@", 1)[0]
+            syms[base_name] = {
+                "type": parts[3],
+                "bind": parts[4],
+                "vis": parts[5],
+                "ndx": parts[6],
+                "raw": raw_name,
+            }
+    return True, syms, out
+
+
+def _readelf_dynamic(path: Path, timeout_s: float) -> Tuple[bool, str, str]:
+    rc, out, err, to, _ = run_cmd(["readelf", "-d", "-W", str(path)], str(path.parent), timeout_s)
+    if to or rc != 0:
+        return False, "", f"readelf -d failed (rc={rc}): {(err or out)[-300:]}"
+    return True, out, ""
+
+
+def run_shared_pie_reloc_tests(
+    tests_dir: Path,
+    compiler: str,
+    compiler_bin: str,
+    linker_flags: List[str],
+    verify_elf: bool,
+    timeout_s: float,
+    daemon_sock: Optional[str],
+    keep_tmp: bool,
+    jobs: int,
+    name_filter: Optional[str] = None,
+) -> List[TestResult]:
+    """
+    Shared library (-fPIC -shared ET_DYN), PIE (-fPIE -pie), and relocatable (-r ET_REL)
+    conformance suite under tests/linker/shared_pie_reloc/.
+    """
+    fixtures_root = tests_dir / "shared_pie_reloc"
+    gcc_bin = shutil.which("gcc") or "gcc"
+
+    direct_gpucc_bin = compiler_bin
+    if compiler == "gpucc-client":
+        cand = Path(compiler_bin).parent / "gpucc"
+        if cand.exists():
+            direct_gpucc_bin = str(cand)
+
+    def make_cc_cmd(
+        for_link: bool = False,
+        force_gpu_82sm: bool = False,
+        use_gcc: bool = False,
+    ) -> Tuple[List[str], Dict[str, str]]:
+        if use_gcc:
+            return [gcc_bin], os.environ.copy()
+        if force_gpu_82sm and compiler in ("gpucc", "gpucc-client"):
+            env = os.environ.copy()
+            env["GPUCC_FORCE_GPU_USER_LD"] = "1"
+            env["GPUCC_STRICT_GPU_LD"] = "1"
+            cmd = [direct_gpucc_bin]
+            if for_link:
+                cmd += list(linker_flags)
+                if "--gpu-ld" not in cmd:
+                    cmd.append("--gpu-ld")
+            return cmd, env
+        cmd, env = build_compiler_prefix(compiler, compiler_bin, daemon_sock, timeout_s, linker_flags)
+        if for_link:
+            cmd += list(linker_flags)
+        return cmd, env
+
+    def step_cmd(
+        cmd: List[str],
+        cwd: Path,
+        env: Dict[str, str],
+        label: str,
+    ) -> Optional[Tuple[str, str]]:
+        rc, out, err, to, _ = run_cmd(cmd, str(cwd), timeout_s, env=env)
+        combined = out + "\n" + err
+        if to:
+            return (f"{label}_TIMEOUT", f"{label} timed out after {timeout_s}s: {' '.join(cmd)}")
+        crash = has_crash(rc, combined)
+        if crash:
+            return ("CRASH", f"{label} crashed ({crash}): {combined.strip()[-400:]}")
+        if rc != 0:
+            return (f"{label}_FAIL", f"{label} failed (rc={rc}): {combined.strip()[-500:]}")
+        return None
+
+    def copy_fixture(subdir: str) -> Path:
+        src_dir = fixtures_root / subdir
+        tmp_root = Path(tempfile.mkdtemp(prefix=f"gpucc_ltest_spr_{subdir}_"))
+        for src in src_dir.rglob("*"):
+            rel = src.relative_to(src_dir)
+            dst = tmp_root / rel
+            if src.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        return tmp_root
+
+    def _run_01_shared_basic(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("01_shared_basic_gnu_hash")
+        try:
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+            for src, obj in [("calc_a.c", "calc_a.o"), ("calc_b.c", "calc_b.o")]:
+                err = step_cmd(cc + ["-fPIC", "-c", src, "-o", obj], tmp, env, "COMPILE")
+                if err:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            so_path = tmp / "libcalc.so"
+            err = step_cmd(ld + ["-shared", "calc_a.o", "calc_b.o", "-o", str(so_path)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            ok_elf, elf_errs = verify_elf_binary(
+                so_path,
+                {
+                    "require_et_dyn": True,
+                    "require_no_interp": True,
+                    "is_shared_lib": True,
+                    "require_dynamic": True,
+                    "section_present": [".dynsym", ".gnu.hash"],
+                },
+            )
+            if not ok_elf:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            ok_d, dyn_out, d_err = _readelf_dynamic(so_path, timeout_s)
+            if not ok_d or "GNU_HASH" not in dyn_out:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYN_VERIFY_FAIL", time.perf_counter() - t0,
+                                  d_err or "DT_GNU_HASH missing from libcalc.so")
+
+            ok_s, syms, s_out = _parse_readelf_dynsyms(so_path, timeout_s)
+            if not ok_s:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYNSYM_FAIL", time.perf_counter() - t0, s_out)
+            for sym in ("calc_add", "calc_mul_offset", "g_calc_bias", "g_calc_tag"):
+                if sym not in syms or syms[sym]["ndx"] == "UND":
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYNSYM_FAIL", time.perf_counter() - t0,
+                                      f"expected exported symbol {sym!r} in libcalc.so .dynsym")
+
+            err = step_cmd(cc + ["-c", "main.c", "-o", "main.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app = tmp / "app"
+            err = step_cmd(ld + ["main.o", f"-L{tmp}", "-lcalc", "-Wl,-rpath,$ORIGIN", "-o", str(app)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            if verify_elf:
+                ok_elf, elf_errs = verify_elf_binary(app, {"require_interp": True, "require_dynamic": True})
+                if not ok_elf:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            rc, out, rerr, to, _ = run_cmd([str(app)], str(tmp), timeout_s)
+            if to or rc != 0 or out != "tag=libcalc-v1 add=47 mul=47\n":
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"rc={rc} stdout={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_02_soname_rpath_origin(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("02_shared_soname_and_rpath_origin")
+        try:
+            sublib = tmp / "sublib"
+            sublib.mkdir(exist_ok=True)
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+
+            err = step_cmd(cc + ["-fPIC", "-c", "ver.c", "-o", "ver.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            so_real = sublib / "libver.so.1.2.3"
+            err = step_cmd(
+                ld + ["-shared", "-Wl,-soname,libver.so.1", "ver.o", "-o", str(so_real)],
+                tmp, lenv, "LINK",
+            )
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            os.symlink("libver.so.1.2.3", sublib / "libver.so.1")
+            os.symlink("libver.so.1", sublib / "libver.so")
+
+            ok_elf, elf_errs = verify_elf_binary(
+                so_real, {"require_et_dyn": True, "require_no_interp": True, "is_shared_lib": True, "require_dynamic": True}
+            )
+            if not ok_elf:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            ok_d, so_dyn, d_err = _readelf_dynamic(so_real, timeout_s)
+            if not ok_d or "[libver.so.1]" not in so_dyn or "SONAME" not in so_dyn:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYN_VERIFY_FAIL", time.perf_counter() - t0,
+                                  d_err or f"DT_SONAME libver.so.1 missing:\n{so_dyn[-300:]}")
+
+            err = step_cmd(cc + ["-c", "main.c", "-o", "main.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app = tmp / "app"
+            err = step_cmd(
+                ld + ["main.o", f"-L{sublib}", "-lver", "-Wl,-rpath,$ORIGIN/sublib", "-o", str(app)],
+                tmp, lenv, "LINK",
+            )
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            ok_ad, app_dyn, ad_err = _readelf_dynamic(app, timeout_s)
+            if not ok_ad or "[libver.so.1]" not in app_dyn:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYN_VERIFY_FAIL", time.perf_counter() - t0,
+                                  ad_err or f"DT_NEEDED libver.so.1 missing:\n{app_dyn[-300:]}")
+            if "$ORIGIN/sublib" not in app_dyn or ("RUNPATH" not in app_dyn and "RPATH" not in app_dyn):
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYN_VERIFY_FAIL", time.perf_counter() - t0,
+                                  f"DT_RUNPATH/DT_RPATH $ORIGIN/sublib missing:\n{app_dyn[-300:]}")
+
+            clean_env = os.environ.copy()
+            clean_env.pop("LD_LIBRARY_PATH", None)
+            rc, out, rerr, to, _ = run_cmd([str(app)], "/tmp", timeout_s, env=clean_env)
+            if to or rc != 0 or out != "ver=1 val=47\n":
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"run from /tmp without LD_LIBRARY_PATH failed: rc={rc} stdout={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_03_visibility(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("03_shared_visibility_hidden_protected")
+        try:
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+
+            err = step_cmd(cc + ["-fPIC", "-c", "vis_a.c", "-o", "vis_a.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            err = step_cmd(cc + ["-fPIC", "-fvisibility=hidden", "-c", "vis_b.c", "-o", "vis_b.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            so_path = tmp / "libvis.so"
+            err = step_cmd(ld + ["-shared", "vis_a.o", "vis_b.o", "-o", str(so_path)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            ok_elf, elf_errs = verify_elf_binary(
+                so_path, {"require_et_dyn": True, "require_no_interp": True, "is_shared_lib": True, "require_dynamic": True}
+            )
+            if not ok_elf:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            ok_s, syms, s_out = _parse_readelf_dynsyms(so_path, timeout_s)
+            if not ok_s:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYNSYM_FAIL", time.perf_counter() - t0, s_out)
+
+            for hidden_sym in ("vis_hidden_fn", "vis_hidden_var", "vis_b_internal_fn", "vis_b_internal_var"):
+                if hidden_sym in syms:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "VISIBILITY_FAIL", time.perf_counter() - t0,
+                                      f"hidden symbol {hidden_sym!r} leaked into .dynsym")
+            for def_sym in ("vis_default_fn", "vis_b_exported_fn"):
+                if def_sym not in syms or syms[def_sym]["vis"] != "DEFAULT":
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "VISIBILITY_FAIL", time.perf_counter() - t0,
+                                      f"expected {def_sym!r} to have DEFAULT visibility in .dynsym, got {syms.get(def_sym)}")
+            if "vis_protected_fn" not in syms or syms["vis_protected_fn"]["vis"] != "PROTECTED":
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "VISIBILITY_FAIL", time.perf_counter() - t0,
+                                  f"expected 'vis_protected_fn' to have PROTECTED visibility in .dynsym, got {syms.get('vis_protected_fn')}")
+
+            err = step_cmd(cc + ["-c", "main.c", "-o", "main.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app = tmp / "app"
+            err = step_cmd(ld + ["main.o", f"-L{tmp}", "-lvis", "-Wl,-rpath,$ORIGIN", "-o", str(app)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            rc, out, rerr, to, _ = run_cmd([str(app)], str(tmp), timeout_s)
+            if to or rc != 0 or out != "def=84 prot=11 exp=20\n":
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"rc={rc} stdout={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_04_ctor_dtor(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("04_shared_ctor_dtor_priority")
+        try:
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+
+            err = step_cmd(cc + ["-fPIC", "-c", "life.c", "-o", "life.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            so_path = tmp / "liblife.so"
+            err = step_cmd(ld + ["-shared", "life.o", "-o", str(so_path)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            if verify_elf:
+                ok_elf, elf_errs = verify_elf_binary(
+                    so_path,
+                    {
+                        "require_et_dyn": True,
+                        "require_no_interp": True,
+                        "is_shared_lib": True,
+                        "section_present": [".init_array", ".fini_array"],
+                    },
+                )
+                if not ok_elf:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            err = step_cmd(cc + ["-c", "main.c", "-o", "main.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app = tmp / "app"
+            err = step_cmd(ld + ["main.o", f"-L{tmp}", "-llife", "-Wl,-rpath,$ORIGIN", "-o", str(app)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            expected_out = "CTOR105\nCTOR205\nCTOR_DEF\nMAIN:123\nDTOR_DEF:123\n"
+            rc, out, rerr, to, _ = run_cmd([str(app)], str(tmp), timeout_s)
+            if to or rc != 0 or out != expected_out:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"rc={rc} expected={expected_out!r} got={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_05_dlopen_rdynamic(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("05_shared_dlopen_dlsym_rdynamic")
+        try:
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+
+            err = step_cmd(cc + ["-fPIC", "-c", "plug.c", "-o", "plug.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            so_path = tmp / "libplug.so"
+            err = step_cmd(ld + ["-shared", "plug.o", "-o", str(so_path)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            ok_elf, elf_errs = verify_elf_binary(
+                so_path, {"require_et_dyn": True, "require_no_interp": True, "is_shared_lib": True, "section_present": [".gnu.hash"]}
+            )
+            if not ok_elf:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            err = step_cmd(cc + ["-c", "main.c", "-o", "main.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app = tmp / "app"
+            err = step_cmd(ld + ["-rdynamic", "main.o", "-ldl", "-o", str(app)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            ok_s, app_syms, s_out = _parse_readelf_dynsyms(app, timeout_s)
+            if not ok_s or "host_service_fn" not in app_syms:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYNSYM_FAIL", time.perf_counter() - t0,
+                                  f"-rdynamic app missing host_service_fn in .dynsym: {s_out[-300:]}")
+
+            rc, out, rerr, to, _ = run_cmd([str(app)], str(tmp), timeout_s)
+            if to or rc != 0 or out != "meta=42:gpucc-plug:7 res=20,20,7,42\n":
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"rc={rc} stdout={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_06_data_relocs_interposition(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("06_shared_data_relocs_and_interposition")
+        try:
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+
+            err = step_cmd(cc + ["-fPIC", "-c", "interp.c", "-o", "interp.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            so_path = tmp / "libinterp.so"
+            err = step_cmd(ld + ["-shared", "interp.o", "-o", str(so_path)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            if verify_elf:
+                ok_elf, elf_errs = verify_elf_binary(
+                    so_path, {"require_et_dyn": True, "require_no_interp": True, "is_shared_lib": True, "require_dynamic": True}
+                )
+                if not ok_elf:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            rc_r, out_r, err_r, _, _ = run_cmd(["readelf", "-r", "-W", str(so_path)], str(tmp), timeout_s)
+            if rc_r != 0 or "R_X86_64_RELATIVE" not in out_r:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RELOC_VERIFY_FAIL", time.perf_counter() - t0,
+                                  f"expected R_X86_64_RELATIVE in libinterp.so: {(err_r or out_r)[-300:]}")
+
+            err = step_cmd(cc + ["-c", "main.c", "-o", "main.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app = tmp / "app"
+            err = step_cmd(ld + ["main.o", f"-L{tmp}", "-linterp", "-Wl,-rpath,$ORIGIN", "-o", str(app)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            rc, out, rerr, to, _ = run_cmd([str(app)], str(tmp), timeout_s)
+            if to or rc != 0 or out != "ops=ops-vtable:11:20 tags=alpha:beta both=120\n":
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"rc={rc} stdout={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_07_chained_dag_as_needed(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("07_shared_chained_dag_and_as_needed")
+        try:
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+
+            for src, obj in [("low.c", "low.o"), ("high.c", "high.o"), ("unused.c", "unused.o")]:
+                err = step_cmd(cc + ["-fPIC", "-c", src, "-o", obj], tmp, env, "COMPILE")
+                if err:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            err = step_cmd(ld + ["-shared", "low.o", "-o", "liblow.so"], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            err = step_cmd(ld + ["-shared", "unused.o", "-o", "libunused.so"], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            err = step_cmd(
+                ld + ["-shared", "high.o", f"-L{tmp}", "-llow", "-Wl,-rpath,$ORIGIN", "-o", "libhigh.so"],
+                tmp, lenv, "LINK",
+            )
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            err = step_cmd(cc + ["-c", "main.c", "-o", "main.o"], tmp, env, "COMPILE")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app = tmp / "app"
+            err = step_cmd(
+                ld + ["main.o", f"-L{tmp}", "-Wl,--as-needed", "-lhigh", "-lunused", "-Wl,--no-as-needed",
+                      "-Wl,-rpath,$ORIGIN", "-o", str(app)],
+                tmp, lenv, "LINK",
+            )
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            ok_hd, high_dyn, hd_err = _readelf_dynamic(tmp / "libhigh.so", timeout_s)
+            if not ok_hd or "[liblow.so]" not in high_dyn:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYN_VERIFY_FAIL", time.perf_counter() - t0,
+                                  hd_err or f"libhigh.so missing DT_NEEDED liblow.so:\n{high_dyn[-300:]}")
+
+            ok_ad, app_dyn, ad_err = _readelf_dynamic(app, timeout_s)
+            if not ok_ad or "[libhigh.so]" not in app_dyn:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "DYN_VERIFY_FAIL", time.perf_counter() - t0,
+                                  ad_err or f"app missing DT_NEEDED libhigh.so:\n{app_dyn[-300:]}")
+            if "libunused.so" in app_dyn:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "AS_NEEDED_FAIL", time.perf_counter() - t0,
+                                  f"unused libunused.so was NOT omitted by --as-needed:\n{app_dyn[-300:]}")
+
+            clean_env = os.environ.copy()
+            clean_env.pop("LD_LIBRARY_PATH", None)
+            rc, out, rerr, to, _ = run_cmd([str(app)], "/tmp", timeout_s, env=clean_env)
+            if to or rc != 0 or out != "dag=136\n":
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"rc={rc} stdout={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_08_cross_compiler_abi(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("08_shared_cross_compiler_gcc_abi")
+        try:
+            t_cc, t_env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            t_ld, t_lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+            g_cc, g_env = make_cc_cmd(use_gcc=True)
+            expected = "vec=7.5,11.0,14.5 var=55 cb=120\n"
+
+            # Direction A: target builds libtarget.so -> gcc builds app_gcc
+            err = step_cmd(t_cc + ["-fPIC", "-c", "abi_lib.c", "-o", "t_abi.o"], tmp, t_env, "COMPILE_A")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            err = step_cmd(t_ld + ["-shared", "t_abi.o", "-o", "libtarget.so"], tmp, t_lenv, "LINK_SO_A")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            if verify_elf:
+                ok_elf, elf_errs = verify_elf_binary(
+                    tmp / "libtarget.so", {"require_et_dyn": True, "require_no_interp": True, "is_shared_lib": True}
+                )
+                if not ok_elf:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            app_gcc = tmp / "app_gcc"
+            err = step_cmd(
+                g_cc + ["abi_driver.c", f"-L{tmp}", "-ltarget", "-Wl,-rpath,$ORIGIN", "-o", str(app_gcc)],
+                tmp, g_env, "GCC_APP_A",
+            )
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            rc, out, rerr, to, _ = run_cmd([str(app_gcc)], str(tmp), timeout_s)
+            if to or rc != 0 or out != expected:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_A_FAIL", time.perf_counter() - t0,
+                                  f"app_gcc rc={rc} stdout={out!r} stderr={rerr!r}")
+
+            # Direction B: gcc builds libgccabi.so -> target builds app_target
+            err = step_cmd(g_cc + ["-fPIC", "-shared", "abi_lib.c", "-o", "libgccabi.so"], tmp, g_env, "GCC_SO_B")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            err = step_cmd(t_cc + ["-c", "abi_driver.c", "-o", "t_drv.o"], tmp, t_env, "COMPILE_B")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app_tgt = tmp / "app_target"
+            err = step_cmd(
+                t_ld + ["t_drv.o", f"-L{tmp}", "-lgccabi", "-Wl,-rpath,$ORIGIN", "-o", str(app_tgt)],
+                tmp, t_lenv, "LINK_APP_B",
+            )
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            rc, out, rerr, to, _ = run_cmd([str(app_tgt)], str(tmp), timeout_s)
+            if to or rc != 0 or out != expected:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_B_FAIL", time.perf_counter() - t0,
+                                  f"app_target rc={rc} stdout={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_09_pie_aslr_tls_ctors(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("09_pie_executable_aslr_tls_ctors")
+        try:
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+
+            for src, obj in [("pie_main.c", "pie_main.o"), ("pie_worker.c", "pie_worker.o")]:
+                err = step_cmd(cc + ["-fPIE", "-c", src, "-o", obj], tmp, env, "COMPILE")
+                if err:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+            app = tmp / "app_pie"
+            err = step_cmd(ld + ["-pie", "pie_main.o", "pie_worker.o", "-pthread", "-o", str(app)], tmp, lenv, "LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            ok_elf, elf_errs = verify_elf_binary(
+                app,
+                {
+                    "require_et_dyn": True,
+                    "require_interp": True,
+                    "require_dynamic": True,
+                    "require_first_load_vaddr_zero": True,
+                },
+            )
+            if not ok_elf:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            expected = "aslr=1 ctor=77 tls=152,262,42,0 sorted=alpha,bravo,charlie,delta\n"
+            rc, out, rerr, to, _ = run_cmd([str(app)], str(tmp), timeout_s)
+            if to or rc != 0 or out != expected:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"rc={rc} expected={expected!r} got={out!r} stderr={rerr!r}")
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_10_relocatable_r_partial_link(test_name: str, force_gpu_82sm: bool) -> TestResult:
+        t0 = time.perf_counter()
+        tmp = copy_fixture("10_relocatable_r_partial_link")
+        try:
+            cc, env = make_cc_cmd(for_link=False, force_gpu_82sm=force_gpu_82sm)
+            ld, lenv = make_cc_cmd(for_link=True, force_gpu_82sm=force_gpu_82sm)
+
+            for src, obj in [
+                ("part_a.c", "part_a.o"),
+                ("part_b.c", "part_b.o"),
+                ("part_c.c", "part_c.o"),
+                ("main.c", "main.o"),
+            ]:
+                err = step_cmd(cc + ["-gdwarf-4", "-O0", "-fcommon", "-c", src, "-o", obj], tmp, env, "COMPILE")
+                if err:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            combined_o = tmp / "combined.o"
+            err = step_cmd(
+                ld + ["-r", "part_a.o", "part_b.o", "part_c.o", "-o", str(combined_o)],
+                tmp, lenv, "PARTIAL_LINK",
+            )
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            ok_rel, rel_errs = verify_elf_binary(combined_o, {"expect_et_rel": True})
+            if not ok_rel:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(rel_errs))
+
+            app = tmp / "app"
+            err = step_cmd(ld + [str(combined_o), "main.o", "-o", str(app)], tmp, lenv, "FINAL_LINK")
+            if err:
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, err[0], time.perf_counter() - t0, err[1])
+
+            if verify_elf:
+                ok_elf, elf_errs = verify_elf_binary(app, {"section_present": [".debug_info", ".debug_line"]})
+                if not ok_elf:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "ELF_VERIFY_FAIL", time.perf_counter() - t0, "; ".join(elf_errs))
+
+            rc, out, rerr, to, _ = run_cmd([str(app)], str(tmp), timeout_s)
+            if to or rc != 0 or out != "reloc=17,30\n":
+                return TestResult(test_name, "shared_pie_reloc", "positive", False, "RUN_FAIL", time.perf_counter() - t0,
+                                  f"rc={rc} stdout={out!r} stderr={rerr!r}")
+
+            if shutil.which("nm") and shutil.which("addr2line"):
+                nm_rc, nm_out, _, _, _ = run_cmd(["nm", str(app)], str(tmp), timeout_s)
+                m = re.search(r"([0-9a-f]+)\s+T\s+part_b_fn\b", nm_out)
+                if nm_rc != 0 or not m:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "SYMTAB_FAIL", time.perf_counter() - t0,
+                                      f"nm missing part_b_fn: {nm_out[-300:]}")
+                a_rc, a_out, a_err, _, _ = run_cmd(
+                    ["addr2line", "-f", "-e", str(app), "0x" + m.group(1)], str(tmp), timeout_s
+                )
+                if a_rc != 0 or "part_b_fn" not in a_out or "part_b.c:" not in a_out:
+                    return TestResult(test_name, "shared_pie_reloc", "positive", False, "ADDR2LINE_FAIL", time.perf_counter() - t0,
+                                      f"addr2line failed: out={a_out!r} err={a_err!r}")
+
+            return TestResult(test_name, "shared_pie_reloc", "positive", True, "PASS", time.perf_counter() - t0)
+        finally:
+            if not keep_tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    cases: List[Tuple[str, Any, bool]] = [
+        ("shared_pie_reloc/01_shared_basic_gnu_hash", _run_01_shared_basic, False),
+        ("shared_pie_reloc/02_shared_soname_and_rpath_origin", _run_02_soname_rpath_origin, False),
+        ("shared_pie_reloc/03_shared_visibility_hidden_protected", _run_03_visibility, False),
+        ("shared_pie_reloc/04_shared_ctor_dtor_priority", _run_04_ctor_dtor, False),
+        ("shared_pie_reloc/05_shared_dlopen_dlsym_rdynamic", _run_05_dlopen_rdynamic, False),
+        ("shared_pie_reloc/06_shared_data_relocs_and_interposition", _run_06_data_relocs_interposition, False),
+        ("shared_pie_reloc/07_shared_chained_dag_and_as_needed", _run_07_chained_dag_as_needed, False),
+        ("shared_pie_reloc/08_shared_cross_compiler_gcc_abi", _run_08_cross_compiler_abi, False),
+        ("shared_pie_reloc/09_pie_executable_aslr_tls_ctors", _run_09_pie_aslr_tls_ctors, False),
+        ("shared_pie_reloc/10_relocatable_r_partial_link", _run_10_relocatable_r_partial_link, False),
+    ]
+    if compiler in ("gpucc", "gpucc-client"):
+        cases.extend([
+            ("shared_pie_reloc/01_shared_basic_gnu_hash_gpu_82sm", _run_01_shared_basic, True),
+            ("shared_pie_reloc/03_shared_visibility_hidden_protected_gpu_82sm", _run_03_visibility, True),
+            ("shared_pie_reloc/06_shared_data_relocs_and_interposition_gpu_82sm", _run_06_data_relocs_interposition, True),
+            ("shared_pie_reloc/09_pie_executable_aslr_tls_ctors_gpu_82sm", _run_09_pie_aslr_tls_ctors, True),
+            ("shared_pie_reloc/10_relocatable_r_partial_link_gpu_82sm", _run_10_relocatable_r_partial_link, True),
+        ])
+
+    if name_filter:
+        cases = [c for c in cases if name_filter in c[0]]
+    if not cases:
+        return []
+
+    results: List[TestResult] = []
+    max_workers = max(1, min(jobs, len(cases)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = [ex.submit(fn, cname, force_gpu) for cname, fn, force_gpu in cases]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+    return results
+
+
 def discover_tests(
     tests_dir: Path,
     categories: Optional[List[str]] = None,
@@ -951,7 +1670,8 @@ def main() -> int:
 
     test_dirs = discover_tests(Path(args.tests_dir), cats or None, args.filter)
     include_dwarf = (not cats or "dwarf" in cats) and (not args.filter or "dwarf" in args.filter)
-    if not test_dirs and not include_dwarf:
+    include_spr = (not cats or "shared_pie_reloc" in cats)
+    if not test_dirs and not include_dwarf and not include_spr:
         print("ERROR: no linker tests matched filters", file=sys.stderr)
         return 2
 
@@ -1005,6 +1725,21 @@ def main() -> int:
             if args.filter:
                 dwarf_res = [r for r in dwarf_res if args.filter in r.name]
             results.extend(dwarf_res)
+
+        if include_spr:
+            spr_res = run_shared_pie_reloc_tests(
+                Path(args.tests_dir),
+                args.compiler,
+                compiler_bin,
+                args.linker_flag,
+                args.verify_elf,
+                args.timeout,
+                daemon_sock,
+                args.keep_tmp,
+                args.jobs,
+                name_filter=args.filter,
+            )
+            results.extend(spr_res)
     finally:
         if owned_sock:
             stop_daemon(compiler_bin, owned_sock)
