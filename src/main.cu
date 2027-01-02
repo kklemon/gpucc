@@ -904,6 +904,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                     fprintf(stderr, "%s: error: static assertion failed: %s\n", wave_names[f.tu_id].c_str(), f.name);
                     continue;
                 }
+                if (f.error == FERR_REDEF) {
+                    fprintf(stderr, "%s: error: redefinition of '%s'\n", wave_names[f.tu_id].c_str(), f.name);
+                    continue;
+                }
                 const char* why = "is too large";
                 if (f.error == FERR_CASES)   why = "has too many case labels";
                 if (f.error == FERR_NESTING) why = "is nested too deeply";

@@ -40,7 +40,7 @@ The combined test suites of [rcc](https://github.com/rurban/rcc#test-results) (T
 
 | Passed | Failed | Skipped | Notes |
 |---:|---:|---:|---|
-| 4,518 | 177 | 699 | 96% |
+| 4,508 | 187 | 699 | 96% |
 
 Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](docs/benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
 

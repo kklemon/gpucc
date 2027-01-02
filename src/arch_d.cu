@@ -4686,6 +4686,135 @@ __global__ void k_check_asserts(TokenStreamSoA ts, const TuDesc* __restrict__ d_
     }
 }
 
+// Functions with a body and variables with an initializer at file scope
+struct FileDef {
+    uint64_t key;       // of the name and the file, not 0
+    uint32_t pos;       // token of the body or of the `=`
+    uint32_t tu;
+    uint32_t name_off;
+    uint32_t name_len;
+};
+static constexpr uint32_t MAX_VAR_DEFS = 65536;
+
+static __device__ __forceinline__ uint64_t file_def_key(uint64_t name_hash, uint32_t tu) {
+    uint64_t k = (name_hash ^ ((uint64_t)tu + 1u) * 0x9E3779B97F4A7C15ULL) * 0xFF51AFD7ED558CCDULL;
+    k ^= k >> 32;
+    return k ? k : 1u;
+}
+
+// The bracket that opens the one at `p`, or `start`
+static __device__ uint32_t open_bracket_before(const uint8_t* kinds, uint32_t p, uint32_t start) {
+    int d = 0;
+    for (;; p--) {
+        uint8_t k = kinds[p];
+        if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) d++;
+        else if ((k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) && --d == 0) return p;
+        if (p <= start) return start;
+    }
+}
+
+// Is the `=` at `p` in parentheses or in a #pragma? "Yes" also if that is not clear.
+static __device__ bool is_no_initializer(const TokenStreamSoA& ts, uint32_t p, uint32_t start) {
+    int d = 0;
+    for (uint32_t q = p; q > start;) {
+        if (p - --q > 4096u) return true;
+        uint8_t k = ts.d_kind[q];
+        if (k == TK_RPAREN || k == TK_RBRACK) d++;
+        else if (k == TK_LPAREN || k == TK_LBRACK) { if (--d < 0) return true; }
+        else if (k == TK_SEMI || k == TK_RBRACE || k == TK_EOF) return d != 0;
+        else if (k == TK_HASH) {
+            for (uint32_t c = ts.d_off[q]; c < ts.d_off[p]; c++) if (ts.d_src[c] == '\n') return false;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Token of the name that the declarator before the `=` at `p` declares, or UINT32_MAX
+static __device__ uint32_t declared_name_before(const uint8_t* kinds, uint32_t p, uint32_t start) {
+    while (p > start) {
+        uint8_t k = kinds[--p];
+        if (k == TK_IDENT) return p;
+        if (k == TK_EXTENSION) continue;  // end of [[...]]
+        if (k == TK_RBRACK) { p = open_bracket_before(kinds, p, start); continue; }
+        if (k != TK_RPAREN) return UINT32_MAX;
+        uint32_t o = open_bracket_before(kinds, p, start);
+        if (o == start) return UINT32_MAX;
+        uint8_t before = kinds[o - 1u];
+        if (before == TK_ATTRIBUTE || before == TK_ASM) p = o - 1u;
+        else if (before == TK_RPAREN) p = o;  // parameters of (*name)
+        // else the name is in these parentheses
+    }
+    return UINT32_MAX;
+}
+
+__global__ void k_find_var_defs(TokenStreamSoA ts, const TuDesc* __restrict__ d_tus, uint32_t num_tus,
+                                uint32_t* __restrict__ d_count, FileDef* __restrict__ d_defs) {
+    for (uint32_t p = blockIdx.x * blockDim.x + threadIdx.x; p < ts.total_tokens; p += gridDim.x * blockDim.x) {
+        if (__ldg(ts.d_kind + p) != TK_ASSIGN || ts.d_depth[p] != 0) continue;
+        uint32_t lo = 0, hi = num_tus;
+        while (lo + 1u < hi) { uint32_t m = (lo + hi) / 2u; if (d_tus[m].tok_start <= p) lo = m; else hi = m; }
+        uint32_t start = d_tus[lo].tok_start;
+        if (is_no_initializer(ts, p, start)) continue;
+        uint32_t n = declared_name_before(ts.d_kind, p, start);
+        if (n == UINT32_MAX) continue;
+        uint32_t i = atomicAdd(d_count, 1u);
+        if (i < MAX_VAR_DEFS) d_defs[i] = {file_def_key(ts.d_val[n], lo), p, lo, ts.d_off[n], ts.d_len[n]};
+    }
+}
+
+// Writes an entry for each job. Its key is 0 if the function may be defined again.
+__global__ void k_find_func_defs(TokenStreamSoA ts, const TuDesc* __restrict__ d_tus, const TuEnv* __restrict__ d_envs,
+                                 const FuncJob* __restrict__ d_jobs, uint32_t n_jobs, FileDef* __restrict__ d_defs) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_jobs; i += gridDim.x * blockDim.x) {
+        const FuncJob& fj = d_jobs[i];
+        d_defs[i].key = 0;
+        if (fj.func_flags & 256u) continue;  // in a precompiled header
+        bool is_extern = false, is_inline = false;
+        for (uint32_t p = fj.body_start; p > d_tus[fj.tu_id].tok_start;) {
+            uint8_t k = ts.d_kind[--p];
+            if (k == TK_SEMI || k == TK_RBRACE) break;
+            is_extern |= (k == TK_EXTERN);
+            is_inline |= (k == TK_INLINE);
+        }
+        if (is_extern && is_inline) continue;  // GNU: only for inlining
+        const SymRec& s = d_envs[fj.tu_id].syms[fj.sym_id];
+        d_defs[i] = {file_def_key(s.name_hash, fj.tu_id), fj.body_start, fj.tu_id, s.name_off, s.name_len};
+    }
+}
+
+// Hash table of the keys, with the first position of each
+__global__ void k_insert_defs(const FileDef* __restrict__ d_defs, uint32_t n, uint64_t* __restrict__ d_keys, uint32_t* __restrict__ d_first, uint32_t mask) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const FileDef& d = d_defs[i];
+        if (d.key == 0) continue;
+        for (uint32_t h = (uint32_t)d.key & mask;; h = (h + 1u) & mask) {
+            unsigned long long old = atomicCAS((unsigned long long*)d_keys + h, 0ULL, (unsigned long long)d.key);
+            if (old == 0 || old == d.key) { atomicMin(d_first + h, d.pos); break; }
+        }
+    }
+}
+
+__global__ void k_report_redefs(const char* __restrict__ d_src, const TuEnv* __restrict__ d_envs, const FileDef* __restrict__ d_defs, uint32_t n,
+                                const uint64_t* __restrict__ d_keys, const uint32_t* __restrict__ d_first, uint32_t mask, FailedFuncList* __restrict__ d_failed) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const FileDef& d = d_defs[i];
+        if (d.key == 0) continue;
+        uint32_t h = (uint32_t)d.key & mask;
+        while (d_keys[h] != d.key) h = (h + 1u) & mask;
+        if (d_first[h] == d.pos) continue;
+        uint32_t k = atomicAdd(&d_failed->count, 1u);
+        if (k >= MAX_FAILED_FUNCS) return;
+        FailedFunc& out = d_failed->func[k];
+        const char* name = tu_str_ptr(d_envs[d.tu], d_src, d.name_off);
+        uint32_t len = (d.name_len < sizeof(out.name)) ? d.name_len : sizeof(out.name) - 1u;
+        for (uint32_t c = 0; c < len; c++) out.name[c] = name[c];
+        out.name[len] = 0;
+        out.tu_id = d.tu;
+        out.error = FERR_REDEF;
+    }
+}
+
 // Collects the files that use a type which is not supported
 __global__ void k_find_bad_types(const char* __restrict__ d_src, const TuEnv* __restrict__ d_envs, uint32_t num_tus, FailedFuncList* __restrict__ d_failed) {
     uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
@@ -5099,6 +5228,7 @@ struct ArchDPool {
     DevBuf raw_jobs, fcnt, foff, decl_scratches, deferred_decls, deferred_structs, deferred_inits;
     DevBuf def_claimed, live_def_idx, slow_structs, pend_a, pend_b;
     DevBuf giant_tus, tu_giant_idx, pre_items, pre_cnts;
+    DevBuf file_defs, file_def_keys, file_def_first;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
     DevBuf ir_arena, meta, bumps, scratches;
@@ -5139,6 +5269,7 @@ struct ArchDPool {
         deferred_decls.release(); deferred_structs.release(); deferred_inits.release();
         def_claimed.release(); live_def_idx.release(); slow_structs.release(); pend_a.release(); pend_b.release();
         giant_tus.release(); tu_giant_idx.release(); pre_items.release(); pre_cnts.release();
+        file_defs.release(); file_def_keys.release(); file_def_first.release();
         jobs.release(); raw_flat_jobs.release(); job_alive.release();
         front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
         keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
@@ -5962,6 +6093,32 @@ void gpu_run_backend_arch_d(
         if (n_asserts > 0) {
             CUDA_CHECK(cudaMemsetAsync(d_failed, 0, sizeof(uint32_t)));
             k_check_asserts<<<(n_asserts < sm_cnt * 8u ? n_asserts : sm_cnt * 8u), 1>>>(ts, d_tus, num_tus, d_envs, d_asserts + 1, n_asserts, d_deferred, d_failed);
+            if (fetch_errors()) return;
+        }
+
+        // Names that are defined twice. The functions are first in the list, then the variables, which are counted in d_asserts[0].
+        FileDef* d_defs = P.file_defs.ensure<FileDef>(raw_total + MAX_VAR_DEFS);
+        uint32_t n_defs = 0;
+        CUDA_CHECK(cudaMemsetAsync(d_asserts, 0, sizeof(uint32_t)));
+        k_find_var_defs<<<(blocks < 1024u ? blocks : 1024u), 256>>>(ts, d_tus, num_tus, d_asserts, d_defs + raw_total);
+        if (raw_total > 0) {
+            blocks = (raw_total + 255u) / 256u;
+            k_find_func_defs<<<(blocks < 1024u ? blocks : 1024u), 256>>>(ts, d_tus, d_envs, d_flat_raw, raw_total, d_defs);
+        }
+        CUDA_CHECK(cudaMemcpy(&n_defs, d_asserts, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        n_defs = raw_total + (n_defs < MAX_VAR_DEFS ? n_defs : MAX_VAR_DEFS);
+        if (n_defs > 1) {
+            uint32_t cap = 1024u;
+            while (cap < n_defs * 2u) cap *= 2u;
+            uint64_t* d_keys  = P.file_def_keys.ensure<uint64_t>(cap);
+            uint32_t* d_first = P.file_def_first.ensure<uint32_t>(cap);
+            CUDA_CHECK(cudaMemsetAsync(d_keys, 0, sizeof(uint64_t) * cap));
+            CUDA_CHECK(cudaMemsetAsync(d_first, 0xFF, sizeof(uint32_t) * cap));
+            CUDA_CHECK(cudaMemsetAsync(d_failed, 0, sizeof(uint32_t)));
+            blocks = (n_defs + 255u) / 256u;
+            if (blocks > 1024u) blocks = 1024u;
+            k_insert_defs<<<blocks, 256>>>(d_defs, n_defs, d_keys, d_first, cap - 1u);
+            k_report_redefs<<<blocks, 256>>>(ts.d_src, d_envs, d_defs, n_defs, d_keys, d_first, cap - 1u, d_failed);
             if (fetch_errors()) return;
         }
     }
