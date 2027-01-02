@@ -323,6 +323,10 @@ __attribute__((noinline)) static int args40(ARGS8(int, a), ARGS8(int, b), ARGS8(
     return a0 == 0 && a7 == 7 && b3 == 11 && c0 == 16 && d7 == 31 && e0 == 32 && e1 == 33 && e7 == 39;
 }
 static int add2(int a, int b) { return a + b; }
+// GNU: the first definition is only for inlining
+extern inline __attribute__((gnu_inline)) int defined_again(int a) { return a + 1; }
+static int use_defined_again(int a) { int (*volatile f)(int) = defined_again; return f(a); }
+int defined_again(int a) { return a + 1; }
 static int many_args(void) {
     int x = 1;
     if (!args40(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
@@ -388,6 +392,7 @@ int main(void) {
     CHECK(static_inits());
     CHECK(link40(2) == 42);
     CHECK(many_args());
+    CHECK(use_defined_again(1) == 2 && defined_again(2) == 3);
     CHECK(generic_inits());
     struct crossing cr;
     __builtin_memset(&cr, 0xff, sizeof cr);

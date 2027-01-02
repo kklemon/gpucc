@@ -59,7 +59,19 @@ __global__ void k_compact_and_seed_d(
     uint32_t* dst_u32 = (uint32_t*)(d_flat_jobs + dst_base);
     for (uint32_t w = tid; w < total_u32; w += 256u) dst_u32[w] = src_u32[w];
 
-    // 3. Populate sym_to_job + warp-aggregated BFS root push!
+    // 3. Populate sym_to_job. The last definition counts: a GNU `extern inline` function can be defined again.
+    for (uint32_t i = tid; i < cnt; i += 256u) {
+        uint32_t sym_id = __ldg(&src[i].sym_id);
+        if (sym_id < nsyms) my_s2j[sym_id] = dst_base + i;
+    }
+    __syncthreads();
+    for (uint32_t i = tid; i < cnt; i += 256u) {
+        uint32_t sym_id = __ldg(&src[i].sym_id);
+        if (sym_id < nsyms && my_s2j[sym_id] < dst_base + i) atomicMax(my_s2j + sym_id, dst_base + i);
+    }
+    __syncthreads();
+
+    // 4. Warp-aggregated BFS root push!
     for (uint32_t base = 0u; base < cnt; base += 256u) {
         uint32_t i = base + tid;
         bool alive = false;
@@ -67,10 +79,13 @@ __global__ void k_compact_and_seed_d(
         if (i < cnt) {
             uint32_t sym_id = __ldg(&src[i].sym_id);
             uint32_t fflags = __ldg(&src[i].func_flags);
-            if (sym_id < nsyms) my_s2j[sym_id] = gidx;
-            alive = ((fflags & 1u) == 0u);
-            if (!alive && sym_id < nsyms) {
-                alive = (__ldg(&env.syms[sym_id].is_referenced) != 0);
+            if (sym_id < nsyms && my_s2j[sym_id] != gidx) {
+                d_flat_jobs[gidx].func_flags |= FJ_SUPERSEDED;
+            } else {
+                alive = ((fflags & 1u) == 0u);
+                if (!alive && sym_id < nsyms) {
+                    alive = (__ldg(&env.syms[sym_id].is_referenced) != 0);
+                }
             }
             d_job_alive[gidx] = alive ? 1u : 0u;
         }
@@ -2232,7 +2247,7 @@ __global__ void k_reach_prune_and_count(
                 env.syms[sid].linkage = LINK_LOCAL;
                 env.syms[sid].is_defined = 0;
             }
-        } else {
+        } else if (!(d_flat_raw[jid].func_flags & FJ_SUPERSEDED)) {
             env.syms[sid].linkage = LINK_LOCAL;
             env.syms[sid].is_defined = 0;
         }
