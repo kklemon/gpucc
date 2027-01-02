@@ -72,6 +72,7 @@ struct ManifestRunCounters {
 struct CompileManifest {
     bool                                     valid                = false;
     uint64_t                                 generation           = 0;
+    uint64_t                                 last_used            = 0;
     std::string                              env_key;
     std::string                              full_req_key;
     uint64_t                                 full_req_hash        = 0;
@@ -168,6 +169,21 @@ void publish_compile_manifest(
     const std::vector<ManifestTuRecord>& records,
     const std::vector<PchClosureSig>& pch_closure_sigs,
     const gpucc::tucache::TuCacheLease* optional_lease = nullptr);
+
+// Persistent pre-VFS disk-mode compile manifest (/dev/shm L1 cache) for cross-daemon instant repeats.
+// Validates every tracked file (dev/ino/size/mtime + content_hash for recently-modified files) and
+// every watched include directory before touching VFS or GPU!
+bool try_validate_persistent_manifest(
+    const std::string& full_req_key,
+    uint32_t expected_tus,
+    std::vector<gpucc::tucache::TuDigest256>& out_digests);
+
+void save_persistent_manifest(
+    const std::string& full_req_key,
+    const std::vector<VfsTrackedFile>& tracked_files,
+    const std::vector<VfsTrackedDir>& tracked_dirs,
+    const std::vector<gpucc::tucache::TuDigest256>& ordered_digests,
+    bool any_volatile_builtin);
 
 } // namespace manifest
 } // namespace gpucc

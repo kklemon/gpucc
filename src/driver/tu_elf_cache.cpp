@@ -176,6 +176,7 @@ void compute_env_salt(uint32_t compile_flags, uint64_t extra_wave_salt, uint64_t
     if (gpucc::experiments::env_flag_enabled("GPUCC_ENABLE_LEAN"))  cg_flags |= (1u << 2);
     if (gpucc::experiments::env_flag_enabled("GPUCC_NO_ICF"))       cg_flags |= (1u << 3);
     if (gpucc::experiments::env_flag_enabled("GPUCC_NO_PAR_SPLIT")) cg_flags |= (1u << 4);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_NO_O3_FAST"))   cg_flags |= (1u << 5);
     ctx.update_u32(cg_flags);
     const std::string exp_str = gpucc::experiments::current_config().to_canonical_string();
     ctx.update_u32((uint32_t)exp_str.size());
@@ -280,7 +281,8 @@ struct TuElfCacheState {
         if (cudaMalloc(&sl->d_base, cap) != cudaSuccess) {
             return nullptr;
         }
-        sl->h_base  = std::make_unique<uint8_t[]>(cap);
+        // Default-initialize (no 64 MiB zero-fill page-fault storm on first hit/store!)
+        sl->h_base.reset(new uint8_t[cap]);
         sl->cap     = cap;
         sl->used    = 0;
         sl->slab_id = g_next_tu_slab_id.fetch_add(1u, std::memory_order_relaxed);
@@ -842,7 +844,8 @@ bool store_wave_tu_cache(
     }
 
     auto tc_p0 = std::chrono::high_resolution_clock::now();
-    if (persist_to_disk && (n >= 8u || cur_rel >= (256ULL << 10))) {
+    const bool allow_small_persist = !gpucc::experiments::env_flag_enabled("GPUCC_NO_O3_FAST");
+    if (persist_to_disk && (allow_small_persist || n >= 8u || cur_rel >= (256ULL << 10))) {
         std::string fname = "tupack_" + make_pack_hex_key(digests) + ".gtup";
         st.loaded_pack_files.insert(fname);
         save_persistent_pack(digests, recs, h_pack, cur_rel);
