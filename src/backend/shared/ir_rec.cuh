@@ -1,4 +1,5 @@
 #pragma once
+#include "core/dbg_ir.hpp"
 #include "core/dev_utils.cuh"
 #include "core/ir_op.hpp"
 #include "core/x86_defs.hpp"
@@ -7,14 +8,23 @@
 // X64IrRec: Drop-in Device IR Recorder for Arch D ParseIR
 // ============================================================
 struct X64IrRec {
-    IrOp*    ops;
-    uint32_t pos;        // current IR instruction count
-    uint32_t cap;
-    uint32_t num_relocs; // unused in IR stage (relocs emitted in Kernel D3)
-    bool     overflow;
-    uint8_t  next_seg;   // 0=none, 1=%gs:, 2=%fs: (applied to next emitted IrOp)
+    IrOp*     ops                  = nullptr;
+    uint32_t  pos                  = 0u;        // current IR instruction count
+    uint32_t  cap                  = 0u;
+    uint32_t  num_relocs           = 0u;        // unused in IR stage (relocs emitted in Kernel D3)
+    bool      overflow             = false;
+    uint8_t   next_seg             = 0u;        // 0=none, 1=%gs:, 2=%fs: (applied to next emitted IrOp)
+    uint32_t* loc_ops              = nullptr;   // optional sidecar [cap] tagged pp_off (NULL when -g off)
+    uint32_t  cur_loc              = 0u;        // current statement tagged pp_off
+    uint8_t   pending_prologue_end = 0u;        // 1 = stamp DBG_LOC_PROLOGUE_END on next non-NOP IrOp
 
     __device__ __forceinline__ void set_next_seg(uint8_t seg) { next_seg = seg; }
+    __device__ __forceinline__ void set_loc(uint32_t tagged_off) {
+        if (loc_ops && tagged_off != 0u) cur_loc = tagged_off & ~DBG_LOC_PROLOGUE_END;
+    }
+    __device__ __forceinline__ void mark_prologue_end() {
+        if (loc_ops) pending_prologue_end = 1u;
+    }
 
     __device__ __forceinline__ uint32_t emit_ir(uint8_t op, uint8_t r1 = 0, uint8_t r2 = 0, uint64_t imm = 0, uint32_t aux = 0) {
         uint32_t idx = pos;
@@ -24,6 +34,14 @@ struct X64IrRec {
             uint64_t lo = (uint64_t)op | ((uint64_t)r1 << 8) | ((uint64_t)r2 << 16) |
                           ((uint64_t)fl << 24) | ((uint64_t)aux << 32);
             reinterpret_cast<ulonglong2*>(ops)[pos] = make_ulonglong2(lo, imm);
+            if (loc_ops) {
+                uint32_t lv = cur_loc;
+                if (pending_prologue_end && lv != 0u && op != IR_NOP) {
+                    lv |= DBG_LOC_PROLOGUE_END;
+                    pending_prologue_end = 0u;
+                }
+                loc_ops[pos] = lv;
+            }
         } else {
             overflow = true;
         }

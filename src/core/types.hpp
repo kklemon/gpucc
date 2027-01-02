@@ -34,6 +34,8 @@ enum CompileFlags : uint32_t {
     CF_NO_UNROLL_LOOPS    = 1u << 19,// -fno-unroll-loops (cleared by -funroll-loops)
     CF_NO_VECTORIZE       = 1u << 20,// -fno-tree-vectorize / -fno-vectorize (cleared by -ftree-vectorize / -fvectorize)
     CF_OMIT_FRAME_PTR     = 1u << 21,// -fomit-frame-pointer (cleared by -fno-omit-frame-pointer)
+    CF_DEBUG_INFO         = 1u << 22,// -g / -g2 / -g3 / -ggdb / -gdwarf*
+    CF_DEBUG_LINE_ONLY    = 1u << 23,// -g1 / -ggdb1 / -gline-tables-only (used together with CF_DEBUG_INFO)
 };
 
 #ifdef __CUDACC__
@@ -52,6 +54,12 @@ GPUCC_CF_HD constexpr inline bool cf_is_opt_o0(uint32_t fl) {
 }
 GPUCC_CF_HD constexpr inline bool cf_is_opt_size(uint32_t fl) {
     return (fl & CF_OPT_SIZE) != 0u;
+}
+GPUCC_CF_HD constexpr inline bool cf_has_debug(uint32_t flags) {
+    return (flags & CF_DEBUG_INFO) != 0u;
+}
+GPUCC_CF_HD constexpr inline bool cf_has_full_debug(uint32_t flags) {
+    return (flags & (CF_DEBUG_INFO | CF_DEBUG_LINE_ONLY)) == CF_DEBUG_INFO;
 }
 
 // ============================================================

@@ -17,7 +17,8 @@ void launch_ir_opt_cmov_select(
     uint32_t* d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* d_meta,
-    DevBuf& scratch_buf);
+    DevBuf& scratch_buf,
+    uint32_t* d_ir_loc = nullptr);
 
 void launch_ir_opt_post_ra_finish(
     uint32_t warp_blocks,
@@ -27,6 +28,7 @@ void launch_ir_opt_post_ra_finish(
     uint32_t num_jobs,
     IrOp* d_ir_arena,
     IrFuncMeta* d_meta,
-    const uint32_t* d_icf_canon = nullptr);
+    const uint32_t* d_icf_canon = nullptr,
+    uint32_t* d_ir_loc = nullptr);
 
 } // namespace arch_d

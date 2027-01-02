@@ -1,4 +1,5 @@
 #include "backend/ir/ir_opt_loop_tco.hpp"
+#include "backend/ir/ir_loc_util.cuh"
 #include "core/x86_defs.hpp"
 #include <mutex>
 
@@ -1282,7 +1283,7 @@ __device__ __noinline__ void recount_rbp_slot_uses(
 }
 
 __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
-    IrOp* ops, uint32_t n, uint32_t lane, LoopTcoScratch& wscr)
+    IrOp* ops, uint32_t n, uint32_t lane, LoopTcoScratch& wscr, uint32_t* loc = nullptr)
 {
     if (n < 4u || n > MAX_OPT_IR_OPS) return n;
 
@@ -1347,6 +1348,7 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
             ops[k] = o;
         }
         __syncwarp();
+        if (loc) arch_d::ir_loc_compact_inplace(loc, n, new_n, wscr.idx_map, lane);
         if (__any_sync(0xFFFFFFFFu, has_ft != 0u)) {
             uint32_t out2 = 0u;
             for (uint32_t base = 0u; base < new_n; base += 32u) {
@@ -1380,6 +1382,7 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
                     ops[k] = o;
                 }
                 __syncwarp();
+                if (loc) arch_d::ir_loc_compact_inplace(loc, new_n, out2, wscr.idx_map, lane);
                 new_n = out2;
             }
         }
@@ -3571,8 +3574,10 @@ __device__ __noinline__ bool run_licm_one_loop(
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta& fm, LoopTcoWarpSmem& sm, LoopTcoScratch& wscr,
     uint32_t& io_hoisted_loop_mask_lo, uint32_t& io_hoisted_loop_mask_hi,
-    bool& io_analysis_valid)
+    bool& io_analysis_valid,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     IrOp* ops = io_ops;
     uint32_t n = io_n;
     if (n < 12u || n + 48u >= MAX_OPT_IR_OPS) return false;
@@ -4166,6 +4171,10 @@ __device__ __noinline__ bool run_licm_one_loop(
             dst[k] = wscr.buf[k];
         }
         __syncwarp();
+        if (d_ir_loc) {
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + new_off,
+                                         reinterpret_cast<uint32_t*>(wscr.buf), n, new_len, wscr.idx_map, lane);
+        }
         io_ops = dst;
         io_n   = new_len;
         if (lane == 0u) {
@@ -4188,8 +4197,10 @@ __device__ __noinline__ bool run_row_base_hoist(
     IrOp*& io_ops, uint32_t& io_n, uint32_t lane, uint16_t ret_gp,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta& fm, LoopTcoWarpSmem& sm, LoopTcoScratch& wscr,
-    bool& io_analysis_valid)
+    bool& io_analysis_valid,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     IrOp* ops = io_ops;
     uint32_t n = io_n;
     if (n < 12u || n + 64u >= MAX_OPT_IR_OPS) return false;
@@ -4697,6 +4708,10 @@ __device__ __noinline__ bool run_row_base_hoist(
         IrOp* dst = d_ir_arena + new_off;
         for (uint32_t k = lane; k < new_len; k += 32u) dst[k] = wscr.buf[k];
         __syncwarp();
+        if (d_ir_loc) {
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + new_off,
+                                         reinterpret_cast<uint32_t*>(wscr.buf), n, new_len, wscr.idx_map, lane);
+        }
         io_ops = dst;
         io_n   = new_len;
         if (lane == 0u) { fm.ir_off = new_off; fm.ir_len = new_len; }
@@ -4719,8 +4734,10 @@ __device__ __noinline__ bool run_struct_load_licm(
     bool strict_alias, uint8_t restrict_gp_mask, uint16_t ret_gp,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta& fm, LoopTcoWarpSmem& sm, LoopTcoScratch& wscr,
-    bool& io_analysis_valid)
+    bool& io_analysis_valid,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     IrOp* ops = io_ops;
     uint32_t n = io_n;
     if (n < 12u || n + 64u >= MAX_OPT_IR_OPS) return false;
@@ -5120,6 +5137,10 @@ __device__ __noinline__ bool run_struct_load_licm(
         IrOp* dst = d_ir_arena + new_off;
         for (uint32_t k = lane; k < new_len; k += 32u) dst[k] = wscr.buf[k];
         __syncwarp();
+        if (d_ir_loc) {
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + new_off,
+                                         reinterpret_cast<uint32_t*>(wscr.buf), n, new_len, wscr.idx_map, lane);
+        }
         io_ops = dst;
         io_n   = new_len;
         if (lane == 0u) { fm.ir_off = new_off; fm.ir_len = new_len; }
@@ -5140,8 +5161,10 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
     bool strict_alias, uint8_t restrict_gp_mask, uint16_t ret_gp,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta& fm, LoopTcoWarpSmem& sm, LoopTcoScratch& wscr,
-    bool& io_analysis_valid)
+    bool& io_analysis_valid,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     IrOp* ops = io_ops;
     uint32_t n = io_n;
     if (n < 12u || n + 64u >= MAX_OPT_IR_OPS) return false;
@@ -5710,6 +5733,10 @@ __device__ __noinline__ bool run_mem_accum_scalarize(
         IrOp* dst = d_ir_arena + new_off;
         for (uint32_t k = lane; k < new_len; k += 32u) dst[k] = wscr.buf[k];
         __syncwarp();
+        if (d_ir_loc) {
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + new_off,
+                                         reinterpret_cast<uint32_t*>(wscr.buf), n, new_len, wscr.idx_map, lane);
+        }
         io_ops = dst;
         io_n   = new_len;
         if (lane == 0u) { fm.ir_off = new_off; fm.ir_len = new_len; }
@@ -5988,7 +6015,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
     uint32_t* __restrict__ d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* __restrict__ d_meta,
-    LoopTcoScratch* __restrict__ d_wscratch)
+    LoopTcoScratch* __restrict__ d_wscratch,
+    uint32_t* __restrict__ d_ir_loc)
 {
     __shared__ LoopTcoWarpSmem s_smem[WARPS_PER_BLOCK];
     uint32_t lane    = threadIdx.x & 31u;
@@ -6041,7 +6069,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
         if (has_self_call && run_self_tco(ops, n, lane, fj, env, fm, wsc)) {
             any_changed = true;
             has_back_jmp = true;
-            n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+            uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+            n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + cur_off) : nullptr);
             if (lane == 0u) fm.ir_len = n;
             __syncwarp();
         }
@@ -6052,7 +6081,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
         if (rot_hit) {
             any_changed = true;
             sweep_dead_pure_defs(ops, n, lane, sm, wsc, ret_gp);
-            n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+            uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+            n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + cur_off) : nullptr);
             if (lane == 0u) fm.ir_len = n;
             __syncwarp();
             slots_valid = false;
@@ -6081,7 +6111,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                     sweep_dead_pure_defs(ops, n, lane, sm, wsc, ret_gp);
                 }
             }
-            n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+            uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+            n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + cur_off) : nullptr);
             if (lane == 0u) fm.ir_len = n;
             __syncwarp();
             slots_valid = false;
@@ -6145,7 +6176,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                     for (int iter = 0; iter < 2; iter++) {
                         if (!run_mem_accum_scalarize(ops, n, lane, strict_alias, restrict_mask, ret_gp,
                                                      d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc,
-                                                     analysis_valid)) {
+                                                     analysis_valid, d_ir_loc)) {
                             break;
                         }
                         loop_opt_hit = true;
@@ -6156,7 +6187,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                 for (int iter = 0; iter < 4; iter++) {
                     if (!run_licm_one_loop(ops, n, lane, allow_non_rbp, strict_alias, restrict_mask, ret_gp,
                                            d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc,
-                                           hoisted_lo, hoisted_hi, analysis_valid)) {
+                                           hoisted_lo, hoisted_hi, analysis_valid, d_ir_loc)) {
                         break;
                     }
                     loop_opt_hit = true;
@@ -6167,7 +6198,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                     for (int iter = 0; iter < 3; iter++) {
                         if (!run_row_base_hoist(ops, n, lane, ret_gp,
                                                 d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc,
-                                                analysis_valid)) {
+                                                analysis_valid, d_ir_loc)) {
                             break;
                         }
                         loop_opt_hit = true;
@@ -6179,7 +6210,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                     for (int iter = 0; iter < 2; iter++) {
                         if (!run_struct_load_licm(ops, n, lane, strict_alias, restrict_mask, ret_gp,
                                                   d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc,
-                                                  analysis_valid)) {
+                                                  analysis_valid, d_ir_loc)) {
                             break;
                         }
                         loop_opt_hit = true;
@@ -6189,7 +6220,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
                 if (loop_opt_hit) {
                     classify_rbp_slots(ops, n, lane, sm);
                     sweep_dead_pure_defs(ops, n, lane, sm, wsc, ret_gp);
-                    n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+                    uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+                    n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + cur_off) : nullptr);
                     if (lane == 0u) fm.ir_len = n;
                     __syncwarp();
                 }
@@ -6201,7 +6233,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_loop_tco(
         if (!will_unroll) {
             if (run_nonneg_iv_widening(ops, n, lane, sm, wsc)) {
                 any_changed = true;
-                n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+                uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+                n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + cur_off) : nullptr);
                 if (lane == 0u) fm.ir_len = n;
                 __syncwarp();
             }
@@ -6233,7 +6266,8 @@ void launch_ir_opt_loop_tco(
     uint32_t ir_arena_cap,
     IrFuncMeta* d_meta,
     DevBuf& scratch_buf,
-    uint32_t wave_compile_flags)
+    uint32_t wave_compile_flags,
+    uint32_t* d_ir_loc)
 {
     if (num_jobs == 0u || num_tus == 0u) return;
     if (wave_compile_flags != 0u &&
@@ -6276,7 +6310,7 @@ void launch_ir_opt_loop_tco(
     std::call_once(s_ltco_once, []() { gpu_prefer_max_l1(k_opt_loop_tco); });
     k_opt_loop_tco<<<work_blocks, BLOCK_THREADS>>>(
         ts, pch_ts, d_tus, d_tu_vol, d_pch_vol, d_jobs, d_sorted_job_idx, d_envs, num_jobs,
-        d_ctrl + 0u, d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc);
+        d_ctrl + 0u, d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_ir_loc);
 }
 
 } // namespace arch_d

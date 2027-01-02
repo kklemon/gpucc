@@ -372,7 +372,8 @@ __device__ inline void lower_x86_warp(
     uint32_t code_arena_cap,
     RelocRec* __restrict__ d_reloc_arena,
     uint32_t* __restrict__ d_reloc_bump,
-    uint32_t reloc_arena_cap)
+    uint32_t reloc_arena_cap,
+    bool record_ir_to_byte)
 {
     FuncJob& fj = d_jobs[jid];
     if (fj.func_flags & 512u) return; // FJ_ICF_DUP: receives code/reloc from canonical in k_icf_scatter_code
@@ -464,6 +465,12 @@ __device__ inline void lower_x86_warp(
             }
         }
         __syncwarp();
+    } else if (record_ir_to_byte) {
+        for (uint32_t i = c_s; i < c_e; i++) {
+            ir_pos[i] = a.pos;
+            emit_one_ir_op(ops[i], fm, a);
+        }
+        __syncwarp();
     } else {
         for (uint32_t i = c_s; i < c_e; i++) {
             emit_one_ir_op(ops[i], fm, a);
@@ -493,7 +500,8 @@ __global__ void k_arch_d_lower_x86(
     uint32_t code_arena_cap,
     RelocRec* __restrict__ d_reloc_arena,
     uint32_t* __restrict__ d_reloc_bump,
-    uint32_t reloc_arena_cap)
+    uint32_t reloc_arena_cap,
+    bool record_ir_to_byte)
 {
     uint32_t lane = threadIdx.x & 31u;
     while (true) {
@@ -504,9 +512,89 @@ __global__ void k_arch_d_lower_x86(
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
         lower_x86_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
                        d_code_arena, d_code_bump, code_arena_cap,
-                       d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+                       d_reloc_arena, d_reloc_bump, reloc_arena_cap,
+                       record_ir_to_byte);
         __syncwarp();
     }
+}
+
+__global__ void k_compact_func_line_samples(
+    uint32_t num_jobs,
+    const FuncJob* __restrict__ d_jobs,
+    const IrFuncMeta* __restrict__ d_meta,
+    const uint32_t* __restrict__ d_ir_loc,
+    const uint32_t* __restrict__ d_ir_to_byte,
+    const uint8_t* __restrict__ d_code_arena,
+    DbgFuncMetaGPU* __restrict__ d_dbg_func_meta,
+    GpuLineSample* __restrict__ d_line_samples,
+    uint32_t* __restrict__ d_line_bump,
+    uint32_t line_cap)
+{
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid >= num_jobs) return;
+
+    const FuncJob& fj = d_jobs[jid];
+    const IrFuncMeta& fm = d_meta[jid];
+    DbgFuncMetaGPU& dm = d_dbg_func_meta[jid];
+    dm.line_start    = 0u;
+    dm.line_count    = 0u;
+    dm.has_frame_ptr = 0u;
+
+    if ((fj.func_flags & (16u | 64u)) != 0u || fj.code_len == 0u || fm.ir_len == 0u) return;
+
+    const uint8_t* code = d_code_arena + fj.code_off;
+    dm.has_frame_ptr = (fj.code_len >= 4u &&
+                        code[0] == 0x55u && code[1] == 0x48u &&
+                        code[2] == 0x89u && code[3] == 0xE5u) ? 1u : 0u;
+
+    const uint32_t* loc = d_ir_loc + fm.ir_off;
+    const uint32_t* i2b = d_ir_to_byte + fm.ir_off;
+    uint32_t n = fm.ir_len;
+
+    // Pass 1: count deduplicated line samples
+    uint32_t cnt = 0u;
+    uint32_t prev_base = 0u;
+    uint32_t pend_pe = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t lv = loc[i];
+        if (lv & DBG_LOC_PROLOGUE_END) pend_pe = DBG_LOC_PROLOGUE_END;
+        uint32_t b0 = i2b[i];
+        uint32_t b1 = (i + 1u < n) ? i2b[i + 1u] : fj.code_len;
+        if (b0 >= b1 || b0 >= fj.code_len) continue;
+        uint32_t base_loc = lv & ~DBG_LOC_PROLOGUE_END;
+        if (base_loc == 0u) continue;
+        if (base_loc != prev_base || pend_pe != 0u) {
+            cnt++;
+            prev_base = base_loc;
+            pend_pe = 0u;
+        }
+    }
+    if (cnt == 0u) return;
+
+    uint32_t ls_off = atomicAdd(d_line_bump, cnt);
+    if (ls_off > line_cap || cnt > line_cap - ls_off) return;
+
+    // Pass 2: emit compacted line samples
+    uint32_t w = 0u;
+    prev_base = 0u;
+    pend_pe = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t lv = loc[i];
+        if (lv & DBG_LOC_PROLOGUE_END) pend_pe = DBG_LOC_PROLOGUE_END;
+        uint32_t b0 = i2b[i];
+        uint32_t b1 = (i + 1u < n) ? i2b[i + 1u] : fj.code_len;
+        if (b0 >= b1 || b0 >= fj.code_len) continue;
+        uint32_t base_loc = lv & ~DBG_LOC_PROLOGUE_END;
+        if (base_loc == 0u) continue;
+        if (base_loc != prev_base || pend_pe != 0u) {
+            d_line_samples[ls_off + w] = GpuLineSample{b0, base_loc | pend_pe};
+            w++;
+            prev_base = base_loc;
+            pend_pe = 0u;
+        }
+    }
+    dm.line_start = ls_off;
+    dm.line_count = w;
 }
 
 } // namespace
@@ -527,7 +615,8 @@ void launch_lower_x86(
     uint32_t code_arena_cap,
     RelocRec* d_reloc_arena,
     uint32_t* d_reloc_bump,
-    uint32_t reloc_arena_cap)
+    uint32_t reloc_arena_cap,
+    bool record_ir_to_byte)
 {
     static std::once_flag s_attr_once;
     std::call_once(s_attr_once, []() {
@@ -536,7 +625,26 @@ void launch_lower_x86(
     k_arch_d_lower_x86<<<warp_blocks, 128>>>(
         d_jobs, d_sorted_job_idx, num_jobs, d_next_job, d_ir_arena, d_meta, d_ir_to_byte,
         d_code_arena, d_code_bump, code_arena_cap,
-        d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+        d_reloc_arena, d_reloc_bump, reloc_arena_cap, record_ir_to_byte);
+}
+
+void launch_compact_func_line_samples(
+    uint32_t num_jobs,
+    const FuncJob* d_jobs,
+    const IrFuncMeta* d_meta,
+    const uint32_t* d_ir_loc,
+    const uint32_t* d_ir_to_byte,
+    const uint8_t* d_code_arena,
+    DbgFuncMetaGPU* d_dbg_func_meta,
+    GpuLineSample* d_line_samples,
+    uint32_t* d_line_bump,
+    uint32_t line_cap)
+{
+    if (num_jobs == 0u) return;
+    uint32_t blocks = (num_jobs + 127u) / 128u;
+    k_compact_func_line_samples<<<blocks, 128>>>(
+        num_jobs, d_jobs, d_meta, d_ir_loc, d_ir_to_byte, d_code_arena,
+        d_dbg_func_meta, d_line_samples, d_line_bump, line_cap);
 }
 
 } // namespace arch_d

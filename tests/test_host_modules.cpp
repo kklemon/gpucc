@@ -1,4 +1,5 @@
 #include "core/elf_format.hpp"
+#include "core/dbg_ir.hpp"
 #include "driver/cli.hpp"
 #include "host/asm/att_encoder.hpp"
 #include "host/asm/mini_elf_builder.hpp"
@@ -439,6 +440,114 @@ static int test_cli_parser() {
             CHECK(parse_with_flags({"-fno-inline", "-finline", "-fno-tree-vectorize", "-fvectorize"}, o));
             CHECK((o.compile_flags & CF_NO_INLINE) == 0u);
             CHECK((o.compile_flags & CF_NO_VECTORIZE) == 0u);
+        }
+
+        // Debug info (-g*) and strip (-s/-S/--strip-*) CLI flags + last-flag-wins semantics
+        {
+            CliOpts def_g;
+            CHECK(!cf_has_debug(def_g.compile_flags));
+            CHECK(!cf_has_full_debug(def_g.compile_flags));
+            CHECK(!def_g.strip_all && !def_g.strip_debug);
+
+            for (const char* fl : {"-g", "-g2", "-g3", "-ggdb", "-ggdb2", "-ggdb3",
+                                   "-gdwarf", "-gdwarf-2", "-gdwarf-3", "-gdwarf-4", "-gdwarf-5"}) {
+                CliOpts o;
+                CHECK(parse_with_flags({fl}, o));
+                CHECK(cf_has_debug(o.compile_flags));
+                CHECK(cf_has_full_debug(o.compile_flags));
+                CHECK((o.compile_flags & CF_DEBUG_LINE_ONLY) == 0u);
+            }
+
+            for (const char* fl : {"-g1", "-ggdb1", "-gline-tables-only"}) {
+                CliOpts o;
+                CHECK(parse_with_flags({fl}, o));
+                CHECK(cf_has_debug(o.compile_flags));
+                CHECK(!cf_has_full_debug(o.compile_flags));
+                CHECK((o.compile_flags & CF_DEBUG_LINE_ONLY) != 0u);
+            }
+
+            // Last-flag-wins debug overrides
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-g", "-g0"}, o));
+                CHECK(!cf_has_debug(o.compile_flags));
+                CHECK(!cf_has_full_debug(o.compile_flags));
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-g1", "-ggdb0"}, o));
+                CHECK(!cf_has_debug(o.compile_flags));
+                CHECK(!cf_has_full_debug(o.compile_flags));
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-g1", "-g2"}, o));
+                CHECK(cf_has_debug(o.compile_flags));
+                CHECK(cf_has_full_debug(o.compile_flags));
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-g", "-gline-tables-only"}, o));
+                CHECK(cf_has_debug(o.compile_flags));
+                CHECK(!cf_has_full_debug(o.compile_flags));
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-g", "-gno-record-gcc-switches"}, o));
+                CHECK(cf_has_debug(o.compile_flags));
+                CHECK(cf_has_full_debug(o.compile_flags));
+            }
+
+            // Strip flags: direct and via -Wl,...
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-s"}, o));
+                CHECK(o.strip_all && !o.strip_debug);
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"--strip-all"}, o));
+                CHECK(o.strip_all && !o.strip_debug);
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-S"}, o));
+                CHECK(!o.strip_all && o.strip_debug);
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"--strip-debug"}, o));
+                CHECK(!o.strip_all && o.strip_debug);
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-Wl,--strip-debug"}, o));
+                CHECK(!o.strip_all && o.strip_debug);
+                bool found = false;
+                for (const auto& lf : o.link_flags) if (lf == "-Wl,--strip-debug") found = true;
+                CHECK(found);
+            }
+            {
+                CliOpts o;
+                CHECK(parse_with_flags({"-Wl,-s,-S"}, o));
+                CHECK(o.strip_all && o.strip_debug);
+            }
+
+            // Verify x86_reg_to_dwarf_reg mapping from core/dbg_ir.hpp
+            CHECK(x86_reg_to_dwarf_reg(RAX, false) == 0u);
+            CHECK(x86_reg_to_dwarf_reg(RDX, false) == 1u);
+            CHECK(x86_reg_to_dwarf_reg(RCX, false) == 2u);
+            CHECK(x86_reg_to_dwarf_reg(RBX, false) == 3u);
+            CHECK(x86_reg_to_dwarf_reg(RSI, false) == 4u);
+            CHECK(x86_reg_to_dwarf_reg(RDI, false) == 5u);
+            CHECK(x86_reg_to_dwarf_reg(RBP, false) == 6u);
+            CHECK(x86_reg_to_dwarf_reg(RSP, false) == 7u);
+            CHECK(x86_reg_to_dwarf_reg(R12, false) == 12u);
+            CHECK(x86_reg_to_dwarf_reg(R15, false) == 15u);
+            CHECK(x86_reg_to_dwarf_reg(XMM0, true) == 17u);
+            CHECK(x86_reg_to_dwarf_reg(XMM15, true) == 32u);
+            CHECK(x86_reg_to_dwarf_reg(16u, false) == 0xFFu);
+            CHECK(x86_reg_to_dwarf_reg(16u, true) == 0xFFu);
         }
     }
     return 0;

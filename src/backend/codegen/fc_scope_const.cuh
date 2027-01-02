@@ -1361,6 +1361,24 @@ __device__ inline void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::add
         sc->local_vol_mask[idx]   = 0u;
         sc->local_flags[idx]      = 0u;
         local_hash_ptr[b] = (int16_t)idx;
+        if (cf_has_full_debug(env->compile_flags) && inline_depth == 0u && nl > 0u && (kind == 0u || kind == 1u)) {
+            const char* nm_p = tu_str_ptr(*env, cur.ts->d_src, lv.name_off);
+            bool is_synth = (nl >= 2u && nm_p && nm_p[0] == '_' && nm_p[1] == '_');
+            if (!is_synth && sc->num_dbg_vars < FuncScratch::FC_MAX_DBG_VARS) {
+                DbgLocalVar& dv = sc->dbg_vars[sc->num_dbg_vars++];
+                dv.name_off    = lv.name_off;
+                dv.name_len    = nl;
+                dv.type_id     = tid;
+                dv.rbp_off     = rbp_off;
+                dv.decl_loc    = (lv.name_off & 0x80000000u)
+                    ? ((cur.pos < cur.end) ? tag_cur_off(__ldg(cur.offs + cur.pos)) : 0u)
+                    : lv.name_off;
+                dv.kind        = (kind == 1u) ? (uint8_t)DBG_VAR_STATIC_SYM : (uint8_t)DBG_VAR_STACK_LOCAL;
+                dv.reg_dwarf   = 0xFFu;
+                dv.scope_depth = (uint16_t)(scope_depth > 0u ? scope_depth : 1u);
+                dv.const_val   = (known_kind == 1u) ? eval : 0LL;
+            }
+        }
     }
 }
 

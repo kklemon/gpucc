@@ -1,4 +1,5 @@
 #include "backend/ir/ir_opt_inline_sroa.hpp"
+#include "backend/ir/ir_loc_util.cuh"
 #include "core/x86_defs.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -2213,8 +2214,10 @@ __device__ inline uint32_t count_copy_chunks(uint32_t sz) {
 __device__ __noinline__ uint32_t run_step_s1_unroll_rep_movsb(
     IrOp*& io_ops, uint32_t n, uint32_t lane,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
-    IrFuncMeta& fm, WorkerScratch& wscr, bool& out_changed)
+    IrFuncMeta& fm, WorkerScratch& wscr, bool& out_changed,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     uint32_t new_n = n;
     uint32_t did_expand = 0u;
     out_changed = false;
@@ -2481,6 +2484,11 @@ __device__ __noinline__ uint32_t run_step_s1_unroll_rep_movsb(
         }
         if (lane == 0u) fm.ir_len = new_n;
         __syncwarp();
+        if (d_ir_loc) {
+            uint32_t dst_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + dst_off,
+                                         reinterpret_cast<uint32_t*>(wscr.buf), n, new_n, wscr.idx_map, lane);
+        }
         return new_n;
     }
     return n;
@@ -2765,8 +2773,10 @@ __device__ __noinline__ uint32_t run_step_s2d_loop_window_scalarize(
     IrOp*& io_ops, uint32_t n, uint32_t lane,
     const TuEnv& env,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
-    IrFuncMeta& fm, SroaWarpSmem& sm, WorkerScratch& wscr, bool& out_changed)
+    IrFuncMeta& fm, SroaWarpSmem& sm, WorkerScratch& wscr, bool& out_changed,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     out_changed = false;
     if (n < 12u || n > 8192u) return n;
 
@@ -3656,6 +3666,11 @@ __device__ __noinline__ uint32_t run_step_s2d_loop_window_scalarize(
         }
         if (lane == 0u) fm.ir_len = new_n;
         __syncwarp();
+        if (d_ir_loc) {
+            uint32_t dst_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + dst_off,
+                                         reinterpret_cast<uint32_t*>(wscr.buf), n, new_n, wscr.idx_map, lane);
+        }
         return new_n;
     }
     return n;
@@ -3672,8 +3687,10 @@ __device__ __noinline__ uint32_t run_step_s2d_loop_window_scalarize(
 __device__ __noinline__ uint32_t run_step_s2e_tail_escape_scalarize(
     IrOp*& io_ops, uint32_t n, uint32_t lane,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
-    IrFuncMeta& fm, SroaWarpSmem& sm, WorkerScratch& wscr, bool& out_changed)
+    IrFuncMeta& fm, SroaWarpSmem& sm, WorkerScratch& wscr, bool& out_changed,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     out_changed = false;
     if (n < 16u || n > 8192u) return n;
 
@@ -3971,6 +3988,11 @@ __device__ __noinline__ uint32_t run_step_s2e_tail_escape_scalarize(
         }
         if (lane == 0u) fm.ir_len = new_n;
         __syncwarp();
+        if (d_ir_loc) {
+            uint32_t dst_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + dst_off,
+                                         reinterpret_cast<uint32_t*>(wscr.buf), n, new_n, wscr.idx_map, lane);
+        }
         return new_n;
     }
     return n;
@@ -4749,7 +4771,7 @@ __device__ __noinline__ bool run_step_s3_sroa_forward_dse(
 // (Always preserves `ops[2] = IR_PROLOGUE_SUB_RSP`!)
 // ============================================================
 __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
-    IrOp* ops, uint32_t n, uint32_t lane, WorkerScratch& wscr)
+    IrOp* ops, uint32_t n, uint32_t lane, WorkerScratch& wscr, uint32_t* loc = nullptr)
 {
     if (n < 4u || n > MAX_OPT_IR_OPS) return n;
 
@@ -4815,6 +4837,7 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
             ops[k] = o;
         }
         __syncwarp();
+        if (loc) arch_d::ir_loc_compact_inplace(loc, n, new_n, wscr.idx_map, lane);
         if (__any_sync(0xFFFFFFFFu, has_ft != 0u)) {
             uint32_t out2 = 0u;
             for (uint32_t base = 0u; base < new_n; base += 32u) {
@@ -4848,6 +4871,7 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
                     ops[k] = o;
                 }
                 __syncwarp();
+                if (loc) arch_d::ir_loc_compact_inplace(loc, new_n, out2, wscr.idx_map, lane);
                 new_n = out2;
             }
         }
@@ -5049,7 +5073,8 @@ __device__ inline void run_sroa_clean_on_job(
     IrOp* d_ir_arena,
     uint32_t* d_ir_bump,
     uint32_t ir_arena_cap,
-    IrFuncMeta* d_meta)
+    IrFuncMeta* d_meta,
+    uint32_t* d_ir_loc = nullptr)
 {
     const FuncJob fj = d_jobs[jid];
     if (job_is_dead_or_dup(fj)) return;
@@ -5176,7 +5201,7 @@ __device__ inline void run_sroa_clean_on_job(
     bool s1_changed = false;
     if (has_rep_movsb) {
         compute_exact_liveness(ops, n, lane, sm, wscr);
-        n = run_step_s1_unroll_rep_movsb(ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, wscr, s1_changed);
+        n = run_step_s1_unroll_rep_movsb(ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, wscr, s1_changed, d_ir_loc);
         if (s1_changed) { refresh_branch_targets(ops, n, lane); slots_fresh = false; }
     }
 
@@ -5254,7 +5279,8 @@ __device__ inline void run_sroa_clean_on_job(
     bool s2d_changed = false;
     if (!cf_is_opt_size(env.compile_flags) && has_lea_rbp && n <= 8192u) {
         if (s1_changed || s2_changed || s2b_changed || s2c_changed || s3_changed || has_nop) {
-            n = compact_nops_and_thread_jumps(ops, n, lane, wscr);
+            uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+            n = compact_nops_and_thread_jumps(ops, n, lane, wscr, d_ir_loc ? (d_ir_loc + cur_off) : nullptr);
             if (lane == 0u) fm.ir_len = n;
             __syncwarp();
         }
@@ -5262,7 +5288,7 @@ __device__ inline void run_sroa_clean_on_job(
         {
             bool echg = false;
             n = run_step_s2e_tail_escape_scalarize(
-                ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wscr, echg);
+                ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wscr, echg, d_ir_loc);
             if (echg) {
                 s2d_changed = true;
                 refresh_branch_targets(ops, n, lane);
@@ -5272,7 +5298,7 @@ __device__ inline void run_sroa_clean_on_job(
         for (int wp = 0; wp < 4; wp++) {
             bool wchg = false;
             n = run_step_s2d_loop_window_scalarize(
-                ops, n, lane, env, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wscr, wchg);
+                ops, n, lane, env, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wscr, wchg, d_ir_loc);
             if (!wchg) break;
             s2d_changed = true;
             refresh_branch_targets(ops, n, lane);
@@ -5286,7 +5312,8 @@ __device__ inline void run_sroa_clean_on_job(
 
     // Compact `IR_NOP`s & thread jump chains ONLY if NOPs exist or IR was modified!
     if (s1_changed || s2_changed || s2b_changed || s2c_changed || s2d_changed || s3_changed || has_nop) {
-        uint32_t new_n = compact_nops_and_thread_jumps(ops, n, lane, wscr);
+        uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+        uint32_t new_n = compact_nops_and_thread_jumps(ops, n, lane, wscr, d_ir_loc ? (d_ir_loc + cur_off) : nullptr);
         if (lane == 0u) {
             fm.ir_len = new_n;
             d_meta[jid] = fm;
@@ -5432,7 +5459,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_sroa_clean(
     uint8_t* __restrict__ d_defer_dirty = nullptr,
     uint32_t* __restrict__ d_defer_flag = nullptr,
     const uint8_t* __restrict__ d_is_icf_canon = nullptr,
-    bool is_lto_wave = false)
+    bool is_lto_wave = false,
+    uint32_t* __restrict__ d_ir_loc = nullptr)
 {
     if (d_gate != nullptr && *d_gate == 0u) return;
     __shared__ SroaWarpSmem s_smem[WARPS_PER_BLOCK];
@@ -5569,7 +5597,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_sroa_clean(
                 continue;
             }
         }
-        run_sroa_clean_on_job(jid, lane, sm, wsc, d_jobs, d_envs, d_ir_arena, d_ir_bump, ir_arena_cap, d_meta);
+        run_sroa_clean_on_job(jid, lane, sm, wsc, d_jobs, d_envs, d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_ir_loc);
     }
 }
 
@@ -5640,7 +5668,8 @@ __global__ void k_init_perm_inelig(
     const uint32_t* __restrict__ d_icf_canon,
     uint8_t* __restrict__ d_perm_inelig,
     const uint8_t* __restrict__ d_is_icf_canon = nullptr,
-    bool is_lto_wave = false)
+    bool is_lto_wave = false,
+    uint32_t* __restrict__ d_ir_loc = nullptr)
 {
     uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
     if (jid >= num_jobs) return;
@@ -5832,7 +5861,8 @@ __global__ __launch_bounds__(4, 2) void k_classify_callees(
     const uint32_t* __restrict__ d_gate = nullptr,
     uint32_t gate_mask = 0xFFFFFFFFu,
     const uint8_t* __restrict__ d_is_icf_canon = nullptr,
-    bool is_lto_wave = false)
+    bool is_lto_wave = false,
+    uint32_t* __restrict__ d_ir_loc = nullptr)
 {
     if (d_gate != nullptr && ((*d_gate) & gate_mask) == 0u) return;
     __shared__ int8_t s_exp_sp[4][MAX_CALLEE_OPS + 4u];
@@ -6442,7 +6472,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 4) void k_inline_round(
     uint32_t* __restrict__ d_changed,
     uint32_t* __restrict__ d_any_inlined,
     const uint32_t* __restrict__ d_gate,
-    uint32_t gate_mask = 0xFFFFFFFFu)
+    uint32_t gate_mask = 0xFFFFFFFFu,
+    uint32_t* __restrict__ d_ir_loc = nullptr)
 {
     if (d_gate != nullptr && ((*d_gate) & gate_mask) == 0u) return;
     uint32_t lane  = threadIdx.x & 31u;
@@ -6816,6 +6847,11 @@ __global__ __launch_bounds__(BLOCK_THREADS, 4) void k_inline_round(
                 dst[k] = wsc.buf[k];
             }
             __syncwarp();
+            if (d_ir_loc) {
+                arch_d::ir_loc_remap_via_tmp(
+                    d_ir_loc + fm.ir_off, d_ir_loc + new_off,
+                    reinterpret_cast<uint32_t*>(wsc.buf), n, new_len, wsc.idx_map, lane);
+            }
             if (lane == 0u) {
                 d_meta[jid].ir_off = new_off;
                 d_meta[jid].ir_len = new_len;
@@ -6845,7 +6881,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_xmm_promote(
     uint32_t* __restrict__ d_work_cursor,
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
-    WorkerScratch* __restrict__ d_wscratch)
+    WorkerScratch* __restrict__ d_wscratch,
+    uint32_t* __restrict__ d_ir_loc = nullptr)
 {
     __shared__ SroaWarpSmem s_smem[WARPS_PER_BLOCK];
     uint32_t lane    = threadIdx.x & 31u;
@@ -7283,7 +7320,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_xmm_promote(
                 any_dead = sweep_dead_pure_defs(ops, n, lane, sm, wsc);
             }
             if (any_peep || any_dead || loc_did_any != 0u) {
-                uint32_t new_n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+                uint32_t new_n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + fm.ir_off) : nullptr);
                 if (lane == 0u && new_n != n) {
                     d_meta[jid].ir_len = new_n;
                 }
@@ -7311,7 +7348,8 @@ void launch_ir_opt_inline_sroa(
     IrFuncMeta* d_meta,
     DevBuf& scratch_buf,
     uint32_t wave_compile_flags,
-    const uint32_t* d_icf_canon)
+    const uint32_t* d_icf_canon,
+    uint32_t* d_ir_loc)
 {
     (void)d_tus;
     if (num_jobs == 0u || num_tus == 0u) return;
@@ -7427,7 +7465,7 @@ void launch_ir_opt_inline_sroa(
         will_inline ? d_dirty : nullptr,
         will_inline ? d_ctrl : nullptr,
         will_inline ? d_is_icf_canon : nullptr,
-        use_lto);
+        use_lto, d_ir_loc);
 
     // Sync ICF duplicate metadata in O(1) before inlining so callers in dup TUs see updated canonical slices!
     if (d_icf_canon != nullptr && will_inline) {
@@ -7462,13 +7500,13 @@ void launch_ir_opt_inline_sroa(
                 d_jobs, d_sorted_job_idx, d_envs, num_tus, num_jobs, inl_cur,
                 d_ht_key, d_ht_jid, d_lto_hash, d_lto_jid, ht_mask, d_icf_canon, d_is_icf_canon, d_snap, d_cinfo,
                 d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_dirty, d_reclass, d_has_call,
-                d_call_cnt, d_perm_inelig, cur_chg, d_ctrl, prev_chg);
+                d_call_cnt, d_perm_inelig, cur_chg, d_ctrl, prev_chg, 0xFFFFFFFFu, d_ir_loc);
             k_merge_perm_inelig<<<(num_jobs + 255u) / 256u, 256u>>>(
                 d_jobs, d_icf_canon, d_cinfo, num_jobs, d_perm_inelig, d_perm_fail, d_reclass, cur_chg, prev_chg);
             k_sroa_clean<<<work_blocks, BLOCK_THREADS>>>(
                 d_jobs, d_sorted_job_idx, d_envs, num_jobs, sroa_cur,
                 d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_dirty, inter_sroa_lim, cur_chg, d_call_cnt,
-                nullptr, nullptr, d_is_icf_canon, use_lto);
+                nullptr, nullptr, d_is_icf_canon, use_lto, d_ir_loc);
             if (d_icf_canon != nullptr) {
                 k_sync_icf_dups<<<(num_jobs + 255u) / 256u, 256u>>>(d_jobs, d_icf_canon, num_jobs, d_meta, cur_chg);
             }
@@ -7484,17 +7522,18 @@ void launch_ir_opt_inline_sroa(
             d_jobs, d_sorted_job_idx, d_envs, num_tus, num_jobs, d_ctrl + 21u,
             d_ht_key, d_ht_jid, d_lto_hash, d_lto_jid, ht_mask, d_icf_canon, d_is_icf_canon, d_snap, d_cinfo,
             d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_dirty, d_reclass, d_has_call,
-            d_call_cnt, d_perm_inelig, d_ctrl + 20u, d_ctrl, d_ctrl + 1u, 2u);
+            d_call_cnt, d_perm_inelig, d_ctrl + 20u, d_ctrl, d_ctrl + 1u, 2u, d_ir_loc);
 
         // Single final device-gated SROA clean across ALL remaining dirty/deferred callers (`d_dirty[jid] == 1`)!
         k_sroa_clean<<<work_blocks, BLOCK_THREADS>>>(
             d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ctrl + 22u,
-            d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_dirty, UINT32_MAX, d_ctrl);
+            d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_dirty, UINT32_MAX, d_ctrl,
+            nullptr, nullptr, nullptr, nullptr, false, d_ir_loc);
     }
 
     // 5. Step S4: Promote hot scalarized FP locals into unused `XMM6..XMM15` + Local Single-BB XMM Temps!
     k_xmm_promote<<<work_blocks, BLOCK_THREADS>>>(
-        d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ctrl + 23u, d_ir_arena, d_meta, d_wsc);
+        d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ctrl + 23u, d_ir_arena, d_meta, d_wsc, d_ir_loc);
     // Note: downstream passes (`loop_tco`, `unroll`, `cfg`, `cmov`, `regalloc`, `post_ra_finish`, `simd`)
     // all skip `FJ_ICF_DUP` (512u), and `post_ra_finish` / `simd` sync ICF duplicates once at the end!
 }

@@ -925,7 +925,8 @@ __global__ void k_par_stitch(
     uint32_t n_par_funcs,
     const ParChunkResult* __restrict__ d_par_chunks,
     uint32_t* __restrict__ d_fallback_jids,
-    uint32_t* __restrict__ d_fallback_cnt)
+    uint32_t* __restrict__ d_fallback_cnt,
+    uint32_t* __restrict__ d_ir_loc = nullptr)
 {
     uint32_t pfid = blockIdx.x;
     if (pfid >= n_par_funcs) return;
@@ -1126,6 +1127,8 @@ __global__ void k_par_stitch(
 
     const IrOp* skel_ops = d_ir_arena + pd.skel_ir_off;
     IrOp* dst = d_ir_arena + s_final_ir_off;
+    const uint32_t* skel_loc = d_ir_loc ? (d_ir_loc + pd.skel_ir_off) : nullptr;
+    uint32_t* dst_loc        = d_ir_loc ? (d_ir_loc + s_final_ir_off) : nullptr;
 
     // 1. Copy PREFIX [0 .. hole_ir_pos) with suffix branch shifting
     for (uint32_t i = tid; i < pd.hole_ir_pos; i += blockDim.x) {
@@ -1134,6 +1137,7 @@ __global__ void k_par_stitch(
             o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
         }
         dst[i] = o;
+        if (dst_loc) dst_loc[i] = skel_loc[i];
     }
 
     // 2. Copy SUFFIX [suffix_skel_pos .. skel_ir_len) with suffix branch shifting
@@ -1143,6 +1147,7 @@ __global__ void k_par_stitch(
             o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
         }
         dst[s_suffix_base + i] = o;
+        if (dst_loc) dst_loc[s_suffix_base + i] = skel_loc[pd.suffix_skel_pos + i];
     }
 
     // 3. Copy all K chunk IR arrays with chunk-base branch shifting & disjoint escaped-chunk RBP shifting
@@ -1151,6 +1156,7 @@ __global__ void k_par_stitch(
         if (s_chunk_drop[c]) continue;
         const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
         const IrOp* c_ops = d_ir_arena + cr.ir_off;
+        const uint32_t* c_loc = d_ir_loc ? (d_ir_loc + cr.ir_off) : nullptr;
         uint32_t cbase = s_chunk_base[c];
         int32_t  rbp_d = s_chunk_rbp_delta[c];
         for (uint32_t i = tid; i < cr.ir_len; i += blockDim.x) {
@@ -1174,6 +1180,13 @@ __global__ void k_par_stitch(
                 }
             }
             dst[cbase + i] = o;
+            if (dst_loc) dst_loc[cbase + i] = c_loc[i];
+        }
+    }
+    if (dst_loc && pd.mode == PAR_SWITCH) {
+        uint32_t sw_loc = (pd.sw_j_disp < pd.hole_ir_pos) ? (skel_loc[pd.sw_j_disp] & ~DBG_LOC_PROLOGUE_END) : 0u;
+        for (uint32_t i = s_j_after_body + tid; i < s_suffix_base; i += blockDim.x) {
+            dst_loc[i] = sw_loc;
         }
     }
     __syncthreads();
@@ -1736,7 +1749,12 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     uint32_t* __restrict__ d_def_static_cnt,
     uint32_t lpw = 1u,
     uint32_t use_cas_claim = 0u,
-    ParseTraceRec* __restrict__ d_trace = nullptr)
+    ParseTraceRec* __restrict__ d_trace = nullptr,
+    uint32_t* __restrict__ d_ir_loc = nullptr,
+    DbgFuncMetaGPU* __restrict__ d_dbg_func_meta = nullptr,
+    DbgLocalVar* __restrict__ d_dbg_vars = nullptr,
+    uint32_t* __restrict__ d_dbg_var_bump = nullptr,
+    uint32_t dbg_var_cap = 0u)
 {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t w_in_blk = threadIdx.x >> 5;
@@ -1799,7 +1817,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.wave_ts = &ts;
         fc.pch_ts  = pch_ts.d_src ? &pch_ts : nullptr;
         fc.env = &d_envs[fj.tu_id];
-        fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false};
+        fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false, 0, d_ir_loc ? (d_ir_loc + ir_off) : nullptr, 0, 0};
         fc.sc  = my_sc;
         fc.local_hash_ptr   = my_lhash;
         fc.sym_cache_ptr    = my_scache;
@@ -1822,6 +1840,19 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (pdesc) pdesc->skel_ir_off = ir_off;
         d_meta[jid] = {ir_off, actual_ir, 0, 0};
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
+        if (d_dbg_func_meta) {
+            uint32_t v_off = 0u, v_cnt = 0u;
+            if (d_dbg_vars && d_dbg_var_bump && my_sc->num_dbg_vars > 0u) {
+                uint32_t want = my_sc->num_dbg_vars;
+                uint32_t off = atomicAdd(d_dbg_var_bump, want);
+                if (off <= dbg_var_cap && want <= dbg_var_cap - off) {
+                    for (uint32_t vi = 0u; vi < want; vi++) d_dbg_vars[off + vi] = my_sc->dbg_vars[vi];
+                    v_off = off;
+                    v_cnt = want;
+                }
+            }
+            d_dbg_func_meta[jid] = {fc.dbg_decl_loc, v_off, v_cnt, 0u, 0u, 0u, {0, 0, 0}};
+        }
         if (d_trace) {
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
             if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
@@ -1866,7 +1897,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.wave_ts = &ts;
         fc.pch_ts  = pch_ts.d_src ? &pch_ts : nullptr;
         fc.env = &d_envs[fj.tu_id];
-        fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false};
+        fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false, 0, d_ir_loc ? (d_ir_loc + ir_off) : nullptr, 0, 0};
         fc.sc  = my_sc;
         fc.local_hash_ptr   = my_lhash;
         fc.sym_cache_ptr    = my_scache;
@@ -2431,7 +2462,12 @@ void launch_parse_to_ir(
     const uint32_t* d_fallback_jids, uint32_t n_fallback,
     uint32_t* d_par_sched, DeferredLocalStaticInit* d_def_static,
     uint32_t* d_def_static_cnt, uint32_t lpw, uint32_t use_cas_claim,
-    ParseTraceRec* d_trace)
+    ParseTraceRec* d_trace,
+    uint32_t* d_ir_loc,
+    DbgFuncMetaGPU* d_dbg_func_meta,
+    DbgLocalVar* d_dbg_vars,
+    uint32_t* d_dbg_var_bump,
+    uint32_t dbg_var_cap)
 {
     if (grid_n == 0u) return;
     if (kern_model) {
@@ -2440,14 +2476,16 @@ void launch_parse_to_ir(
             d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, sm_cnt, d_sm_heavy, d_heavy_armed, par_phase,
             d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks, d_job_par_id, d_solo_ids,
             n_solo_total, n_solo_cap, solo_drain_lim, d_fallback_jids, n_fallback, d_par_sched,
-            d_def_static, d_def_static_cnt, lpw, use_cas_claim, d_trace);
+            d_def_static, d_def_static_cnt, lpw, use_cas_claim, d_trace,
+            d_ir_loc, d_dbg_func_meta, d_dbg_vars, d_dbg_var_bump, dbg_var_cap);
     } else {
         k_arch_d_parse_to_ir<false, false><<<grid_n, bdim>>>(
             ts, pch_ts, d_envs, d_jobs, d_sorted_job_idx, num_jobs, d_next_job, d_scratches,
             d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, sm_cnt, d_sm_heavy, d_heavy_armed, par_phase,
             d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks, d_job_par_id, d_solo_ids,
             n_solo_total, n_solo_cap, solo_drain_lim, d_fallback_jids, n_fallback, d_par_sched,
-            d_def_static, d_def_static_cnt, lpw, use_cas_claim, d_trace);
+            d_def_static, d_def_static_cnt, lpw, use_cas_claim, d_trace,
+            d_ir_loc, d_dbg_func_meta, d_dbg_vars, d_dbg_var_bump, dbg_var_cap);
     }
 }
 
@@ -2456,12 +2494,13 @@ void launch_par_stitch(
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta* d_meta, const ParFuncDesc* d_par_funcs, uint32_t n_par_funcs,
     const ParChunkResult* d_par_chunks, uint32_t* d_fallback_jids,
-    uint32_t* d_fallback_cnt)
+    uint32_t* d_fallback_cnt,
+    uint32_t* d_ir_loc)
 {
     if (n_par_funcs == 0u) return;
     k_par_stitch<<<n_par_funcs, 128>>>(
         d_src, d_envs, d_jobs, d_ir_arena, d_ir_bump, ir_arena_cap, d_meta,
-        d_par_funcs, n_par_funcs, d_par_chunks, d_fallback_jids, d_fallback_cnt);
+        d_par_funcs, n_par_funcs, d_par_chunks, d_fallback_jids, d_fallback_cnt, d_ir_loc);
 }
 
 void launch_par_local_static_init(

@@ -86,6 +86,8 @@ void print_usage(FILE* fp) {
         "  -o <file>              Output executable (or object file with -c)\n"
         "  -c                     Compile to .o object file(s) without linking\n"
         "  -O0/-O1/-O2/-O3/-Os    Set optimization level (-Ofast enables -O3 + -ffast-math)\n"
+        "  -g, -g1, -g0           Emit DWARF debug info (-g/-g2 full, -g1 line-tables-only, -g0 off)\n"
+        "  -s, -S                 Strip all symbols (-s/--strip-all) or debug info (-S/--strip-debug)\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
@@ -367,6 +369,16 @@ bool parse_linker_token(
         opt.link_flags.push_back(from_wl ? "-Wl,-export-dynamic" : "-rdynamic");
         return true;
     }
+    if (a == "-s" || a == "--strip-all") {
+        opt.strip_all = true;
+        opt.link_flags.push_back(from_wl ? ("-Wl," + a) : a);
+        return true;
+    }
+    if (a == "-S" || a == "--strip-debug") {
+        opt.strip_debug = true;
+        opt.link_flags.push_back(from_wl ? ("-Wl," + a) : a);
+        return true;
+    }
     if (from_wl) {
         // Inside -Wl,..., also recognize positional .o / .a / .so inputs (e.g. -Wl,--whole-archive,foo.a,--no-whole-archive)
         if (!a.empty() && a[0] != '-' &&
@@ -508,6 +520,22 @@ bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-ftree-vectorize" || a == "-fvectorize") { opt.compile_flags &= ~CF_NO_VECTORIZE; }
         else if (a == "-fomit-frame-pointer") { opt.compile_flags |= CF_OMIT_FRAME_PTR; }
         else if (a == "-fno-omit-frame-pointer") { opt.compile_flags &= ~CF_OMIT_FRAME_PTR; }
+        // Debug info flags (standard GCC/Clang last-flag-wins semantics)
+        else if (a == "-g0" || a == "-ggdb0") {
+            opt.compile_flags &= ~(CF_DEBUG_INFO | CF_DEBUG_LINE_ONLY);
+        }
+        else if (a == "-gno-record-gcc-switches") {
+            // Accepted GCC switch (no-op)
+        }
+        else if (a == "-g1" || a == "-ggdb1" || a == "-gline-tables-only") {
+            opt.compile_flags |= (CF_DEBUG_INFO | CF_DEBUG_LINE_ONLY);
+        }
+        else if (a == "-g" || a == "-g2" || a == "-g3" ||
+                 a == "-ggdb" || a == "-ggdb2" || a == "-ggdb3" ||
+                 a == "-gdwarf" || a == "-gdwarf-2" || a == "-gdwarf-3" ||
+                 a == "-gdwarf-4" || a == "-gdwarf-5") {
+            opt.compile_flags = (opt.compile_flags & ~CF_DEBUG_LINE_ONLY) | CF_DEBUG_INFO;
+        }
         else if (a == "-ansi" ||
                  a == "-std=c89" || a == "-std=c90" ||
                  a == "-std=iso9899:1990" || a == "-std=iso9899:199409") {

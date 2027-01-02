@@ -1,4 +1,5 @@
 #include "backend/ir/ir_opt_simd.hpp"
+#include "backend/ir/ir_loc_util.cuh"
 #include "core/x86_defs.hpp"
 #include <mutex>
 
@@ -6646,7 +6647,8 @@ __global__ void k_ir_opt_simd(
     uint32_t* __restrict__ d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* __restrict__ d_meta,
-    SimdWorkerScratch* __restrict__ d_wscr)
+    SimdWorkerScratch* __restrict__ d_wscr,
+    uint32_t* __restrict__ d_ir_loc)
 {
     uint32_t lane  = threadIdx.x & 31u;
     uint32_t g_wid = blockIdx.x * WARPS_PER_BLOCK + (threadIdx.x >> 5);
@@ -7278,6 +7280,12 @@ __global__ void k_ir_opt_simd(
             IrOp* dst_ops = d_ir_arena + dst_off;
             for (uint32_t i = lane; i < cur_n; i += 32u) dst_ops[i] = sc.work[i];
             __syncwarp();
+            if (d_ir_loc) {
+                arch_d::ir_loc_copy_approx(
+                    d_ir_loc + fm.ir_off, d_ir_loc + dst_off,
+                    (dst_off == fm.ir_off) ? reinterpret_cast<uint32_t*>(sc.out_buf) : nullptr,
+                    fm.ir_len, cur_n, lane);
+            }
             if (lane == 0u) {
                 d_meta[jid].ir_off = dst_off;
                 d_meta[jid].ir_len = cur_n;
@@ -7478,6 +7486,12 @@ __global__ void k_ir_opt_simd(
                         if (dst_off + new_n <= ir_arena_cap) {
                             IrOp* dst_ops = d_ir_arena + dst_off;
                             for (uint32_t i = lane; i < cur_n; i += 32u) dst_ops[i] = cur_ops[i];
+                            if (d_ir_loc) {
+                                const uint32_t* src_loc = d_ir_loc + cur_off;
+                                uint32_t* dst_loc = d_ir_loc + dst_off;
+                                for (uint32_t i = lane; i < cur_n; i += 32u) dst_loc[i] = src_loc[i];
+                                for (uint32_t i = cur_n + lane; i < new_n; i += 32u) dst_loc[i] = 0u;
+                            }
                             __syncwarp();
                             if (lane == 0u) {
                                 uint32_t tbl_pos = cur_n;
@@ -7557,7 +7571,8 @@ void launch_ir_opt_simd(
     IrFuncMeta* d_meta,
     DevBuf& scratch_buf,
     uint32_t wave_compile_flags,
-    const uint32_t* d_icf_canon)
+    const uint32_t* d_icf_canon,
+    uint32_t* d_ir_loc)
 {
     if (num_jobs == 0u) return;
     if (wave_compile_flags != 0u && !env_wants_simd(wave_compile_flags) && !env_wants_jtable(wave_compile_flags)) return;
@@ -7586,7 +7601,7 @@ void launch_ir_opt_simd(
     std::call_once(s_simd_once, []() { gpu_prefer_max_l1(k_ir_opt_simd); });
     k_ir_opt_simd<<<work_blocks, BLOCK_THREADS>>>(
         d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ctrl,
-        d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_w);
+        d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_w, d_ir_loc);
 
     if (d_icf_canon != nullptr && num_jobs > 1u) {
         k_sync_icf_dups_simd<<<(num_jobs + 255u) / 256u, 256u>>>(d_jobs, d_icf_canon, num_jobs, d_meta);

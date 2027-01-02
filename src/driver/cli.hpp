@@ -74,6 +74,8 @@ struct CliOpts {
     bool is_pthread           = false;
     bool no_dynamic_linker    = false;
     bool no_warn_rwx_segments = false;
+    bool strip_all            = false;
+    bool strip_debug          = false;
 
     // GPU Linker & Linux Kernel Packaging Options
     bool use_gpu_ld              = true;  // --gpu-ld (default ON)

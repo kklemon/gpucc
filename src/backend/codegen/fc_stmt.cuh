@@ -743,6 +743,7 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     uint32_t jmp_base = sc->if_jmp_sp;
     int n_end_jmps = 0;
     while (cur.pos < cur.end) {
+        a.set_loc(tag_cur_off(cur.tok_off()));
         cur.pos++; // consume 'if'
         if (cur.kind() == TK_LPAREN) {
             uint32_t cond_s = cur.pos + 1;
@@ -907,6 +908,7 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_stmt_while(int depth) {
+    if (cur.pos < cur.end) a.set_loc(tag_cur_off(cur.tok_off()));
     invalidate_mutated_locals(cur.pos, cur.end);
     cur.pos++; expect_tok(TK_LPAREN, "expected '(' after 'while'");
     uint32_t loop_top = a.pos;
@@ -959,6 +961,7 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         stmt_terminated = false;
         return;
     }
+    if (cur.pos < cur.end) a.set_loc(tag_cur_off(cur.tok_off()));
     expect_tok(TK_LPAREN, "expected '(' after 'while'");
     uint32_t cond_tok = cur.pos;
     ExprVal cv = gen_expr(depth + 1);
@@ -982,6 +985,7 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     cur.pos++; expect_tok(TK_LPAREN, "expected '(' after 'for'");
     push_scope();
     if (cur.kind() != TK_SEMI) {
+        a.set_loc(tag_cur_off(cur.tok_off()));
         if (is_local_or_global_type_start()) gen_local_decl(depth + 1);
         else { gen_expr(depth + 1); expect_tok(TK_SEMI, "expected ';' in 'for' statement"); }
     } else cur.pos++;
@@ -990,6 +994,7 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     uint32_t cond_pos = a.pos;
     uint32_t j_exit = UINT32_MAX;
     if (cur.kind() != TK_SEMI) {
+        a.set_loc(tag_cur_off(cur.tok_off()));
         uint32_t cond_tok = cur.pos;
         ExprVal cv = gen_expr(depth + 1);
         uint32_t cdt = ty_decay(*env, cv.type_id);
@@ -1025,6 +1030,7 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
         TokCursor saved = cur;
         cur.pos = inc_tok_start;
         cur.end = inc_tok_end;
+        a.set_loc(tag_cur_off(cur.tok_off()));
         gen_expr(depth + 1);
         cur = saved;
     }
@@ -1044,6 +1050,7 @@ __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __forceinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_stmt_return(int depth) {
     uint32_t ret_tok = cur.pos;
+    if (cur.pos < cur.end) a.set_loc(tag_cur_off(cur.tok_off()));
     cur.pos++;
     bool has_rv = (cur.kind() != TK_SEMI && cur.kind() != TK_RBRACE && cur.kind() != TK_EOF);
     bool ret_is_void = (ret_tid < env->max_types && env->types[ret_tid].kind == TY_VOID);
@@ -1219,6 +1226,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         k = cur.kind();
     }
     if (k == TK_SEMI) { cur.pos++; return; }
+    if (k != TK_LBRACE) a.set_loc(tag_cur_off(cur.tok_off()));
     if (k == TK_STATIC_ASSERT) {
         uint64_t pt0 = prof ? clock64() : 0ULL;
         gen_static_assert();
@@ -1414,6 +1422,9 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     lv_addr_slots[0] = lv_addr_slots[1] = lv_addr_slots[2] = lv_addr_slots[3] = 0;
     lv_addr_depth = 0;
     func_has_volatile = false;
+    sc->num_dbg_vars = 0u;
+    dbg_decl_loc = (cur.pos < cur.end) ? tag_cur_off(cur.tok_off()) : 0u;
+    a.set_loc(dbg_decl_loc);
     if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
     if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
     if (!tag_cache_ptr)   { tag_cache_ptr = sc->tag_cache; tag_cache_mask = 15u; }
@@ -1545,10 +1556,15 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
         }
 
         if (pr.name_len > 0) {
+            uint32_t prev_dv = sc->num_dbg_vars;
             add_local(pr.name_hash, pr.name_off, pr.name_len, pr.type_id, slot, 0);
             if (num_locals > 0) {
                 sc->local_const_mask[num_locals - 1] = pr.const_mask & 0x3Fu;
                 sc->local_flags[num_locals - 1]      = LVF_PARAM;
+            }
+            if (cf_has_full_debug(env->compile_flags) && sc->num_dbg_vars > prev_dv) {
+                sc->dbg_vars[sc->num_dbg_vars - 1u].kind        = (uint8_t)DBG_VAR_PARAM;
+                sc->dbg_vars[sc->num_dbg_vars - 1u].scope_depth = 1u;
             }
         }
     }
@@ -1664,6 +1680,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     }
 
     // Parse and compile function body `{ ... }`!
+    a.mark_prologue_end();
     gen_stmt(0);
 
     // Patch all goto statements to their target labels (scoped by inline_id so multiple inlined helpers don't collide!)
@@ -1696,6 +1713,7 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
     }
 
     // Epilogue (all return statements jump here!)
+    if (cur.end > 0u) a.set_loc(tag_cur_off(__ldg(cur.offs + cur.end - 1u)));
     uint32_t epi_pos = a.pos;
     for (uint32_t r = 0; r < num_rets; r++) a.patch_branch(sc->ret_patches[r], epi_pos);
     uint32_t leave_at = a.pos;

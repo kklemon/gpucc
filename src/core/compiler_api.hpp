@@ -4,8 +4,10 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include <memory>
 
 struct VramLinkArena;
+struct WaveDebugSnapshot;
 
 struct OutputSink {
     std::vector<std::string> paths;     // full output paths
@@ -111,6 +113,8 @@ struct BackendOpts {
     VramLinkArena*                  vram_link_arena   = nullptr;
     const uint32_t*                 wave_orig_indices = nullptr;
     const std::vector<std::string>* input_names       = nullptr;
+    const GpuVfs*                       vfs         = nullptr;
+    std::shared_ptr<WaveDebugSnapshot>  debug_snap; // populated by gpu_run_backend_arch_d when CF_DEBUG_INFO is set
 };
 
 void gpu_run_backend_arch_d(

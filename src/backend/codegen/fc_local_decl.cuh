@@ -826,6 +826,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
 
 template <typename AsmT, bool ENABLE_INLINE_ASM, bool KERNEL_MODEL>
 __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL>::gen_local_decl(int depth) {
+    if (cur.pos < cur.end) a.set_loc(tag_cur_off(cur.tok_off()));
     if (par_in_chunk && scope_depth <= par_root_scope_depth) {
         par_chunk_abort = true;
         return;
@@ -929,7 +930,13 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     if (num_locals > 0) {
                         sc->local_const_mask[num_locals - 1] = acm;
                         if (at_reg) sc->local_flags[num_locals - 1] |= LVF_REGISTER;
-                        if (at_constexpr) sc->local_flags[num_locals - 1] |= LVF_CONSTEXPR;
+                        if (at_constexpr) {
+                            sc->local_flags[num_locals - 1] |= LVF_CONSTEXPR;
+                            if (cf_has_full_debug(env->compile_flags) && l_kk == 1u && sc->num_dbg_vars > 0u) {
+                                sc->dbg_vars[sc->num_dbg_vars - 1u].kind = (uint8_t)DBG_VAR_CONST_VAL;
+                                sc->dbg_vars[sc->num_dbg_vars - 1u].const_val = l_kval;
+                            }
+                        }
                     }
                 }
             }
@@ -1893,7 +1900,13 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                     sc->local_vol_mask[num_locals - 1]   = (uint8_t)(vm & 0x3Fu);
                     if (vm != 0u || (dflags & SF_VOLATILE) != 0u) func_has_volatile = true;
                     if (dflags & SF_REGISTER) sc->local_flags[num_locals - 1] |= LVF_REGISTER;
-                    if (is_constexpr) sc->local_flags[num_locals - 1] |= LVF_CONSTEXPR;
+                    if (is_constexpr) {
+                        sc->local_flags[num_locals - 1] |= LVF_CONSTEXPR;
+                        if (cf_has_full_debug(env->compile_flags) && l_kk == 1u && sc->num_dbg_vars > 0u) {
+                            sc->dbg_vars[sc->num_dbg_vars - 1u].kind = (uint8_t)DBG_VAR_CONST_VAL;
+                            sc->dbg_vars[sc->num_dbg_vars - 1u].const_val = l_kval;
+                        }
+                    }
                     if (!has_double && nstars == 0) {
                         if (nlong >= 2) sc->local_flags[num_locals - 1] |= LVF_LLONG;
                         else if (nlong == 1) sc->local_flags[num_locals - 1] |= LVF_LONG;

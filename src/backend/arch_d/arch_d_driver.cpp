@@ -1,4 +1,5 @@
 #include "core/compiler_api.hpp"
+#include "core/dbg_ir.hpp"
 #include "driver/gpu_link_bridge.hpp"
 #include "core/gpu_primitives.hpp"
 #include "backend/arch_d/arch_d_pool.hpp"
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <unistd.h>
 #include <vector>
 
 namespace arch_d {
@@ -157,6 +159,13 @@ struct ArchDWaveState {
     bool      enable_icf = false;
     uint32_t* d_icf_canon = nullptr;
     uint8_t*  d_icf_ok = nullptr;
+
+    // Optional debug sidecars (ALL nullptr when !cf_has_debug(compile_flags))
+    uint32_t*       d_ir_loc        = nullptr;
+    DbgFuncMetaGPU* d_dbg_func_meta = nullptr;
+    DbgLocalVar*    d_dbg_vars      = nullptr;
+    uint32_t        dbg_var_cap     = 0u;
+    uint32_t*       d_ir_to_byte    = nullptr;
 };
 
 static void read_sym_name_for_trace(
@@ -889,6 +898,19 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     CUDA_CHECK(cudaMemsetAsync(S.d_bumps, 0, sizeof(uint32_t) * 6));
     CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 9, 0, sizeof(uint32_t)));
 
+    if (cf_has_debug(S.compile_flags)) {
+        S.d_ir_loc        = ad_ensure_pooled<uint32_t>(S.P.ir_loc, S.ir_arena_cap);
+        S.d_dbg_func_meta = S.P.dbg_func_meta.ensure<DbgFuncMetaGPU>(job_alloc);
+        CUDA_CHECK(cudaMemsetAsync(S.d_dbg_func_meta, 0, sizeof(DbgFuncMetaGPU) * job_alloc));
+        CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 40, 0, sizeof(uint32_t) * 2u));
+        if (cf_has_full_debug(S.compile_flags)) {
+            uint64_t want_v = (uint64_t)S.total_funcs * 32ULL + 16384ULL;
+            if (want_v > 16ULL * 1024ULL * 1024ULL) want_v = 16ULL * 1024ULL * 1024ULL;
+            S.dbg_var_cap = (uint32_t)want_v;
+            S.d_dbg_vars  = ad_ensure_pooled<DbgLocalVar>(S.P.dbg_vars, S.dbg_var_cap);
+        }
+    }
+
     int parse_carveout = 50;
     if (const char* cv_env = getenv("GPUCC_PARSE_CARVEOUT")) {
         int v = atoi(cv_env);
@@ -956,7 +978,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
     CUDA_CHECK(cudaMemsetAsync(d_par_sched, 0, sizeof(uint32_t) * (PAR_SCHED_HDR + PAR_MAX_FUNCS * 2u)));
     uint32_t* d_skel_order = d_par_sched + PAR_SCHED_HDR + PAR_MAX_FUNCS;
 
-    S.enable_icf = (getenv("GPUCC_NO_ICF") == nullptr) && (S.num_tus > 1u) && (S.total_funcs > 0u);
+    S.enable_icf = !cf_has_debug(S.compile_flags) && (getenv("GPUCC_NO_ICF") == nullptr) && (S.num_tus > 1u) && (S.total_funcs > 0u);
     IcfHtEntry* d_icf_ht      = nullptr;
     uint64_t*   d_icf_keys    = nullptr;
     uint8_t*    d_icf_has_dup = nullptr;
@@ -1059,7 +1081,9 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                 S.ts, S.pch_ts, S.d_envs, S.d_jobs, d_tu_order, S.total_funcs,
                 d_lean_stats + 18u, d_job_par_id, d_lean_bufs,
                 S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, lean_lpw, S.tr ? d_lean_stats : nullptr,
-                dual_lean_max_toks, lean_mode);
+                dual_lean_max_toks, lean_mode, nullptr, nullptr, nullptr,
+                S.d_ir_loc, S.d_dbg_func_meta, S.d_dbg_vars,
+                S.d_dbg_vars ? (S.d_bumps + 40) : nullptr, S.dbg_var_cap);
         }
         if (S.tr) CUDA_CHECK(cudaEventRecord(pe_skel));
 
@@ -1142,7 +1166,9 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                 S.sm_cnt, d_sm_heavy, d_heavy_armed, phase,
                 d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks,
                 d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
-                d_def_static, d_par_ctrl + 9, phase_arg, cas_cl, d_ptr);
+                d_def_static, d_par_ctrl + 9, phase_arg, cas_cl, d_ptr,
+                S.d_ir_loc, S.d_dbg_func_meta, S.d_dbg_vars,
+                S.d_dbg_vars ? (S.d_bumps + 40) : nullptr, S.dbg_var_cap);
         };
 
         static cudaStream_t s_lean_stream = nullptr;
@@ -1157,7 +1183,9 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
                 S.ts, S.pch_ts, S.d_envs, S.d_jobs, S.d_vals_out, S.total_funcs,
                 d_lean_stats + 18u, d_job_par_id, d_lean_bufs,
                 S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, lean_lpw, S.tr ? d_lean_stats : nullptr,
-                dual_lean_max_toks, 1u, S.d_bumps, d_lean_bail, d_lean_stats + 19u);
+                dual_lean_max_toks, 1u, S.d_bumps, d_lean_bail, d_lean_stats + 19u,
+                S.d_ir_loc, S.d_dbg_func_meta, S.d_dbg_vars,
+                S.d_dbg_vars ? (S.d_bumps + 40) : nullptr, S.dbg_var_cap);
             CUDA_CHECK(cudaEventRecord(s_lean_done, s_lean_stream));
         }
         bool use_two_stage = !enable_dual_lean && (heavy_wps > 0u) && (S.total_funcs >= 256u) &&
@@ -1196,7 +1224,7 @@ static void run_d1_parse_to_ir(ArchDWaveState& S, CompileProfile& prof) {
         if (n_par_funcs > 0) {
             arch_d::launch_par_stitch(
                 S.ts.d_src, S.d_envs, S.d_jobs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta,
-                d_par_funcs, raw_n_par_funcs, d_par_chunks, d_par_fallback, d_par_ctrl + 6);
+                d_par_funcs, raw_n_par_funcs, d_par_chunks, d_par_fallback, d_par_ctrl + 6, S.d_ir_loc);
             CUDA_CHECK(cudaMemcpy(&h_par_ctrl[6], d_par_ctrl + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             uint32_t n_fb = (h_par_ctrl[6] < PAR_MAX_FUNCS) ? h_par_ctrl[6] : PAR_MAX_FUNCS;
             if (n_fb > 0) {
@@ -1355,12 +1383,12 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
             arch_d::launch_ir_opt_inline_sroa(
                 S.warp_blocks, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
-                S.compile_flags, icf_canon);
+                S.compile_flags, icf_canon, S.d_ir_loc);
             if (S.tr) CUDA_CHECK(cudaEventRecord(oe_sroa));
             arch_d::launch_ir_opt_loop_tco(
                 S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
-                S.compile_flags);
+                S.compile_flags, S.d_ir_loc);
             if (S.tr) CUDA_CHECK(cudaEventRecord(oe_ltco));
             if (cf_opt_level(S.compile_flags) >= 3u &&
                 !(S.compile_flags & CF_NO_UNROLL_LOOPS) &&
@@ -1368,17 +1396,18 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
                 arch_d::launch_ir_opt_unroll(
                     S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
                     S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
-                    S.compile_flags);
+                    S.compile_flags, S.d_ir_loc);
             }
             if (S.tr) CUDA_CHECK(cudaEventRecord(oe_unr));
             arch_d::launch_ir_opt_cfg(
                 S.warp_blocks, S.ts, S.pch_ts, S.d_tus, S.num_tus, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
-                S.compile_flags);
+                S.compile_flags, S.d_ir_loc);
             if (S.tr) CUDA_CHECK(cudaEventRecord(oe_cfg));
             arch_d::launch_ir_opt_cmov_select(
                 S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
-                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch);
+                S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta, S.P.opt_scratch,
+                S.d_ir_loc);
             if (S.tr) CUDA_CHECK(cudaEventRecord(oe_cmov));
         } else if (S.tr) {
             CUDA_CHECK(cudaEventRecord(oe_sroa));
@@ -1389,12 +1418,12 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
         }
         arch_d::launch_opt_regalloc(
             S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs, S.ts.d_src, S.total_funcs,
-            S.d_bumps + 4, S.d_ir_arena, S.d_meta, d_otr);
+            S.d_bumps + 4, S.d_ir_arena, S.d_meta, d_otr, S.d_dbg_vars, S.d_dbg_func_meta);
         if (S.tr) CUDA_CHECK(cudaEventRecord(oe_ra));
         if (cf_opt_level(S.compile_flags) >= 2u) {
             arch_d::launch_ir_opt_post_ra_finish(
                 S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
-                S.total_funcs, S.d_ir_arena, S.d_meta, icf_canon);
+                S.total_funcs, S.d_ir_arena, S.d_meta, icf_canon, S.d_ir_loc);
         }
         if (S.tr) CUDA_CHECK(cudaEventRecord(oe_post));
         if (cf_opt_level(S.compile_flags) >= 2u &&
@@ -1402,7 +1431,7 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
             arch_d::launch_ir_opt_simd(
                 S.warp_blocks, S.d_jobs, S.d_vals_out, S.d_envs,
                 S.total_funcs, S.d_ir_arena, S.d_bumps + 1, S.ir_arena_cap, S.d_meta,
-                S.P.opt_scratch, S.compile_flags, icf_canon);
+                S.P.opt_scratch, S.compile_flags, icf_canon, S.d_ir_loc);
         }
     } else if (S.tr) {
         CUDA_CHECK(cudaEventRecord(oe_sroa));
@@ -1448,16 +1477,17 @@ static void run_d2_opt_regalloc(ArchDWaveState& S, CompileProfile& prof) {
 static void launch_d3_lower_x86_async(ArchDWaveState& S, cudaEvent_t ev0, cudaEvent_t ev1) {
     // Zero-sync dispatch: size d_ir_to_byte directly from S.ir_arena_cap so OptRA -> Lower
     // streams continuously without a mid-pipeline CPU sync, while async MiniPack runs concurrently!
-    uint32_t* d_ir_to_byte = ad_ensure_pooled<uint32_t>(S.P.ir_to_byte, S.ir_arena_cap + 16);
-    S.d_code_arena         = ad_ensure_pooled<uint8_t>(S.P.code_arena, S.code_arena_cap);
-    S.d_reloc_arena        = ad_ensure_pooled<RelocRec>(S.P.reloc_arena, S.reloc_arena_cap);
+    S.d_ir_to_byte  = ad_ensure_pooled<uint32_t>(S.P.ir_to_byte, S.ir_arena_cap + 16);
+    S.d_code_arena  = ad_ensure_pooled<uint8_t>(S.P.code_arena, S.code_arena_cap);
+    S.d_reloc_arena = ad_ensure_pooled<RelocRec>(S.P.reloc_arena, S.reloc_arena_cap);
 
     CUDA_CHECK(cudaEventRecord(ev0, 0));
     if (S.total_funcs > 0) {
         arch_d::launch_lower_x86(
             S.warp_blocks, S.d_jobs, S.d_vals_out, S.total_funcs, S.d_bumps + 5, S.d_ir_arena, S.d_meta,
-            d_ir_to_byte, S.d_code_arena, S.d_bumps + 2, S.code_arena_cap,
-            S.d_reloc_arena, S.d_bumps + 3, S.reloc_arena_cap);
+            S.d_ir_to_byte, S.d_code_arena, S.d_bumps + 2, S.code_arena_cap,
+            S.d_reloc_arena, S.d_bumps + 3, S.reloc_arena_cap,
+            cf_has_debug(S.compile_flags));
         if (S.enable_icf) {
             const TuEnv* d_pch_envs_ptr = S.use_pch ? (const TuEnv*)S.pch->d_pch_envs : nullptr;
             arch_d::launch_icf_scatter_code(
@@ -2111,6 +2141,150 @@ static void run_d4_emit_elf_and_d2h(
     }
 }
 
+static void populate_wave_debug_snapshot(
+    ArchDWaveState& S,
+    const CompiledObjResult& out,
+    BackendOpts* bopt)
+{
+    if (!bopt || !cf_has_debug(S.compile_flags)) return;
+    const bool full_dbg = cf_has_full_debug(S.compile_flags);
+
+    uint32_t h_ir_used = 0u;
+    CUDA_CHECK(cudaMemcpy(&h_ir_used, S.d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (h_ir_used > S.ir_arena_cap) h_ir_used = S.ir_arena_cap;
+
+    uint32_t line_cap = (h_ir_used > 0u) ? (h_ir_used + 64u) : 64u;
+    GpuLineSample* d_line_samples = nullptr;
+    if (S.total_funcs > 0u && S.d_ir_loc && S.d_ir_to_byte && S.d_code_arena && S.d_dbg_func_meta) {
+        d_line_samples = ad_ensure_pooled<GpuLineSample>(S.P.line_samples, line_cap);
+        CUDA_CHECK(cudaMemsetAsync(S.d_bumps + 41, 0, sizeof(uint32_t)));
+        arch_d::launch_compact_func_line_samples(
+            S.total_funcs, S.d_jobs, S.d_meta, S.d_ir_loc, S.d_ir_to_byte, S.d_code_arena,
+            S.d_dbg_func_meta, d_line_samples, S.d_bumps + 41, line_cap);
+    }
+
+    uint32_t h_dbg_cnts[2] = {0u, 0u};
+    CUDA_CHECK(cudaMemcpy(h_dbg_cnts, S.d_bumps + 40, sizeof(uint32_t) * 2u, cudaMemcpyDeviceToHost));
+    uint32_t var_cnt  = (full_dbg && S.d_dbg_vars) ? std::min(h_dbg_cnts[0], S.dbg_var_cap) : 0u;
+    uint32_t line_cnt = d_line_samples ? std::min(h_dbg_cnts[1], line_cap) : 0u;
+
+    std::vector<GpuLineSample> h_all_lines(line_cnt);
+    if (line_cnt > 0u) {
+        CUDA_CHECK(cudaMemcpy(h_all_lines.data(), d_line_samples, sizeof(GpuLineSample) * line_cnt, cudaMemcpyDeviceToHost));
+    }
+    std::vector<DbgLocalVar> h_all_vars(var_cnt);
+    if (var_cnt > 0u) {
+        CUDA_CHECK(cudaMemcpy(h_all_vars.data(), S.d_dbg_vars, sizeof(DbgLocalVar) * var_cnt, cudaMemcpyDeviceToHost));
+    }
+
+    std::vector<TuDesc> h_tus(S.num_tus);
+    std::vector<TuEnv>  h_envs_post(S.num_tus);
+    CUDA_CHECK(cudaMemcpy(h_tus.data(), S.d_tus, sizeof(TuDesc) * S.num_tus, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_envs_post.data(), S.d_envs, sizeof(TuEnv) * S.num_tus, cudaMemcpyDeviceToHost));
+
+    std::vector<FuncJob>        h_jobs(S.total_funcs);
+    std::vector<DbgFuncMetaGPU> h_dbg_fmeta(S.total_funcs);
+    if (S.total_funcs > 0u) {
+        CUDA_CHECK(cudaMemcpy(h_jobs.data(), S.d_jobs, sizeof(FuncJob) * S.total_funcs, cudaMemcpyDeviceToHost));
+        if (S.d_dbg_func_meta) {
+            CUDA_CHECK(cudaMemcpy(h_dbg_fmeta.data(), S.d_dbg_func_meta,
+                                  sizeof(DbgFuncMetaGPU) * S.total_funcs, cudaMemcpyDeviceToHost));
+        }
+    }
+
+    auto snap = std::make_shared<WaveDebugSnapshot>();
+    if (S.ts.d_src && S.ts.src_size > 0u) {
+        snap->wave_src.resize(S.ts.src_size);
+        CUDA_CHECK(cudaMemcpy(snap->wave_src.data(), S.ts.d_src, S.ts.src_size, cudaMemcpyDeviceToHost));
+    }
+    if (S.use_pch && S.pch_ts.d_src && S.pch_ts.src_size > 0u) {
+        snap->pch_src.resize(S.pch_ts.src_size);
+        CUDA_CHECK(cudaMemcpy(snap->pch_src.data(), S.pch_ts.d_src, S.pch_ts.src_size, cudaMemcpyDeviceToHost));
+    }
+
+    char cwd_buf[4096] = {};
+    std::string comp_dir = (::getcwd(cwd_buf, sizeof(cwd_buf) - 1) != nullptr) ? std::string(cwd_buf) : std::string(".");
+
+    snap->tus.resize(S.num_tus);
+    for (uint32_t t = 0u; t < S.num_tus; t++) {
+        const TuDesc& td = h_tus[t];
+        const TuEnv&  e  = h_envs_post[t];
+        TuDebugSnapshot& tu = snap->tus[t];
+        tu.tu_id         = t;
+        tu.vfs_file_id   = td.vfs_file_id;
+        tu.compile_flags = e.compile_flags;
+        tu.pp_off        = td.pp_off;
+        tu.pp_len        = td.pp_len;
+        tu.text_size     = (t < out.tu_text_size.size()) ? out.tu_text_size[t] : 0u;
+        tu.comp_dir      = comp_dir;
+        uint32_t orig_idx = bopt->wave_orig_indices ? bopt->wave_orig_indices[t] : t;
+        if (bopt->input_names && orig_idx < bopt->input_names->size()) {
+            tu.primary_file = (*bopt->input_names)[orig_idx];
+        }
+
+        uint32_t nsyms = (e.num_syms <= e.max_syms) ? e.num_syms : e.max_syms;
+        tu.syms.resize(nsyms);
+        if (nsyms > 0u && e.syms) {
+            CUDA_CHECK(cudaMemcpy(tu.syms.data(), e.syms, sizeof(SymRec) * nsyms, cudaMemcpyDeviceToHost));
+        }
+        uint32_t ssz = (e.synth_used <= e.synth_cap) ? e.synth_used : e.synth_cap;
+        tu.synth_names.resize(ssz);
+        if (ssz > 0u && e.synth_names) {
+            CUDA_CHECK(cudaMemcpy(tu.synth_names.data(), e.synth_names, ssz, cudaMemcpyDeviceToHost));
+        }
+        if (full_dbg) {
+            uint32_t nty = (e.num_types <= e.max_types) ? e.num_types : e.max_types;
+            tu.types.resize(nty);
+            if (nty > 0u && e.types) {
+                CUDA_CHECK(cudaMemcpy(tu.types.data(), e.types, sizeof(TypeRec) * nty, cudaMemcpyDeviceToHost));
+            }
+            uint32_t nfi = (e.num_fields <= e.max_fields) ? e.num_fields : e.max_fields;
+            tu.fields.resize(nfi);
+            if (nfi > 0u && e.fields) {
+                CUDA_CHECK(cudaMemcpy(tu.fields.data(), e.fields, sizeof(FieldRec) * nfi, cudaMemcpyDeviceToHost));
+            }
+            uint32_t npa = (e.num_params <= e.max_params) ? e.num_params : e.max_params;
+            tu.params.resize(npa);
+            if (npa > 0u && e.params) {
+                CUDA_CHECK(cudaMemcpy(tu.params.data(), e.params, sizeof(FuncParamRec) * npa, cudaMemcpyDeviceToHost));
+            }
+        }
+
+        tu.funcs.reserve(td.func_count);
+        for (uint32_t j = 0u; j < td.func_count; j++) {
+            uint32_t jid = td.func_start + j;
+            if (jid >= S.total_funcs) break;
+            const FuncJob& fj = h_jobs[jid];
+            if ((fj.func_flags & (16u | 64u)) != 0u || fj.code_len == 0u) continue;
+            const DbgFuncMetaGPU& dm = h_dbg_fmeta[jid];
+
+            DbgFuncRec fr{};
+            fr.sym_id        = fj.sym_id;
+            fr.code_off      = fj.text_sec_off;
+            fr.code_len      = fj.code_len;
+            fr.decl_loc      = dm.decl_loc;
+            fr.has_frame_ptr = dm.has_frame_ptr;
+            fr.line_start    = (uint32_t)tu.line_samples.size();
+            if (dm.line_count > 0u && dm.line_start <= line_cnt && dm.line_count <= line_cnt - dm.line_start) {
+                tu.line_samples.insert(tu.line_samples.end(),
+                                       h_all_lines.begin() + dm.line_start,
+                                       h_all_lines.begin() + dm.line_start + dm.line_count);
+                fr.line_count = dm.line_count;
+            }
+            fr.var_start = (uint32_t)tu.local_vars.size();
+            if (full_dbg && dm.var_count > 0u && dm.var_start <= var_cnt && dm.var_count <= var_cnt - dm.var_start) {
+                tu.local_vars.insert(tu.local_vars.end(),
+                                     h_all_vars.begin() + dm.var_start,
+                                     h_all_vars.begin() + dm.var_start + dm.var_count);
+                fr.var_count = dm.var_count;
+            }
+            tu.funcs.push_back(fr);
+        }
+    }
+
+    bopt->debug_snap = std::move(snap);
+}
+
 } // namespace
 
 void gpu_run_backend_arch_d(
@@ -2176,7 +2350,7 @@ void gpu_run_backend_arch_d(
     }
 
     if (S.num_tus >= 256u) {
-        if (cf_opt_level(S.compile_flags) < 2u) {
+        if (cf_opt_level(S.compile_flags) < 2u && !cf_has_full_debug(S.compile_flags)) {
             ad_release_pooled(S.P.fields);
             ad_release_pooled(S.P.params);
         }
@@ -2188,8 +2362,10 @@ void gpu_run_backend_arch_d(
     }
     run_d2_opt_regalloc(S, prof);
     if (S.num_tus >= 256u && cf_opt_level(S.compile_flags) >= 2u) {
-        ad_release_pooled(S.P.fields);
-        ad_release_pooled(S.P.params);
+        if (!cf_has_full_debug(S.compile_flags)) {
+            ad_release_pooled(S.P.fields);
+            ad_release_pooled(S.P.params);
+        }
         S.P.opt_scratch.release();
     }
 
@@ -2228,6 +2404,10 @@ void gpu_run_backend_arch_d(
         finish_d3_lower_x86(S, prof, mp_st.ev_low0, mp_st.ev_low1, true);
     }
 
+    if (cf_has_debug(S.compile_flags) && bopt) {
+        populate_wave_debug_snapshot(S, out, bopt);
+    }
+
     // On wide single/dual waves (>= 650 TUs), release large ephemeral codegen/ELF arenas after D2H
     // so the next warm-daemon wave's PP transient scratch fits cleanly without OOM on 24 GB GPUs.
     if (S.num_tus >= 256u) {
@@ -2235,6 +2415,15 @@ void gpu_run_backend_arch_d(
         ad_release_pooled(S.P.ir_to_byte);
         ad_release_pooled(S.P.code_arena);
         ad_release_pooled(S.P.reloc_arena);
+        if (cf_has_debug(S.compile_flags)) {
+            ad_release_pooled(S.P.ir_loc);
+            ad_release_pooled(S.P.dbg_vars);
+            ad_release_pooled(S.P.line_samples);
+            if (cf_has_full_debug(S.compile_flags)) {
+                ad_release_pooled(S.P.fields);
+                ad_release_pooled(S.P.params);
+            }
+        }
         if (!keep_elf_buf_in_vram) ad_release_pooled(S.P.elf_buf);
     }
 }

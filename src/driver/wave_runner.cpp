@@ -1571,15 +1571,16 @@ int run_compile_impl(
 
         reset_diag();
         BackendOpts bopt{};
-        bopt.dump_ir    = opt.dump_ir;
-        bopt.skip_elf   = skip_elf || had_error;
-        bopt.verify_ir  = do_verify_ir;
-        bopt.verify_elf = do_verify_elf;
-        bopt.diag       = diag_arena;
+        bopt.dump_ir           = opt.dump_ir;
+        bopt.skip_elf          = skip_elf || had_error;
+        bopt.verify_ir         = do_verify_ir;
+        bopt.verify_elf        = do_verify_elf;
+        bopt.diag              = diag_arena;
+        bopt.vfs               = &vfs_res.vfs;
+        bopt.wave_orig_indices = wave_orig_idx.data();
+        bopt.input_names       = &opt.inputs;
         if (in_vram_mode && !bopt.skip_elf) {
-            bopt.vram_link_arena   = vram_arena;
-            bopt.wave_orig_indices = wave_orig_idx.data();
-            bopt.input_names       = &opt.inputs;
+            bopt.vram_link_arena = vram_arena;
         }
 
         gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,

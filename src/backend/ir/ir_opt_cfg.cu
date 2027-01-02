@@ -1,4 +1,5 @@
 #include "backend/ir/ir_opt_cfg.hpp"
+#include "backend/ir/ir_loc_util.cuh"
 #include "core/x86_defs.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -3789,7 +3790,7 @@ __device__ __noinline__ bool run_push_pop_elim(IrOp* ops, uint32_t n, uint32_t l
 // Fallthrough-Jump Elimination, Jump Threading & Exact `IR_NOP` Compaction (32-lane parallel!)
 // ============================================================
 __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
-    IrOp* ops, uint32_t n, uint32_t lane, CfgWorkerScratch& wsc)
+    IrOp* ops, uint32_t n, uint32_t lane, CfgWorkerScratch& wsc, uint32_t* loc = nullptr)
 {
     if (n < 4u || n > MAX_OPT_IR_OPS) return n;
 
@@ -3858,6 +3859,7 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
             ops[k] = o;
         }
         __syncwarp();
+        if (loc) arch_d::ir_loc_compact_inplace(loc, n, new_n, wsc.idx_map, lane);
         // Second compact pass ONLY if a fallthrough `IR_JMP` was just turned into `IR_NOP` (rare, ~15 Kclk!)
         if (__any_sync(0xFFFFFFFFu, has_ft != 0u)) {
             uint32_t out2 = 0u;
@@ -3892,6 +3894,7 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
                     ops[k] = o;
                 }
                 __syncwarp();
+                if (loc) arch_d::ir_loc_compact_inplace(loc, new_n, out2, wsc.idx_map, lane);
                 new_n = out2;
             }
         }
@@ -4620,7 +4623,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
     uint32_t* __restrict__ d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* __restrict__ d_meta,
-    CfgWorkerScratch* __restrict__ d_wscratch)
+    CfgWorkerScratch* __restrict__ d_wscratch,
+    uint32_t* __restrict__ d_ir_loc)
 {
     __shared__ CfgWarpSmem s_smem[WARPS_PER_BLOCK];
     uint32_t lane    = threadIdx.x & 31u;
@@ -4738,7 +4742,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
             }
 
             if (pruned_unreach || cfg_chg || ir_chg || did_dce0 || did_slot_dse || did_dce1 || did_pp || did_dce2) {
-                n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+                n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + d_meta[jid].ir_off) : nullptr);
             }
 
             if (!cfg_pruned_bb && !(ir_chg && n <= MAX_OPT_IR_OPS)) break;
@@ -4769,6 +4773,10 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
                         if (new_n <= orig_n) {
                             for (uint32_t k = lane; k < new_n; k += 32u) ops[k] = wsc.buf[k];
                             __syncwarp();
+                            if (d_ir_loc) {
+                                uint32_t* my_loc = d_ir_loc + d_meta[jid].ir_off;
+                                arch_d::ir_loc_copy_approx(my_loc, my_loc, reinterpret_cast<uint32_t*>(wsc.buf), n, new_n, lane);
+                            }
                             n = new_n;
                         } else {
                             uint32_t new_off = UINT32_MAX;
@@ -4781,6 +4789,10 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
                                 IrOp* dst_ops = d_ir_arena + new_off;
                                 for (uint32_t k = lane; k < new_n; k += 32u) dst_ops[k] = wsc.buf[k];
                                 __syncwarp();
+                                if (d_ir_loc) {
+                                    uint32_t old_off = d_meta[jid].ir_off;
+                                    arch_d::ir_loc_copy_approx(d_ir_loc + old_off, d_ir_loc + new_off, nullptr, n, new_n, lane);
+                                }
                                 ops = dst_ops;
                                 n = new_n;
                                 orig_n = new_n;
@@ -4802,7 +4814,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cfg(
                             classify_rbp_slots(ops, n, lane, sm);
                             run_bb_liveness_and_dce(ops, n, jt_bbs2, lane, sm, wsc, true, true);
                         }
-                        n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+                        n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + d_meta[jid].ir_off) : nullptr);
                     }
                 }
             }
@@ -4834,7 +4846,8 @@ void launch_ir_opt_cfg(
     uint32_t ir_arena_cap,
     IrFuncMeta* d_meta,
     DevBuf& scratch_buf,
-    uint32_t wave_compile_flags)
+    uint32_t wave_compile_flags,
+    uint32_t* d_ir_loc)
 {
     if (num_jobs == 0u || num_tus == 0u) return;
     if (wave_compile_flags != 0u &&
@@ -4875,7 +4888,7 @@ void launch_ir_opt_cfg(
     std::call_once(s_cfg_once, []() { gpu_prefer_max_l1(k_ir_opt_cfg); });
     k_ir_opt_cfg<<<work_blocks, BLOCK_THREADS>>>(
         ts, pch_ts, d_tus, d_jobs, d_sorted_job_idx, d_envs, num_jobs,
-        d_ctrl + 1u, d_tu_vol_flags, d_pch_vol_flag, d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc);
+        d_ctrl + 1u, d_tu_vol_flags, d_pch_vol_flag, d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_ir_loc);
 }
 
 } // namespace arch_d

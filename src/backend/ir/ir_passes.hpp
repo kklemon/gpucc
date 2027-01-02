@@ -1,5 +1,6 @@
 #pragma once
 #include "core/c_types.hpp"
+#include "core/dbg_ir.hpp"
 #include "core/ir_op.hpp"
 #include "core/types.hpp"
 #include "core/x86_defs.hpp"
@@ -32,7 +33,9 @@ void launch_opt_regalloc(
     uint32_t* d_next_job,
     IrOp* d_ir_arena,
     IrFuncMeta* d_meta,
-    OptTraceRec* d_opt_tr = nullptr);
+    OptTraceRec* d_opt_tr = nullptr,
+    DbgLocalVar* d_dbg_vars = nullptr,
+    const DbgFuncMetaGPU* d_dbg_func_meta = nullptr);
 
 void launch_lower_x86(
     uint32_t warp_blocks,
@@ -48,6 +51,19 @@ void launch_lower_x86(
     uint32_t code_arena_cap,
     RelocRec* d_reloc_arena,
     uint32_t* d_reloc_bump,
-    uint32_t reloc_arena_cap);
+    uint32_t reloc_arena_cap,
+    bool record_ir_to_byte = false);
+
+void launch_compact_func_line_samples(
+    uint32_t num_jobs,
+    const FuncJob* d_jobs,
+    const IrFuncMeta* d_meta,
+    const uint32_t* d_ir_loc,
+    const uint32_t* d_ir_to_byte,
+    const uint8_t* d_code_arena,
+    DbgFuncMetaGPU* d_dbg_func_meta,
+    GpuLineSample* d_line_samples,
+    uint32_t* d_line_bump,
+    uint32_t line_cap);
 
 } // namespace arch_d

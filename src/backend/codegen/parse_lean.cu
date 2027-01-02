@@ -86,6 +86,9 @@ struct LeanWarpBuf {
     uint64_t       goto_nh[LEAN_MAX_GOTOS];
     uint32_t       goto_ir[LEAN_MAX_GOTOS];
     LeanCase       sw_cases[LEAN_MAX_CASES];
+    // Optional debug sidecar (touched ONLY when d_ir_loc != nullptr / cf_has_full_debug!)
+    uint32_t       loc_ops[LEAN_MAX_IR_OPS];
+    DbgLocalVar    dbg_vars[LEAN_MAX_LOCALS];
 };
 
 struct LeanCompiler {
@@ -111,6 +114,15 @@ struct LeanCompiler {
     bool            in_switch;
     bool            bail;
     uint8_t         bail_reason;
+    bool            in_pch;
+    bool            track_loc;
+    uint32_t        dbg_decl_loc;
+    uint32_t        n_dbg_vars;
+
+    __device__ __forceinline__ uint32_t tag_off(uint32_t off) const {
+        if (in_pch && !(off & 0xC0000000u)) return off | DBG_LOC_PCH_BIT;
+        return off;
+    }
 
     uint32_t        nloc;
     uint32_t        sdep;
@@ -1315,6 +1327,7 @@ struct LeanCompiler {
 
     __device__ __noinline__ void gen_local_decl(int depth) {
         if (bail || depth > 24) { fail(8u); return; }
+        if (pos < end) a.set_loc(tag_off(__ldg(offs + pos)));
         LeanType base_ty = parse_base_type(false);
         if (bail) return;
         while (!bail && pos < end) {
@@ -1325,9 +1338,12 @@ struct LeanCompiler {
             }
             if (dty.ptr > 4u || kind() != TK_IDENT) { fail(6u); return; }
             uint64_t nh = __ldg(vals + pos);
+            uint32_t no = __ldg(offs + pos);
+            uint32_t nl = __ldg(lens + pos);
             pos++;
             skip_attrs();
             uint8_t is_arr = 0u;
+            uint32_t arr_len_val = 0u;
             uint32_t alloc_sz = 8u, alloc_al = 8u;
             if (kind() == TK_LBRACK) {
                 pos++;
@@ -1339,6 +1355,7 @@ struct LeanCompiler {
                 if (esz == 0u || esz > 64u) { fail(6u); return; }
                 alloc_sz = (uint32_t)arr_n * esz;
                 alloc_al = (alloc_sz >= 16u) ? 16u : 8u;
+                arr_len_val = (uint32_t)arr_n;
                 is_arr = 1u;
             } else if (!is_scalar(dty)) {
                 const TypeRec& st = env->types[dty.tid];
@@ -1354,6 +1371,31 @@ struct LeanCompiler {
             if (nloc >= LEAN_MAX_LOCALS) { fail(6u); return; }
             int32_t slot = alloc_stack(alloc_sz, alloc_al);
             add_local_lean(nh, dty, slot, alloc_sz, is_arr);
+            if (cf_has_full_debug(env->compile_flags) && nl > 0u && n_dbg_vars < LEAN_MAX_LOCALS) {
+                const char* nm_p = src + no;
+                bool is_synth = (nl >= 2u && nm_p[0] == '_' && nm_p[1] == '_');
+                if (!is_synth) {
+                    uint32_t full_tid = dty.tid;
+                    for (uint8_t pp = 0u; pp < dty.ptr; pp++) full_tid = tu_make_ptr(*env, full_tid);
+                    if (is_arr) {
+                        TypeRec at{};
+                        at.kind = TY_ARRAY; at.is_complete = 1; at.size = alloc_sz;
+                        at.align = (uint16_t)alloc_al; at.base = full_tid; at.array_len = arr_len_val;
+                        full_tid = tu_alloc_type(*env, at);
+                    }
+                    uint32_t tno = tag_off(no);
+                    DbgLocalVar& dv = wb->dbg_vars[n_dbg_vars++];
+                    dv.name_off    = tno;
+                    dv.name_len    = nl;
+                    dv.type_id     = full_tid;
+                    dv.rbp_off     = slot;
+                    dv.decl_loc    = tno;
+                    dv.kind        = (uint8_t)DBG_VAR_STACK_LOCAL;
+                    dv.reg_dwarf   = 0xFFu;
+                    dv.scope_depth = (uint16_t)(sdep > 0u ? sdep : 1u);
+                    dv.const_val   = 0LL;
+                }
+            }
             if (match_tk(TK_ASSIGN)) {
                 if (kind() == TK_LBRACE) {
                     // Support `{ 0 }` or `{}` zero-initialization up to 256 bytes!
@@ -1389,6 +1431,7 @@ struct LeanCompiler {
         while (kind() == TK_EXTENSION) pos++;
         uint8_t k = kind();
         if (k == TK_SEMI) { pos++; return; }
+        if (k != TK_LBRACE && pos < end) a.set_loc(tag_off(__ldg(offs + pos)));
         if (k == TK_LBRACE) {
             pos++;
             if (sdep >= LEAN_MAX_SCOPES) { fail(8u); return; }
@@ -1476,6 +1519,7 @@ struct LeanCompiler {
             for (uint32_t i = cs; i < ncnt; i++) a.patch_branch(wb->cnt_p[i], cpos);
             ncnt = cs;
             expect(TK_WHILE);
+            if (pos < end) a.set_loc(tag_off(__ldg(offs + pos)));
             expect(TK_LPAREN);
             uint32_t c_ir = a.pos;
             LeanVal cv = gen_expr(depth + 1);
@@ -1524,12 +1568,14 @@ struct LeanCompiler {
             if (bail || sdep >= LEAN_MAX_SCOPES || ldep >= LEAN_MAX_LOOPS) { fail(8u); return; }
             wb->sbase[sdep++] = nloc;
             if (kind() != TK_SEMI) {
+                a.set_loc(tag_off(__ldg(offs + pos)));
                 if (is_type_start()) gen_local_decl(depth + 1);
                 else { gen_expr(depth + 1); expect(TK_SEMI); }
             } else pos++;
             uint32_t cond_pos = a.pos;
             uint32_t jf = UINT32_MAX;
             if (kind() != TK_SEMI) {
+                a.set_loc(tag_off(__ldg(offs + pos)));
                 LeanVal cv = gen_expr(depth + 1);
                 if (bail || !is_scalar(cv.ty)) { fail(9u); return; }
                 jf = emit_branch_cond(cv.ty, true);
@@ -1557,6 +1603,7 @@ struct LeanCompiler {
             if (!bail && inc_tok < inc_end) {
                 uint32_t save_p = pos, save_e = end;
                 pos = inc_tok; end = inc_end;
+                a.set_loc(tag_off(__ldg(offs + pos)));
                 gen_expr(depth + 1);
                 pos = save_p; end = save_e;
             }
@@ -1705,7 +1752,10 @@ struct LeanCompiler {
         if (ret_ty.ptr == 0u && env->types[ret_ty.tid].kind != TY_VOID && !is_scalar(ret_ty)) { fail(1u); return false; }
 
         func_sym_id = fj.sym_id;
-        a = {wb->ops, 0u, LEAN_MAX_IR_OPS, 0u, false};
+        a = {wb->ops, 0u, LEAN_MAX_IR_OPS, 0u, false, 0u, track_loc ? wb->loc_ops : nullptr, 0u, 0u};
+        dbg_decl_loc = (pos < end) ? tag_off(__ldg(offs + pos)) : 0u;
+        n_dbg_vars = 0u;
+        a.set_loc(dbg_decl_loc);
         frame_used = 0;
         rt_ops = 0;
         in_switch = false;
@@ -1742,10 +1792,28 @@ struct LeanCompiler {
             }
             if (pr.name_len > 0u) {
                 add_local_lean(pr.name_hash, pty, slot, type_size(pty), 0u);
+                if (cf_has_full_debug(env->compile_flags) && n_dbg_vars < LEAN_MAX_LOCALS) {
+                    uint32_t tno = tag_off(pr.name_off);
+                    const char* nm_p = tu_str_ptr(*env, wave_src, tno);
+                    bool is_synth = (pr.name_len >= 2u && nm_p && nm_p[0] == '_' && nm_p[1] == '_');
+                    if (!is_synth) {
+                        DbgLocalVar& dv = wb->dbg_vars[n_dbg_vars++];
+                        dv.name_off    = tno;
+                        dv.name_len    = pr.name_len;
+                        dv.type_id     = pr.type_id;
+                        dv.rbp_off     = slot;
+                        dv.decl_loc    = (tno & 0x80000000u) ? dbg_decl_loc : tno;
+                        dv.kind        = (uint8_t)DBG_VAR_PARAM;
+                        dv.reg_dwarf   = 0xFFu;
+                        dv.scope_depth = 1u;
+                        dv.const_val   = 0LL;
+                    }
+                }
             }
         }
 
         if (kind() != TK_LBRACE) { fail(2u); return false; }
+        a.mark_prologue_end();
         gen_stmt(0);
         if (bail || a.overflow || pos != end) return false;
 
@@ -1766,6 +1834,7 @@ struct LeanCompiler {
                 a.mov_ri32(RAX, 0u);
             }
         }
+        if (end > 0u) a.set_loc(tag_off(__ldg(offs + end - 1u)));
         uint32_t epil = a.pos;
         for (uint32_t i = 0; i < nret; i++) a.patch_branch(wb->ret_p[i], epil);
         a.leave();
@@ -1833,7 +1902,12 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
     uint32_t dual_mode = 0u,
     const uint32_t* __restrict__ d_front_cursor = nullptr,
     uint32_t* __restrict__ d_lean_bail = nullptr,
-    uint32_t* __restrict__ d_lean_bail_cnt = nullptr)
+    uint32_t* __restrict__ d_lean_bail_cnt = nullptr,
+    uint32_t* __restrict__ d_ir_loc = nullptr,
+    DbgFuncMetaGPU* __restrict__ d_dbg_func_meta = nullptr,
+    DbgLocalVar* __restrict__ d_dbg_vars = nullptr,
+    uint32_t* __restrict__ d_dbg_var_bump = nullptr,
+    uint32_t dbg_var_cap = 0u)
 {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t wid  = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -1936,6 +2010,8 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                 lc.is_kern  = (lc.env->compile_flags & CF_KERNEL_MODEL) != 0;
                 lc.bail     = false;
                 lc.bail_reason = 0u;
+                lc.in_pch    = in_pch;
+                lc.track_loc = (d_ir_loc != nullptr);
 
                 bool reuse_c = (fj_ro.tu_id == prev_tu);
                 prev_tu = fj_ro.tu_id;
@@ -1947,6 +2023,19 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                         ir_off = off;
                         d_meta[jid] = {off, n, 0, 0};
                         d_jobs[jid].error_code = 0;
+                        if (d_dbg_func_meta) {
+                            uint32_t v_off = 0u, v_cnt = 0u;
+                            if (d_dbg_vars && d_dbg_var_bump && lc.n_dbg_vars > 0u) {
+                                uint32_t want = lc.n_dbg_vars;
+                                uint32_t vo = atomicAdd(d_dbg_var_bump, want);
+                                if (vo <= dbg_var_cap && want <= dbg_var_cap - vo) {
+                                    for (uint32_t vi = 0u; vi < want; vi++) d_dbg_vars[vo + vi] = my_wb->dbg_vars[vi];
+                                    v_off = vo;
+                                    v_cnt = want;
+                                }
+                            }
+                            d_dbg_func_meta[jid] = {lc.dbg_decl_loc, v_off, v_cnt, 0u, 0u, 0u, {0, 0, 0}};
+                        }
                         if (!is_dual) d_job_par_id[jid] = 0xFFFFFFFCu;
                         if (d_lean_stats) atomicAdd(&d_lean_stats[0], 1u);
                     } else if (is_dual && d_lean_bail && d_lean_bail_cnt) {
@@ -1967,6 +2056,11 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                 IrOp* dst = d_ir_arena + ir_off;
                 IrOp* src_ops = my_wb->ops;
                 for (uint32_t i = lane; i < ok_len; i += 32u) dst[i] = src_ops[i];
+                if (d_ir_loc) {
+                    uint32_t* dst_loc = d_ir_loc + ir_off;
+                    const uint32_t* src_loc = my_wb->loc_ops;
+                    for (uint32_t i = lane; i < ok_len; i += 32u) dst_loc[i] = src_loc[i];
+                }
             }
         }
         return;
@@ -2047,6 +2141,8 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
         lc.is_kern  = (lc.env->compile_flags & CF_KERNEL_MODEL) != 0;
         lc.bail     = false;
         lc.bail_reason = 0u;
+        lc.in_pch    = in_pch;
+        lc.track_loc = (d_ir_loc != nullptr);
 
         bool reuse_c = (fj_ro.tu_id == prev_tu);
         prev_tu = fj_ro.tu_id;
@@ -2057,8 +2153,26 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
                 IrOp* dst = d_ir_arena + off;
                 IrOp* src_ops = my_wb->ops;
                 for (uint32_t i = 0; i < n; i++) dst[i] = src_ops[i];
+                if (d_ir_loc) {
+                    uint32_t* dst_loc = d_ir_loc + off;
+                    const uint32_t* src_loc = my_wb->loc_ops;
+                    for (uint32_t i = 0; i < n; i++) dst_loc[i] = src_loc[i];
+                }
                 d_meta[jid] = {off, n, 0, 0};
                 d_jobs[jid].error_code = 0;
+                if (d_dbg_func_meta) {
+                    uint32_t v_off = 0u, v_cnt = 0u;
+                    if (d_dbg_vars && d_dbg_var_bump && lc.n_dbg_vars > 0u) {
+                        uint32_t want = lc.n_dbg_vars;
+                        uint32_t vo = atomicAdd(d_dbg_var_bump, want);
+                        if (vo <= dbg_var_cap && want <= dbg_var_cap - vo) {
+                            for (uint32_t vi = 0u; vi < want; vi++) d_dbg_vars[vo + vi] = my_wb->dbg_vars[vi];
+                            v_off = vo;
+                            v_cnt = want;
+                        }
+                    }
+                    d_dbg_func_meta[jid] = {lc.dbg_decl_loc, v_off, v_cnt, 0u, 0u, 0u, {0, 0, 0}};
+                }
                 if (!is_dual) d_job_par_id[jid] = 0xFFFFFFFCu;
                 if (d_lean_stats) atomicAdd(&d_lean_stats[0], 1u);
             } else if (is_dual && d_lean_bail && d_lean_bail_cnt) {
@@ -2103,7 +2217,12 @@ void launch_parse_lean(
     uint32_t dual_mode,
     const uint32_t* d_front_cursor,
     uint32_t* d_lean_bail,
-    uint32_t* d_lean_bail_cnt)
+    uint32_t* d_lean_bail_cnt,
+    uint32_t* d_ir_loc,
+    DbgFuncMetaGPU* d_dbg_func_meta,
+    DbgLocalVar* d_dbg_vars,
+    uint32_t* d_dbg_var_bump,
+    uint32_t dbg_var_cap)
 {
     static std::once_flag s_attr_once;
     std::call_once(s_attr_once, []() { gpu_prefer_max_l1(k_arch_d_parse_lean); });
@@ -2111,7 +2230,8 @@ void launch_parse_lean(
         ts, pch_ts, d_envs, d_jobs, d_sorted_job_idx, num_jobs,
         d_next_lean, d_job_par_id, static_cast<LeanWarpBuf*>(d_lean_bufs),
         d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, lpw, d_lean_stats,
-        max_toks, dual_mode, d_front_cursor, d_lean_bail, d_lean_bail_cnt);
+        max_toks, dual_mode, d_front_cursor, d_lean_bail, d_lean_bail_cnt,
+        d_ir_loc, d_dbg_func_meta, d_dbg_vars, d_dbg_var_bump, dbg_var_cap);
 }
 
 } // namespace arch_d

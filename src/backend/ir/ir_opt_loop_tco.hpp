@@ -22,6 +22,7 @@ void launch_ir_opt_loop_tco(
     uint32_t ir_arena_cap,
     IrFuncMeta* d_meta,
     DevBuf& scratch_buf,
-    uint32_t wave_compile_flags = 0u);
+    uint32_t wave_compile_flags = 0u,
+    uint32_t* d_ir_loc = nullptr);
 
 } // namespace arch_d

@@ -1452,6 +1452,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             uint32_t saved_inline_id = cur_inline_id;
             int32_t  saved_sret = sret_rbp_off;
             bool     saved_term = stmt_terminated;
+            uint32_t saved_dbg_loc = a.cur_loc;
             ret_tid = hft.base;
             fn_local_base = num_locals;
             cur_inline_id = ++inline_seq;
@@ -1511,6 +1512,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             stmt_terminated = saved_term;
             pop_scope(false, !inl_is_agg);
             cur = saved_caller;
+            a.cur_loc = saved_dbg_loc;
             if (prof && inline_depth == 0) prof->clk_inline += (clock64() - pt_inl0);
             out_val = {hft.base, false, 0, 0};
             return true;

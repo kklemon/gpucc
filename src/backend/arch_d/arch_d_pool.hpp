@@ -32,6 +32,8 @@ struct ArchDPool {
     DevBuf ir_to_byte, code_arena, reloc_arena;
     DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, cub_tmp, opt_scratch;
     DevBuf mini_cnts, mini_offs, mini_funcs, mini_aliases, mini_ops, mini_strs, mini_asms;
+    // Optional debug capture sidecars (allocated ONLY when CF_DEBUG_INFO is set!)
+    DevBuf ir_loc, dbg_func_meta, dbg_vars, line_samples;
 
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
 
@@ -63,7 +65,8 @@ struct ArchDPool {
                par_ctrl.cap + par_fallback.cap + par_sched.cap +
                icf_ht.cap + icf_keys.cap + icf_canon.cap +
                icf_has_dup.cap + icf_ok.cap + icf_fb.cap + icf_stats.cap +
-               lean_buf.cap + lean_stats.cap;
+               lean_buf.cap + lean_stats.cap +
+               ir_loc.cap + dbg_func_meta.cap + dbg_vars.cap + line_samples.cap;
     }
 
     void release_all() {
@@ -90,6 +93,7 @@ struct ArchDPool {
         icf_ht.release(); icf_keys.release(); icf_canon.release();
         icf_has_dup.release(); icf_ok.release(); icf_fb.release(); icf_stats.release();
         lean_buf.release(); lean_stats.release();
+        ir_loc.release(); dbg_func_meta.release(); dbg_vars.release(); line_samples.release();
         if (ev0) { cudaEventDestroy(ev0); ev0 = nullptr; }
         if (ev1) { cudaEventDestroy(ev1); ev1 = nullptr; }
     }

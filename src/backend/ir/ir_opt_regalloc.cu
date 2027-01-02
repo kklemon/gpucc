@@ -2324,7 +2324,9 @@ __device__ inline void opt_regalloc_warp(
     const char* __restrict__ d_src,
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
-    OptTraceRec* __restrict__ d_opt_tr = nullptr)
+    OptTraceRec* __restrict__ d_opt_tr = nullptr,
+    DbgLocalVar* __restrict__ d_dbg_vars = nullptr,
+    const DbgFuncMetaGPU* __restrict__ d_dbg_func_meta = nullptr)
 {
     (void)d_src;
     if (d_jobs[jid].func_flags & 512u) return; // FJ_ICF_DUP: canonical representative optimizes shared IR
@@ -3161,6 +3163,19 @@ __device__ inline void opt_regalloc_warp(
                         if (op == IR_MOV_MR64) ops[i] = {IR_MOV_RR64, preg, o.r2, o.flags, 0, 0};
                         else if (prom_kind[r] == 2) ops[i] = {IR_MOVSXD_RR, preg, o.r2, o.flags, 0, 0};
                         else ops[i] = {IR_MOV_RR32, preg, o.r2, o.flags, 0, 0};
+                        break;
+                    }
+                }
+            }
+        }
+        if (lane == 0u && d_dbg_vars && d_dbg_func_meta) {
+            const DbgFuncMetaGPU& dm = d_dbg_func_meta[jid];
+            for (uint32_t v = 0u; v < dm.var_count; v++) {
+                DbgLocalVar& dv = d_dbg_vars[dm.var_start + v];
+                if (dv.kind != DBG_VAR_STACK_LOCAL && dv.kind != DBG_VAR_PARAM) continue;
+                for (int r = 0; r < nprom; r++) {
+                    if (prom_disp[r] == dv.rbp_off) {
+                        dv.reg_dwarf = x86_reg_to_dwarf_reg(CALLEE_REGS[r], false);
                         break;
                     }
                 }
@@ -5103,6 +5118,28 @@ __device__ inline void opt_regalloc_warp(
 
                 // Step 2D-O2 (32-lane coalesced, O(1) hash+range rewrite of ALL promoted & const-remat accesses!)
                 if (any_promoted != 0u) {
+                    if (lane == 0u && d_dbg_vars && d_dbg_func_meta) {
+                        const DbgFuncMetaGPU& dm = d_dbg_func_meta[jid];
+                        for (uint32_t v = 0u; v < dm.var_count; v++) {
+                            DbgLocalVar& dv = d_dbg_vars[dm.var_start + v];
+                            if (dv.kind != DBG_VAR_STACK_LOCAL && dv.kind != DBG_VAR_PARAM) continue;
+                            if (dv.rbp_off >= 0) continue;
+                            int sl = ght_find(dv.rbp_off);
+                            if (sl < 0) continue;
+                            uint16_t head = gws.ht_prom_idx[sl];
+                            if (head == 0xFFFFu || gws.cand_next_slot[head] >= 0) continue;
+                            uint8_t preg = gws.cand_reg[head];
+                            if (preg == 254u && gws.cand_is_const[head] != 0u) {
+                                dv.kind      = (uint8_t)DBG_VAR_CONST_VAL;
+                                dv.const_val = (int64_t)gws.cand_const_imm[head];
+                                dv.reg_dwarf = 0xFFu;
+                            } else if (preg < 16u) {
+                                uint8_t pk = gws.cand_kind[head];
+                                bool is_xmm = (pk == 5u || pk == 6u || pk == 13u || pk == 15u);
+                                dv.reg_dwarf = x86_reg_to_dwarf_reg(preg, is_xmm);
+                            }
+                        }
+                    }
                     auto find_prom_cand = [&](int sl, uint32_t pc) -> int {
                         uint16_t head = gws.ht_prom_idx[sl];
                         if (head == 0xFFFFu) return -1;
@@ -5349,7 +5386,9 @@ __global__ void k_arch_d_opt_regalloc(
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
     OptTraceRec* __restrict__ d_opt_tr,
-    RegAllocWarpScratch* __restrict__ d_warp_scr)
+    RegAllocWarpScratch* __restrict__ d_warp_scr,
+    DbgLocalVar* __restrict__ d_dbg_vars,
+    const DbgFuncMetaGPU* __restrict__ d_dbg_func_meta)
 {
     __shared__ OptWarpSmem s_warps[4];
     uint32_t warp_id = threadIdx.x >> 5;
@@ -5363,7 +5402,8 @@ __global__ void k_arch_d_opt_regalloc(
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
         if (slot >= num_jobs) break;
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        opt_regalloc_warp(jid, lane, ws, gws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr);
+        opt_regalloc_warp(jid, lane, ws, gws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr,
+                          d_dbg_vars, d_dbg_func_meta);
         __syncwarp();
     }
 }
@@ -5382,7 +5422,9 @@ void launch_opt_regalloc(
     uint32_t* d_next_job,
     IrOp* d_ir_arena,
     IrFuncMeta* d_meta,
-    OptTraceRec* d_opt_tr)
+    OptTraceRec* d_opt_tr,
+    DbgLocalVar* d_dbg_vars,
+    const DbgFuncMetaGPU* d_dbg_func_meta)
 {
     if (num_jobs == 0u) return;
     uint32_t blocks = warp_blocks;
@@ -5404,7 +5446,8 @@ void launch_opt_regalloc(
     RegAllocWarpScratch* d_scr = nullptr;
     CUDA_CHECK(cudaMallocAsync(&d_scr, (size_t)blocks * 4ULL * sizeof(RegAllocWarpScratch), 0));
     k_arch_d_opt_regalloc<<<blocks, 128>>>(
-        d_jobs, d_sorted_job_idx, d_envs, d_src, num_jobs, d_next_job, d_ir_arena, d_meta, d_opt_tr, d_scr);
+        d_jobs, d_sorted_job_idx, d_envs, d_src, num_jobs, d_next_job, d_ir_arena, d_meta, d_opt_tr, d_scr,
+        d_dbg_vars, d_dbg_func_meta);
     CUDA_CHECK(cudaFreeAsync(d_scr, 0));
 }
 

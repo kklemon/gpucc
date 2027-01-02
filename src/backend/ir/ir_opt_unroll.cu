@@ -1,4 +1,5 @@
 #include "backend/ir/ir_opt_unroll.hpp"
+#include "backend/ir/ir_loc_util.cuh"
 #include "core/x86_defs.hpp"
 #include <mutex>
 
@@ -1184,7 +1185,7 @@ __device__ __noinline__ void classify_rbp_slots(
 }
 
 __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
-    IrOp* ops, uint32_t n, uint32_t lane, UnrollWorkerScratch& wsc)
+    IrOp* ops, uint32_t n, uint32_t lane, UnrollWorkerScratch& wsc, uint32_t* loc = nullptr)
 {
     if (n < 4u || n > MAX_OPT_IR_OPS) return n;
 
@@ -1249,6 +1250,7 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
             ops[k] = o;
         }
         __syncwarp();
+        if (loc) arch_d::ir_loc_compact_inplace(loc, n, new_n, wsc.idx_map, lane);
         if (__any_sync(0xFFFFFFFFu, has_ft != 0u)) {
             uint32_t out2 = 0u;
             for (uint32_t base = 0u; base < new_n; base += 32u) {
@@ -1282,6 +1284,7 @@ __device__ __noinline__ uint32_t compact_nops_and_thread_jumps(
                     ops[k] = o;
                 }
                 __syncwarp();
+                if (loc) arch_d::ir_loc_compact_inplace(loc, new_n, out2, wsc.idx_map, lane);
                 new_n = out2;
             }
         }
@@ -1847,8 +1850,10 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
     IrOp*& io_ops, uint32_t& io_n, uint32_t lane,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta& fm, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc,
-    bool& io_slots_valid)
+    bool& io_slots_valid,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     IrOp* ops = io_ops;
     uint32_t n = io_n;
     if (n < 10u || n >= UNROLL_MAX_IR_OPS) return false;
@@ -2231,6 +2236,10 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
             dst[k] = wsc.buf[k];
         }
         __syncwarp();
+        if (d_ir_loc) {
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + new_off,
+                                         reinterpret_cast<uint32_t*>(wsc.buf), n, new_len, wsc.idx_map, lane);
+        }
         io_ops = dst;
         io_n   = new_len;
         if (lane == 0u) {
@@ -2250,7 +2259,8 @@ __device__ __noinline__ bool try_full_unroll_one_loop(
 // directly to `[RBP + const_disp]`, collapses `PUSH/POP` stack-pointer shuttles, and sweeps dead LEAs!
 // ============================================================
 __device__ __noinline__ bool run_scalarize_arrays(
-    IrOp* ops, uint32_t& io_n, uint32_t lane, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc)
+    IrOp* ops, uint32_t& io_n, uint32_t lane, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc,
+    uint32_t* loc = nullptr)
 {
     uint32_t n = io_n;
     // Fast 32-lane pre-filter: skip entirely if function has 0 non-sentinel `IR_LEA RBP`!
@@ -2659,7 +2669,7 @@ __device__ __noinline__ bool run_scalarize_arrays(
         // Sweep dead address-computation chains (including dead `IR_LEA r, RBP`, preserving `R11` volatile sentinels!)
         classify_rbp_slots(ops, n, lane, sm);
         sweep_dead_pure_defs(ops, n, lane, sm, wsc);
-        io_n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+        io_n = compact_nops_and_thread_jumps(ops, n, lane, wsc, loc);
         return true;
     }
     return false;
@@ -2678,8 +2688,10 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
     IrOp*& io_ops, uint32_t& io_n, uint32_t lane, uint32_t compile_flags,
     IrOp* d_ir_arena, uint32_t* d_ir_bump, uint32_t ir_arena_cap,
     IrFuncMeta& fm, UnrollWarpSmem& sm, UnrollWorkerScratch& wsc,
-    bool& io_slots_valid)
+    bool& io_slots_valid,
+    uint32_t* d_ir_loc = nullptr)
 {
+    uint32_t old_off = fm.ir_off;
     IrOp* ops = io_ops;
     uint32_t n = io_n;
     if (n < 10u || n >= UNROLL_MAX_IR_OPS) return false;
@@ -3497,6 +3509,10 @@ __device__ __noinline__ bool try_runtime_unroll_one_loop(
             dst[k] = wsc.buf[k];
         }
         __syncwarp();
+        if (d_ir_loc) {
+            arch_d::ir_loc_remap_via_tmp(d_ir_loc + old_off, d_ir_loc + new_off,
+                                         reinterpret_cast<uint32_t*>(wsc.buf), n, new_len, wsc.idx_map, lane);
+        }
         io_ops = dst;
         io_n   = new_len;
         if (lane == 0u) {
@@ -3788,7 +3804,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
     uint32_t* __restrict__ d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* __restrict__ d_meta,
-    UnrollWorkerScratch* __restrict__ d_wscratch)
+    UnrollWorkerScratch* __restrict__ d_wscratch,
+    uint32_t* __restrict__ d_ir_loc)
 {
     __shared__ UnrollWarpSmem s_smem[WARPS_PER_BLOCK];
     uint32_t lane    = threadIdx.x & 31u;
@@ -3837,12 +3854,13 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
         // Part 1: Full Small Constant-Trip Inner-Loop Unrolling (up to 4 loops) + Post-Unroll Stack-Array Scalarization
         bool still_has_back = true;
         for (int pass = 0; pass < 4; pass++) {
-            if (!try_full_unroll_one_loop(ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc, slots_valid)) {
+            if (!try_full_unroll_one_loop(ops, n, lane, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc, slots_valid, d_ir_loc)) {
                 break;
             }
             any_changed = true;
             slots_valid = false;
-            if (run_scalarize_arrays(ops, n, lane, sm, wsc)) {
+            uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+            if (run_scalarize_arrays(ops, n, lane, sm, wsc, d_ir_loc ? (d_ir_loc + cur_off) : nullptr)) {
                 if (lane == 0u) fm.ir_len = n;
                 __syncwarp();
             }
@@ -3857,7 +3875,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
         // Part 2: Overflow-Proof `4x`/`2x` Runtime-Counted & Large-Const Single-BB Innermost Loop Unrolling
         if (still_has_back) {
             for (int pass = 0; pass < 4; pass++) {
-                if (!try_runtime_unroll_one_loop(ops, n, lane, env.compile_flags, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc, slots_valid)) {
+                if (!try_runtime_unroll_one_loop(ops, n, lane, env.compile_flags, d_ir_arena, d_ir_bump, ir_arena_cap, fm, sm, wsc, slots_valid, d_ir_loc)) {
                     break;
                 }
                 any_changed = true;
@@ -3867,7 +3885,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_opt_unroll(
             // Part 3: Post-Unroll Non-Negative 4-byte IV `MOVSXD_RM -> MOV_RM32` Widening (O(N) single-pass!)
             if (run_nonneg_iv_widening_unroll(ops, n, lane, sm, wsc, slots_valid)) {
                 any_changed = true;
-                n = compact_nops_and_thread_jumps(ops, n, lane, wsc);
+                uint32_t cur_off = __shfl_sync(0xFFFFFFFFu, fm.ir_off, 0);
+                n = compact_nops_and_thread_jumps(ops, n, lane, wsc, d_ir_loc ? (d_ir_loc + cur_off) : nullptr);
                 if (lane == 0u) fm.ir_len = n;
                 __syncwarp();
             }
@@ -3895,7 +3914,8 @@ void launch_ir_opt_unroll(
     uint32_t ir_arena_cap,
     IrFuncMeta* d_meta,
     DevBuf& scratch_buf,
-    uint32_t wave_compile_flags)
+    uint32_t wave_compile_flags,
+    uint32_t* d_ir_loc)
 {
     if (num_jobs == 0u) return;
     if (wave_compile_flags != 0u &&
@@ -3929,7 +3949,7 @@ void launch_ir_opt_unroll(
     std::call_once(s_unr_once, []() { gpu_prefer_max_l1(k_opt_unroll); });
     k_opt_unroll<<<work_blocks, BLOCK_THREADS>>>(
         d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ctrl,
-        d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc);
+        d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_wsc, d_ir_loc);
 }
 
 } // namespace arch_d

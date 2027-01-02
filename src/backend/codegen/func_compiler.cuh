@@ -86,6 +86,7 @@ struct FuncCompilerT {
     int32_t                  lv_addr_slots[4];
     uint8_t                  lv_addr_depth;
     bool                     func_has_volatile;
+    uint32_t                 dbg_decl_loc;
 
 
     __device__ __forceinline__ bool is_kernel_model() const;

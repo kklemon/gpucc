@@ -1,5 +1,6 @@
 #pragma once
 #include "core/c_types.hpp"
+#include "core/dbg_ir.hpp"
 #include "core/ir_op.hpp"
 #include "core/types.hpp"
 #include <cstddef>
@@ -34,6 +35,11 @@ void launch_parse_lean(
     uint32_t dual_mode = 0u,
     const uint32_t* d_front_cursor = nullptr,
     uint32_t* d_lean_bail = nullptr,
-    uint32_t* d_lean_bail_cnt = nullptr);
+    uint32_t* d_lean_bail_cnt = nullptr,
+    uint32_t* d_ir_loc = nullptr,
+    DbgFuncMetaGPU* d_dbg_func_meta = nullptr,
+    DbgLocalVar* d_dbg_vars = nullptr,
+    uint32_t* d_dbg_var_bump = nullptr,
+    uint32_t dbg_var_cap = 0u);
 
 } // namespace arch_d

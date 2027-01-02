@@ -1,4 +1,5 @@
 #pragma once
+#include "core/dbg_ir.hpp"
 #include "backend/decl/decl_types.hpp"
 #include <cstdint>
 
@@ -204,6 +205,10 @@ struct FuncScratch {
     uint32_t          label_vla_cnt[FC_MAX_LABELS];
     // GNU block-scoped `__label__` declarations
     LocalLabelRec     local_labels[FC_MAX_LOCAL_LABELS];
+    // Debug local-variable capture (populated ONLY when cf_has_full_debug(compile_flags)!)
+    static constexpr uint32_t FC_MAX_DBG_VARS = 256;
+    DbgLocalVar       dbg_vars[FC_MAX_DBG_VARS];
+    uint32_t          num_dbg_vars;
 };
 
 enum LvalFlags : uint8_t {

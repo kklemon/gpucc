@@ -1,4 +1,5 @@
 #include "backend/ir/ir_opt_o3_select.hpp"
+#include "backend/ir/ir_loc_util.cuh"
 #include "core/x86_defs.hpp"
 #include <mutex>
 
@@ -1951,7 +1952,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cmov_select(
     uint32_t* __restrict__ d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* __restrict__ d_meta,
-    CmovWorkerScratch* __restrict__ d_wscratch)
+    CmovWorkerScratch* __restrict__ d_wscratch,
+    uint32_t* __restrict__ d_ir_loc)
 {
     __shared__ CmovWarpSmem s_smem[WARPS_PER_BLOCK];
     uint32_t lane    = threadIdx.x & 31u;
@@ -2116,6 +2118,10 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cmov_select(
         if (cur_n <= orig_n) {
             for (uint32_t i = lane; i < cur_n; i += 32u) arena_ops[i] = wsc.work[i];
             __syncwarp();
+            if (d_ir_loc) {
+                uint32_t* my_loc = d_ir_loc + fm.ir_off;
+                arch_d::ir_loc_copy_approx(my_loc, my_loc, reinterpret_cast<uint32_t*>(wsc.out_buf), orig_n, cur_n, lane);
+            }
             if (lane == 0u) d_meta[jid].ir_len = cur_n;
         } else {
             uint32_t new_off = UINT32_MAX;
@@ -2128,6 +2134,9 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void k_ir_opt_cmov_select(
                 IrOp* dst_ops = d_ir_arena + new_off;
                 for (uint32_t i = lane; i < cur_n; i += 32u) dst_ops[i] = wsc.work[i];
                 __syncwarp();
+                if (d_ir_loc) {
+                    arch_d::ir_loc_copy_approx(d_ir_loc + fm.ir_off, d_ir_loc + new_off, nullptr, orig_n, cur_n, lane);
+                }
                 if (lane == 0u) {
                     d_meta[jid].ir_off = new_off;
                     d_meta[jid].ir_len = cur_n;
@@ -4429,7 +4438,8 @@ __global__ void k_ir_opt_post_ra_finish(
     const TuEnv* __restrict__ d_envs,
     uint32_t num_jobs,
     IrOp* __restrict__ d_ir_arena,
-    IrFuncMeta* __restrict__ d_meta)
+    IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_loc)
 {
     __shared__ PostRaWarpSmem s_smem[WARPS_PER_BLOCK];
     uint32_t lane    = threadIdx.x & 31u;
@@ -4543,6 +4553,9 @@ __global__ void k_ir_opt_post_ra_finish(
                     d_meta[jid].ir_len = new_n;
                 }
                 __syncwarp();
+                if (d_ir_loc) {
+                    arch_d::ir_loc_compact_inplace(d_ir_loc + fm.ir_off, n, new_n, sm.idx_map, lane);
+                }
                 n = new_n;
                 compacted = true;
             }
@@ -4584,7 +4597,8 @@ void launch_ir_opt_cmov_select(
     uint32_t* d_ir_bump,
     uint32_t ir_arena_cap,
     IrFuncMeta* d_meta,
-    DevBuf& scratch_buf)
+    DevBuf& scratch_buf,
+    uint32_t* d_ir_loc)
 {
     if (num_jobs == 0u) return;
 
@@ -4612,7 +4626,7 @@ void launch_ir_opt_cmov_select(
     std::call_once(s_cmov_once, []() { gpu_prefer_max_l1(k_ir_opt_cmov_select); });
     k_ir_opt_cmov_select<<<work_blocks, BLOCK_THREADS>>>(
         d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ctrl,
-        d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_w);
+        d_ir_arena, d_ir_bump, ir_arena_cap, d_meta, d_w, d_ir_loc);
 }
 
 void launch_ir_opt_post_ra_finish(
@@ -4623,7 +4637,8 @@ void launch_ir_opt_post_ra_finish(
     uint32_t num_jobs,
     IrOp* d_ir_arena,
     IrFuncMeta* d_meta,
-    const uint32_t* d_icf_canon)
+    const uint32_t* d_icf_canon,
+    uint32_t* d_ir_loc)
 {
     if (num_jobs == 0u) return;
 
@@ -4638,7 +4653,7 @@ void launch_ir_opt_post_ra_finish(
         }
     });
     k_ir_opt_post_ra_finish<<<blocks, BLOCK_THREADS>>>(
-        d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ir_arena, d_meta);
+        d_jobs, d_sorted_job_idx, d_envs, num_jobs, d_ir_arena, d_meta, d_ir_loc);
 
     if (d_icf_canon != nullptr && num_jobs > 1u) {
         k_sync_icf_dups_post_ra<<<(num_jobs + 255u) / 256u, 256u>>>(d_jobs, d_icf_canon, num_jobs, d_meta);
