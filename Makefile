@@ -6,19 +6,26 @@ CC := gcc
 #   hip         hipcc (clang++ -x hip)  AMD, ROCm
 BACKEND ?= $(if $(shell command -v nvcc 2>/dev/null),cuda,$(if $(shell command -v hipcc 2>/dev/null),hip,cuda))
 
-# Extra flags for every GPU compile and link, e.g. --gcc-install-dir=... or --rocm-path=...
+# Extra flags for every GPU compile and link, e.g. --rocm-path=...
 GPU_EXTRA_FLAGS ?=
 
 # The sources type-pun freely (uint4 copies of uint16_t tables, word-wise string compares), which
 # clang's type-based alias analysis is entitled to miscompile.
 CLANG_CXXFLAGS := -std=c++17 -fno-strict-aliasing
 
+# clang (hipcc, clang-cuda) picks the GCC installation with the highest version, preferring some
+# target triples over others: a cross compiler such as Fedora's x86_64-linux-gnu-gcc wins over the
+# native x86_64-redhat-linux one, and its libstdc++ lacks the host's bits/c++config.h. Pin clang
+# to the GCC that $(CC) itself uses.
+GCC_INSTALL_DIR ?= $(patsubst %/,%,$(dir $(shell $(CC) -print-libgcc-file-name 2>/dev/null)))
+CLANG_GCC_FLAGS := $(if $(GCC_INSTALL_DIR),--gcc-install-dir=$(GCC_INSTALL_DIR))
+
 # Per-object flags: $(call gpu_flags,<opt level>,<device assembler opt level>,<host needs AVX2: y|>)
 ifeq ($(BACKEND),hip)
   HIPCC ?= hipcc
   # AMD ISA (gfx902, gfx1100, ...) of the first GPU in the build machine. Empty: left to hipcc.
   GPU_ARCH ?= $(shell $$(hipconfig --hipclangpath 2>/dev/null)/amdgpu-arch 2>/dev/null | head -n1)
-  GPUCXX := $(HIPCC) $(if $(GPU_ARCH),--offload-arch=$(GPU_ARCH)) $(GPU_EXTRA_FLAGS)
+  GPUCXX := $(HIPCC) $(if $(GPU_ARCH),--offload-arch=$(GPU_ARCH)) $(CLANG_GCC_FLAGS) $(GPU_EXTRA_FLAGS)
   # -mllvm -keep-loops: without it SimplifyCFG threads `if (lane == 0)` branches through loop headers,
   #   so the lanes of a warp reach the next __shfl_sync in different loop iterations: lane 0's value
   #   is never broadcast and the work-stealing loops spin forever.
@@ -35,7 +42,7 @@ else
   ifeq ($(BACKEND),clang-cuda)
     CLANGXX ?= clang++
     CUDA_PATH ?= /usr/local/cuda
-    GPUCXX := $(CLANGXX) --cuda-path=$(CUDA_PATH) --cuda-gpu-arch=$(GPU_ARCH) $(GPU_EXTRA_FLAGS)
+    GPUCXX := $(CLANGXX) --cuda-path=$(CUDA_PATH) --cuda-gpu-arch=$(GPU_ARCH) $(CLANG_GCC_FLAGS) $(GPU_EXTRA_FLAGS)
     GPU_CXXFLAGS := $(CLANG_CXXFLAGS)
     gpu_flags = -x cuda -O$(1) -Xcuda-ptxas -O$(2) $(if $(3),-Xarch_host -mavx2)
     GPU_LIBS := -L$(CUDA_PATH)/lib64 -Wl,-rpath,$(CUDA_PATH)/lib64 -lcudart
