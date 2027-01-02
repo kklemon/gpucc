@@ -36,6 +36,11 @@ enum CompileFlags : uint32_t {
     CF_OMIT_FRAME_PTR     = 1u << 21,// -fomit-frame-pointer (cleared by -fno-omit-frame-pointer)
     CF_DEBUG_INFO         = 1u << 22,// -g / -g2 / -g3 / -ggdb / -gdwarf*
     CF_DEBUG_LINE_ONLY    = 1u << 23,// -g1 / -ggdb1 / -gline-tables-only (used together with CF_DEBUG_INFO)
+    CF_PIC                = 1u << 24,// -fPIC / -fpic (shared-library PIC: default-vis globals interposable via GOT)
+    CF_PIE                = 1u << 25,// -fPIE / -fpie (PIE executable: defines __PIE__/__PIC__)
+    CF_VISIBILITY_HIDDEN  = 1u << 26,// -fvisibility=hidden / -fvisibility=internal
+    CF_VISIBILITY_PROTECTED = 1u << 27,// -fvisibility=protected
+    CF_VISIBILITY_MASK    = CF_VISIBILITY_HIDDEN | CF_VISIBILITY_PROTECTED,
 };
 
 #ifdef __CUDACC__
@@ -60,6 +65,18 @@ GPUCC_CF_HD constexpr inline bool cf_has_debug(uint32_t flags) {
 }
 GPUCC_CF_HD constexpr inline bool cf_has_full_debug(uint32_t flags) {
     return (flags & (CF_DEBUG_INFO | CF_DEBUG_LINE_ONLY)) == CF_DEBUG_INFO;
+}
+GPUCC_CF_HD constexpr inline bool cf_is_pic(uint32_t flags) {
+    return (flags & (CF_PIC | CF_PIE)) != 0u;
+}
+GPUCC_CF_HD constexpr inline bool cf_is_shared_pic(uint32_t flags) {
+    return (flags & CF_PIC) != 0u;
+}
+// Returns ELF STV_* default visibility (0 = STV_DEFAULT, 2 = STV_HIDDEN, 3 = STV_PROTECTED)
+GPUCC_CF_HD constexpr inline uint8_t cf_default_stv(uint32_t flags) {
+    if ((flags & CF_VISIBILITY_HIDDEN) != 0u) return 2u;
+    if ((flags & CF_VISIBILITY_PROTECTED) != 0u) return 3u;
+    return 0u;
 }
 
 // ============================================================
