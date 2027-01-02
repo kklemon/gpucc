@@ -1174,6 +1174,9 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                 tc.match(TK_RPAREN);
                 // Handle compound literal `(T){ ... }` or cast `(T)expr`
                 if (tc.pos < end_p && tc.kind() == TK_LBRACE) {
+                    if (env.types[res_tid].kind == TY_ARRAY && !env.types[res_tid].is_complete) {
+                        res_tid = tu_make_array(env, env.types[res_tid].base, count_init_array_len(tc, env, env.types[res_tid].base, ltabs), true);
+                    }
                     tc.skip_balanced(TK_LBRACE, TK_RBRACE);
                 } else {
                     break;
@@ -1237,7 +1240,12 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             tc.pos++;
             break;
         }
-        if (tc.kind() == TK_CHAR) { res_tid = TID_I32; tc.pos++; break; }
+        if (tc.kind() == TK_CHAR) {
+            uint16_t fl = tc.tok_flags();
+            res_tid = (fl & TF_WIDE) ? ((fl & TF_STR16) ? TID_U16 : (fl & TF_STR32U) ? TID_U32 : TID_I32) : (fl & TF_STR_U8) ? TID_U8 : TID_I32;
+            tc.pos++;
+            break;
+        }
         if (tc.kind() == TK_STR) {
             uint32_t et = str_lit_elem_type(tc);
             uint32_t sz = str_lit_count(tc);
@@ -2532,13 +2540,16 @@ struct ConstEval {
         int64_t chosen = 0;
         uint8_t chosen_ct = 0;
         bool has_chosen = false;
+        uint32_t then_s = 0, then_e = 0;  // operand that was not taken last
         for (int iter = 0; iter < 256; iter++) {
             int64_t c = 0;
             if (!try_fast_eval_int_const(c)) c = eval_prec(1);
             uint8_t cct = last_ct;
             if (!cur.match(TK_QUEST)) {
                 last_ct = has_chosen ? chosen_ct : cct;
-                return has_chosen ? chosen : c;
+                int64_t v = has_chosen ? chosen : c;
+                convert_to_common(then_s, then_e, v, last_ct);
+                return v;
             }
             if (c) {
                 int64_t t = c;
@@ -2555,12 +2566,16 @@ struct ConstEval {
                     return chosen;
                 }
                 // Short-circuit: answer is already chosen -> skip remaining dead else/ternary tail in O(1)!
+                uint32_t else_s = cur.pos;
                 skip_ternary_tokens(false);
+                convert_to_common(else_s, cur.pos, chosen, chosen_ct);
                 last_ct = chosen_ct;
                 return chosen;
             } else {
                 // Condition is FALSE -> skip untaken `then` branch without recursive eval!
+                then_s = cur.pos;
                 if (cur.kind() != TK_COLON) skip_ternary_tokens(true);
+                then_e = cur.pos;
                 if (!cur.match(TK_COLON)) {
                     last_ct = 0;
                     return 0;
@@ -4688,10 +4703,11 @@ static __device__ __noinline__ uint32_t parse_declarator(
                 sf.flags = 0; sf.data = 0;
                 cur.pos += 2;
             } else {
-                int64_t len = ltabs ? eval_const_expr_lt(cur, env, ltabs, depth + 1)
-                                    : parse_const_expr(cur, env, depth + 1);
+                ConstEval ev{cur, env, depth + 2, ltabs};
+                int64_t len = ev.eval_cond();
                 if (len < 0) len = 0;
-                sf.flags = 1;
+                // The type name of a variable-length array: of unknown length
+                sf.flags = (ltabs && ev.unknown && len == 0 && allow_abstract && out_name_tok == UINT32_MAX) ? 0 : 1;
                 sf.data = (uint32_t)len;
                 cur.match(TK_RBRACK);
             }
@@ -4851,6 +4867,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
             sf.data = (stored_np > 0) ? pstart : 0;
             sf.pcnt = (uint16_t)stored_np;
             sf.flags = variadic ? 1 : 0;
+            if (np == 0 && cur.kinds[cur.pos - 2u] == TK_LPAREN && !(env.compile_flags & CF_C23)) sf.flags |= 2;
             sufs[nsuf++] = sf;
         } else {
             break;
