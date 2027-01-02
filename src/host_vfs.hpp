@@ -169,6 +169,8 @@ struct DaemonCachedFile {
     std::string g_name;
     bool     guard_checked = false;
     bool     has_counter = false;  // contains __COUNTER__
+    bool     has_seps = false;     // digit separators, which were removed if c23
+    bool     c23 = false;
     std::vector<VfsIncReq> incs;
 };
 
@@ -775,8 +777,8 @@ struct HostVfsBuilder {
     };
 
     // `1'000` -> `1000`. The preprocessor and lexer look at chunks of the text in parallel, and take a quote for the
-    // start of a character constant. Returns the new length.
-    static size_t strip_digit_separators(char* b, size_t n) {
+    // start of a character constant. Returns the new length. `found`: has some; they stay if `keep`.
+    static size_t strip_digit_separators(char* b, size_t n, bool keep, bool& found) {
         auto word = [](char c) { return is_ident_cont_ch((unsigned char)c); };
         auto is_sep = [&](size_t q) {
             if (q == 0 || q + 1 >= n || !is_xdigit_ch((unsigned char)b[q - 1]) || !isalnum((unsigned char)b[q + 1])) return false;
@@ -802,7 +804,8 @@ struct HostVfsBuilder {
         for (const char* q = (const char*)memchr(b, '\'', n); q; q = (const char*)memchr(q + 1, '\'', (size_t)(b + n - q - 1))) {
             if (is_sep((size_t)(q - b))) del.push_back((size_t)(q - b));
         }
-        if (del.empty()) return n;
+        found = !del.empty();
+        if (!found || keep) return n;
         size_t w = del[0];
         for (size_t i = 0; i < del.size(); i++) {
             size_t s = del[i] + 1, e = (i + 1 < del.size()) ? del[i + 1] : n;
@@ -946,6 +949,7 @@ struct HostVfsBuilder {
         return any;
     }
     std::vector<std::string> embed_dirs;
+    bool c23 = false;  // has digit separators
 
     RawFileBuf read_and_guard_file(
         const std::string& np, int32_t inc_dir_id, bool detect_guard,
@@ -966,7 +970,7 @@ struct HostVfsBuilder {
                     st.st_size == cf->st_size &&
                     st.st_mtim.tv_sec == cf->mtime_sec && st.st_mtim.tv_nsec == cf->mtime_nsec)
                 {
-                    if (!detect_guard || cf->guard_checked) {
+                    if ((!detect_guard || cf->guard_checked) && (!cf->has_seps || cf->c23 == c23)) {
                         rf.cached = std::move(cf);
                         rf.ok = true;
                         return rf;
@@ -1009,7 +1013,8 @@ struct HostVfsBuilder {
             rd += (size_t)n;
         }
         ::close(fd);
-        rd = strip_digit_separators(buf.data(), rd);
+        bool has_seps = false;
+        rd = strip_digit_separators(buf.data(), rd, !c23, has_seps);
         bool has_embed = false;
         if (rd > 0 && memmem(buf.data(), rd, "embed", 5)) {
             std::string text;
@@ -1040,6 +1045,8 @@ struct HostVfsBuilder {
             cf->st_size = st.st_size;
             cf->mtime_sec = st.st_mtim.tv_sec;
             cf->mtime_nsec = st.st_mtim.tv_nsec;
+            cf->has_seps = has_seps;
+            cf->c23 = c23;
             cf->has_counter = memmem(buf.data(), rd, "__COUNTER__", 11) != nullptr;
             cf->data = std::move(buf);
             cf->rd_len = (uint32_t)rd;

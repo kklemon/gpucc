@@ -538,6 +538,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     } else {
         if (daemon) daemon->vfs_snap.invalidate();
         vfs_b.embed_dirs = opt.embed_dirs;
+        vfs_b.c23 = (opt.compile_flags & CF_C23) != 0;
         all_tu_fids = vfs_b.build_host(
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.stdc_version,
