@@ -31,7 +31,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MULTI_PKG_DIR = REPO_ROOT / "tests" / "cmake_integration" / "multi_pkg"
-BENCHMARKS_ROOT = Path("/root/gpucc/benchmarks")
+BENCHMARKS_ROOT = REPO_ROOT / "benchmarks"
+if not BENCHMARKS_ROOT.is_dir():
+    BENCHMARKS_ROOT = Path("/root/gpucc/benchmarks")
 
 CRASH_MARKERS = (
     "[CUDA ERROR]",
