@@ -32,6 +32,7 @@ struct LeanVal {
     LeanType ty;
     bool     is_lval;
     int32_t  local_slot;
+    uint16_t local_idx_p1; // 0 = not a direct scalar local; >0 = wb->locs[local_idx_p1 - 1]
 };
 
 struct LeanLocal {
@@ -40,6 +41,7 @@ struct LeanLocal {
     int32_t  rbp_off;
     uint32_t alloc_sz;
     uint8_t  is_arr;
+    uint8_t  is_const_zero;
 };
 
 struct LeanLoop {
@@ -86,6 +88,12 @@ struct LeanWarpBuf {
     uint64_t       goto_nh[LEAN_MAX_GOTOS];
     uint32_t       goto_ir[LEAN_MAX_GOTOS];
     LeanCase       sw_cases[LEAN_MAX_CASES];
+    uint64_t       c_save_lo[26];
+    uint32_t       c_save_hi[26];
+    uint64_t       sw_c_pre_lo;
+    uint32_t       sw_c_pre_hi;
+    uint64_t       sw_c_and_lo;
+    uint32_t       sw_c_and_hi;
 };
 
 struct LeanCompiler {
@@ -109,8 +117,11 @@ struct LeanCompiler {
     uint32_t        rt_ops;
     bool            is_kern;
     bool            in_switch;
+    bool            stmt_term;
     bool            bail;
     uint8_t         bail_reason;
+    uint64_t        const_lo;
+    uint32_t        const_hi;
 
     uint32_t        nloc;
     uint32_t        sdep;
@@ -220,9 +231,27 @@ struct LeanCompiler {
         return -1;
     }
 
+    __device__ __forceinline__ bool is_local_const(uint32_t idx) const {
+        return (idx < 64u) ? (((const_lo >> idx) & 1ULL) != 0ULL)
+                           : (((const_hi >> (idx - 64u)) & 1u) != 0u);
+    }
+
+    __device__ __forceinline__ void set_local_const(uint32_t idx, bool is_zero) {
+        if (idx < 64u) const_lo |= (1ULL << idx);
+        else const_hi |= (1u << (idx - 64u));
+        wb->locs[idx].is_const_zero = is_zero ? 1u : 0u;
+    }
+
+    __device__ __forceinline__ void clear_local_const(uint32_t idx) {
+        if (idx < 64u) const_lo &= ~(1ULL << idx);
+        else const_hi &= ~(1u << (idx - 64u));
+        wb->locs[idx].is_const_zero = 0u;
+    }
+
     __device__ __forceinline__ void add_local_lean(uint64_t nh, LeanType ty, int32_t slot, uint32_t alloc_sz, uint8_t is_arr) {
         uint32_t idx = nloc++;
-        wb->locs[idx] = {nh, ty, slot, alloc_sz, is_arr};
+        wb->locs[idx] = {nh, ty, slot, alloc_sz, is_arr, 0u};
+        clear_local_const(idx);
         uint32_t b = (uint32_t)(nh & 63u);
         wb->loc_next[idx] = wb->local_hash[b];
         wb->local_hash[b] = (int8_t)idx;
@@ -231,6 +260,7 @@ struct LeanCompiler {
     __device__ __forceinline__ void pop_locals_lean(uint32_t target_nloc) {
         for (int32_t i = (int32_t)nloc - 1; i >= (int32_t)target_nloc; i--) {
             wb->local_hash[wb->locs[i].nh & 63u] = wb->loc_next[i];
+            clear_local_const((uint32_t)i);
         }
         nloc = target_nloc;
     }
@@ -492,6 +522,8 @@ struct LeanCompiler {
         uint32_t ir0 = a.pos;
         LeanVal v = gen_unary(depth + 1);
         if (bail || !v.is_lval) { fail(7u); return v; }
+        if (v.local_idx_p1 != 0u) clear_local_const((uint32_t)(v.local_idx_p1 - 1u));
+        rt_ops++;
         lval_to_addr(v, ir0);
         return v;
     }
@@ -787,20 +819,22 @@ struct LeanCompiler {
             }
             int32_t li = find_local_nh(nh);
             if (li >= 0) {
-                rt_ops++;
                 const LeanLocal& lv = wb->locs[li];
                 if (lv.is_arr) {
+                    rt_ops++;
                     a.lea(RAX, RBP, lv.rbp_off, lv.alloc_sz);
                     LeanType dt = lv.ty;
                     dt.ptr++;
                     return {dt, false, 0};
                 }
                 if (!is_scalar(lv.ty)) {
+                    rt_ops++;
                     a.lea(RAX, RBP, lv.rbp_off, lv.alloc_sz);
                     return {lv.ty, true, 0};
                 }
+                if (!is_local_const((uint32_t)li)) rt_ops++;
                 emit_load(lv.ty, RBP, lv.rbp_off);
-                return {lv.ty, true, lv.rbp_off};
+                return {lv.ty, true, lv.rbp_off, (uint16_t)(li + 1)};
             }
             int32_t sid = find_sym_cached(nh, src + no, nl);
             if (sid < 0) { fail(10u); return {{TID_I32, 0}, false, 0}; }
@@ -943,6 +977,8 @@ struct LeanCompiler {
             if (k == TK_INC || k == TK_DEC) {
                 if (!v.is_lval || !is_scalar(v.ty)) { fail(12u); return v; }
                 pos++;
+                if (v.local_idx_p1 != 0u) clear_local_const((uint32_t)(v.local_idx_p1 - 1u));
+                rt_ops++;
                 int32_t step = (v.ty.ptr > 0u) ? (int32_t)elem_size(v.ty) : 1;
                 if (v.local_slot != 0) {
                     a.mov_rr64(RDX, RAX);
@@ -1189,7 +1225,10 @@ struct LeanCompiler {
         bool lhs_is_const_zero = false;
         if (is_kern && rt_ops == rt0) {
             int64_t lv = 1;
-            if (a.try_get_single_imm(ir_l0, lv) && lv == 0) lhs_is_const_zero = true;
+            if ((a.try_get_single_imm(ir_l0, lv) && lv == 0) ||
+                (lhs.local_idx_p1 != 0u && wb->locs[lhs.local_idx_p1 - 1u].is_const_zero)) {
+                lhs_is_const_zero = true;
+            }
         }
         while (!bail && pos < end) {
             uint8_t op = kind();
@@ -1202,7 +1241,7 @@ struct LeanCompiler {
                 uint32_t j_sc = emit_branch_cond(lhs.ty, is_and);
                 uint32_t rt_r0 = rt_ops;
                 LeanVal rhs = gen_binop(prec + 1, depth + 1);
-                if (bail || !is_scalar(rhs.ty) || (is_kern && rt_ops == rt_r0)) { fail(15u); return lhs; }
+                if (bail || !is_scalar(rhs.ty) || rt_ops == rt_r0) { fail(15u); return lhs; }
                 uint32_t j_sc2 = emit_branch_cond(rhs.ty, is_and);
                 a.mov_ri32(RAX, is_and ? 1u : 0u);
                 uint32_t j_end = a.jmp_rel32();
@@ -1223,7 +1262,10 @@ struct LeanCompiler {
             if (bail) return lhs;
             if (is_kern && op == TK_AMP && rt_ops == rt_r0) {
                 int64_t rv = 1;
-                if (a.try_get_single_imm(ir_r0, rv) && rv == 0) { fail(15u); return lhs; }
+                if ((a.try_get_single_imm(ir_r0, rv) && rv == 0) ||
+                    (rhs.local_idx_p1 != 0u && wb->locs[rhs.local_idx_p1 - 1u].is_const_zero)) {
+                    fail(15u); return lhs;
+                }
             }
             a.pop(RCX);
             LeanType rty = emit_binop(op, lhs.ty, rhs.ty);
@@ -1241,11 +1283,19 @@ struct LeanCompiler {
         pos++;
         if (kind() == TK_COLON) { fail(15u); return c; }
         uint32_t jf = emit_branch_cond(c.ty, true);
+        uint64_t pre_c_lo = const_lo;
+        uint32_t pre_c_hi = const_hi;
         LeanVal tv = gen_expr(depth + 1);
         expect(TK_COLON);
         uint32_t je = a.jmp_rel32();
         a.patch_branch(jf, a.pos);
+        uint64_t t_c_lo = const_lo;
+        uint32_t t_c_hi = const_hi;
+        const_lo = pre_c_lo;
+        const_hi = pre_c_hi;
         LeanVal fv = gen_cond(depth + 1);
+        const_lo &= t_c_lo;
+        const_hi &= t_c_hi;
         if (bail) return tv;
         LeanType rty = (tv.ty.ptr > 0u) ? tv.ty : (fv.ty.ptr > 0u) ? fv.ty :
                        (env->types[tv.ty.tid].kind == TY_VOID || env->types[fv.ty.tid].kind == TY_VOID) ? LeanType{TID_VOID, 0} :
@@ -1273,12 +1323,27 @@ struct LeanCompiler {
         pos++;
         if (lhs.local_slot != 0 && op == TK_ASSIGN) {
             a.pos = ir0;
+            uint32_t rhs_rt0 = rt_ops;
+            uint32_t rhs_ir0 = a.pos;
             LeanVal rhs = gen_assign(depth + 1);
             if (bail || !is_scalar(rhs.ty)) { fail(7u); return lhs; }
+            if (lhs.local_idx_p1 != 0u) {
+                uint32_t lidx = (uint32_t)(lhs.local_idx_p1 - 1u);
+                if (rt_ops == rhs_rt0) {
+                    int64_t cv = 1;
+                    bool is_z = (a.try_get_single_imm(rhs_ir0, cv) && cv == 0) ||
+                                (rhs.local_idx_p1 != 0u && wb->locs[rhs.local_idx_p1 - 1u].is_const_zero);
+                    set_local_const(lidx, is_z);
+                } else {
+                    clear_local_const(lidx);
+                }
+            }
             emit_cast(rhs.ty, lhs.ty);
             emit_store(lhs.ty, RBP, lhs.local_slot);
             return {lhs.ty, false, 0};
         }
+        if (lhs.local_idx_p1 != 0u) clear_local_const((uint32_t)(lhs.local_idx_p1 - 1u));
+        rt_ops++;
         lval_to_addr(lhs, ir0);
         if (bail) return lhs;
         a.push(RAX);
@@ -1373,8 +1438,16 @@ struct LeanCompiler {
                     }
                 } else {
                     if (is_arr || !is_scalar(dty)) { fail(6u); return; }
+                    uint32_t init_rt0 = rt_ops;
+                    uint32_t init_ir0 = a.pos;
                     LeanVal iv = gen_assign(depth + 1);
                     if (bail || !is_scalar(iv.ty)) { fail(6u); return; }
+                    if (rt_ops == init_rt0) {
+                        int64_t cv = 1;
+                        bool is_z = (a.try_get_single_imm(init_ir0, cv) && cv == 0) ||
+                                    (iv.local_idx_p1 != 0u && wb->locs[iv.local_idx_p1 - 1u].is_const_zero);
+                        set_local_const(nloc - 1u, is_z);
+                    }
                     emit_cast(iv.ty, dty);
                     emit_store(dty, RBP, slot);
                 }
@@ -1386,6 +1459,7 @@ struct LeanCompiler {
 
     __device__ void gen_stmt(int depth) {
         if (bail || depth > 24 || a.pos + 64u >= a.cap) { fail(8u); return; }
+        stmt_term = false;
         while (kind() == TK_EXTENSION) pos++;
         uint8_t k = kind();
         if (k == TK_SEMI) { pos++; return; }
@@ -1393,14 +1467,25 @@ struct LeanCompiler {
             pos++;
             if (sdep >= LEAN_MAX_SCOPES) { fail(8u); return; }
             wb->sbase[sdep++] = nloc;
+            bool block_dead = false;
             while (!bail && pos < end && kind() != TK_RBRACE) {
                 while (kind() == TK_EXTENSION) pos++;
                 if (kind() == TK_RBRACE) break;
-                if (is_type_start()) gen_local_decl(depth + 1);
-                else gen_stmt(depth + 1);
+                if (block_dead) {
+                    uint8_t dk = kind();
+                    if ((dk == TK_IDENT && kind(1) == TK_COLON) || dk == TK_CASE || dk == TK_DEFAULT) {
+                        block_dead = false;
+                    } else {
+                        fail(15u);
+                        return;
+                    }
+                }
+                if (is_type_start()) { gen_local_decl(depth + 1); stmt_term = false; }
+                else { gen_stmt(depth + 1); if (stmt_term) block_dead = true; }
             }
             expect(TK_RBRACE);
             pop_locals_lean(wb->sbase[--sdep]);
+            stmt_term = block_dead;
             return;
         }
         if (k == TK_IDENT && kind(1) == TK_COLON) {
@@ -1424,6 +1509,7 @@ struct LeanCompiler {
             pos++;
             expect(TK_SEMI);
             wb->goto_ir[ngoto++] = a.jmp_rel32();
+            stmt_term = true;
             return;
         }
         if (k == TK_RETURN) {
@@ -1441,6 +1527,7 @@ struct LeanCompiler {
             expect(TK_SEMI);
             if (nret >= LEAN_MAX_PATCHES) { fail(8u); return; }
             wb->ret_p[nret++] = a.jmp_rel32();
+            stmt_term = true;
             return;
         }
         if (k == TK_IF) {
@@ -1453,14 +1540,38 @@ struct LeanCompiler {
             if (bail || !is_scalar(cv.ty)) { fail(9u); return; }
             if (rt_ops == rt0) { fail(15u); return; }
             uint32_t jf = emit_branch_cond(cv.ty, true);
+            wb->c_save_lo[depth] = const_lo;
+            wb->c_save_hi[depth] = const_hi;
             gen_stmt(depth + 1);
+            bool then_term = stmt_term;
             if (match_tk(TK_ELSE)) {
                 uint32_t je = a.jmp_rel32();
                 a.patch_branch(jf, a.pos);
+                uint64_t t_lo = const_lo;
+                uint32_t t_hi = const_hi;
+                const_lo = wb->c_save_lo[depth];
+                const_hi = wb->c_save_hi[depth];
                 gen_stmt(depth + 1);
+                bool else_term = stmt_term;
                 a.patch_branch(je, a.pos);
+                stmt_term = then_term && else_term;
+                if (!then_term && else_term) {
+                    const_lo = t_lo;
+                    const_hi = t_hi;
+                } else if (!then_term && !else_term) {
+                    const_lo &= t_lo;
+                    const_hi &= t_hi;
+                }
             } else {
                 a.patch_branch(jf, a.pos);
+                stmt_term = false;
+                if (then_term) {
+                    const_lo = wb->c_save_lo[depth];
+                    const_hi = wb->c_save_hi[depth];
+                } else {
+                    const_lo &= wb->c_save_lo[depth];
+                    const_hi &= wb->c_save_hi[depth];
+                }
             }
             return;
         }
@@ -1490,8 +1601,10 @@ struct LeanCompiler {
                 a.patch_branch(jt, top);
             }
             uint32_t ex = a.pos;
+            bool had_brk = (nbrk != bs);
             for (uint32_t i = bs; i < nbrk; i++) a.patch_branch(wb->brk_p[i], ex);
             nbrk = bs;
+            if (had_brk) stmt_term = false;
             return;
         }
         if (k == TK_WHILE) {
@@ -1499,10 +1612,14 @@ struct LeanCompiler {
             expect(TK_LPAREN);
             uint32_t top = a.pos;
             uint32_t rt0 = rt_ops;
+            uint32_t c_ir = a.pos;
             LeanVal cv = gen_expr(depth + 1);
             expect(TK_RPAREN);
             if (bail || !is_scalar(cv.ty) || ldep >= LEAN_MAX_LOOPS) { fail(8u); return; }
-            if (is_kern && rt_ops == rt0) { fail(15u); return; }
+            if (rt_ops == rt0) {
+                int64_t imm_w = 0;
+                if (is_kern || !(a.try_get_single_imm(c_ir, imm_w) && imm_w != 0)) { fail(15u); return; }
+            }
             uint32_t jf = emit_branch_cond(cv.ty, true);
             uint32_t bs = nbrk, cs = ncnt;
             wb->loops[ldep++] = {bs, cs, 0u};
@@ -1516,6 +1633,7 @@ struct LeanCompiler {
             a.patch_branch(jf, ex);
             for (uint32_t i = bs; i < nbrk; i++) a.patch_branch(wb->brk_p[i], ex);
             nbrk = bs;
+            stmt_term = false;
             return;
         }
         if (k == TK_FOR) {
@@ -1530,8 +1648,14 @@ struct LeanCompiler {
             uint32_t cond_pos = a.pos;
             uint32_t jf = UINT32_MAX;
             if (kind() != TK_SEMI) {
+                uint32_t rt0 = rt_ops;
+                uint32_t c_ir = a.pos;
                 LeanVal cv = gen_expr(depth + 1);
                 if (bail || !is_scalar(cv.ty)) { fail(9u); return; }
+                if (rt_ops == rt0) {
+                    int64_t imm_f = 0;
+                    if (is_kern || !(a.try_get_single_imm(c_ir, imm_f) && imm_f != 0)) { fail(15u); return; }
+                }
                 jf = emit_branch_cond(cv.ty, true);
             }
             expect(TK_SEMI);
@@ -1567,6 +1691,7 @@ struct LeanCompiler {
             for (uint32_t i = bs; i < nbrk; i++) a.patch_branch(wb->brk_p[i], ex);
             nbrk = bs;
             pop_locals_lean(wb->sbase[--sdep]);
+            stmt_term = false;
             return;
         }
         if (k == TK_SWITCH) {
@@ -1586,9 +1711,16 @@ struct LeanCompiler {
             in_switch = true;
             nsw_cases = 0u;
             sw_def_pos = -1;
+            wb->sw_c_pre_lo = const_lo;
+            wb->sw_c_pre_hi = const_hi;
+            wb->sw_c_and_lo = const_lo;
+            wb->sw_c_and_hi = const_hi;
             gen_stmt(depth + 1);
+            const_lo &= wb->sw_c_and_lo;
+            const_hi &= wb->sw_c_and_hi;
             in_switch = false;
             ldep--;
+            stmt_term = false;
             if (bail) return;
             uint32_t j_end = a.jmp_rel32();
             a.patch_branch(j_disp, a.pos);
@@ -1637,6 +1769,10 @@ struct LeanCompiler {
                 if (wb->sw_cases[ci].val == cv) { fail(9u); return; }
             }
             wb->sw_cases[nsw_cases++] = {cv, a.pos};
+            wb->sw_c_and_lo &= const_lo;
+            wb->sw_c_and_hi &= const_hi;
+            const_lo = wb->sw_c_pre_lo;
+            const_hi = wb->sw_c_pre_hi;
             if (kind() != TK_RBRACE) gen_stmt(depth + 1);
             return;
         }
@@ -1645,6 +1781,10 @@ struct LeanCompiler {
             pos++;
             expect(TK_COLON);
             sw_def_pos = (int32_t)a.pos;
+            wb->sw_c_and_lo &= const_lo;
+            wb->sw_c_and_hi &= const_hi;
+            const_lo = wb->sw_c_pre_lo;
+            const_hi = wb->sw_c_pre_hi;
             if (kind() != TK_RBRACE) gen_stmt(depth + 1);
             return;
         }
@@ -1652,6 +1792,7 @@ struct LeanCompiler {
             pos++; expect(TK_SEMI);
             if (ldep == 0 || nbrk >= LEAN_MAX_PATCHES) { fail(8u); return; }
             wb->brk_p[nbrk++] = a.jmp_rel32();
+            stmt_term = true;
             return;
         }
         if (k == TK_CONTINUE) {
@@ -1662,13 +1803,16 @@ struct LeanCompiler {
             }
             if (!found_loop || ncnt >= LEAN_MAX_PATCHES) { fail(8u); return; }
             wb->cnt_p[ncnt++] = a.jmp_rel32();
+            stmt_term = true;
             return;
         }
         if (k == TK_ASM) {
             fail(9u); return;
         }
+        bool is_unreach_stmt = (k == TK_BUILTIN_UNREACHABLE || k == TK_BUILTIN_TRAP);
         gen_expr(depth + 1);
         expect(TK_SEMI);
+        if (is_unreach_stmt) stmt_term = true;
     }
 
     __device__ bool compile(const FuncJob& fj, bool reuse_tu_cache = false) {
@@ -1709,6 +1853,9 @@ struct LeanCompiler {
         frame_used = 0;
         rt_ops = 0;
         in_switch = false;
+        stmt_term = false;
+        const_lo = 0ULL;
+        const_hi = 0u;
         nloc = 0; sdep = 0; nret = 0; nbrk = 0; ncnt = 0; ldep = 0;
         nlbl = 0; ngoto = 0; nsw_cases = 0; sw_def_pos = -1;
         {
