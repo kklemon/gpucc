@@ -66,7 +66,8 @@ struct TypeRec {
     uint8_t  is_variadic;    // for TY_FUNC
     uint8_t  is_complete;    // for TY_STRUCT / TY_UNION / TY_ARRAY
     uint8_t  is_packed;      // __attribute__((packed))
-    uint8_t  is_vla : 4;     // C99 VLA
+    uint8_t  is_vla : 3;     // C99 VLA
+    uint8_t  is_unproto : 1; // for TY_FUNC: declared with (), before C23
     uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs
     uint16_t align;
     uint32_t size;
@@ -276,7 +277,7 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     auto set = [&](uint32_t id, uint8_t k, uint8_t u, uint32_t sz, uint16_t al, uint32_t base = 0) {
         TypeRec& t = env.types[id];
         t.kind = k; t.is_unsigned = u; t.is_variadic = 0; t.is_complete = (k != TY_VOID);
-        t.is_packed = 0; t.is_vla = 0; t.addr_space = 0; t.align = al; t.size = sz; t.base = base;
+        t.is_packed = 0; t.is_vla = 0; t.is_unproto = 0; t.addr_space = 0; t.align = al; t.size = sz; t.base = base;
         t.array_len = 0; t.members_start = 0; t.members_count = 0; t.ptr_tid = UINT32_MAX;
     };
     set(TID_VOID,    TY_VOID,  0, 0,  1);
@@ -928,6 +929,19 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
     }
     if (a.kind == TY_VECTOR) return a.size == b.size && ty_are_compatible(env, a.base, b.base, depth + 1);
     if (a.kind == TY_STRUCT || a.kind == TY_UNION) return t1 == t2;
-    if (a.kind == TY_FUNC) return ty_are_compatible(env, a.base, b.base, depth + 1) && a.members_count == b.members_count;
+    if (a.kind == TY_ENUM) return false;  // two of them
+    if (a.kind == TY_FUNC) {
+        if (!ty_are_compatible(env, a.base, b.base, depth + 1)) return false;
+        if (a.is_unproto || b.is_unproto) return true;
+        if (a.members_count != b.members_count || a.is_variadic != b.is_variadic) return false;
+        for (uint32_t i = 0; i < a.members_count; i++) {
+            uint32_t p1 = env.params[a.members_start + i].type_id, p2 = env.params[b.members_start + i].type_id;
+            // A pointer to a function can be recorded as `void *`
+            if (p1 == TID_VOIDPTR && p2 < env.max_types && env.types[p2].kind == TY_PTR) continue;
+            if (p2 == TID_VOIDPTR && p1 < env.max_types && env.types[p1].kind == TY_PTR) continue;
+            if (!ty_are_compatible(env, p1, p2, depth + 1)) return false;
+        }
+        return true;
+    }
     return a.size == b.size && a.is_unsigned == b.is_unsigned;
 }

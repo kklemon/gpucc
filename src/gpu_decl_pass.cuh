@@ -3701,6 +3701,7 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     ftr.members_start = (stored_np > 0u) ? pstart : 0u;
     ftr.members_count = stored_np;
     ftr.is_variadic = variadic ? 1 : 0;
+    ftr.is_unproto = (np == 0u && __ldg(kinds + p - 2u) == TK_LPAREN && !(env.compile_flags & CF_C23)) ? 1 : 0;
     uint32_t fn_tid = tu_alloc_type(env, ftr);
     uint32_t ptr_tid = tu_make_ptr(env, fn_tid);
     for (int d = (int)ndims - 1; d >= 0; d--) {
@@ -4874,6 +4875,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
             ft.members_start = sufs[i].data;
             ft.members_count = sufs[i].pcnt;
             ft.is_variadic = (sufs[i].flags & 1) ? 1 : 0;
+            ft.is_unproto = (sufs[i].flags & 2) ? 1 : 0;
             wrapped = tu_alloc_type(env, ft);
         }
     }
@@ -10157,6 +10159,7 @@ __device__ inline void run_deferred_func_decl_dev(
             ft.members_start = (stored_np > 0u) ? pstart : 0u;
             ft.members_count = stored_np;
             ft.is_variadic = variadic ? 1 : 0;
+            ft.is_unproto = (np == 0u && __ldg(kinds + p - 2u) == TK_LPAREN && !(env.compile_flags & CF_C23)) ? 1 : 0;
             uint32_t decl_tid = tu_alloc_type(env, ft);
             env.syms[df.sym_id].type_id = decl_tid;
             env.syms[df.sym_id].val = 0;
