@@ -102,7 +102,8 @@ test: all
 	@echo "==> Running conformance test suite..."
 	./build/gpucc tests/conformance_test.c -o build/test_conformance && ./build/test_conformance
 	./build/gpucc tests/vector_test.c -o build/test_vector && ./build/test_vector
-	./build/gpucc -std=c2y tests/c23_test.c -o build/test_c23 && ./build/test_c23
+	@# Before GCC 14, libgcc cannot convert between decimal types and __int128
+	./build/gpucc -std=c2y $$(nm "$$($(CC) -print-libgcc-file-name)" 2>/dev/null | grep -q "T __bid_fixddti" || echo -DNO_DECIMAL_INT128) tests/c23_test.c -o build/test_c23 && ./build/test_c23
 	@echo "==> All test suites passed!"
 
 clean:

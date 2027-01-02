@@ -355,7 +355,7 @@ static void defers(void) {}
         CHECK(x > y && y < x && x >= 3 && x <= 3 && x != y && !(x == y) && x && !(x - x) && !!y);        \
         x += y; x *= 2; x++; --x;                                                                       \
         CHECK(x == 7 && (int)x == 7 && (unsigned char)(x + 250) == 1 && (double)x == 7.0 && (float)y == 0.5f); \
-        CHECK((long)-x == -7 && (T)-7L == -x && (T)7u == x && (T)(__int128)-7 == -x && (__int128)x == 7);  \
+        CHECK((long)-x == -7 && (T)-7L == -x && (T)7u == x);                                               \
         CHECK(IS(x + 1, T) && IS(x * 1ull, T) && IS(-x, T) && IS(1.0##S, T) && sizeof(x) == sizeof(T));  \
         CHECK((x > 1 ? y : x) == 0.5##S && (T){ 2 } == 2);                                               \
         double d = x; float f = name##_g; T z = d;                                                      \
@@ -369,6 +369,15 @@ SOFT_TESTS(_Float128, quad, f128)
 SOFT_TESTS(_Decimal32, dec32, df)
 SOFT_TESTS(_Decimal64, dec64, dd)
 SOFT_TESTS(_Decimal128, dec128, dl)
+
+#define INT128_TEST(T, name) static void name(void) { T x = 7; CHECK((T)(__int128)-7 == -x && (__int128)x == 7); }
+INT128_TEST(_Float16, half_int128)
+INT128_TEST(_Float128, quad_int128)
+#ifndef NO_DECIMAL_INT128  // libgcc has these conversions since GCC 14
+INT128_TEST(_Decimal32, dec32_int128)
+INT128_TEST(_Decimal64, dec64_int128)
+INT128_TEST(_Decimal128, dec128_int128)
+#endif
 
 static double sum_soft(int n, ...) {
     __builtin_va_list ap;
@@ -407,6 +416,13 @@ int main(void) {
     CHECK(unreachable_branch(1) == 1);
     embeds();
     CHECK(FLT_SNAN != FLT_SNAN && DBL_SNAN != DBL_SNAN);
+    half_int128();
+    quad_int128();
+#ifndef NO_DECIMAL_INT128
+    dec32_int128();
+    dec64_int128();
+    dec128_int128();
+#endif
     if (!failures) puts("PASS: C23");
     return failures != 0;
 }
