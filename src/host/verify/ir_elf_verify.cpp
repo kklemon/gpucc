@@ -1150,12 +1150,26 @@ bool verify_elf64_obj(
                     return false;
                 }
                 uint32_t rtype = (uint32_t)(relas[r].r_info & 0xFFFFFFFFULL);
-                if (rtype == R_X86_64_GOTTPOFF || rtype == R_X86_64_TPOFF32) {
-                    // Valid x86-64 TLS IE/LE relocations
+                if (rtype == R_X86_64_64) {
+                    if (relas[r].r_offset + 8u > tgt_sh.sh_size) {
+                        snprintf(msg, sizeof(msg),
+                                 "ELF64 rela %u entry[%zu] R_X86_64_64 extends past section %u end (off=%llu sz=%llu)",
+                                 (unsigned)i, r, sh[i].sh_info,
+                                 (unsigned long long)relas[r].r_offset,
+                                 (unsigned long long)tgt_sh.sh_size);
+                        err_out = msg;
+                        return false;
+                    }
+                } else if (rtype == R_X86_64_32 || rtype == R_X86_64_32S ||
+                           rtype == R_X86_64_PC32 || rtype == R_X86_64_PLT32 ||
+                           rtype == R_X86_64_GOTPCREL || rtype == R_X86_64_REX_GOTPCRELX ||
+                           rtype == R_X86_64_GOTTPOFF || rtype == R_X86_64_TPOFF32) {
                     if (relas[r].r_offset + 4u > tgt_sh.sh_size) {
                         snprintf(msg, sizeof(msg),
-                                 "ELF64 rela %u entry[%zu] TLS reloc %u extends past section %u end",
-                                 (unsigned)i, r, rtype, sh[i].sh_info);
+                                 "ELF64 rela %u entry[%zu] 32-bit reloc %u extends past section %u end (off=%llu sz=%llu)",
+                                 (unsigned)i, r, rtype, sh[i].sh_info,
+                                 (unsigned long long)relas[r].r_offset,
+                                 (unsigned long long)tgt_sh.sh_size);
                         err_out = msg;
                         return false;
                     }

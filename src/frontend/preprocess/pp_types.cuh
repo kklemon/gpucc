@@ -1,5 +1,9 @@
 #pragma once
+#ifdef __CUDACC__
 #include "core/dev_utils.cuh"
+#else
+#include "core/types.hpp"
+#endif
 #include "core/diag.hpp"
 #include <cstdint>
 

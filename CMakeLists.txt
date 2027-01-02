@@ -66,6 +66,7 @@ add_library(gpucc_host OBJECT
     src/backend/arch_d/hybrid_finalize.cpp
     src/backend/arch_d/multi_pch.cpp
     src/backend/arch_d/arch_d_driver.cpp
+    src/backend/dwarf/dwarf_builder.cpp
     src/daemon/daemon_link_cache.cpp
     src/daemon/daemon_state.cpp
     src/daemon/daemon_ipc.cpp
@@ -202,6 +203,7 @@ add_executable(test_host_modules
     src/host/elf/ar_writer.cpp
     src/host/elf/elf_merge.cpp
     src/host/verify/ir_elf_verify.cpp
+    src/backend/dwarf/dwarf_builder.cpp
     src/host/asm/mini_elf_builder.cpp
     src/host/asm/att_expr.cpp
     src/host/asm/att_parser.cpp
@@ -209,6 +211,7 @@ add_executable(test_host_modules
     src/driver/cli.cpp
 )
 target_include_directories(test_host_modules PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_host_modules PRIVATE Threads::Threads)
 target_compile_options(test_host_modules PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
 # GPU VRAM Link Arena + Daemon Link Cache unit test suite
