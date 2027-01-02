@@ -13,7 +13,8 @@
 // Fully Parallel 3-Stage Architecture (256-thread/TU + 82-SM Warp-Per-Function):
 //   Stage 1 (k_elf_layout_tus <<<num_tus, 256>>>):
 //     256-thread parallel function layout + reloc-offset scan, parallel custom data relocs,
-//     and fused single-pass parallel symbol/strtab counting + alias resolution.
+//     parallel relocation symbol-reference marking (pruning unreferenced SHN_UNDEF externs),
+//     and parallel alias resolution + symbol/strtab counting.
 //   Stage 2A (k_elf_emit_tus <<<num_tus, 256>>>):
 //     256-thread parallel .symtab + .strtab + sym_map via packed block prefix sum
 //     with aligned 64-bit stores (3x STG.E.64 per Sym/Rela instead of 24 byte stores!),
@@ -265,9 +266,12 @@ static __global__ void k_elf_layout_tus(
     TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_jobs,
     uint32_t num_jobs,
+    const RelocRec* __restrict__ d_reloc_arena,
     const char* __restrict__ d_src,
     ElfOutputDesc* __restrict__ d_out,
-    uint32_t* __restrict__ d_tu_elf_sizes)
+    uint32_t* __restrict__ d_tu_elf_sizes,
+    uint32_t* __restrict__ d_sym_to_elf_all,
+    uint32_t max_syms_per_tu)
 {
     uint32_t tu = blockIdx.x;
     if (tu >= num_tus) return;
@@ -304,6 +308,10 @@ static __global__ void k_elf_layout_tus(
     __shared__ uint32_t s_fn_roff[256];
     __shared__ uint8_t  s_fn_sec[256]; // 0=skip, 1=std .text, >=5=custom sec
 
+    uint32_t nsyms = (env.num_syms <= max_syms_per_tu) ? env.num_syms : max_syms_per_tu;
+    if (nsyms > env.max_syms) nsyms = env.max_syms;
+    uint32_t* sym_map = d_sym_to_elf_all + (size_t)tu * max_syms_per_tu;
+
     if (tid == 0u) {
         s_text_off = 0u;
         s_trelocs = 0u;
@@ -311,6 +319,7 @@ static __global__ void k_elf_layout_tus(
         s_has_cust_exec = 0u;
         s_any_alias = 0u;
     }
+    for (uint32_t i = tid; i < nsyms; i += 256u) sym_map[i] = 0u;
     for (uint32_t c = tid; c < nc; c += 256u) {
         s_csec_size[c]  = 0u;
         s_csec_reloc[c] = 0u;
@@ -451,14 +460,23 @@ static __global__ void k_elf_layout_tus(
     }
     __syncthreads();
 
-    // 3. Count .rela.data vs custom section data relocs & map custom data reloc offsets!
-    uint32_t ndr = env.num_data_relocs;
+    // 3. Count .rela.data vs custom section data relocs, map custom offsets, & mark referenced REL_SYM targets!
+    uint32_t ndr = (env.num_data_relocs <= env.max_data_relocs) ? env.num_data_relocs : env.max_data_relocs;
     if (nc == 0u) {
         if (tid == 0u) s_drelocs = ndr;
+        for (uint32_t r = tid; r < ndr; r += 256u) {
+            const RelocRec& rr = env.data_relocs[r];
+            if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+                atomicOr(&sym_map[rr.target_id], 1u);
+            }
+        }
     } else if (ndr > 0u) {
         uint32_t my_dr = 0u;
         for (uint32_t r = tid; r < ndr; r += 256u) {
             RelocRec& rr = env.data_relocs[r];
+            if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+                atomicOr(&sym_map[rr.target_id], 1u);
+            }
             if (rr.src_sec >= SEC_FIRST_CUSTOM && (uint32_t)(rr.src_sec - SEC_FIRST_CUSTOM) < nc) {
                 uint8_t cidx = rr.src_sec - SEC_FIRST_CUSTOM;
                 atomicAdd(&s_csec_reloc[cidx], 1u);
@@ -477,6 +495,24 @@ static __global__ void k_elf_layout_tus(
         uint32_t wdr = elf_warp_reduce_sum(my_dr);
         if ((tid & 31u) == 0u && wdr > 0u) atomicAdd(&s_drelocs, wdr);
     }
+
+    // 3b. Mark symbols referenced by any emitted function relocation (8 warps/block, 1 warp/function!)
+    if (d_reloc_arena && fc > 0u) {
+        uint32_t wid  = tid >> 5;
+        uint32_t lane = tid & 31u;
+        for (uint32_t j = wid; j < fc; j += 8u) {
+            const FuncJob& fj = d_jobs[fs_base + j];
+            if (fj.func_flags & (16u | 64u)) continue;
+            uint32_t rcnt = fj.reloc_count;
+            uint32_t roff = fj.reloc_off;
+            for (uint32_t k = lane; k < rcnt; k += 32u) {
+                const RelocRec rr = d_reloc_arena[roff + k];
+                if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
+                    atomicOr(&sym_map[rr.target_id], 1u);
+                }
+            }
+        }
+    }
     __syncthreads();
 
     // Write back updated custom section descriptors
@@ -487,9 +523,7 @@ static __global__ void k_elf_layout_tus(
         env.custom_secs[c].is_exec   = s_csec_exec[c];
     }
 
-    // 4 & 5 FUSED: Parallel alias resolution + ELF symbol & strtab counting in ONE pass!
-    uint32_t nsyms = env.num_syms;
-    uint32_t my_loc = 0u, my_glb = 0u, my_str = 0u;
+    // 4. Parallel alias resolution (must finalize s.is_defined before symbol pruning/counting!)
     uint32_t my_alias = 0u;
     for (uint32_t i = tid; i < nsyms; i += 256u) {
         SymRec& s = env.syms[i];
@@ -518,28 +552,8 @@ static __global__ void k_elf_layout_tus(
                 s.section    = SEC_UNDEF;
             }
         }
-        uint8_t kind = __ldg(&s.kind);
-        uint8_t link = __ldg(&s.linkage);
-        if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
-        if (link == LINK_STATIC) my_loc++; else my_glb++;
-        uint32_t alen = __ldg(&s.asm_name_len);
-        uint32_t nlen = (alen > 0u) ? alen : __ldg(&s.name_len);
-        my_str += nlen + 1u;
     }
-
     if (my_alias) atomicOr(&s_any_alias, 1u);
-    uint32_t w_loc = elf_warp_reduce_sum(my_loc);
-    uint32_t w_glb = elf_warp_reduce_sum(my_glb);
-    uint32_t w_str = elf_warp_reduce_sum(my_str);
-
-    __shared__ uint32_t s_tot_loc, s_tot_glb, s_tot_str;
-    if (tid == 0u) { s_tot_loc = 0u; s_tot_glb = 0u; s_tot_str = 0u; }
-    __syncthreads();
-    if ((tid & 31u) == 0u) {
-        if (w_loc) atomicAdd(&s_tot_loc, w_loc);
-        if (w_glb) atomicAdd(&s_tot_glb, w_glb);
-        if (w_str) atomicAdd(&s_tot_str, w_str);
-    }
     __syncthreads();
 
     // Rare 2nd pass for chained aliases (A -> B -> target) ONLY if any alias existed
@@ -556,7 +570,36 @@ static __global__ void k_elf_layout_tus(
                 s.is_defined = 1;
             }
         }
+        __syncthreads();
     }
+
+    // 5. Parallel ELF symbol & .strtab counting (pruning unreferenced SHN_UNDEF declarations!)
+    uint32_t my_loc = 0u, my_glb = 0u, my_str = 0u;
+    for (uint32_t i = tid; i < nsyms; i += 256u) {
+        const SymRec& s = env.syms[i];
+        uint8_t kind = __ldg(&s.kind);
+        uint8_t link = __ldg(&s.linkage);
+        if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
+        if (!s.is_defined && sym_map[i] == 0u) continue;
+        if (link == LINK_STATIC) my_loc++; else my_glb++;
+        uint32_t alen = __ldg(&s.asm_name_len);
+        uint32_t nlen = (alen > 0u) ? alen : __ldg(&s.name_len);
+        my_str += nlen + 1u;
+    }
+
+    uint32_t w_loc = elf_warp_reduce_sum(my_loc);
+    uint32_t w_glb = elf_warp_reduce_sum(my_glb);
+    uint32_t w_str = elf_warp_reduce_sum(my_str);
+
+    __shared__ uint32_t s_tot_loc, s_tot_glb, s_tot_str;
+    if (tid == 0u) { s_tot_loc = 0u; s_tot_glb = 0u; s_tot_str = 0u; }
+    __syncthreads();
+    if ((tid & 31u) == 0u) {
+        if (w_loc) atomicAdd(&s_tot_loc, w_loc);
+        if (w_glb) atomicAdd(&s_tot_glb, w_glb);
+        if (w_str) atomicAdd(&s_tot_str, w_str);
+    }
+    __syncthreads();
 
     // 6. Compute shstrtab size and total ELF64 size (thread 0)
     if (tid == 0u) {
@@ -805,7 +848,8 @@ static __global__ void k_elf_emit_tus(
     // 2. 256-Thread Parallel .symtab + .strtab + sym_map Construction (100% BIT-EXACT!)
     Elf64_Sym_Dev* esyms = (Elf64_Sym_Dev*)(out + s_symtab_off);
     char* strtab = (char*)(out + s_strtab_off);
-    uint32_t nsyms = env.num_syms;
+    uint32_t nsyms = (env.num_syms <= max_syms_per_tu) ? env.num_syms : max_syms_per_tu;
+    if (nsyms > env.max_syms) nsyms = env.max_syms;
     uint32_t loc_cur = 5u + nc;
     uint32_t glb_cur = eo.sym_local_cnt;
     uint32_t str_cur = 1u;
@@ -821,7 +865,8 @@ static __global__ void k_elf_emit_tus(
             const SymRec& s = env.syms[i];
             kind = __ldg(&s.kind);
             uint8_t link = __ldg(&s.linkage);
-            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL) {
+            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL &&
+                (__ldg(&s.is_defined) != 0u || sym_map[i] != 0u)) {
                 keep = true;
                 is_local = (link == LINK_STATIC);
                 uint32_t alen = __ldg(&s.asm_name_len);
@@ -920,7 +965,7 @@ static __global__ void k_elf_emit_tus(
     }
 
     // 4. 256-Thread Parallel .rela.data & Custom Data Section Relocations
-    uint32_t ndr = env.num_data_relocs;
+    uint32_t ndr = (env.num_data_relocs <= env.max_data_relocs) ? env.num_data_relocs : env.max_data_relocs;
     Elf64_Rela_Dev* rdata = (Elf64_Rela_Dev*)(out + s_relad_off);
     if (nc == 0u) {
         // Direct O(1) index parallel path (100% of zlib/SQLite/FFmpeg!)
