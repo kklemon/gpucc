@@ -2226,6 +2226,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
             // Allow casts `(type)` and parenthesized expressions; disallow function calls `)(`
             if (p > s && (cur.kinds[p - 1] == TK_RPAREN)) return false;
         }
+        if ((k == TK_STAR || k == TK_AMP) && amp_follows_cast(s, p)) return false;  // `(T *)&x`, `(T)*x`
         // Disallow unary deref `*x` or address-of `&x` (heuristic: `*` after unary/open, `&` after unary/open)
         if ((k == TK_STAR || k == TK_AMP) && (p == s || cur.kinds[p - 1] == TK_LPAREN ||
             cur.kinds[p - 1] == TK_QUEST || cur.kinds[p - 1] == TK_COLON)) {
@@ -2408,8 +2409,8 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 else if (k == TK_PIPE || k == TK_CARET) { has_or_xor = true; if (p > s) has_bin_after_s = true; }
                 else if (k == TK_AMP && p > s) {
                     uint8_t pk = __ldg(cur.kinds + p - 1);
-                    if (pk == TK_IDENT || pk == TK_INT || pk == TK_CHAR || pk == TK_RPAREN ||
-                        pk == TK_RBRACK || pk == TK_RBRACE || pk == TK_INC || pk == TK_DEC) {
+                    if ((pk == TK_IDENT || pk == TK_INT || pk == TK_CHAR || pk == TK_RPAREN ||
+                         pk == TK_RBRACK || pk == TK_RBRACE || pk == TK_INC || pk == TK_DEC) && !amp_follows_cast(s, p)) {
                         if (first_amp == UINT32_MAX) first_amp = p;
                         has_bin_after_s = true;
                     }
@@ -2601,6 +2602,7 @@ __device__ __noinline__ bool FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                 uint8_t pk = __ldg(cur.kinds + p - 1);
                 if (pk != TK_IDENT && pk != TK_INT && pk != TK_CHAR && pk != TK_RPAREN &&
                     pk != TK_RBRACK && pk != TK_RBRACE && pk != TK_INC && pk != TK_DEC) continue;
+                if (amp_follows_cast(s, p)) continue;
                 int64_t v = 0;
                 if (is_range_pure_const(p + 1, e, v) && v == 0) {
                     bool lhs_se = range_may_have_se(s, p);

@@ -1864,8 +1864,10 @@ __device__ __noinline__ void FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MODEL
                         }
                         int64_t os_type = 0;
                         if (oc.match(TK_COMMA)) os_type = parse_const_expr(oc, *env, 0);
-                        l_kk = 1;
-                        l_kval = (os_type & 2) ? 0LL : -1LL;
+                        if (!(os_type & 1)) {  // type 1/3 can be known: see TK_BUILTIN_OBJ_SIZE
+                            l_kk = 1;
+                            l_kval = (os_type & 2) ? 0LL : -1LL;
+                        }
                     } else if (try_extract_global_sym_expr(is, ie, false, gsid, gadd)) {
                         l_kk = 2; l_ksym = (int32_t)gsid; l_kval = gadd;
                     }

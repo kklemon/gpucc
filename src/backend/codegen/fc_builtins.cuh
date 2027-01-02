@@ -757,11 +757,37 @@ __device__ __noinline__ ExprVal FuncCompilerT<AsmT, ENABLE_INLINE_ASM, KERNEL_MO
     }
     if (k == TK_BUILTIN_OBJ_SIZE) {
         cur.pos++; cur.match(TK_LPAREN);
+        uint32_t arg_s = cur.pos;
         skip_dead_expr(TK_COMMA, TK_RPAREN);
+        uint32_t arg_e = cur.pos;
         int64_t os_type = 0;
         if (cur.match(TK_COMMA)) os_type = parse_const_expr(cur, *env, 0);
         cur.match(TK_RPAREN);
-        a.mov_ri64(RAX, (os_type & 2) ? 0ULL : ~0ULL);
+        uint64_t os_size = (os_type & 2) ? 0ULL : ~0ULL;  // unknown
+        if (os_type & 1) {
+            // The closest object that the pointer is in: known here if the operand is an array.
+            // Outside of the kernel the last array of a struct behind a pointer can be longer than declared.
+            bool by_ptr = false;
+            for (uint32_t p = arg_s; p < arg_e; p++) {
+                uint8_t ak = cur.kinds[p];
+                if (ak == TK_ARROW || ak == TK_STAR || ak == TK_LBRACK) by_ptr = true;
+            }
+            if (!by_ptr || is_kernel_model()) {
+                // The operand is not evaluated: only its type is used, and its code is dropped.
+                TokCursor after = cur;
+                uint32_t save_a = a.pos, save_r = a.num_relocs;
+                bool save_ov = a.overflow;
+                cur.pos = arg_s; cur.end = arg_e;
+                diag_suppress++;
+                ExprVal v = gen_unary(depth + 1);
+                diag_suppress--;
+                const TypeRec& vt = env->types[v.type_id];
+                if (cur.pos == arg_e && vt.kind == TY_ARRAY && vt.is_complete && vt.size > 0) os_size = vt.size;
+                a.pos = save_a; a.num_relocs = save_r; a.overflow = save_ov;
+                cur = after;
+            }
+        }
+        a.mov_ri64(RAX, os_size);
         return {TID_U64, false, 0, 0};
     }
     if (k == TK_BUILTIN_RET_ADDR) {

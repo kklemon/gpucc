@@ -153,6 +153,11 @@ struct FuncCompilerT {
     __device__ __forceinline__ void peel_outer_parens(uint32_t& s, uint32_t& e) const;
     __device__ __noinline__ int try_eval_fast_const(uint32_t s, uint32_t e, int64_t& out_val) const;
     __device__ __noinline__ bool is_range_pure_const(uint32_t s, uint32_t e, int64_t& out_val, int pdep = 0);
+    __device__ __forceinline__ bool amp_follows_cast(uint32_t s, uint32_t p) const {
+        if (p <= s || cur.kinds[p - 1] != TK_RPAREN) return false;
+        LocalTypedefTable lt = get_ltabs();
+        return follows_cast(cur, *env, &lt, s, p);
+    }
     __device__ __noinline__ bool range_may_have_se(uint32_t a, uint32_t b);
     __device__ __noinline__ bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr);
     __device__ __noinline__ bool range_has_label(uint32_t s, uint32_t e) const;
