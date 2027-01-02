@@ -542,7 +542,7 @@ struct TokenStreamSoA {
 // Function Compilation Job (Phase 3 -> Phase 4/5)
 // ============================================================
 // FuncJob::error_code of a function that could not be compiled
-enum FuncError : int32_t { FERR_CASES = 1, FERR_NESTING = 2, FERR_ARGS = 3, FERR_LIMIT = 4, FERR_LABEL = 5, FERR_TYPE = 6, FERR_VLA = 7, FERR_IR_SPACE = -98, FERR_ARENA = -99 };
+enum FuncError : int32_t { FERR_CASES = 1, FERR_NESTING = 2, FERR_ARGS = 3, FERR_LIMIT = 4, FERR_LABEL = 5, FERR_TYPE = 6, FERR_VLA = 7, FERR_ASSERT = 8, FERR_FILE_ASSERT = 9, FERR_IR_SPACE = -98, FERR_ARENA = -99 };
 
 struct FuncJob {
     uint32_t tu_id;

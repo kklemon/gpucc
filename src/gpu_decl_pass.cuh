@@ -1292,6 +1292,7 @@ struct ConstEval {
     const LocalTypedefTable* ltabs = nullptr;
     bool       failed = false;
     bool       unknown = false;  // used a name that is no constant
+    bool       doubtful = false; // used the size of something without a known one
     uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64
 
     // The fast paths below look up names at file scope only
@@ -1766,8 +1767,13 @@ struct ConstEval {
                 uint32_t tid = resolve_expr_type_id(tc, env, ltabs, depth + 1);
                 if (tid != UINT32_MAX) {
                     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
+                    doubtful |= !env.types[tid].is_complete;
+                    if (is_al && !is_type_start(tc, env, ltabs)) {  // of a member, which can have an alignment of its own
+                        for (uint32_t p = tc.pos; p < tc.end; p++) doubtful |= (cur.kinds[p] == TK_DOT || cur.kinds[p] == TK_ARROW);
+                    }
                     return is_al ? env.types[tid].align : env.types[tid].size;
                 }
+                doubtful = true;
                 return 8;
             }
             if (cur.kind() == TK_IDENT) {
@@ -1793,6 +1799,7 @@ struct ConstEval {
             } else {
                 cur.pos++;
             }
+            doubtful = true;
             return 4;
         }
         if (k == TK_BUILTIN_OFFSETOF) {
@@ -2850,6 +2857,45 @@ static __device__ __noinline__ bool const_object_value(const TokCursor& cur, TuE
         v = t.is_unsigned ? (int64_t)(((uint64_t)v << sh) >> sh) : ((int64_t)((uint64_t)v << sh) >> sh);
     }
     ct = (t.size == 8) ? (t.is_unsigned ? 3 : 2) : (t.size == 4 && t.is_unsigned) ? 1 : 0;
+    return true;
+}
+
+// Is the assertion at the TK_STATIC_ASSERT token `cur.pos` false? "No" also if its value is not known. [s, e) is its message,
+// or the expression if it has none.
+static __device__ __noinline__ bool static_assert_fails(const TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, uint32_t& s, uint32_t& e) {
+    if (cur.kind(1) != TK_LPAREN) return false;
+    TokCursor c = cur;
+    s = c.pos + 2u;
+    bool other = false;  // an operand that is no integer of up to 64 bits
+    int pd = 0;
+    for (e = s; e < c.end; e++) {
+        uint8_t k = c.kinds[e];
+        if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) pd++;
+        else if (k == TK_RBRACE || k == TK_RBRACK || (k == TK_RPAREN && pd > 0)) pd--;
+        else if (k == TK_RPAREN || (k == TK_COMMA && pd == 0)) break;
+        if (k == TK_STR || k == TK_SEMI || k == TK_EOF) return false;
+        other |= (k == TK_FLOAT || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_INT128 || k == TK_COMPLEX || k == TK_IMAG_LIT ||
+                  k == TK_SOFT_LIT || k == TK_SOFT_TYPE || k == TK_BUILTIN_INF || k == TK_BUILTIN_NAN || k == TK_BUILTIN_COMPLEX ||
+                  (k >= TK_FLOAT32 && k <= TK_FLOAT64X));
+    }
+    if (e >= c.end || e == s) return false;
+    c.pos = s;
+    c.end = e;
+    bool value, known;
+    if (other) {
+        bool failed = false;
+        FpConst v = eval_fp_const(c, env, ltabs, 1, 0, failed);
+        known = !failed && !v.soft;
+        value = const_is_true(v);
+    } else {
+        ConstEval ev{c, env, 0, ltabs};
+        value = ev.eval_cond() != 0;
+        known = !ev.failed && !ev.unknown && !ev.doubtful;
+    }
+    if (!known || value || c.pos != e) return false;
+    DeclScratchHdr* ds = (DeclScratchHdr*)cur.dscr;
+    if (ds && ds->stack_hit) return false;
+    if (cur.kinds[e] == TK_COMMA && cur.kinds[e + 1u] == TK_STR) { s = e + 1u; e += 2u; }
     return true;
 }
 

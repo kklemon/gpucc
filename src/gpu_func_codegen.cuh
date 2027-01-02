@@ -9177,6 +9177,9 @@ struct FuncCompilerT {
             return;
         }
         if (k == TK_STATIC_ASSERT) {
+            LocalTypedefTable lt = get_ltabs();
+            uint32_t ms = 0, me = 0;
+            if (!is_kernel_model() && static_assert_fails(cur, *env, &lt, ms, me)) err_code = FERR_ASSERT;
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); cur.match(TK_SEMI); return;
         }
         if (k == TK_ASM) {

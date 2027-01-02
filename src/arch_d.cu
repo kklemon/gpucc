@@ -4631,6 +4631,46 @@ __global__ void k_post_ir_mark(
 static constexpr uint32_t MAX_FAILED_FUNCS = 16;
 struct FailedFuncList { uint32_t count; FailedFunc func[MAX_FAILED_FUNCS]; };
 
+// Collects the static assertions at file scope
+static constexpr uint32_t MAX_ASSERTS = 65536;
+__global__ void k_find_asserts(const uint8_t* __restrict__ d_kind, const int32_t* __restrict__ d_depth, uint32_t total_tokens,
+                               uint32_t* __restrict__ d_count, uint32_t* __restrict__ d_list) {
+    for (uint32_t p = blockIdx.x * blockDim.x + threadIdx.x; p < total_tokens; p += gridDim.x * blockDim.x) {
+        if (__ldg(d_kind + p) != TK_STATIC_ASSERT || d_depth[p] != 0) continue;
+        uint32_t i = atomicAdd(d_count, 1u);
+        if (i < MAX_ASSERTS) d_list[i] = p;
+    }
+}
+// Evaluates them, 1 thread per block
+__global__ void k_check_asserts(TokenStreamSoA ts, const TuDesc* __restrict__ d_tus, uint32_t num_tus, TuEnv* __restrict__ d_envs,
+                                const uint32_t* __restrict__ d_list, uint32_t n, DeferredFuncDecl* d_deferred, FailedFuncList* __restrict__ d_failed) {
+    for (uint32_t i = blockIdx.x; i < n; i += gridDim.x) {
+        uint32_t p = d_list[i], tu = 0;
+        while (tu + 1u < num_tus && d_tus[tu + 1u].tok_start <= p) tu++;
+        volatile char mark;
+        DeclScratchHdr hdr{};
+        hdr.is_hdr_only = 1;
+        hdr.cur_tu_id   = tu;
+        hdr.stack_base  = (uint64_t)&mark;
+        FuncParamRec params[32];
+        hdr.pbuf = params;
+        hdr.deferred_arr = d_deferred;
+        hdr.param_cap = 32;
+        TokCursor cur{&ts, p, d_tus[tu].tok_start + d_tus[tu].tok_count, &hdr};
+        uint32_t s = 0, e = 0;
+        if (!static_assert_fails(cur, d_envs[tu], nullptr, s, e)) continue;
+        uint32_t k = atomicAdd(&d_failed->count, 1u);
+        if (k >= MAX_FAILED_FUNCS) return;
+        FailedFunc& out = d_failed->func[k];
+        uint32_t off = ts.d_off[s], len = ts.d_off[e - 1u] + ts.d_len[e - 1u] - off;
+        if (len >= sizeof(out.name)) len = sizeof(out.name) - 1u;
+        for (uint32_t c = 0; c < len; c++) out.name[c] = ts.d_src[off + c];
+        out.name[len] = 0;
+        out.tu_id = tu;
+        out.error = FERR_FILE_ASSERT;
+    }
+}
+
 // Collects the files that use a type which is not supported
 __global__ void k_find_bad_types(const char* __restrict__ d_src, const TuEnv* __restrict__ d_envs, uint32_t num_tus, FailedFuncList* __restrict__ d_failed) {
     uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
@@ -5884,6 +5924,33 @@ void gpu_run_backend_arch_d(
     // Clear sym_hash_ro right before ParseIR (Sort/ConstEval benefited from L1-cached read-only sym_hash!)
     k_clear_sym_hash_ro<<<(num_tus + 63u) / 64u, 64>>>(d_envs, num_tus);
 
+    static FailedFuncList* d_failed = nullptr;
+    if (!d_failed) CUDA_CHECK(cudaMalloc(&d_failed, sizeof(FailedFuncList)));
+    // Fetches the errors in d_failed. True if there are any.
+    auto fetch_errors = [&]() -> bool {
+        uint32_t n_failed = 0;
+        CUDA_CHECK(cudaMemcpy(&n_failed, &d_failed->count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (n_failed == 0) return false;
+        out.failed_funcs.resize(n_failed < MAX_FAILED_FUNCS ? n_failed : MAX_FAILED_FUNCS);
+        CUDA_CHECK(cudaMemcpy(out.failed_funcs.data(), d_failed->func, sizeof(FailedFunc) * out.failed_funcs.size(), cudaMemcpyDeviceToHost));
+        return true;
+    };
+    if (!(compile_flags & CF_KERNEL_MODEL)) {  // the kernel has thousands of them in each file, and is checked by others
+        static uint32_t* d_asserts = nullptr;  // [0]: count
+        if (!d_asserts) CUDA_CHECK(cudaMalloc(&d_asserts, sizeof(uint32_t) * (MAX_ASSERTS + 1u)));
+        uint32_t n_asserts = 0;
+        CUDA_CHECK(cudaMemsetAsync(d_asserts, 0, sizeof(uint32_t)));
+        uint32_t blocks = (ts.total_tokens + 255u) / 256u;
+        k_find_asserts<<<(blocks < 1024u ? blocks : 1024u), 256>>>(ts.d_kind, ts.d_depth, ts.total_tokens, d_asserts, d_asserts + 1);
+        CUDA_CHECK(cudaMemcpy(&n_asserts, d_asserts, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (n_asserts > MAX_ASSERTS) n_asserts = MAX_ASSERTS;
+        if (n_asserts > 0) {
+            CUDA_CHECK(cudaMemsetAsync(d_failed, 0, sizeof(uint32_t)));
+            k_check_asserts<<<(n_asserts < sm_cnt * 8u ? n_asserts : sm_cnt * 8u), 1>>>(ts, d_tus, num_tus, d_envs, d_asserts + 1, n_asserts, d_deferred, d_failed);
+            if (fetch_errors()) return;
+        }
+    }
+
     // ========================================================
     // Kernel D1: Zero-Divergence 1-Warp-Per-Function Parser -> Compact GPU IR Arena
     // ========================================================
@@ -6254,18 +6321,10 @@ void gpu_run_backend_arch_d(
         }
         k_post_ir_finalize<<<num_tus, 128>>>(d_tus, d_envs, d_jobs, d_meta, num_tus);
 
-        static FailedFuncList* d_failed = nullptr;
-        if (!d_failed) CUDA_CHECK(cudaMalloc(&d_failed, sizeof(FailedFuncList)));
-        uint32_t n_failed = 0;
         CUDA_CHECK(cudaMemsetAsync(d_failed, 0, sizeof(uint32_t)));
         k_find_bad_types<<<(num_tus + 255u) / 256u, 256>>>(ts.d_src, d_envs, num_tus, d_failed);
         k_find_failed_funcs<<<mark_blocks, 256>>>(ts.d_src, d_envs, d_jobs, total_funcs, d_failed);
-        CUDA_CHECK(cudaMemcpy(&n_failed, &d_failed->count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        if (n_failed > 0) {
-            out.failed_funcs.resize(n_failed < MAX_FAILED_FUNCS ? n_failed : MAX_FAILED_FUNCS);
-            CUDA_CHECK(cudaMemcpy(out.failed_funcs.data(), d_failed->func, sizeof(FailedFunc) * out.failed_funcs.size(), cudaMemcpyDeviceToHost));
-            return;
-        }
+        if (fetch_errors()) return;
     }
     CUDA_CHECK(cudaEventRecord(P.ev1));
     CUDA_CHECK(cudaEventSynchronize(P.ev1));
