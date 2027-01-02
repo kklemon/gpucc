@@ -234,6 +234,18 @@ enable_testing()
 add_test(NAME host_modules COMMAND $<TARGET_FILE:test_host_modules>)
 set_tests_properties(host_modules PROPERTIES LABELS "cpu;fast" TIMEOUT 30)
 
+add_test(NAME bench_harness
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_bench_harness.py
+)
+set_tests_properties(bench_harness PROPERTIES LABELS "cpu;fast" TIMEOUT 60)
+
+add_test(NAME daemon_env_toggle
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_daemon_env_toggle.py
+        --gpucc $<TARGET_FILE:gpucc>
+        --gpucc-client $<TARGET_FILE:gpucc-client>
+)
+set_tests_properties(daemon_env_toggle PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
+
 add_test(NAME link_driver COMMAND $<TARGET_FILE:test_link_driver>)
 set_tests_properties(link_driver PROPERTIES LABELS "gpu;fast" RESOURCE_LOCK gpu_vram TIMEOUT 60)
 

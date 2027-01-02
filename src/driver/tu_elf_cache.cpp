@@ -1,6 +1,7 @@
 #include "driver/tu_elf_cache.hpp"
 #include "core/c_types.hpp"
 #include "core/dev_utils.cuh"
+#include "core/experiments.hpp"
 #include "host/vfs/persistent_cache.hpp"
 #include <algorithm>
 #include <atomic>
@@ -9,8 +10,10 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <memory>
 #include <mutex>
 #include <sys/stat.h>
@@ -24,7 +27,7 @@ namespace tucache {
 namespace {
 
 static constexpr uint32_t TUPACK_MAGIC   = 0x50555447u; // "GTUP"
-static constexpr uint32_t TUPACK_VERSION = 1u;
+static constexpr uint32_t TUPACK_VERSION = 2u;
 static constexpr size_t   MAX_VRAM_CACHE_BYTES = 384ULL * 1024ULL * 1024ULL; // 384 MiB cap
 static constexpr size_t   DEFAULT_SLAB_BYTES   = 64ULL  * 1024ULL * 1024ULL; // 64 MiB chunk
 
@@ -67,21 +70,60 @@ struct DualSlab {
 };
 
 struct CompilerSaltBase {
+    uint64_t exe_dev = 0;
+    uint64_t exe_ino = 0;
     uint64_t exe_size = 0;
     uint64_t exe_mtime_sec = 0;
     uint64_t exe_mtime_nsec = 0;
     uint64_t abi_hash = 0;
+    std::vector<uint8_t> build_id;
 };
+
+static std::vector<uint8_t> read_self_elf_build_id() {
+    std::vector<uint8_t> out;
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+            if (!info || !info->dlpi_name || info->dlpi_name[0] != '\0') return 0; // Main executable only
+            auto* dst = static_cast<std::vector<uint8_t>*>(data);
+            for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+                const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+                if (ph.p_type != PT_NOTE || ph.p_memsz < sizeof(ElfW(Nhdr))) continue;
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(info->dlpi_addr + ph.p_vaddr);
+                size_t off = 0;
+                while (off + sizeof(ElfW(Nhdr)) <= ph.p_memsz) {
+                    ElfW(Nhdr) nh{};
+                    std::memcpy(&nh, p + off, sizeof(nh));
+                    off += sizeof(nh);
+                    size_t name_aligned = (nh.n_namesz + 3u) & ~size_t(3u);
+                    size_t desc_aligned = (nh.n_descsz + 3u) & ~size_t(3u);
+                    if (off + name_aligned + desc_aligned > ph.p_memsz) break;
+                    if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4u &&
+                        std::memcmp(p + off, "GNU", 4) == 0 && nh.n_descsz > 0u && nh.n_descsz <= 64u) {
+                        const uint8_t* desc = p + off + name_aligned;
+                        dst->assign(desc, desc + nh.n_descsz);
+                        return 1;
+                    }
+                    off += name_aligned + desc_aligned;
+                }
+            }
+            return 1;
+        },
+        &out);
+    return out;
+}
 
 const CompilerSaltBase& get_salt_base() {
     static CompilerSaltBase sb = []() {
         CompilerSaltBase s{};
+        s.build_id = read_self_elf_build_id();
         char exe[4096];
         ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
         if (n > 0) {
             exe[n] = '\0';
             struct stat st{};
             if (::stat(exe, &st) == 0) {
+                s.exe_dev        = (uint64_t)st.st_dev;
+                s.exe_ino        = (uint64_t)st.st_ino;
                 s.exe_size       = (uint64_t)st.st_size;
                 s.exe_mtime_sec  = (uint64_t)st.st_mtim.tv_sec;
                 s.exe_mtime_nsec = (uint64_t)st.st_mtim.tv_nsec;
@@ -108,13 +150,32 @@ void compute_env_salt(uint32_t compile_flags, uint64_t out_salt[4]) {
     const auto& sb = get_salt_base();
     gpucc::cache::Sha256 ctx;
     ctx.init();
-    static const char kDom[] = "GPUCC_TU_ELF_MERKLE_V1";
+    static const char kDom[] = "GPUCC_TU_ELF_MERKLE_V2";
     ctx.update(kDom, sizeof(kDom) - 1);
+    ctx.update_u32(TUPACK_VERSION);
+    // Cryptographic compiler binary identity (ELF NT_GNU_BUILD_ID + stat metadata)
+    ctx.update_u32((uint32_t)sb.build_id.size());
+    if (!sb.build_id.empty()) {
+        ctx.update(sb.build_id.data(), sb.build_id.size());
+    }
+    ctx.update_u64(sb.exe_dev);
+    ctx.update_u64(sb.exe_ino);
     ctx.update_u64(sb.exe_size);
     ctx.update_u64(sb.exe_mtime_sec);
     ctx.update_u64(sb.exe_mtime_nsec);
     ctx.update_u64(sb.abi_hash);
     ctx.update_u32(compile_flags);
+    // Isolate cache namespace by codegen-affecting flags & active experiments
+    uint32_t cg_flags = 0u;
+    if (gpucc::experiments::env_flag_enabled("GPUCC_NO_LEAN"))      cg_flags |= (1u << 0);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_DUAL_LEAN"))    cg_flags |= (1u << 1);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_ENABLE_LEAN"))  cg_flags |= (1u << 2);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_NO_ICF"))       cg_flags |= (1u << 3);
+    if (gpucc::experiments::env_flag_enabled("GPUCC_NO_PAR_SPLIT")) cg_flags |= (1u << 4);
+    ctx.update_u32(cg_flags);
+    const std::string exp_str = gpucc::experiments::current_config().to_canonical_string();
+    ctx.update_u32((uint32_t)exp_str.size());
+    ctx.update(exp_str.data(), exp_str.size());
     auto dig = ctx.final();
     for (int i = 0; i < 4; i++) {
         uint64_t v = 0;
@@ -443,14 +504,29 @@ void compute_wave_tu_digests(
 
 uint32_t lookup_wave_tu_cache(
     const std::vector<TuDigest256>& digests,
-    std::vector<const TuCacheEntry*>& out_hits)
+    std::vector<const TuCacheEntry*>& out_hits,
+    uint32_t* out_restored_disk)
 {
+    if (out_restored_disk) *out_restored_disk = 0u;
     const size_t n = digests.size();
     out_hits.assign(n, nullptr);
     if (n == 0u) return 0u;
 
     TuElfCacheState& st = global_tu_cache();
     std::lock_guard<std::mutex> lk(st.mtx);
+
+    uint32_t mem_hits = 0u;
+    for (size_t i = 0; i < n; i++) {
+        auto it = st.map.find(digests[i]);
+        if (it != st.map.end()) {
+            out_hits[i] = it->second.get();
+            mem_hits++;
+        }
+    }
+    if (mem_hits == n) return mem_hits;
+
+    // On any miss, attempt loading matching persistent two-tier pack(s) into VRAM + Host RAM
+    st.try_load_persistent_packs_unlocked(digests);
 
     uint32_t hits = 0u;
     for (size_t i = 0; i < n; i++) {
@@ -460,18 +536,8 @@ uint32_t lookup_wave_tu_cache(
             hits++;
         }
     }
-    if (hits == n) return hits;
-
-    // On any miss, attempt loading matching persistent two-tier pack(s) into VRAM + Host RAM
-    st.try_load_persistent_packs_unlocked(digests);
-
-    hits = 0u;
-    for (size_t i = 0; i < n; i++) {
-        auto it = st.map.find(digests[i]);
-        if (it != st.map.end()) {
-            out_hits[i] = it->second.get();
-            hits++;
-        }
+    if (out_restored_disk && hits > mem_hits) {
+        *out_restored_disk = hits - mem_hits;
     }
     return hits;
 }

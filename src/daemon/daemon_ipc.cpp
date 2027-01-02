@@ -1,3 +1,4 @@
+#include "core/experiments.hpp"
 #include "daemon/daemon_ipc.hpp"
 #include "daemon/daemon_state.hpp"
 #include "daemon/protocol.h"
@@ -356,23 +357,84 @@ int run_daemon_server(const std::string& sock_path) {
     int mf_err = (int)::syscall(SYS_memfd_create, "gpucc_err", 0);
     bool prev_out_dirty = false;
     bool prev_err_dirty = false;
-    std::string last_cwd;
-    std::vector<std::string> prev_env_keys;
     for (size_t i = 0; i < GPUCC_DAEMON_ENV_KEY_COUNT; i++) ::unsetenv(GPUCC_DAEMON_ENV_KEYS[i]);
 
-    const bool daemon_debug = (getenv("GPUCC_DAEMON_DEBUG") != nullptr);
+    const bool daemon_debug = gpucc::experiments::env_flag_enabled("GPUCC_DAEMON_DEBUG");
     std::deque<DaemonReq> pending_reqs;
 
-    auto apply_env_and_cwd = [&](const DaemonReq& r) {
-        for (const auto& k : prev_env_keys) ::unsetenv(k.c_str());
-        prev_env_keys.clear();
-        for (const auto& kv : r.envs) {
-            ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-            prev_env_keys.push_back(kv.first);
+    struct SavedEnvEntry {
+        std::string key;
+        bool        had_value = false;
+        std::string value;
+    };
+
+    // RAII per-request environment & CWD guard: snapshots every forwarded/managed
+    // key before applying the request, normalizes boolean toggle flags ("0"/"false"
+    // -> unset), and unconditionally restores the baseline environment on scope exit
+    // (including error returns, invalid experiments, and micro-batched requests).
+    struct ScopedRequestEnv {
+        std::vector<SavedEnvEntry> saved;
+
+        explicit ScopedRequestEnv(const DaemonReq& r) {
+            std::unordered_set<std::string> seen;
+            seen.reserve(GPUCC_DAEMON_ENV_KEY_COUNT + r.envs.size() + 4);
+            saved.reserve(GPUCC_DAEMON_ENV_KEY_COUNT + r.envs.size());
+
+            auto snapshot_key = [&](const char* k) {
+                if (!k || !k[0]) return;
+                if (!seen.insert(k).second) return;
+                SavedEnvEntry e;
+                e.key = k;
+                if (const char* cur = ::getenv(k)) {
+                    e.had_value = true;
+                    e.value = cur;
+                }
+                saved.push_back(std::move(e));
+            };
+
+            for (size_t i = 0; i < GPUCC_DAEMON_ENV_KEY_COUNT; i++) {
+                snapshot_key(GPUCC_DAEMON_ENV_KEYS[i]);
+            }
+            for (const auto& kv : r.envs) {
+                snapshot_key(kv.first.c_str());
+            }
+
+            // Start every request from a clean unset slate for all managed keys.
+            for (const auto& e : saved) {
+                ::unsetenv(e.key.c_str());
+            }
+
+            // Apply request environment (normalizing boolean off values to unset
+            // so downstream getenv(k) != nullptr checks remain consistent).
+            for (const auto& kv : r.envs) {
+                if (gpucc::experiments::is_known_bool_env_key(kv.first.c_str())) {
+                    if (gpucc::experiments::parse_bool_env_value(kv.second.c_str())) {
+                        ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+                    } else {
+                        ::unsetenv(kv.first.c_str());
+                    }
+                } else {
+                    ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+                }
+            }
+
+            if (!r.cwd.empty()) {
+                if (::chdir(r.cwd.c_str()) != 0) {}
+            }
         }
-        if (!r.cwd.empty() && r.cwd != last_cwd) {
-            if (::chdir(r.cwd.c_str()) == 0) last_cwd = r.cwd;
+
+        ~ScopedRequestEnv() {
+            for (const auto& e : saved) {
+                if (e.had_value) {
+                    ::setenv(e.key.c_str(), e.value.c_str(), 1);
+                } else {
+                    ::unsetenv(e.key.c_str());
+                }
+            }
         }
+
+        ScopedRequestEnv(const ScopedRequestEnv&) = delete;
+        ScopedRequestEnv& operator=(const ScopedRequestEnv&) = delete;
     };
 
     auto read_memfd = [](int mfd, bool& dirty) -> std::string {
@@ -465,13 +527,13 @@ int run_daemon_server(const std::string& sock_path) {
             break;
         }
 
-        apply_env_and_cwd(first);
+        ScopedRequestEnv req_env_guard(first);
         ensure_req_parsed(first);
 
         const bool allow_microbatch =
             first.opt_ok &&
             is_batchable_compile(first.opt) &&
-            (getenv("GPUCC_NO_MICROBATCH") == nullptr);
+            !gpucc::experiments::env_flag_enabled("GPUCC_NO_MICROBATCH");
 
         if (!allow_microbatch) {
             int rc = 1;
@@ -601,7 +663,7 @@ int run_daemon_server(const std::string& sock_path) {
             recycle_and_exit();
         }
 
-        const bool trace_on = (getenv("GPUCC_TRACE") != nullptr);
+        const bool trace_on = gpucc::experiments::env_flag_enabled("GPUCC_TRACE");
         if (rc == 0 && out_s.empty() && (err_s.empty() || trace_on)) {
             if (trace_on) {
                 char tbuf[128];

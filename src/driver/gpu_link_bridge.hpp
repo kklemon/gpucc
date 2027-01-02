@@ -29,7 +29,11 @@ struct LinkProfile {
     uint64_t h2d_bytes          = 0;
     uint64_t cache_hits         = 0;
     uint64_t cache_misses       = 0;
+    uint64_t non_c_objs         = 0;
+    uint64_t link_executions    = 0;
     bool     used_gpu_linker    = false;
+    std::string              link_mode = "none";
+    std::vector<std::string> fallbacks;
 };
 
 // Descriptor for a single ELF64 ET_REL object residing in GPU VRAM

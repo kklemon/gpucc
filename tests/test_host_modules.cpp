@@ -1,4 +1,5 @@
 #include "core/elf_format.hpp"
+#include "core/experiments.hpp"
 #include "driver/cli.hpp"
 #include "host/asm/att_encoder.hpp"
 #include "host/asm/mini_elf_builder.hpp"
@@ -1386,6 +1387,89 @@ static int test_avx2_fma3_and_jtable_encoding() {
     return 0;
 }
 
+static int test_experiments_registry() {
+    using namespace gpucc::experiments;
+    ExperimentConfig cfg;
+    std::string err;
+
+    // Empty / unset / whitespace
+    CHECK(parse_experiments(nullptr, cfg, err));
+    CHECK(cfg.empty() && !cfg.explicit_none);
+    CHECK(cfg.to_canonical_string() == "none");
+    CHECK(cfg.to_json_array() == "[]");
+
+    CHECK(parse_experiments("", cfg, err));
+    CHECK(cfg.empty() && !cfg.explicit_none);
+    CHECK(parse_experiments("   ", cfg, err));
+    CHECK(cfg.empty() && !cfg.explicit_none);
+
+    // Sole "none"
+    CHECK(parse_experiments("none", cfg, err));
+    CHECK(cfg.empty() && cfg.explicit_none);
+    CHECK(cfg.to_canonical_string() == "none");
+
+    // Reject "none" combined with other tokens
+    CHECK(!parse_experiments("none,parse", cfg, err));
+    CHECK(!err.empty());
+    CHECK(!parse_experiments("parse,none", cfg, err));
+    CHECK(!parse_experiments("none,none", cfg, err));
+
+    // Reject unknown tokens & empty segments
+    CHECK(!parse_experiments("unknown_flag", cfg, err));
+    CHECK(err.find("unknown_flag") != std::string::npos);
+    CHECK(!parse_experiments("parse,,decl", cfg, err));
+    CHECK(!parse_experiments(",parse", cfg, err));
+    CHECK(!parse_experiments("parse,", cfg, err));
+
+    // Dependency validation: replay and patch require manifest
+    CHECK(!parse_experiments("replay", cfg, err));
+    CHECK(err.find("manifest") != std::string::npos);
+    CHECK(!parse_experiments("patch", cfg, err));
+    CHECK(err.find("manifest") != std::string::npos);
+    CHECK(parse_experiments("manifest,replay", cfg, err));
+    CHECK(cfg.has(Experiment::Manifest) && cfg.has(Experiment::Replay));
+    CHECK(cfg.to_canonical_string() == "manifest,replay");
+    CHECK(cfg.to_json_array() == "[\"manifest\",\"replay\"]");
+
+    // Canonical ordering & all 12 tokens
+    CHECK(parse_experiments("startup,pipeline,writev,views,headers,bfs,decl,inline,parse,patch,replay,manifest", cfg, err));
+    CHECK(cfg.to_canonical_string() ==
+          "manifest,replay,patch,parse,inline,decl,bfs,headers,views,writev,pipeline,startup");
+
+    // Standalone tokens without dependencies
+    for (const char* tok : {"manifest", "parse", "inline", "decl", "bfs", "headers", "views", "writev", "pipeline", "startup"}) {
+        CHECK(parse_experiments(tok, cfg, err));
+        CHECK(cfg.to_canonical_string() == tok);
+    }
+
+    // ActiveExperimentsGuard RAII scope
+    {
+        CHECK(parse_experiments("parse,decl", cfg, err));
+        ActiveExperimentsGuard g(cfg);
+        CHECK(is_enabled(Experiment::Parse));
+        CHECK(is_enabled(Experiment::Decl));
+        CHECK(!is_enabled(Experiment::Manifest));
+    }
+
+    // Boolean env normalization
+    CHECK(!parse_bool_env_value(nullptr));
+    CHECK(!parse_bool_env_value(""));
+    CHECK(!parse_bool_env_value("0"));
+    CHECK(!parse_bool_env_value("false"));
+    CHECK(!parse_bool_env_value("FALSE"));
+    CHECK(!parse_bool_env_value("off"));
+    CHECK(!parse_bool_env_value("no"));
+    CHECK(parse_bool_env_value("1"));
+    CHECK(parse_bool_env_value("true"));
+    CHECK(parse_bool_env_value("yes"));
+    CHECK(is_known_bool_env_key("GPUCC_NO_TU_CACHE"));
+    CHECK(is_known_bool_env_key("GPUCC_NO_LEAN"));
+    CHECK(is_known_bool_env_key("GPUCC_NO_GPU_BZIMAGE"));
+    CHECK(!is_known_bool_env_key("GPUCC_EXPERIMENTS"));
+    CHECK(!is_known_bool_env_key("GPUCC_CACHE_DIR"));
+    return 0;
+}
+
 int main() {
     if (test_mini_elf_and_att_encoder() != 0) return 1;
     if (test_elf_merge() != 0) return 1;
@@ -1397,6 +1481,7 @@ int main() {
     if (test_elf_verifier() != 0) return 1;
     if (test_o2_x64_encoding_and_gas_serialize() != 0) return 1;
     if (test_avx2_fma3_and_jtable_encoding() != 0) return 1;
+    if (test_experiments_registry() != 0) return 1;
     printf("ALL HOST MODULE UNIT TESTS PASSED!\n");
     return 0;
 }

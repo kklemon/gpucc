@@ -1,6 +1,7 @@
 #include "driver/wave_runner.hpp"
 #include "core/compiler_api.hpp"
 #include "core/dev_utils.cuh"
+#include "core/experiments.hpp"
 #include "daemon/daemon_state.hpp"
 #include "driver/linker.hpp"
 #include "driver/output_writer.hpp"
@@ -106,7 +107,7 @@ void build_daemon_keys(
     req_key.reserve(env_key.size() + opt.inputs.size() * 64 + 64);
     req_key.append(env_key);
     req_key.push_back(enable_pch ? 'P' : 'N');
-    req_key.push_back(getenv("GPUCC_NO_COMP_PCH") ? 'S' : 'C');
+    req_key.push_back(gpucc::experiments::env_flag_enabled("GPUCC_NO_COMP_PCH") ? 'S' : 'C');
     req_key.append(std::to_string(max_pchs)); req_key.push_back('\0');
     for (const auto& s : opt.inputs) { req_key.append(s); req_key.push_back('\0'); }
 }
@@ -424,7 +425,7 @@ std::vector<uint32_t> build_tail_wave_order(
 {
     std::vector<uint32_t> wave_order(total_tus);
     for (uint32_t i = 0; i < total_tus; i++) wave_order[i] = i;
-    if (num_waves <= 1 || getenv("GPUCC_NO_TAIL_SCHED") || tu_tail_weights.size() != total_tus) {
+    if (num_waves <= 1 || gpucc::experiments::env_flag_enabled("GPUCC_NO_TAIL_SCHED") || tu_tail_weights.size() != total_tus) {
         return wave_order;
     }
 
@@ -448,10 +449,97 @@ std::vector<uint32_t> build_tail_wave_order(
     return wave_order;
 }
 
+void print_path_stats_json(
+    const gpucc::experiments::CompilePathStats& st,
+    uint32_t num_waves,
+    bool is_daemon,
+    const LinkProfile* link_prof = nullptr)
+{
+    using namespace gpucc::experiments;
+    ExperimentConfig ecfg = current_config();
+    const std::string exp_arr  = ecfg.to_json_array();
+    const std::string exp_spec = ecfg.to_canonical_string();
+
+    std::vector<std::string> all_fb = st.fallbacks;
+    if (link_prof) {
+        for (const auto& f : link_prof->fallbacks) all_fb.push_back(f);
+    }
+    std::string fb_arr = "[";
+    for (size_t i = 0; i < all_fb.size(); i++) {
+        if (i > 0) fb_arr.push_back(',');
+        fb_arr.push_back('"');
+        fb_arr.append(json_escape(all_fb[i]));
+        fb_arr.push_back('"');
+    }
+    fb_arr.push_back(']');
+
+    const char* link_mode = (link_prof && !link_prof->link_mode.empty())
+                                ? link_prof->link_mode.c_str()
+                                : "none";
+    const uint64_t non_c_objs   = link_prof ? link_prof->non_c_objs : 0ULL;
+    const uint64_t link_execs   = link_prof ? link_prof->link_executions : 0ULL;
+    const uint64_t h2d_bytes    = link_prof ? link_prof->h2d_bytes : 0ULL;
+    const uint64_t d2h_bytes    = link_prof ? (link_prof->pure_gpu_d2h_bytes + link_prof->hybrid_d2h_bytes) : 0ULL;
+    const uint64_t pure_gpu_tus = link_prof ? link_prof->pure_gpu_tus : 0ULL;
+    const uint64_t hybrid_tus   = link_prof ? link_prof->hybrid_tus : 0ULL;
+    const uint64_t ext_hits     = link_prof ? link_prof->cache_hits : 0ULL;
+    const uint64_t ext_misses   = link_prof ? link_prof->cache_misses : 0ULL;
+    const double   bz_ms        = link_prof ? link_prof->bzimage_ms : 0.0;
+
+    const bool no_tu_cache  = env_flag_enabled("GPUCC_NO_TU_CACHE");
+    const bool cache_en     = gpucc::cache::is_cache_enabled();
+    const bool cold_cache   = gpucc::cache::is_cold_cache();
+    const bool tu_cache_eff = cache_en && !cold_cache && !no_tu_cache;
+    const bool no_lean      = env_flag_enabled("GPUCC_NO_LEAN");
+    const bool dual_lean    = env_flag_enabled("GPUCC_DUAL_LEAN");
+    const bool no_icf       = env_flag_enabled("GPUCC_NO_ICF");
+    const bool no_par_split = env_flag_enabled("GPUCC_NO_PAR_SPLIT");
+    const bool no_pch       = env_flag_enabled("GPUCC_NO_PCH");
+    const bool gpu_bz       = !env_flag_enabled("GPUCC_NO_GPU_BZIMAGE");
+    const bool no_mg_cache  = env_flag_enabled("GPUCC_NO_MINIGAS_CACHE");
+    const char* raw_cdir    = std::getenv("GPUCC_CACHE_DIR");
+    const char* raw_mgdir   = std::getenv("GPUCC_MINIGAS_CACHE_DIR");
+    const char* raw_lpw     = std::getenv("GPUCC_LEAN_LPW");
+    const char* raw_wps     = std::getenv("GPUCC_LEAN_WPS");
+    const char* raw_dtoks   = std::getenv("GPUCC_DUAL_LEAN_TOKS");
+
+    printf("[gpucc stats] {\"requested\":%u,\"dirty\":%u,\"preprocessed\":%u,\"pp_visits\":%u,"
+           "\"compiled\":%u,\"reused\":%u,\"restored_disk\":%u,\"non_c_objs\":%llu,"
+           "\"link_mode\":\"%s\",\"link_executions\":%llu,\"waves\":%u,\"daemon\":%s,"
+           "\"effective_experiments\":%s,\"experiments_spec\":\"%s\",\"fallbacks\":%s,"
+           "\"h2d_bytes\":%llu,\"d2h_bytes\":%llu,\"pure_gpu_tus\":%llu,\"hybrid_tus\":%llu,"
+           "\"ext_cache_hits\":%llu,\"ext_cache_misses\":%llu,\"bzimage_ms\":%.2f,"
+           "\"effective_env\":{\"tu_cache\":%s,\"no_tu_cache\":%s,\"cache_enabled\":%s,"
+           "\"cold_cache\":%s,\"no_lean\":%s,\"dual_lean\":%s,\"no_icf\":%s,"
+           "\"no_par_split\":%s,\"no_pch\":%s,\"gpu_bzimage\":%s,\"no_minigas_cache\":%s,"
+           "\"cache_dir\":\"%s\",\"minigas_cache_dir\":\"%s\",\"lean_lpw\":\"%s\","
+           "\"lean_wps\":\"%s\",\"dual_lean_toks\":\"%s\"}}\n",
+           st.requested, st.dirty, st.preprocessed, st.pp_visits,
+           st.compiled, st.reused, st.restored_disk, (unsigned long long)non_c_objs,
+           json_escape(link_mode).c_str(), (unsigned long long)link_execs, num_waves,
+           is_daemon ? "true" : "false",
+           exp_arr.c_str(), exp_spec.c_str(), fb_arr.c_str(),
+           (unsigned long long)h2d_bytes, (unsigned long long)d2h_bytes,
+           (unsigned long long)pure_gpu_tus, (unsigned long long)hybrid_tus,
+           (unsigned long long)ext_hits, (unsigned long long)ext_misses, bz_ms,
+           tu_cache_eff ? "true" : "false", no_tu_cache ? "true" : "false",
+           cache_en ? "true" : "false", cold_cache ? "true" : "false",
+           no_lean ? "true" : "false", dual_lean ? "true" : "false",
+           no_icf ? "true" : "false", no_par_split ? "true" : "false",
+           no_pch ? "true" : "false", gpu_bz ? "true" : "false",
+           no_mg_cache ? "true" : "false",
+           json_escape(raw_cdir ? raw_cdir : "").c_str(),
+           json_escape(raw_mgdir ? raw_mgdir : "").c_str(),
+           json_escape(raw_lpw ? raw_lpw : "").c_str(),
+           json_escape(raw_wps ? raw_wps : "").c_str(),
+           json_escape(raw_dtoks ? raw_dtoks : "").c_str());
+}
+
 void print_compile_profile(
     const CompileProfile& tot, uint32_t num_waves,
     double pch_build_ms, uint32_t npchs, bool is_daemon,
-    const LinkProfile* link_prof = nullptr)
+    const LinkProfile* link_prof = nullptr,
+    const gpucc::experiments::CompilePathStats* path_stats = nullptr)
 {
     double gpu_total = pch_build_ms + tot.gpu_preprocess_ms + tot.gpu_lex_dfa_ms + tot.gpu_lex_tok_ms +
                        tot.gpu_struct_idx_ms + tot.gpu_decl_pass_ms + tot.gpu_func_sort_ms +
@@ -481,6 +569,9 @@ void print_compile_profile(
         printf("\n");
     }
     printf("  GPU_Total=%.2fms | Wall_Total=%.2fms\n", gpu_total, tot.total_wall_ms);
+    if (path_stats) {
+        print_path_stats_json(*path_stats, num_waves, is_daemon, link_prof);
+    }
 }
 
 std::string escape_tok_text(const char* src, uint32_t off, uint32_t len, uint32_t src_size) {
@@ -744,6 +835,7 @@ bool upload_hybrid_ram_objs_to_arena(
 
 struct CompileRunSummary {
     CompileProfile prof{};
+    gpucc::experiments::CompilePathStats path_stats{};
     uint32_t num_waves = 0;
     double pch_build_ms = 0.0;
     uint32_t npchs = 0;
@@ -767,8 +859,7 @@ int run_compile_impl(
         return true;
     };
 
-    const char* env_v = getenv("GPUCC_VERIFY");
-    const bool env_verify       = (env_v && env_v[0] && strcmp(env_v, "0") != 0);
+    const bool env_verify       = gpucc::experiments::env_flag_enabled("GPUCC_VERIFY");
     const bool do_verify_ir     = opt.verify_ir || env_verify;
     const bool do_verify_elf    = opt.verify_elf || env_verify;
     const bool do_verify_braces = opt.verify_braces || env_verify;
@@ -806,7 +897,7 @@ int run_compile_impl(
     tot.total_tus = (uint32_t)opt.inputs.size();
 
     bool enable_pch = !opt.dump_pp && !opt.dump_tokens &&
-                      (opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
+                      (opt.inputs.size() >= 16 && !gpucc::experiments::env_flag_enabled("GPUCC_NO_PCH"));
     uint32_t max_pchs = compute_max_pchs(opt, daemon, enable_pch);
 
     VfsSetupResult vfs_res;
@@ -838,7 +929,7 @@ int run_compile_impl(
     const bool allow_tu_cache_check =
         need_outputs && !opt.dump_ir && !do_verify_ir && !do_verify_braces &&
         gpucc::cache::is_cache_enabled() && !gpucc::cache::is_cold_cache() &&
-        (getenv("GPUCC_NO_TU_CACHE") == nullptr);
+        !gpucc::experiments::env_flag_enabled("GPUCC_NO_TU_CACHE");
     const bool likely_tu_cache_hit = allow_tu_cache_check && gpucc::tucache::has_any_tu_cache_data();
 
     const GpuPchContext* active_pch = nullptr;
@@ -893,7 +984,7 @@ int run_compile_impl(
 
     uint32_t total_tus = (uint32_t)vfs_res.all_tu_fids.size();
     uint32_t eff_batch_size = opt.batch_size;
-    if (!likely_tu_cache_hit && total_tus >= 650u && eff_batch_size > 256u && getenv("GPUCC_NO_ELASTIC_BATCH") == nullptr) {
+    if (!likely_tu_cache_hit && total_tus >= 650u && eff_batch_size > 256u && !gpucc::experiments::env_flag_enabled("GPUCC_NO_ELASTIC_BATCH")) {
         size_t mfree = 0, mtotal = 0;
         if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess) {
             size_t own_reusable = gpu_arch_d_reusable_vram_bytes();
@@ -1185,7 +1276,9 @@ int run_compile_impl(
     bool writer_err = false;
     bool had_error = false;
     double async_wait_ms = 0.0;
-    bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
+    bool do_trace = gpucc::experiments::env_flag_enabled("GPUCC_TRACE");
+    gpucc::experiments::CompilePathStats path_stats{};
+    path_stats.requested = total_tus;
 
     auto flush_pending_hybrid = [&]() -> bool {
         if (writer_thr.joinable()) {
@@ -1206,7 +1299,7 @@ int run_compile_impl(
     const bool use_tu_cache =
         need_outputs && !opt.dump_ir && !do_verify_ir && !do_verify_braces &&
         gpucc::cache::is_cache_enabled() && !gpucc::cache::is_cold_cache() &&
-        (getenv("GPUCC_NO_TU_CACHE") == nullptr);
+        !gpucc::experiments::env_flag_enabled("GPUCC_NO_TU_CACHE");
 
     auto install_vram_hit = [&](uint32_t orig_idx, const gpucc::tucache::TuCacheEntry* hit) -> bool {
         if (do_verify_elf && hit->elf_size > 0u && hit->h_ptr) {
@@ -1343,6 +1436,8 @@ int run_compile_impl(
         if (use_tu_cache) {
             run_gpu_preprocessor(vfs_res.vfs, d_tus, w_count, ts, wp.gpu_preprocess_ms, false,
                                  d_tu_pch_id, &diag_arena, opt.compile_flags);
+            path_stats.preprocessed += w_count;
+            path_stats.pp_visits    += w_count;
             wp.total_pp_bytes = ts.src_size;
             uint32_t h_pp_cnt = read_diag_cnt();
             if (h_pp_cnt == 0u) {
@@ -1351,7 +1446,9 @@ int run_compile_impl(
                     ts.d_src, d_tus, d_tu_pch_id, w_count, opt.compile_flags,
                     vfs_res.cur_pch_sig_lo, vfs_res.cur_pch_sig_hi, wave_digests);
                 std::vector<const gpucc::tucache::TuCacheEntry*> wave_hits;
-                uint32_t n_hits = gpucc::tucache::lookup_wave_tu_cache(wave_digests, wave_hits);
+                uint32_t wave_restored_disk = 0u;
+                uint32_t n_hits = gpucc::tucache::lookup_wave_tu_cache(wave_digests, wave_hits, &wave_restored_disk);
+                path_stats.restored_disk += wave_restored_disk;
                 double hash_lookup_ms = std::chrono::duration<double, std::milli>(Clock::now() - th0).count();
                 if (do_trace) {
                     fprintf(stderr, "[TRACE-TUCACHE] wave=%u hits=%u/%u (merkle_sha256+lookup=%.2fms)\n",
@@ -1361,6 +1458,7 @@ int run_compile_impl(
 
                 // 100% GPU Merkle-SHA256 Preprocessed-TU Cache Hit!
                 if (n_hits == w_count) {
+                    path_stats.reused += w_count;
                     for (uint32_t i = 0; i < w_count; i++) {
                         wp.total_tokens     += wave_hits[i]->tok_count;
                         wp.total_funcs      += wave_hits[i]->func_count;
@@ -1405,6 +1503,9 @@ int run_compile_impl(
                     std::vector<gpucc::tucache::TuDigest256> miss_digests;
                     std::vector<std::string> miss_paths, miss_rels;
                     uint32_t sub_count = w_count - n_hits;
+                    path_stats.reused    += n_hits;
+                    path_stats.dirty     += sub_count;
+                    path_stats.pp_visits += sub_count;
                     miss_orig_idx.reserve(sub_count);
                     miss_digests.reserve(sub_count);
 
@@ -1477,6 +1578,7 @@ int run_compile_impl(
                     wave_is_partial_subwave = true;
                 } else {
                     // Cold / majority miss: PP already ran on all w_count TUs; run Lexer + Structural Indexer directly!
+                    path_stats.dirty += w_count;
                     run_gpu_data_parallel_lexer(ts, d_tus, w_count, wp.gpu_lex_dfa_ms, wp.gpu_lex_tok_ms,
                                                 &diag_arena, opt.compile_flags);
                     run_gpu_structural_indexer(ts, d_tus, w_count, wp.gpu_struct_idx_ms, &diag_arena);
@@ -1485,12 +1587,16 @@ int run_compile_impl(
                 }
             } else {
                 // Preprocessor emitted diagnostics -> run Lexer + Indexer and skip cache storage
+                path_stats.dirty += w_count;
                 run_gpu_data_parallel_lexer(ts, d_tus, w_count, wp.gpu_lex_dfa_ms, wp.gpu_lex_tok_ms,
                                             &diag_arena, opt.compile_flags);
                 run_gpu_structural_indexer(ts, d_tus, w_count, wp.gpu_struct_idx_ms, &diag_arena);
                 wp.total_tokens = ts.total_tokens;
             }
         } else {
+            path_stats.preprocessed += w_count;
+            path_stats.pp_visits    += w_count;
+            path_stats.dirty        += w_count;
             gpu_run_frontend(vfs_res.vfs, d_tus, w_count, ts, wp, d_tu_pch_id, &diag_arena, opt.compile_flags);
         }
         auto tw_s2 = Clock::now();
@@ -1582,6 +1688,7 @@ int run_compile_impl(
             bopt.input_names       = &opt.inputs;
         }
 
+        path_stats.compiled += w_count;
         gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                (active_pch && active_pch->num_pchs) ? active_pch : nullptr,
                                d_tu_pch_id, &bopt);
@@ -1887,11 +1994,12 @@ int run_compile_impl(
     tot.total_wall_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
     if (summary_out) {
         summary_out->prof         = tot;
+        summary_out->path_stats   = path_stats;
         summary_out->num_waves    = num_waves;
         summary_out->pch_build_ms = pch_build_ms;
         summary_out->npchs        = npchs;
     } else if (opt.profile) {
-        print_compile_profile(tot, num_waves, pch_build_ms, npchs, daemon != nullptr);
+        print_compile_profile(tot, num_waves, pch_build_ms, npchs, daemon != nullptr, nullptr, &path_stats);
     }
 
     return finish_and_return(0);
@@ -1900,10 +2008,27 @@ int run_compile_impl(
 } // namespace
 
 int run_compile(const CliOpts& opt, DaemonState* daemon) {
+    gpucc::experiments::ExperimentConfig ecfg;
+    std::string eerr;
+    if (!gpucc::experiments::parse_experiments_from_env(ecfg, eerr)) {
+        fprintf(stderr, "gpucc: error: %s\n", eerr.c_str());
+        fflush(stderr);
+        return 1;
+    }
+    gpucc::experiments::ActiveExperimentsGuard eguard(ecfg);
     return run_compile_impl(opt, daemon, nullptr, nullptr);
 }
 
 int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
+    gpucc::experiments::ExperimentConfig ecfg;
+    std::string eerr;
+    if (!gpucc::experiments::parse_experiments_from_env(ecfg, eerr)) {
+        fprintf(stderr, "gpucc: error: %s\n", eerr.c_str());
+        fflush(stderr);
+        return 1;
+    }
+    gpucc::experiments::ActiveExperimentsGuard eguard(ecfg);
+
     bool syntax_only = (opt.compile_flags & CF_SYNTAX_ONLY) != 0;
     bool skip_link_for_dump = opt.dump_pp || opt.dump_tokens || syntax_only ||
                               (opt.dump_ir && !opt.compile_only && opt.out_file.empty() &&
@@ -1940,6 +2065,8 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
                    (unsigned long long)link_prof.cache_misses,
                    link_prof.gpu_link_ms,
                    link_prof.total_link_ms);
+            gpucc::experiments::CompilePathStats empty_stats{};
+            print_path_stats_json(empty_stats, 0u, daemon != nullptr, &link_prof);
         }
         fflush(stdout);
         fflush(stderr);
@@ -1988,7 +2115,7 @@ int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         }
         if (rc == 0 && opt.profile) {
             csum.prof.total_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - wall_t0).count();
-            print_compile_profile(csum.prof, csum.num_waves, csum.pch_build_ms, csum.npchs, daemon != nullptr, &link_prof);
+            print_compile_profile(csum.prof, csum.num_waves, csum.pch_build_ms, csum.npchs, daemon != nullptr, &link_prof, &csum.path_stats);
         }
         fflush(stdout);
         fflush(stderr);

@@ -69,9 +69,11 @@ void compute_wave_tu_digests(
 
 // Look up digests in VRAM/RAM cache (transparently loading matching two-tier /dev/shm or /var/tmp
 // persistent packs via multi-stream WC-pinned DMA on cold misses). Returns number of hits.
+// If out_restored_disk is non-null, stores the number of hits restored from persistent disk packs.
 uint32_t lookup_wave_tu_cache(
     const std::vector<TuDigest256>& digests,
-    std::vector<const TuCacheEntry*>& out_hits);
+    std::vector<const TuCacheEntry*>& out_hits,
+    uint32_t* out_restored_disk = nullptr);
 
 // Store newly compiled wave/sub-wave ELF64 objects into VRAM + Host RAM slabs, optionally
 // persisting substantial packs to /dev/shm (+ /var/tmp), and returning live cache pointers.

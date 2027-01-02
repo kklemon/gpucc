@@ -1,5 +1,6 @@
 #include "driver/linker.hpp"
 #include "core/dev_utils.cuh"
+#include "core/experiments.hpp"
 #include "daemon/daemon_link_cache.hpp"
 #include "host/elf/ar_reader.hpp"
 #include <algorithm>
@@ -437,9 +438,7 @@ bool should_use_gpu_linker(const CliOpts& opt) {
     if (opt.force_host_ld || !opt.use_gpu_ld) return false;
     if (opt.is_shared) return false;
     if (opt.ld_emulation == "elf_i386" || opt.ld_emulation == "i386") return false;
-    if (const char* env = getenv("GPUCC_FORCE_HOST_LD")) {
-        if (env[0] && strcmp(env, "0") != 0) return false;
-    }
+    if (gpucc::experiments::env_flag_enabled("GPUCC_FORCE_HOST_LD")) return false;
     return true;
 }
 
@@ -569,6 +568,10 @@ bool build_link_invocation_spec(
                     return false;
                 }
             }
+        }
+        if (item.kind == LinkInputKind::ObjectFile || item.kind == LinkInputKind::ArchiveFile) {
+            prof.non_c_objs += !r.vram_objs.empty() ? (uint64_t)r.vram_objs.size()
+                                                    : ((item.kind == LinkInputKind::ObjectFile) ? 1ULL : 0ULL);
         }
         out_spec.resolved_inputs.push_back(std::move(r));
     }
@@ -777,8 +780,11 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
     opts.max_page_size   = is_linux_vmlinux ? 0x200000ULL : 0x1000ULL;
     opts.emit_symtab     = !is_linux_vmlinux;
     opts.reuse_pinned_out = true;
-    const bool use_gpu_bz = !spec.emit_bzimage.empty() && (getenv("GPUCC_NO_GPU_BZIMAGE") == nullptr);
+    const bool use_gpu_bz = !spec.emit_bzimage.empty() && !gpucc::experiments::env_flag_enabled("GPUCC_NO_GPU_BZIMAGE");
     opts.keep_vmlinux_in_vram = use_gpu_bz;
+    if (!spec.emit_bzimage.empty() && !use_gpu_bz) {
+        prof.fallbacks.emplace_back("cpu_bzimage");
+    }
 
     for (const auto& z : spec.z_options) {
         if (z.rfind("max-page-size=", 0) == 0) {
@@ -943,7 +949,7 @@ int run_gpu_kernel_link_impl(LinkInvocationSpec& spec, LinkProfile& prof) {
         }
     }
     auto tk3 = Clock::now();
-    if (getenv("GPUCC_TRACE")) {
+    if (gpucc::experiments::env_flag_enabled("GPUCC_TRACE")) {
         double prep_ms = std::chrono::duration<double, std::milli>(tk1 - tk0).count();
         double kld_ms  = std::chrono::duration<double, std::milli>(tk2 - tk1).count();
         double out_ms  = std::chrono::duration<double, std::milli>(tk3 - tk2).count();
@@ -969,6 +975,8 @@ int run_gpu_or_fallback_link(LinkInvocationSpec& spec, LinkProfile& prof) {
 #if GPUCC_HAS_GPU_LINKER
     if (want_gpu) {
         prof.used_gpu_linker = true;
+        prof.link_executions = 1;
+        prof.link_mode       = "full";
         int rc = 0;
         if (!spec.linker_script.empty() || spec.gpu_kallsyms || spec.gpu_sorttable || !spec.emit_bzimage.empty()) {
             rc = run_gpu_kernel_link_impl(spec, prof);
@@ -987,6 +995,9 @@ int run_gpu_or_fallback_link(LinkInvocationSpec& spec, LinkProfile& prof) {
     // Host fallback path (also live-exercises VramLinkArena end-to-end when GPUCC_HAS_GPU_LINKER == 0):
     // Materialize compiled TUs from VramLinkArena in ONE bulk D2H per slab into fast /dev/shm tmpfs.
     prof.used_gpu_linker = false;
+    prof.link_executions = 1;
+    prof.link_mode       = "host";
+    prof.fallbacks.emplace_back("host_ld");
     std::string tmp_dir;
     std::vector<std::string> mat_tu_paths;
 
